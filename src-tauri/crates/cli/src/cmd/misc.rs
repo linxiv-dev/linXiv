@@ -39,6 +39,8 @@ pub async fn categories(ctx: &mut Ctx) -> anyhow::Result<()> {
 // Set JSON-parses the value, else keeps it as a string.
 pub async fn settings(cmd: SettingsCmd, ctx: &mut Ctx) -> anyhow::Result<()> {
     match cmd {
+        // Unredacted on purpose: a local operator tool (the web clone reads its
+        // API keys and MCP token hash through it). Remote surfaces use `redacted()`.
         SettingsCmd::Get => output(&ctx.settings.all()),
         SettingsCmd::Update { key, value } => {
             let parsed = ctx.settings.set_from_str(key.clone(), value)?;

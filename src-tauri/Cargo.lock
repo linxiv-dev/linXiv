@@ -4187,6 +4187,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "getrandom 0.3.4",
+ "http-body-util",
  "iroh",
  "keyring",
  "linxiv-core",

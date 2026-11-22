@@ -1,10 +1,10 @@
-//! `/api/settings` + `PATCH /api/env`. GET: the flat settings object with the
-//! mailto env keys overlaid (no wrapper key); PATCH: batch `set`.
+//! `/api/settings` + `PATCH /api/env`. GET: the redacted settings object with
+//! the mailto env keys overlaid (no wrapper key); PATCH: batch `set`.
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use linxiv_core::config::UserSettings;
+use linxiv_core::config::{is_redaction_flag, UserSettings};
 use linxiv_core::models::OkReceipt;
 
 use crate::route::{to_value, ApiError, ReqCtx};
@@ -21,9 +21,6 @@ const ALLOWED_ENV_KEYS: [&str; 5] = [
     "GEMINI_API_KEY",
     "OPENAI_API_KEY",
 ];
-
-/// Keys `redact_secrets` strips from the GET body, replaced by `<KEY>_SET`.
-const SECRET_ENV_KEYS: [&str; 2] = ["GEMINI_API_KEY", "OPENAI_API_KEY"];
 
 pub(crate) async fn handle(_state: &AppState, ctx: &ReqCtx<'_>) -> Option<Result<Value, ApiError>> {
     match (ctx.method, ctx.segs) {
@@ -58,14 +55,10 @@ fn env_patch(ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
     to_value(&OkReceipt { ok: true })
 }
 
-/// `GET /api/settings` — settings first, then each present env key overlaid;
+/// `GET /api/settings` — redacted settings, then each present env key overlaid;
 /// missing env keys are skipped. Secrets become `<KEY>_SET` booleans.
 fn get() -> Result<Value, ApiError> {
-    let secrets: Vec<(&str, bool)> = SECRET_ENV_KEYS
-        .iter()
-        .map(|&k| (k, std::env::var(k).is_ok_and(|v| !v.is_empty())))
-        .collect();
-    let settings = redact_secrets(UserSettings::load()?.all(), &secrets);
+    let settings = UserSettings::load()?.redacted();
     let env: Vec<(&str, Option<String>)> = SETTINGS_ENV_KEYS
         .iter()
         .map(|&k| (k, std::env::var(k).ok()))
@@ -73,7 +66,8 @@ fn get() -> Result<Value, ApiError> {
     Ok(Value::Object(overlay_env(settings, &env)))
 }
 
-/// `PATCH /api/settings` — loops `set(k, v)` over the body.
+/// `PATCH /api/settings` — loops `set(k, v)` over the body, skipping the
+/// `<KEY>_SET` flags GET emits so a read-modify-write echo is harmless.
 fn patch(ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
     #[derive(Deserialize)]
     struct Body {
@@ -81,23 +75,15 @@ fn patch(ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
     }
     let b: Body = ctx.parse_body()?;
     let mut settings = UserSettings::load()?;
-    for (key, value) in b.updates {
+    for (key, value) in writable_updates(b.updates) {
         settings.set(key, value)?;
     }
     to_value(&OkReceipt { ok: true })
 }
 
-/// Replace each secret key with an appended `<KEY>_SET` bool: true when the
-/// stored value or the live env var (`env`) is non-empty.
-fn redact_secrets(mut settings: Map<String, Value>, env: &[(&str, bool)]) -> Map<String, Value> {
-    for (key, in_env) in env {
-        let stored = settings
-            .shift_remove(*key)
-            .and_then(|v| v.as_str().map(|s| !s.is_empty()))
-            .unwrap_or(false);
-        settings.insert(format!("{key}_SET"), Value::Bool(stored || *in_env));
-    }
-    settings
+/// The PATCH body minus redaction flags, which are computed, never stored.
+fn writable_updates(updates: Map<String, Value>) -> impl Iterator<Item = (String, Value)> {
+    updates.into_iter().filter(|(k, _)| !is_redaction_flag(k))
 }
 
 /// Overlay present env values onto the settings map. Insert keeps an existing
@@ -118,8 +104,9 @@ fn overlay_env(
 mod tests {
     // The GET arm calls UserSettings::load() (real settings file) and the test
     // rule forbids redirecting the data dir, so GET has no isolated test; the
-    // redact/overlay helpers — the only nontrivial parts — are pinned below.
+    // redact/overlay/PATCH-filter helpers — the only nontrivial parts — are pinned below.
     use super::*;
+    use linxiv_core::config::{redact_secrets, ENV_SECRET_KEYS};
     use serde_json::json;
 
     #[test]
@@ -138,14 +125,17 @@ mod tests {
     }
 
     #[test]
-    fn redact_replaces_secrets_with_set_flags_keeping_order() {
+    fn get_body_redacts_every_secret_then_overlays_mailtos() {
+        // GET = core's redaction, then the overlay: flags sit before the mailtos.
         let mut base = Map::new();
         base.insert("GEMINI_API_KEY".into(), json!("g"));
         base.insert("theme".into(), json!("dark"));
         base.insert("OPENAI_API_KEY".into(), json!(""));
-        let secrets = [("GEMINI_API_KEY", false), ("OPENAI_API_KEY", false)];
-        let redacted = redact_secrets(base, &secrets);
-        // Then the GET overlay still adds the present mailto key after the flags.
+        base.insert("ANTHROPIC_API_KEY".into(), json!("sk"));
+        let redacted = redact_secrets(
+            base,
+            &[("GEMINI_API_KEY", false), ("OPENAI_API_KEY", false)],
+        );
         let env = [
             ("CROSSREF_MAILTO", Some("a@b.c".to_string())),
             ("OPENALEX_MAILTO", None),
@@ -153,21 +143,20 @@ mod tests {
         let merged = overlay_env(redacted, &env);
         assert_eq!(
             serde_json::to_string(&Value::Object(merged)).unwrap(),
-            r#"{"theme":"dark","GEMINI_API_KEY_SET":true,"OPENAI_API_KEY_SET":false,"CROSSREF_MAILTO":"a@b.c"}"#
+            r#"{"theme":"dark","GEMINI_API_KEY_SET":true,"OPENAI_API_KEY_SET":false,"ANTHROPIC_API_KEY_SET":true,"CROSSREF_MAILTO":"a@b.c"}"#
         );
     }
 
     #[test]
-    fn redact_set_flag_true_from_env_or_store_false_when_absent() {
-        // Env only, store only, neither: flag never leaks the value.
-        let mut base = Map::new();
-        base.insert("OPENAI_API_KEY".into(), json!("o"));
-        let out = redact_secrets(base, &[("GEMINI_API_KEY", true), ("OPENAI_API_KEY", false)]);
-        assert_eq!(out["GEMINI_API_KEY_SET"], json!(true));
-        assert_eq!(out["OPENAI_API_KEY_SET"], json!(true));
-        assert!(out.get("OPENAI_API_KEY").is_none());
-        let out = redact_secrets(Map::new(), &[("GEMINI_API_KEY", false)]);
-        assert_eq!(out["GEMINI_API_KEY_SET"], json!(false));
+    fn patch_skips_redaction_flags_but_keeps_real_keys() {
+        // Echoing a GET body back must not store `_SET` flags.
+        let mut body = Map::new();
+        body.insert("theme".into(), json!("dark"));
+        body.insert("GEMINI_API_KEY_SET".into(), json!(true));
+        body.insert("p2p_relay_auth_token_SET".into(), json!(true));
+        body.insert("p2p_relay_url".into(), json!("https://r"));
+        let keys: Vec<String> = writable_updates(body).map(|(k, _)| k).collect();
+        assert_eq!(keys, ["theme", "p2p_relay_url"]);
     }
 
     #[test]
@@ -177,8 +166,8 @@ mod tests {
         // from the overlay (if a mailto).
         for k in ALLOWED_ENV_KEYS {
             assert!(
-                SETTINGS_ENV_KEYS.contains(&k) ^ SECRET_ENV_KEYS.contains(&k),
-                "{k} must be in exactly one of SETTINGS_ENV_KEYS / SECRET_ENV_KEYS"
+                SETTINGS_ENV_KEYS.contains(&k) ^ ENV_SECRET_KEYS.contains(&k),
+                "{k} must be in exactly one of SETTINGS_ENV_KEYS / ENV_SECRET_KEYS"
             );
         }
     }
