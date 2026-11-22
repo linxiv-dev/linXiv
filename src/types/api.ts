@@ -194,9 +194,9 @@ export type SyncReceipt = SyncSkipped | SyncedReceipt;
 
 // --- Not generated ---------------------------------------------------------
 
-// `GET /api/settings` returns `UserSettings::all()` — a free-form JSON object
-// seeded from crates/core/assets/default_settings.json, with the mailto env
-// keys overlaid by route/settings.rs. No Rust struct, so the index signature
+// `GET /api/settings` returns `UserSettings::redacted()` — a free-form JSON
+// object seeded from crates/core/assets/default_settings.json, each secret
+// replaced by a `<KEY>_SET` flag, with the mailto env keys overlaid. No Rust struct, so the index signature
 // is honest, not an escape hatch; the keys below are the ones the app reads.
 export interface Settings {
   pdf_save_limit_mb: number;
@@ -215,7 +215,9 @@ export interface Settings {
   ARXIV_MAILTO?: string;
   /** Self-hosted iroh relay override; empty keeps n0's public relays. */
   p2p_relay_url?: string;
+  /** Write-only: GET returns `p2p_relay_auth_token_SET` instead. */
   p2p_relay_auth_token?: string;
+  p2p_relay_auth_token_SET?: boolean;
   /** If set, refuse to bind the p2p node rather than use n0's relays. */
   p2p_relay_only?: boolean;
   /** Opt-in: tell share members which shared paper you are reading. */

@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod api_docs;
 pub mod full_text_worker;
+pub mod http;
 pub mod journal;
 pub mod p2p_config;
 pub mod remote_query;

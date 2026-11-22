@@ -526,10 +526,13 @@ impl Server {
     }
 
     // Route parity: `GET /api/settings`.
-    #[tool(description = "Get all current user settings.")]
+    #[tool(
+        description = "Get all current user settings. Secrets (keys like *_KEY, *_TOKEN, *_hash) \
+                       are replaced by a <KEY>_SET boolean saying whether one is stored."
+    )]
     pub async fn get_settings(&self) -> Result<String, ErrorData> {
         let settings = UserSettings::load().map_err(map_core)?;
-        json_ok(&Value::Object(settings.all()))
+        json_ok(&Value::Object(settings.redacted()))
     }
 
     // Route parity: `PATCH /api/settings`.

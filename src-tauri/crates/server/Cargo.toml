@@ -46,6 +46,8 @@ tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # HTTP front doors: the dev-server shim and the headless bin.
 axum = "0.8"
+# Downcast target for an over-limit body read (413 in `http.rs`); axum's own dep.
+http-body-util = "0.1"
 # gzip for the headless bin's JSON responses (Accept-Encoding negotiated).
 tower-http = { version = "0.6", features = ["compression-gzip"] }
 # Pinned to core's version so the Connection type unifies to one crate instance.

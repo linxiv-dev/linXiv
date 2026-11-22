@@ -28,6 +28,7 @@ use tracing_subscriber::EnvFilter;
 
 use linxiv_core::service::db_admin;
 use linxiv_core::storage::ImportReport;
+use linxiv_server::http::{self, detail, json, MAX_BODY};
 use linxiv_server::remote_query::{
     self, load_members, relay_allow, save_members, valid_endpoint_id, Member, Role, TransferLog,
 };
@@ -35,9 +36,6 @@ use linxiv_server::route::share::ShareState;
 use linxiv_server::route::{feed, route, share, ApiRequest};
 use linxiv_server::state::AppState;
 use linxiv_server::{full_text_worker, journal, p2p_config, share_sync};
-
-/// Base64 file uploads ride the JSON body, so allow a large request body.
-const MAX_BODY: usize = 200 * 1024 * 1024;
 
 /// Static admin page. Secretless, so served without auth at `GET /admin`;
 /// its calls carry the token from sessionStorage.
@@ -527,16 +525,17 @@ struct EntriesResponse<'a, T: Serialize> {
     entries: &'a VecDeque<T>,
 }
 
-/// `POST /api/admin/relay/members` request body. `role`/`name`/`actors` stay
-/// raw JSON so each bespoke 400 fires separately from the endpoint-id check;
-/// absent fields preserve the member's existing values.
-#[derive(Deserialize, Default)]
-#[serde(default)]
+/// `POST /api/admin/relay/members` request body. Absent or null fields
+/// preserve the member's existing values.
+#[derive(Deserialize)]
 struct MemberUpsertBody {
     endpoint_id: String,
-    role: Option<serde_json::Value>,
-    name: Option<serde_json::Value>,
-    actors: Option<serde_json::Value>,
+    #[serde(default)]
+    role: Option<Role>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    actors: Option<Vec<String>>,
 }
 
 /// `GET /api/admin/node-address` response.
@@ -649,12 +648,12 @@ async fn relay_admin(ctx: &Ctx, req: &ApiRequest) -> Option<Response> {
         // Upsert: add (role defaults to none), or edit an existing member
         // by POSTing the same id again.
         ("POST", MEMBERS) => {
-            // Shape failures (missing body, non-object, non-string id) fall
-            // through as an empty id, keeping the id check's 400 first.
-            let b = MemberUpsertBody::deserialize(
+            let b = match MemberUpsertBody::deserialize(
                 req.body.as_ref().unwrap_or(&serde_json::Value::Null),
-            )
-            .unwrap_or_default();
+            ) {
+                Ok(b) => b,
+                Err(e) => return Some(detail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())),
+            };
             let id = b.endpoint_id.to_ascii_lowercase();
             if !valid_endpoint_id(&id) {
                 return Some(detail(
@@ -662,37 +661,21 @@ async fn relay_admin(ctx: &Ctx, req: &ApiRequest) -> Option<Response> {
                     "endpoint_id must be 64 hex chars",
                 ));
             }
-            let role = match b.role {
-                None => None,
-                // `admin` deserializes but is reserved: no route grants it.
-                Some(v) => match serde_json::from_value(v) {
-                    Ok(Role::Admin) | Err(_) => {
-                        return Some(detail(
-                            StatusCode::BAD_REQUEST,
-                            "role must be none|read|read-write",
-                        ))
-                    }
-                    Ok(r) => Some(r),
-                },
-            };
+            // `admin` deserializes but is reserved: no route grants it.
+            if b.role == Some(Role::Admin) {
+                return Some(detail(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "role must be none|read|read-write",
+                ));
+            }
             // Absent/null preserves; a string sets (empty after cleanup clears).
-            let name = match &b.name {
-                None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::String(s)) => Some(clean_member_name(s)),
-                Some(_) => return Some(detail(StatusCode::BAD_REQUEST, "name must be a string")),
-            };
+            let name = b.name.as_deref().map(clean_member_name);
             // Absent/null preserves; an array replaces wholesale (empty clears).
-            let actors = match &b.actors {
-                None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::Array(a)) => {
+            let actors = match b.actors {
+                None => None,
+                Some(a) => {
                     let mut out: Vec<String> = Vec::new();
-                    for v in a {
-                        let Some(s) = v.as_str() else {
-                            return Some(detail(
-                                StatusCode::BAD_REQUEST,
-                                "actors must be an array of strings",
-                            ));
-                        };
+                    for s in a {
                         let s = s.trim().to_ascii_lowercase();
                         if !remote_query::valid_actor_hex(&s) {
                             return Some(detail(
@@ -709,19 +692,13 @@ async fn relay_admin(ctx: &Ctx, req: &ApiRequest) -> Option<Response> {
                     }
                     Some(out)
                 }
-                Some(_) => {
-                    return Some(detail(
-                        StatusCode::BAD_REQUEST,
-                        "actors must be an array of strings",
-                    ))
-                }
             };
             let _guard = ctx.relay.lock().unwrap(); // serialize read-modify-write
             let mut members = match loaded(load_members()) {
                 Ok(l) => l,
                 Err(resp) => return Some(resp),
             };
-            upsert_member(&mut members, id, role, name, actors);
+            upsert_member(&mut members, id, b.role, name, actors);
             Some(persist(members))
         }
         ("DELETE", p) if p.starts_with("/api/admin/relay/members/") => {
@@ -954,7 +931,7 @@ async fn db_import(
 ) -> Result<DbImportResponse, (StatusCode, String)> {
     let b = DbImportBody::deserialize(body.unwrap_or(&serde_json::Value::Null)).map_err(|e| {
         (
-            StatusCode::BAD_REQUEST,
+            StatusCode::UNPROCESSABLE_ENTITY,
             format!("body must be {{file_b64, mode: \"merge\"|\"replace\"}}: {e}"),
         )
     })?;
@@ -1026,21 +1003,10 @@ async fn dispatch(State(ctx): State<Ctx>, req: Request) -> Response {
     if req.method() == axum::http::Method::POST && req.uri().path() == "/api/relay-access" {
         return relay_access(&ctx, &req);
     }
-    let method = req.method().as_str().to_string();
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_default();
-    let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY)
-        .await
-        .unwrap_or_default();
-    let body = if bytes.is_empty() {
-        None
-    } else {
-        serde_json::from_slice(&bytes).ok()
+    let api_req = match http::read_request(req).await {
+        Ok(r) => r,
+        Err(e) => return http::api_response(Err(e)),
     };
-    let api_req = ApiRequest { method, path, body };
     if let Some(resp) = relay_admin(&ctx, &api_req).await {
         return resp;
     }
@@ -1055,14 +1021,7 @@ async fn dispatch(State(ctx): State<Ctx>, req: Request) -> Response {
     } else {
         route(&ctx.state, api_req).await
     };
-    match result {
-        Ok(value) => json(StatusCode::OK, &value),
-        Err(e) => {
-            let status =
-                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            detail(status, e.detail)
-        }
-    }
+    http::api_response(result)
 }
 
 /// Most recent `synced_at` across share listings. All values come from one
@@ -1160,23 +1119,30 @@ mod tests {
         assert!(!super::ADMIN_HTML.contains("localStorage"));
     }
 
-    /// Body-shape failures must degrade to an empty id (→ the hex 400), and
-    /// `role: null` must read as absent — the hand parser's contract.
+    /// Shape failures are serde errors (the route's 422); null reads as absent.
     #[test]
-    fn member_upsert_body_defaults_on_shape_failures() {
-        use super::MemberUpsertBody;
+    fn member_upsert_body_rejects_shape_failures() {
+        use super::{MemberUpsertBody, Role};
         use serde::Deserialize;
-        let parse = |v: &serde_json::Value| MemberUpsertBody::deserialize(v).unwrap_or_default();
-        for bad in [json!(null), json!([1]), json!({ "endpoint_id": 5 })] {
-            assert_eq!(parse(&bad).endpoint_id, "", "{bad}");
+        let parse = |v: serde_json::Value| MemberUpsertBody::deserialize(&v);
+        for bad in [
+            json!(null),
+            json!([1]),
+            json!({}),
+            json!({ "endpoint_id": 5 }),
+            json!({ "endpoint_id": "ab", "role": "bogus" }),
+            json!({ "endpoint_id": "ab", "name": 5 }),
+            json!({ "endpoint_id": "ab", "actors": "aa" }),
+            json!({ "endpoint_id": "ab", "actors": [5] }),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
         }
-        let b = parse(&json!({ "endpoint_id": "AB", "role": null }));
+        let b = parse(json!({ "endpoint_id": "AB", "role": null, "name": null, "actors": null }))
+            .unwrap();
         assert_eq!(b.endpoint_id, "AB");
-        assert!(b.role.is_none());
-        assert_eq!(
-            parse(&json!({ "role": "bogus" })).role.as_ref().unwrap(),
-            "bogus"
-        );
+        assert!(b.role.is_none() && b.name.is_none() && b.actors.is_none());
+        let b = parse(json!({ "endpoint_id": "ab", "role": "read-write" })).unwrap();
+        assert_eq!(b.role, Some(Role::ReadWrite));
     }
 
     #[test]
@@ -1422,7 +1388,7 @@ mod tests {
         assert_eq!(paper_count(&live), 2);
     }
 
-    /// The mode is always explicit: a body without one is a 400, never a
+    /// The mode is always explicit: a body without one is a 422, never a
     /// silent replace.
     #[tokio::test]
     async fn db_import_requires_an_explicit_mode() {
@@ -1430,9 +1396,9 @@ mod tests {
         let (status, _) = super::db_import(&st, Some(&json!({ "file_b64": "" })))
             .await
             .unwrap_err();
-        assert_eq!(status, super::StatusCode::BAD_REQUEST);
+        assert_eq!(status, super::StatusCode::UNPROCESSABLE_ENTITY);
         let (status, _) = super::db_import(&st, None).await.unwrap_err();
-        assert_eq!(status, super::StatusCode::BAD_REQUEST);
+        assert_eq!(status, super::StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     /// A JSON route gzips when the client negotiates it and stays plain
@@ -1517,24 +1483,4 @@ mod tests {
         );
         assert_eq!(latest_synced_at(&[]), None);
     }
-}
-
-fn json(status: StatusCode, value: &impl Serialize) -> Response {
-    (
-        status,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        serde_json::to_vec(value).unwrap_or_default(),
-    )
-        .into_response()
-}
-
-/// Every non-2xx JSON body this bin emits: `{"detail": …}`, the shared
-/// router's error envelope.
-#[derive(Serialize)]
-struct Detail {
-    detail: String,
-}
-
-fn detail(status: StatusCode, msg: impl Into<String>) -> Response {
-    json(status, &Detail { detail: msg.into() })
 }

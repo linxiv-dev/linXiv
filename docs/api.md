@@ -206,8 +206,8 @@ Source: [`route/settings.rs`](../src-tauri/crates/server/src/route/settings.rs)
 
 | Method | Path | Body | Response | Notes |
 |---|---|---|---|---|
-| GET | `/api/settings` |  |  | settings first, then each present env key overlaid; missing env keys are skipped. Secrets become `<KEY>_SET` booleans. |
-| PATCH | `/api/settings` | `Body` | `OkReceipt` | loops `set(k, v)` over the body. |
+| GET | `/api/settings` |  |  | redacted settings, then each present env key overlaid; missing env keys are skipped. Secrets become `<KEY>_SET` booleans. |
+| PATCH | `/api/settings` | `Body` | `OkReceipt` | loops `set(k, v)` over the body, skipping the `<KEY>_SET` flags GET emits so a read-modify-write echo is harmless. |
 | PATCH | `/api/env` | `EnvPatchBody` | `OkReceipt` | allowlist-gated (400 otherwise). Sets the live process env var (source clients + the GET overlay read via `std::env::var`) and persists to user settings. `set_var` mutates global process env: a concurrent GET can race it (values are short ASCII — old-or-new, never torn). The persisted copy is NOT reloaded into the env at startup. |
 
 ## share
@@ -329,7 +329,7 @@ Source: [`bin/headless.rs`](../src-tauri/crates/server/src/bin/headless.rs)
 | GET | `/api/admin/db/backup` |  |  | the snapshot as an attachment, so the browser saves it instead of rendering it. Failures answer as the usual JSON detail. |
 | POST | `/api/admin/db/import` | `DbImportBody` | `DbImportResponse` | spill the upload to a temp dir, validate it, then merge (insert-only) or replace (destructive) per `mode`. `validate_backup_source` runs before any `with_conn`, so a junk upload is a 400 with the live library untouched. |
 | GET | `/api/admin/actors` |  | `ActorsList` |  |
-| POST | `/api/admin/relay/members` | `MemberUpsertBody` |  | `role`/`name`/`actors` stay raw JSON so each bespoke 400 fires separately from the endpoint-id check; absent fields preserve the member's existing values. |
+| POST | `/api/admin/relay/members` | `MemberUpsertBody` |  | Absent or null fields preserve the member's existing values. |
 | DELETE | `/api/admin/relay/members/{id}` |  |  |  |
 | GET | `/admin` |  |  |  |
 | GET | `/api/status` |  | `StatusResponse` | one-call health/config aggregate for a headless node. |
