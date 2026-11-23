@@ -223,7 +223,7 @@ export default function PaperDetailPage() {
   // ones; each note carries its own scope, shown as a badge on the card.
   const { data: notesData, isLoading: notesLoading } = useQuery({
     queryKey: ["notes", paper?.source_id, { allProjects: true }],
-    queryFn: () => getNotes(paper!.source_id, undefined, true),
+    queryFn: () => getNotes(paper!.source_id),
     enabled: !!paper?.source_id,
   });
 
@@ -231,7 +231,7 @@ export default function PaperDetailPage() {
   // Same query key (allProjects) the reader uses, so the two share one cache.
   const { data: annotationsData, isLoading: annotationsLoading } = useQuery({
     queryKey: ["annotations", paper?.source_id, { allProjects: true }],
-    queryFn: () => getAnnotations(paper!.source_id, undefined, true),
+    queryFn: () => getAnnotations(paper!.source_id),
     enabled: !!paper?.source_id,
   });
 
@@ -424,14 +424,14 @@ export default function PaperDetailPage() {
   }
 
   const authors = paper.authors;
-  const notes = notesData?.notes ?? [];
-  const annotations = annotationsData?.annotations ?? [];
+  const notes = notesData ?? [];
+  const annotations = annotationsData ?? [];
   const editingNote =
     editingNoteId != null ? notes.find((n) => n.id === editingNoteId) ?? null : null;
   const tags = paper.tags ?? [];
 
   // Projects this paper belongs to populate the note scope picker.
-  const paperProjects = (projectsData?.projects ?? []).filter((p) =>
+  const paperProjects = (projectsData ?? []).filter((p) =>
     p.source_ids.includes(paper.source_id),
   );
   const fromProjectId =

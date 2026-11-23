@@ -20,12 +20,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use clap::Args;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::models::{NoteDetails, NoteIn};
+use crate::op::{json_arg, register_op, Host, Op};
 use crate::service::note::{self, Note};
-use crate::service::vault;
+use crate::service::vault::{self, FsOp, FsResult};
 use crate::storage::queries::{note as note_q, paper};
 
 /// Sentinel paper root for standalone editor projects (not about a specific paper).
@@ -95,7 +99,7 @@ fn is_editor_project(meta: &HashMap<String, String>) -> bool {
 }
 
 /// One editor project's listing summary (camelCase wire keys).
-#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorProjectSummary {
     pub note_id: i64,
@@ -106,7 +110,7 @@ pub struct EditorProjectSummary {
     pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, ts_rs::TS)]
 pub struct EditorProjectsResponse {
     pub projects: Vec<EditorProjectSummary>,
 }
@@ -138,7 +142,7 @@ fn to_summary(note: &NoteDetails, meta: &HashMap<String, String>) -> EditorProje
 
 /// Body of `GET /api/editor/projects/{id}/doc`. `files` is empty: the guest
 /// pulls each file over the vault FS RPC instead.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DocOpenPayload {
     pub main_file: String,
@@ -175,7 +179,7 @@ pub fn list_projects(
 }
 
 /// Result of `create_project` — the 3-key wire shape, not a full summary.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedProject {
     pub note_id: i64,
@@ -320,6 +324,108 @@ pub fn delete_note(conn: &rusqlite::Connection, vault_dir: &Path, note_id: i64) 
         vault::delete_vault(&vault_root(vault_dir, note_id));
     }
     Ok(true)
+}
+
+// ── ops ─────────────────────────────────────────────────────────────────────────
+
+/// List editor projects, newest first, optionally scoped to a linXiv project.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/editor/projects", remote = Read, run = list)]
+pub struct EditorList {
+    /// Only projects in this linXiv project.
+    #[arg(long)]
+    pub project_id: Option<i64>,
+}
+
+fn list(conn: &rusqlite::Connection, p: &EditorList) -> Result<EditorProjectsResponse> {
+    Ok(EditorProjectsResponse {
+        projects: list_projects(conn, p.project_id)?,
+    })
+}
+
+/// Create an editor project: a note plus its scaffolded vault.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+#[op(POST "/api/editor/projects", remote = Write, run = create)]
+pub struct EditorCreate {
+    /// Project name; empty is refused, whitespace becomes "Untitled".
+    pub project_name: String,
+    /// Main file inside the vault.
+    #[arg(long, default_value = "main.tex")]
+    #[serde(default = "default_main_file")]
+    #[ts(as = "Option<String>", optional)]
+    pub main_file: String,
+    /// Paper the project is about (default: standalone).
+    #[arg(long)]
+    pub source_id: Option<String>,
+    /// linXiv project to file it under.
+    #[arg(long)]
+    pub project_id: Option<i64>,
+}
+
+fn default_main_file() -> String {
+    "main.tex".to_string()
+}
+
+async fn create(host: Host, p: EditorCreate) -> Result<CreatedProject> {
+    // Only "" is a 422; whitespace passes and is sanitized to "Untitled".
+    if p.project_name.is_empty() {
+        return Err(CoreError::Validation(
+            "project_name must not be empty".into(),
+        ));
+    }
+    let vault_dir = host.vault_dir.clone();
+    host.blocking(move |conn| {
+        create_project(
+            conn,
+            &vault_dir,
+            &p.project_name,
+            &p.main_file,
+            p.source_id.as_deref(),
+            p.project_id,
+        )
+    })
+    .await
+}
+
+/// The doc the editor opens: main file and project name.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/editor/projects/{note_id}/doc", verb = doc, remote = Read, run = doc)]
+pub struct EditorDoc {
+    pub note_id: i64,
+}
+
+async fn doc(host: Host, p: EditorDoc) -> Result<DocOpenPayload> {
+    let vault_dir = host.vault_dir.clone();
+    host.blocking(move |conn| get_doc(conn, &vault_dir, p.note_id))
+        .await?
+        .ok_or_else(|| CoreError::NotFound("Editor project not found".into()))
+}
+
+/// Run one filesystem op inside an editor project's vault.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(POST "/api/editor/vault/{note_id}/fs", verb = fs, remote = Write, run = fs)]
+pub struct EditorFs {
+    pub note_id: i64,
+    /// The op as JSON, e.g. `{"kind": "list", "path": ""}`.
+    #[arg(long, value_parser = json_arg::<FsOp>)]
+    #[serde(flatten)]
+    pub op: FsOp,
+}
+
+async fn fs(host: Host, p: EditorFs) -> Result<FsResult> {
+    let vault_dir = host.vault_dir.clone();
+    host.blocking(move |conn| {
+        if !is_editor_project_note(conn, p.note_id)? {
+            return Err(CoreError::NotFound("Editor project not found".into()));
+        }
+        // run_fs_op only fails NotFound / BadRequest / Internal; all but NotFound answer 400.
+        vault::run_fs_op(&vault_root(&vault_dir, p.note_id), &p.op).map_err(|e| match e {
+            CoreError::NotFound(s) => CoreError::NotFound(format!("Not found: {s}")),
+            other => CoreError::BadRequest(other.to_string()),
+        })
+    })
+    .await
 }
 
 #[cfg(test)]

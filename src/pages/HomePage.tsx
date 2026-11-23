@@ -13,7 +13,7 @@ import { Dialog } from "../components/ui/dialog";
 import { PaperList } from "../components/papers/PaperList";
 import { Card, MonoLabel, SectionTitle } from "../components/ui/card";
 import { DismissControls } from "../components/feed/DismissControls";
-import type { FeedDismissBody, FeedEntry, Paper, SearchResult } from "../types/api";
+import type { FeedDismiss, FeedEntry, Paper, SearchResult } from "../types/api";
 import { MathText } from "../lib/tex";
 import { invalidatePaperMutationQueries } from "../lib/paperMutations";
 import { errText } from "../lib/errText";
@@ -67,7 +67,7 @@ function FeedRow({
 }: {
   entry: FeedEntry;
   alreadySaved?: boolean;
-  onDismissed: (dismissal: FeedDismissBody) => void;
+  onDismissed: (dismissal: FeedDismiss) => void;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -248,7 +248,7 @@ function FeedSection({ url }: { url: string }) {
   const savedArxivIds = new Set(data?.saved_arxiv_ids ?? []);
 
   // Ctrl/Cmd-Z (lib/shortcuts.ts) pops the newest dismissal; a failed undo goes back on.
-  const undoStack = useRef<FeedDismissBody[]>([]);
+  const undoStack = useRef<FeedDismiss[]>([]);
   useEffect(() => {
     const onUndo = () => {
       const last = undoStack.current.pop();

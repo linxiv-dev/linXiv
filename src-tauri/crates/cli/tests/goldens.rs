@@ -213,16 +213,10 @@ fn op_commands(argv: &[&str]) -> BTreeSet<String> {
     let paths = OPS.iter().flat_map(|o| {
         std::iter::once(vec![o.noun, o.verb]).chain(o.aliases.iter().map(|a| a.to_vec()))
     });
-    match argv {
-        [] => paths.map(|p| p[0].to_string()).collect(),
-        [noun] => paths
-            .filter_map(|p| match p[..] {
-                [n, v] if n == *noun => Some(v.to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => BTreeSet::new(),
-    }
+    paths
+        .filter(|p| p.len() > argv.len() && p[..argv.len()] == *argv)
+        .map(|p| p[argv.len()].to_string())
+        .collect()
 }
 
 /// argparse lists subcommands as a brace group, both in the wrapped usage line and

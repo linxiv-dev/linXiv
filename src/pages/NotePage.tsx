@@ -27,7 +27,7 @@ export default function NotePage() {
 
   // Resolve the scope to the real project name so the page agrees with the card
   // that linked here; falls back to a neutral label if the project is gone.
-  const projectId = data?.note.project_id ?? null;
+  const projectId = data?.project_id ?? null;
   const { data: scopeProject } = useQuery({
     // String key to match how the rest of the app caches projects (the id from
     // useParams elsewhere is a string), so an edit there invalidates this entry.
@@ -61,7 +61,7 @@ export default function NotePage() {
     );
   }
 
-  const note = data.note;
+  const note = data;
   const { date: stamp, edited: isEdited } = noteEdited(note);
   const scopeLabel =
     note.project_id == null ? "Global" : scopeProject?.name ?? "Project-scoped";

@@ -36,7 +36,7 @@ pub fn spawn_interval_sync(app: tauri::AppHandle) {
             let state = app.state::<AppState>();
             let share = app.state::<ShareState>();
             share_sync::sync_all(&state, &share).await;
-            share_sync::next_sync_due().await;
+            share_sync::next_sync_due(&state, &share).await;
         }
     });
 }

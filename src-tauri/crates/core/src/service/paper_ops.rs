@@ -602,6 +602,8 @@ mod tests {
         let host = Host {
             db: std::sync::Arc::new(Db::held(conn)),
             pdf_dir: std::env::temp_dir(),
+            vault_dir: std::env::temp_dir(),
+            remote: false,
         };
         // An arXiv paper with no /pdf/ URL has no tarball to fetch, so it is off the work list.
         let meta: PaperMetadata = serde_json::from_value(serde_json::json!({

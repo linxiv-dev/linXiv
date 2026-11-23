@@ -190,7 +190,7 @@ export default function ReadingListsPage() {
   });
 
   const readingLists = useMemo(() => {
-    return (projectsData?.projects ?? []).filter(isReadingListProject);
+    return (projectsData ?? []).filter(isReadingListProject);
   }, [projectsData]);
 
   const { data: receivedShares } = useQuery({

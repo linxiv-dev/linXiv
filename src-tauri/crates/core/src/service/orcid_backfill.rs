@@ -6,10 +6,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use clap::Args;
 use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
+use crate::op::{register_op, Host, Op};
 use crate::service::source::orcid_records_for_doi;
 use crate::storage::queries::author::fill_orcid_if_null;
 pub use crate::storage::queries::author::{orcid_backfill_candidates, OrcidCandidate};
@@ -75,7 +80,7 @@ pub async fn fetch_orcid_records(
     (fetched, errored)
 }
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct OrcidBackfillResponse {
     pub checked: usize,
     pub updated: Vec<OrcidCandidate>,
@@ -115,6 +120,41 @@ pub fn apply_results(
             }
         }
         Ok(updated)
+    })
+}
+
+fn default_limit() -> i64 {
+    DEFAULT_LIMIT
+}
+
+/// Fill missing ORCIDs onto DOI-linked authors via CrossRef then OpenAlex
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/orcid/backfill", verb = backfill, run = backfill, remote = Provider)]
+pub struct OrcidBackfill {
+    /// Random ORCID-less authors to check this pass (1 to 100)
+    #[arg(long, default_value_t = DEFAULT_LIMIT)]
+    #[serde(default = "default_limit")]
+    #[ts(as = "Option<i64>", optional)]
+    pub limit: i64,
+}
+
+/// One paced pass; the network calls run with no DB lock held.
+pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillResponse> {
+    let limit = p.limit;
+    validate_limit(limit)?;
+    let _guard = try_begin_backfill().ok_or_else(|| CoreError::Conflict(BUSY_MSG.into()))?;
+    let candidates = host
+        .blocking(move |conn| orcid_backfill_candidates(conn, limit))
+        .await?;
+    let (fetched, errored) = fetch_orcid_records(&candidates).await;
+    let checked = candidates.len();
+    let updated = host
+        .blocking(move |conn| apply_results(conn, &candidates, &fetched))
+        .await?;
+    Ok(OrcidBackfillResponse {
+        checked,
+        updated,
+        errored,
     })
 }
 

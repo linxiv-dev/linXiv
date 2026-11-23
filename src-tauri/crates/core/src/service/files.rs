@@ -124,6 +124,17 @@ pub fn remove_pdf_counted(path: &Path) {
     }
 }
 
+/// Remove `path` when it is a file inside `pdf_dir`; a user's own PDF elsewhere stays.
+pub fn remove_managed_pdf(pdf_dir: &Path, path: &Path) {
+    let inside = match (pdf_dir.canonicalize(), path.canonicalize()) {
+        (Ok(dir), Ok(file)) => file.starts_with(dir),
+        _ => false,
+    };
+    if inside {
+        remove_pdf_counted(path);
+    }
+}
+
 /// Rename a managed PDF, moving its cache entry under ONE lock acquisition so a
 /// concurrent quota check never sees the forgotten-but-not-yet-recorded gap. Size
 /// is re-stat'd post-rename, falling back to the old cached size. Keyed by the

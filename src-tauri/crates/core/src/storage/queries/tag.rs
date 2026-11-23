@@ -1,12 +1,110 @@
-use rusqlite::{Connection, OptionalExtension};
+use junc_opt::{Insert, Select};
+use rusqlite::{Connection, Row};
 
 use crate::error::Result;
 use crate::models::{TagDetails, TagWithCount};
 use crate::storage::db;
+use crate::storage::query::DbStatement;
 
-/// Label match is COLLATE NOCASE, mirroring the UNIQUE index
-/// `idx_tag_label_unique`. Used by every get-or-create path below.
-const TAG_FK_BY_LABEL_SQL: &str = "SELECT TAG_FK FROM TAG WHERE TAG = ? COLLATE NOCASE LIMIT 1";
+/// TAG_FK by label, COLLATE NOCASE like the UNIQUE index `idx_tag_label_unique`.
+#[derive(Select)]
+#[schema("sql/tables")]
+#[table("TAG")]
+#[columns("TAG_FK")]
+struct TagFkByLabel<'a> {
+    #[column("TAG")]
+    #[nocase]
+    label: &'a str,
+}
+
+#[derive(Insert)]
+#[schema("sql/tables")]
+#[table("TAG")]
+struct NewTag<'a> {
+    tag: &'a str,
+}
+
+#[derive(Select)]
+#[schema("sql/tables")]
+#[table("TAG")]
+#[columns("TAG_FK", "TAG")]
+struct TagById {
+    tag_fk: i64,
+}
+
+#[derive(Select)]
+#[schema("sql/tables")]
+#[table("TAG")]
+#[columns("TAG")]
+struct LabelById {
+    tag_fk: i64,
+}
+
+/// Every tag but `hidden` (COLLATE NOCASE; NULL labels kept), by label.
+#[derive(Select)]
+#[schema("sql/tables")]
+#[table("TAG")]
+#[columns("TAG_FK", "TAG")]
+#[order_by("TAG")]
+struct TagsExcept<'a> {
+    #[column("TAG")]
+    #[nocase]
+    #[not]
+    hidden: &'a str,
+}
+
+#[derive(Select)]
+#[schema("sql/tables")]
+#[table("TAG")]
+#[columns("TAG_FK", "TAG")]
+#[order_by("TAG")]
+struct TagsOfPaper {
+    #[column("PAPER_TO_TAG.PAPER_ID")]
+    paper_id: i64,
+}
+
+/// The stored label matching `label` (COLLATE NOCASE), unless it is `hidden`.
+#[derive(Select)]
+#[schema("sql/tables")]
+#[table("TAG")]
+#[columns("TAG")]
+struct VisibleLabel<'a> {
+    #[column("TAG")]
+    #[nocase]
+    label: &'a str,
+    #[column("TAG")]
+    #[nocase]
+    #[not]
+    hidden: &'a str,
+}
+
+#[derive(Select)]
+#[schema("sql/tables")]
+#[table("PROJECT_TO_TAG")]
+#[columns("PROJECT_FK")]
+#[order_by("PROJECT_FK")]
+struct ProjectsTagged<'a> {
+    #[column("TAG.TAG")]
+    #[nocase]
+    label: &'a str,
+}
+
+/// (PAPER_ID, TAGS JSON) of every paper linked to a tag.
+#[derive(Select)]
+#[schema("sql/tables")]
+#[table("PAPER_META")]
+#[columns("PAPER_ID", "TAGS")]
+struct MetaOfTag {
+    #[column("PAPER_TO_TAG.TAG_FK")]
+    tag_fk: i64,
+}
+
+fn tag_details(row: &Row) -> rusqlite::Result<TagDetails> {
+    Ok(TagDetails {
+        tag_id: row.get(0)?,
+        label: row.get(1)?,
+    })
+}
 
 /// Internal marker tag on projects that are reading lists (frontend
 /// `src/lib/readingStatus.ts::READING_LIST_TAG`). Hidden from index listings.
@@ -16,18 +114,10 @@ pub const READING_LIST_TAG: &str = "reading-list";
 /// and nullable (`label` is `Option`); the internal `READING_LIST_TAG` marker is
 /// excluded (get/delete by id still work).
 pub fn list_tags(conn: &Connection) -> Result<Vec<TagDetails>> {
-    let mut stmt = conn.prepare(
-        "SELECT TAG_FK, TAG FROM TAG \
-         WHERE TAG IS NULL OR TAG <> ? COLLATE NOCASE ORDER BY TAG",
-    )?;
-    let rows = stmt.query_map([READING_LIST_TAG], |row| {
-        Ok(TagDetails {
-            tag_id: row.get(0)?,
-            label: row.get(1)?,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+    TagsExcept {
+        hidden: READING_LIST_TAG,
+    }
+    .rows(conn, tag_details)
 }
 
 /// Every named tag with its distinct *active*-paper count (trashed/deleted roots
@@ -57,73 +147,37 @@ pub fn list_tags_with_count(conn: &Connection) -> Result<Vec<TagWithCount>> {
 
 /// DISTINCT tags linked to a paper via PAPER_TO_TAG (on PAPER_ID), ordered by label.
 pub fn list_tags_by_paper(conn: &Connection, paper_id: i64) -> Result<Vec<TagDetails>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT t.TAG_FK, t.TAG FROM TAG t \
-         JOIN PAPER_TO_TAG ptt ON ptt.TAG_FK = t.TAG_FK \
-         WHERE ptt.PAPER_ID = ? ORDER BY t.TAG",
-    )?;
-    let rows = stmt.query_map([paper_id], |r| {
-        Ok(TagDetails {
-            tag_id: r.get(0)?,
-            label: r.get(1)?,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+    TagsOfPaper { paper_id }.rows(conn, tag_details)
 }
 
 /// Single tag by id, or `None` if absent.
 pub fn get_tag(conn: &Connection, tag_id: i64) -> Result<Option<TagDetails>> {
-    conn.query_row(
-        "SELECT TAG_FK, TAG FROM TAG WHERE TAG_FK = ?",
-        [tag_id],
-        |row| {
-            Ok(TagDetails {
-                tag_id: row.get(0)?,
-                label: row.get(1)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(Into::into)
+    TagById { tag_fk: tag_id }.row(conn, tag_details)
 }
 
 /// Stored-case label for a COLLATE NOCASE match, or `None`. Excludes the
 /// internal `READING_LIST_TAG` marker, matching `list_tags`' visibility.
 pub fn canonical_tag_label(conn: &Connection, label: &str) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT TAG FROM TAG WHERE TAG = ?1 COLLATE NOCASE \
-         AND TAG <> ?2 COLLATE NOCASE LIMIT 1",
-        [label, READING_LIST_TAG],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
+    VisibleLabel {
+        label,
+        hidden: READING_LIST_TAG,
+    }
+    .row(conn, |r| r.get(0))
 }
 
 /// PROJECT_FKs of every project linked (PROJECT_TO_TAG) to a COLLATE NOCASE
 /// label match. Any project status — callers filter.
 pub fn project_fks_by_tag(conn: &Connection, label: &str) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT ptt.PROJECT_FK FROM PROJECT_TO_TAG ptt \
-         JOIN TAG t ON t.TAG_FK = ptt.TAG_FK \
-         WHERE t.TAG = ? COLLATE NOCASE ORDER BY ptt.PROJECT_FK",
-    )?;
-    let rows = stmt.query_map([label], |r| r.get(0))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+    ProjectsTagged { label }.rows(conn, |r| r.get(0))
 }
 
 /// Find (COLLATE NOCASE) or create a TAG row inside the caller's transaction.
 /// Shared by `create_tag` and paper.rs's tag sync.
 pub(crate) fn tag_fk_for_label(tx: &rusqlite::Transaction, label: &str) -> Result<i64> {
-    if let Some(id) = tx
-        .query_row(TAG_FK_BY_LABEL_SQL, [label], |r| r.get::<_, i64>(0))
-        .optional()?
-    {
+    if let Some(id) = (TagFkByLabel { label }).row(tx, |r| r.get(0))? {
         return Ok(id);
     }
-    tx.execute("INSERT INTO TAG (TAG) VALUES (?)", [label])?;
+    NewTag { tag: label }.execute(tx)?;
     Ok(tx.last_insert_rowid())
 }
 
@@ -139,26 +193,16 @@ pub fn create_tag(conn: &mut Connection, label: &str) -> Result<i64> {
 /// `db::transaction`.
 pub fn delete_tag(conn: &mut Connection, tag_id: i64) -> Result<()> {
     db::transaction(conn, |tx| {
-        let label: Option<String> = tx
-            .query_row("SELECT TAG FROM TAG WHERE TAG_FK = ?", [tag_id], |r| {
-                r.get::<_, Option<String>>(0)
-            })
-            .optional()?
+        let label: Option<String> = LabelById { tag_fk: tag_id }
+            .row(tx, |r| r.get::<_, Option<String>>(0))?
             .flatten();
 
         if let Some(label) = label {
             // Strip the label from PAPER_META.TAGS directly rather than via
             // `remove_paper_tags`, whose `latest_papers` read skips trashed papers —
             // a tag on a soft-deleted paper would otherwise be undeletable.
-            let rows: Vec<(i64, Option<String>)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT pm.PAPER_ID, pm.TAGS FROM PAPER_META pm \
-                     JOIN PAPER_TO_TAG ptt ON ptt.PAPER_ID = pm.PAPER_ID \
-                     WHERE ptt.TAG_FK = ?",
-                )?;
-                let it = stmt.query_map([tag_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                it.collect::<rusqlite::Result<_>>()?
-            };
+            let rows: Vec<(i64, Option<String>)> =
+                MetaOfTag { tag_fk: tag_id }.rows(tx, |r| Ok((r.get(0)?, r.get(1)?)))?;
             for (paper_id, tags_json) in rows {
                 let Some(json) = tags_json else { continue };
                 let kept: Vec<String> = db::list_from_sql(&json)?
@@ -233,16 +277,7 @@ pub fn add_project_tags(
             if label.is_empty() || !seen.insert(label.to_lowercase()) {
                 continue;
             }
-            let fk = match tx
-                .query_row(TAG_FK_BY_LABEL_SQL, [label], |r| r.get::<_, i64>(0))
-                .optional()?
-            {
-                Some(id) => id,
-                None => {
-                    tx.execute("INSERT INTO TAG (TAG) VALUES (?)", [label])?;
-                    tx.last_insert_rowid()
-                }
-            };
+            let fk = tag_fk_for_label(tx, label)?;
             tx.execute(
                 "INSERT OR IGNORE INTO PROJECT_TO_TAG (PROJECT_FK, TAG_FK) VALUES (?, ?)",
                 [project_id, fk],
@@ -262,10 +297,7 @@ pub fn remove_project_tags(
 ) -> Result<Vec<String>> {
     db::transaction(conn, |tx| {
         for label in tags {
-            if let Some(fk) = tx
-                .query_row(TAG_FK_BY_LABEL_SQL, [label], |r| r.get::<_, i64>(0))
-                .optional()?
-            {
+            if let Some(fk) = (TagFkByLabel { label }).row(tx, |r| r.get::<_, i64>(0))? {
                 tx.execute(
                     "DELETE FROM PROJECT_TO_TAG WHERE PROJECT_FK = ? AND TAG_FK = ?",
                     [project_id, fk],
@@ -463,8 +495,9 @@ mod tests {
             &["keep".to_string(), "doomed".to_string()],
         )
         .unwrap();
-        let doomed: i64 = conn
-            .query_row(TAG_FK_BY_LABEL_SQL, ["doomed"], |r| r.get(0))
+        let doomed: i64 = TagFkByLabel { label: "doomed" }
+            .row(&conn, |r| r.get(0))
+            .unwrap()
             .unwrap();
 
         delete_tag(&mut conn, doomed).unwrap();
@@ -508,8 +541,9 @@ mod tests {
         )
         .unwrap();
 
-        let doomed: i64 = conn
-            .query_row(TAG_FK_BY_LABEL_SQL, ["doomed"], |r| r.get(0))
+        let doomed: i64 = TagFkByLabel { label: "doomed" }
+            .row(&conn, |r| r.get(0))
+            .unwrap()
             .unwrap();
         delete_tag(&mut conn, doomed).unwrap();
 

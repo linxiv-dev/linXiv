@@ -1,13 +1,10 @@
-//! linXiv headless CLI: declared ops run on a deferred-init DB; hand commands
-//! parse → `Ctx::open()` → dispatch to `cmd::*`, plus the DB-free `pdf-meta`.
+//! linXiv headless CLI: every command is a declared op run on a deferred-init DB,
+//! plus the hidden DB-free `pdf-meta` worker.
 
-mod cmd;
-mod ctx;
 mod output;
 
 use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use ctx::Ctx;
 use linxiv_core::config;
 use std::sync::Arc;
 
@@ -22,161 +19,84 @@ struct Cli {
     command: Commands,
 }
 
-/// The hand-written top-level groups; `PdfMeta` is special-cased in `main`
-/// before `Ctx::open()` (no valid DB needed).
+/// The only hand command: `main` runs it before any DB is opened.
 #[derive(Subcommand)]
 enum Commands {
-    /// Manage individual papers
-    Paper {
-        #[command(subcommand)]
-        cmd: cmd::paper::PaperCmd,
-    },
-    /// Manage tags
-    Tag {
-        #[command(subcommand)]
-        cmd: cmd::tag::TagCmd,
-    },
-    /// Manage projects
-    Project {
-        #[command(subcommand)]
-        cmd: cmd::project::ProjectCmd,
-    },
-    /// Manage notes
-    Note {
-        #[command(subcommand)]
-        cmd: cmd::note::NoteCmd,
-    },
-    /// Manage PDF highlight annotations
-    Annotation {
-        #[command(subcommand)]
-        cmd: cmd::annotation::AnnotationCmd,
-    },
-    /// Manage PDFs
-    Pdf {
-        #[command(subcommand)]
-        cmd: cmd::pdf::PdfCmd,
-    },
-    /// Manage soft-deleted items
-    Trash {
-        #[command(subcommand)]
-        cmd: cmd::trash::TrashCmd,
-    },
-    /// arXiv RSS home feed: fetch, dismiss entries, filter rules
-    Feed {
-        #[command(subcommand)]
-        cmd: cmd::feed::FeedCmd,
-    },
-    /// Backfill author ORCIDs from CrossRef and OpenAlex
-    Orcid {
-        #[command(subcommand)]
-        cmd: cmd::orcid::OrcidCmd,
-    },
-    /// BibTeX import
-    Bibtex {
-        #[command(subcommand)]
-        cmd: cmd::bibtex::BibtexCmd,
-    },
-    /// Zotero CSL JSON import (export is `project export-zotero`)
-    Zotero {
-        #[command(subcommand)]
-        cmd: cmd::zotero::ZoteroCmd,
-    },
-    /// Poll arXiv for new versions of saved papers
-    Versions {
-        #[command(subcommand)]
-        cmd: cmd::versions::VersionsCmd,
-    },
-    /// View and update user settings
-    Settings {
-        #[command(subcommand)]
-        cmd: cmd::misc::SettingsCmd,
-    },
     /// Hidden pdfium worker: extraction runs in this child so a native libpdfium
     /// crash kills the child, not the app. Named by core's `PDF_META_SUBCOMMAND`.
     #[command(name = PDF_META_SUBCOMMAND, hide = true)]
     PdfMeta { path: std::path::PathBuf },
 }
 
-async fn dispatch(command: Commands, ctx: &mut Ctx) -> anyhow::Result<()> {
-    match command {
-        Commands::Paper { cmd } => cmd::paper::run(cmd, ctx).await,
-        Commands::Tag { cmd } => cmd::tag::run(cmd, ctx).await,
-        Commands::Project { cmd } => cmd::project::run(cmd, ctx).await,
-        Commands::Note { cmd } => cmd::note::run(cmd, ctx).await,
-        Commands::Annotation { cmd } => cmd::annotation::run(cmd, ctx).await,
-        Commands::Pdf { cmd } => cmd::pdf::run(cmd, ctx).await,
-        Commands::Trash { cmd } => cmd::trash::run(cmd, ctx).await,
-        Commands::Feed { cmd } => cmd::feed::run(cmd, ctx).await,
-        Commands::Orcid { cmd } => cmd::orcid::run(cmd, ctx).await,
-        Commands::Bibtex { cmd } => cmd::bibtex::run(cmd, ctx).await,
-        Commands::Zotero { cmd } => cmd::zotero::run(cmd, ctx).await,
-        Commands::Versions { cmd } => cmd::versions::run(cmd, ctx).await,
-        Commands::Settings { cmd } => cmd::misc::settings(cmd, ctx).await,
-        // `main` intercepts it before `Ctx::open()`; this arm exists only so
-        // the match is exhaustive.
-        Commands::PdfMeta { .. } => unreachable!("pdf-meta is handled in main() before dispatch"),
-    }
-}
-
-/// [`Cli`] plus every declared op as `<noun> <verb>`, merged into hand nouns.
-/// A noun only ops create is described as `<Noun> commands: <verb>, <verb>`.
+/// [`Cli`] plus every declared op as `<noun> <verb>` (and its alias paths), merged
+/// into groups. A group only ops create is described as `<Path> commands: <word>, ...`.
 fn command() -> Command {
     let mut ops: Vec<&OpEntry> = OPS.iter().collect();
     ops.sort_by_key(|o| (o.noun, o.verb));
     let mut cli = Cli::command();
     let mut made = Vec::new();
     for op in ops {
-        cli = with_leaf(
-            cli,
-            op.noun,
-            (op.cli_args)(Command::new(op.verb)),
-            &mut made,
-        );
+        let leaf = (op.cli_args)(Command::new(op.verb));
+        cli = with_leaf(cli, &[op.noun], leaf, &mut Vec::new(), &mut made);
         for &alias in op.aliases {
+            let (word, groups) = alias.split_last().expect("junc-opt refuses empty aliases");
             // After `cli_args`: the derive sets `about` from the doc comment.
             let doc = op.doc.trim_end_matches('.');
             let about = format!("(alias of `{} {}`) {doc}", op.noun, op.verb);
-            let leaf = (op.cli_args)(Command::new(alias[alias.len() - 1])).about(about);
-            cli = match alias {
-                [noun, _] => with_leaf(cli, noun, leaf, &mut made),
-                _ => cli.subcommand(leaf),
-            };
+            let leaf = (op.cli_args)(Command::new(*word)).about(about);
+            cli = with_leaf(cli, groups, leaf, &mut Vec::new(), &mut made);
         }
     }
-    for noun in made {
-        cli = cli.mut_subcommand(noun, |c| {
-            let verbs: Vec<&str> = c.get_subcommands().map(Command::get_name).collect();
-            let mut name = noun.replace('-', " ");
-            name[..1].make_ascii_uppercase();
-            let about = format!("{name} commands: {}", verbs.join(", "));
-            c.about(about)
-        });
+    for path in made {
+        let mut label = path.join(" ").replace('-', " ");
+        label[..1].make_ascii_uppercase();
+        cli = describe(cli, &path, &label);
     }
     cli
 }
 
+/// Attaches `leaf` under the group path `groups`, creating missing groups and
+/// recording each created group's full path in `made`.
 fn with_leaf(
-    mut cli: Command,
-    noun: &'static str,
+    mut c: Command,
+    groups: &[&'static str],
     leaf: Command,
-    made: &mut Vec<&'static str>,
+    at: &mut Vec<&'static str>,
+    made: &mut Vec<Vec<&'static str>>,
 ) -> Command {
-    if cli.find_subcommand(noun).is_none() {
-        cli = cli.subcommand(Command::new(noun).subcommand_required(true));
-        made.push(noun);
+    let Some((&group, rest)) = groups.split_first() else {
+        return c.subcommand(leaf);
+    };
+    at.push(group);
+    if c.find_subcommand(group).is_none() {
+        c = c.subcommand(Command::new(group).subcommand_required(true));
+        made.push(at.clone());
     }
-    cli.mut_subcommand(noun, |c| c.subcommand(leaf))
+    c.mut_subcommand(group, |g| with_leaf(g, rest, leaf, at, made))
 }
 
-/// The op a parsed `<noun> <verb>` (or one of its aliases) names, with the leaf's args.
-fn op_leaf(m: &ArgMatches) -> Option<(&'static OpEntry, &ArgMatches)> {
-    let (word, m) = m.subcommand()?;
-    if let Some(op) = OPS.iter().find(|o| o.aliases.contains(&&[word][..])) {
-        return Some((op, m));
+fn describe(c: Command, path: &[&str], label: &str) -> Command {
+    match path.split_first() {
+        Some((group, rest)) => c.mut_subcommand(group, |g| describe(g, rest, label)),
+        None => {
+            let words: Vec<&str> = c.get_subcommands().map(Command::get_name).collect();
+            let about = format!("{label} commands: {}", words.join(", "));
+            c.about(about)
+        }
     }
-    let (verb, m) = m.subcommand()?;
-    let named =
-        |o: &&OpEntry| (o.noun, o.verb) == (word, verb) || o.aliases.contains(&&[word, verb][..]);
+}
+
+/// The op a parsed command path names (`<noun> <verb>` or one of its aliases),
+/// with the leaf's args.
+fn op_leaf(m: &ArgMatches) -> Option<(&'static OpEntry, &ArgMatches)> {
+    let (mut words, mut m) = (Vec::new(), m);
+    while let Some((word, sub)) = m.subcommand() {
+        words.push(word);
+        m = sub;
+    }
+    let named = |o: &&OpEntry| {
+        [o.noun, o.verb][..] == words[..] || o.aliases.iter().any(|a| a[..] == words[..])
+    };
     OPS.iter().find(named).map(|o| (o, m))
 }
 
@@ -187,6 +107,8 @@ fn op_host() -> linxiv_core::error::Result<Host> {
     Ok(Host {
         db: Arc::new(db_admin::Db::deferred()),
         pdf_dir: config::pdf_dir(),
+        vault_dir: config::vault_dir(),
+        remote: false,
     })
 }
 
@@ -200,28 +122,18 @@ async fn main() {
         return;
     }
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    match cli.command {
-        // Bypasses Ctx::open(): the worker must not touch the DB (no contention
-        // with the parent) and must stay silent on stdout except the JSON record.
-        Commands::PdfMeta { path } => {
-            let bytes = std::fs::read(&path).unwrap_or_else(|e| output::fail(e));
-            println!(
-                "{}",
-                tokio::task::spawn_blocking(move || {
-                    linxiv_core::service::paper_import::extract_pdf_metadata_json(&bytes)
-                })
-                .await
-                .unwrap_or_else(|e| output::fail(e))
-            );
-        }
-        command => {
-            // Open the DB/data-dir once before dispatch; no network.
-            let mut ctx = Ctx::open().unwrap_or_else(|e| output::fail(e));
-            if let Err(e) = dispatch(command, &mut ctx).await {
-                output::fail(e);
-            }
-        }
-    }
+    let Commands::PdfMeta { path } = cli.command;
+    // No DB: the worker must not contend with the parent and must stay silent
+    // on stdout except the JSON record.
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| output::fail(e));
+    println!(
+        "{}",
+        tokio::task::spawn_blocking(move || {
+            linxiv_core::service::paper_import::extract_pdf_metadata_json(&bytes)
+        })
+        .await
+        .unwrap_or_else(|e| output::fail(e))
+    );
 }
 
 #[cfg(test)]
@@ -240,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn ops_attach_as_noun_verb_leaves_beside_hand_ones() {
+    fn ops_attach_as_noun_verb_leaves() {
         command().debug_assert();
         let leaf = |args: &[&str]| {
             let m = command().try_get_matches_from(args).unwrap();
@@ -263,7 +175,33 @@ mod tests {
             Some("/api/papers")
         );
         assert_eq!(leaf(&["linxiv", "stats"]), Some("/api/stats"));
-        assert_eq!(leaf(&["linxiv", "tag", "list-project", "1"]), None);
+        assert_eq!(
+            leaf(&["linxiv", "tag", "list-project", "1"]),
+            Some("/api/projects/{project_id}/tags")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "project", "import", "x.lxproj"]),
+            Some("/api/projects/import")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "pdf", "import", "x.pdf"]),
+            Some("/api/papers/import/pdf")
+        );
+        assert_eq!(leaf(&["linxiv", "pdf-meta", "x.pdf"]), None);
+        assert_eq!(
+            leaf(&["linxiv", "feed-rule", "list"]),
+            Some("/api/feed/rules")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "feed", "rules", "list"]),
+            Some("/api/feed/rules")
+        );
+        let add = |a: &[&str]| {
+            let base = ["linxiv", "feed", "rules", "add", "--keywords=x"];
+            command().try_get_matches_from(base.iter().chain(a))
+        };
+        assert!(add(&["--field=AUTHOR", "--action=ALLOW"]).is_ok());
+        assert!(add(&["--field=BODY"]).is_err());
     }
 
     /// The op host never opens the DB before `restore`, so a corrupted library restores.

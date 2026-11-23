@@ -53,7 +53,7 @@ impl PaperRef {
 }
 
 /// A soft-deleted paper enriched with its project memberships.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedPaperDetails {
     pub source_fk: i64,
     pub source_id: String,

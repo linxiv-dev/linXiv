@@ -634,7 +634,8 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
     assert!(written.is_file());
 
     // Preview without touching the DB.
-    let preview = preview_import(&written).unwrap();
+    let bytes = std::fs::read(&written).unwrap();
+    let preview = preview_import(&bytes).unwrap();
     assert_eq!(preview.project_name, "Round Trip");
     assert_eq!(preview.paper_count, 1);
     assert_eq!(preview.note_count, 1);
@@ -643,7 +644,7 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
     // Commit into a FRESH db + fresh pdf dir.
     let mut conn2 = db();
     let import_pdf_dir = tmp.path().join("import_pdfs");
-    let new_pid = commit_import(&mut conn2, &written, OnConflict::Merge, &import_pdf_dir)
+    let new_pid = commit_import(&mut conn2, &bytes, OnConflict::Merge, &import_pdf_dir)
         .unwrap()
         .project_id;
 

@@ -163,7 +163,7 @@ pub fn remove_from_paper(conn: &mut Connection, p: &PaperTagRemove) -> Result<Pa
 }
 
 /// Trimmed, blanks dropped, case-deduped; nothing left is a validation error.
-fn clean_tags(tags: &[String]) -> Result<Vec<String>> {
+pub(crate) fn clean_tags(tags: &[String]) -> Result<Vec<String>> {
     let mut seen = std::collections::HashSet::new();
     let tags: Vec<String> = tags
         .iter()

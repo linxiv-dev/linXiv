@@ -271,9 +271,7 @@ fn annotation_table(conn: &Connection) -> Result<()> {
 /// Per-root poll bookkeeping for the version monitor: LAST_CHECKED_AT drives the
 /// stalest-first rotation, NEW_VERSION holds an un-acknowledged discovery.
 fn version_check_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/09_version_check_table.sql"
-    ))?;
+    conn.execute_batch(include_str!("../../sql/tables/VERSION_CHECK.sql"))?;
     Ok(())
 }
 
@@ -334,9 +332,14 @@ fn project_share_id(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Backfill every NULL `col` with a fresh uuid v4, then enforce uniqueness.
+/// Backfill every NULL `col` with a fresh uuid v4, then run `unique_index`.
 /// Runs on every startup.
-fn backfill_uuid_column(conn: &Connection, table: &str, col: &str, index: &str) -> Result<()> {
+fn backfill_uuid_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    unique_index: &str,
+) -> Result<()> {
     let ids: Vec<i64> = conn
         .prepare(&format!("SELECT rowid FROM {table} WHERE {col} IS NULL"))?
         .query_map([], |r| r.get(0))?
@@ -347,9 +350,7 @@ fn backfill_uuid_column(conn: &Connection, table: &str, col: &str, index: &str) 
         stmt.execute(rusqlite::params![uuid::Uuid::new_v4().to_string(), id])?;
     }
     tx.commit()?;
-    conn.execute_batch(&format!(
-        "CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {table} ({col})"
-    ))?;
+    conn.execute_batch(unique_index)?;
     Ok(())
 }
 
@@ -359,7 +360,12 @@ fn note_uuid(conn: &Connection) -> Result<()> {
     if !has_column(conn, "NOTE", "NOTE_UUID")? {
         conn.execute_batch(include_str!("../../sql/migrations/14_note_uuid_column.sql"))?;
     }
-    backfill_uuid_column(conn, "NOTE", "NOTE_UUID", "idx_note_uuid_unique")
+    backfill_uuid_column(
+        conn,
+        "NOTE",
+        "NOTE_UUID",
+        include_str!("../../sql/migrations/14_note_uuid_unique_index.sql"),
+    )
 }
 
 // ── 15. ANNOTATION.ANNOTATION_UUID (stable annotation identity) ──────────────
@@ -376,7 +382,7 @@ fn annotation_uuid(conn: &Connection) -> Result<()> {
         conn,
         "ANNOTATION",
         "ANNOTATION_UUID",
-        "idx_annotation_uuid_unique",
+        include_str!("../../sql/migrations/15_annotation_uuid_unique_index.sql"),
     )
 }
 

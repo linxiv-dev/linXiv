@@ -18,8 +18,8 @@ use linxiv_share::{
     RemovalOutcome, ShareError, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
 };
 
-use crate::route::ApiError;
 use crate::state::AppState;
+use linxiv_core::error::CoreError;
 
 /// Doc id of the library-wide journal (active papers, project-less notes).
 pub const LIBRARY_DOC: &str = "library";
@@ -34,8 +34,7 @@ pub fn project_doc_id(project_fk: i64) -> String {
 
 static NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Poke the journal loop. `share_sync::nudge` calls this — on successful
-/// non-GETs: all of `share::dispatch`'s, `route()`'s mirroring ones.
+/// Poke the journal loop. `share_sync::nudge_write` calls this on successful non-GETs.
 pub fn nudge() {
     NUDGE.notify_one();
 }
@@ -108,12 +107,14 @@ where
 
 /// 404 unless `to` names a change actually in this doc's history — a stale or
 /// foreign hash must fail cleanly, never feed the destructive apply.
-fn require_change(dir: &Path, doc_id: &str, to: &str) -> Result<(), ApiError> {
+fn require_change(dir: &Path, doc_id: &str, to: &str) -> Result<(), CoreError> {
     if !linxiv_share::doc_history(dir, doc_id)?
         .iter()
         .any(|c| c.hash == to)
     {
-        return Err(ApiError::new(404, format!("change {to:?} not in {doc_id}")));
+        return Err(CoreError::NotFound(format!(
+            "change {to:?} not in {doc_id}"
+        )));
     }
     Ok(())
 }
@@ -254,42 +255,42 @@ fn build_library_snapshot(conn: &Connection) -> Result<SharedProject, ShareError
 /// snapshot content comes back (additive apply), later additions are removed
 /// (removal apply), and name/description/color/tags are overwritten.
 pub fn restore_project(
-    state: &AppState,
+    c: &mut Connection,
     dir: &Path,
     project_fk: i64,
     to: &str,
-) -> Result<RemovalOutcome, ApiError> {
+) -> Result<RemovalOutcome, CoreError> {
     let doc_id = project_doc_id(project_fk);
     require_change(dir, &doc_id, to)?;
     let old = snapshot_at(dir, &doc_id, &[to.to_string()])?;
-    state.with_conn(|c| -> Result<RemovalOutcome, ApiError> {
-        let cur = build_project_snapshot(c, project_fk, doc_id.clone())?;
-        project_svc::update(
-            c,
-            &linxiv_core::models::ProjectUpdateIn {
-                project_fk,
-                name: Some(old.name.clone()),
-                description: Some(old.description.clone()),
-                color: Some(old.color.and_then(|v| i32::try_from(v).ok())),
-                project_tags: Some(old.tags.clone()),
-                status: None,
-            },
-        )?;
-        apply_content(c, &old, Some(project_fk), false, true)?;
-        Ok(apply_removals(c, &cur, &old, Some(project_fk))?)
-    })
+    let cur = build_project_snapshot(c, project_fk, doc_id.clone())?;
+    project_svc::update(
+        c,
+        &linxiv_core::models::ProjectUpdateIn {
+            project_fk,
+            name: Some(old.name.clone()),
+            description: Some(old.description.clone()),
+            color: Some(old.color.and_then(|v| i32::try_from(v).ok())),
+            project_tags: Some(old.tags.clone()),
+            status: None,
+        },
+    )?;
+    apply_content(c, &old, Some(project_fk), false, true)?;
+    Ok(apply_removals(c, &cur, &old, Some(project_fk))?)
 }
 
 /// Restore the library to its state as of change `to`. Papers deleted since
 /// come back from the trash; papers added since are trashed (never purged).
-pub fn restore_library(state: &AppState, dir: &Path, to: &str) -> Result<RemovalOutcome, ApiError> {
+pub fn restore_library(
+    c: &mut Connection,
+    dir: &Path,
+    to: &str,
+) -> Result<RemovalOutcome, CoreError> {
     require_change(dir, LIBRARY_DOC, to)?;
     let old = snapshot_at(dir, LIBRARY_DOC, &[to.to_string()])?;
-    state.with_conn(|c| -> Result<RemovalOutcome, ApiError> {
-        let cur = build_library_snapshot(c)?;
-        apply_content(c, &old, None, true, true)?;
-        Ok(apply_removals(c, &cur, &old, None)?)
-    })
+    let cur = build_library_snapshot(c)?;
+    apply_content(c, &old, None, true, true)?;
+    Ok(apply_removals(c, &cur, &old, None)?)
 }
 
 #[cfg(test)]
@@ -404,13 +405,16 @@ mod tests {
         // destructive apply.
         let bogus = "0".repeat(64);
         assert_eq!(
-            restore_project(&state, dir.path(), pid, &bogus)
+            state
+                .with_conn(|c| restore_project(c, dir.path(), pid, &bogus))
                 .unwrap_err()
-                .status,
+                .http_status(),
             404
         );
 
-        let removed = restore_project(&state, dir.path(), pid, &log[0].hash).unwrap();
+        let removed = state
+            .with_conn(|c| restore_project(c, dir.path(), pid, &log[0].hash))
+            .unwrap();
         assert_eq!(removed.notes, 1, "the later note is removed");
 
         let p = state
@@ -534,7 +538,9 @@ mod tests {
         });
         write_all(&state, dir.path());
 
-        restore_library(&state, dir.path(), &log[0].hash).unwrap();
+        state
+            .with_conn(|c| restore_library(c, dir.path(), &log[0].hash))
+            .unwrap();
         let deleted = |c: &mut rusqlite::Connection, sid: &str| {
             storage::queries::paper::is_paper_deleted(c, sid).unwrap()
         };

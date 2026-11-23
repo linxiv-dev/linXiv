@@ -1,24 +1,14 @@
-//! Small output-parity helpers shared across the tool clusters.
+//! Error, JSON and blocking helpers for the op tools.
 
 use linxiv_core::error::CoreError;
 use rmcp::ErrorData;
-
-/// Guard-failure message → MCP invalid-params, message preserved verbatim.
-pub(crate) fn invalid(msg: impl Into<String>) -> ErrorData {
-    ErrorData::invalid_params(msg.into(), None)
-}
-
-/// Unexpected core failure (not an explicit guard path) → MCP internal error.
-pub(crate) fn core_err(e: CoreError) -> ErrorData {
-    ErrorData::internal_error(e.to_string(), None)
-}
 
 /// Service-layer guard failures (absent row, still-linked conflict, empty patch)
 /// → invalid-params; DB/FS failures stay internal.
 pub(crate) fn guard_err(e: CoreError) -> ErrorData {
     match e {
         CoreError::Internal(m) => ErrorData::internal_error(m, None),
-        other => invalid(other.to_string()),
+        other => ErrorData::invalid_params(other.to_string(), None),
     }
 }
 

@@ -239,8 +239,8 @@ impl Endpoint {
 // decides what an operation becomes, so this crate names none of it.
 //
 // Keys: `run = path` (required), `remote = Ident` (default `Closed`),
-// `noun = ident`, `verb = ident`, `alias(noun, verb)` or `alias(word)` for a
-// top-level command (repeatable).
+// `noun = ident`, `verb = ident`, `alias(word, ...)`: a back-compat CLI path,
+// one or more words (repeatable).
 // Fields: `{name}` / `{name..}` (one or more segments) bind path params;
 // the rest come from the query string on GET, the body otherwise.
 // ---------------------------------------------------------------------------
@@ -257,10 +257,10 @@ impl syn::parse::Parse for OpArg {
             let inner;
             syn::parenthesized!(inner in input);
             let words = inner.parse_terminated(syn::Ident::parse, Token![,])?;
-            if !(1..=2).contains(&words.len()) {
+            if words.is_empty() {
                 return Err(syn::Error::new_spanned(
                     key,
-                    "an alias is `alias(word)` or `alias(noun, verb)`",
+                    "an alias is a CLI path: `alias(word, ...)`",
                 ));
             }
             return Ok(OpArg::Alias(words.into_iter().collect()));
@@ -452,8 +452,11 @@ fn singular(word: &str) -> String {
     word.strip_suffix('s').unwrap_or(word).to_string()
 }
 
+// A raw ident (`r#ref`) names the keyword itself.
 fn cli_word(ident: &syn::Ident) -> String {
-    ident.to_string().replace('_', "-")
+    syn::ext::IdentExt::unraw(ident)
+        .to_string()
+        .replace('_', "-")
 }
 
 fn mcp_name(noun: &str, verb: &str) -> String {
@@ -1337,7 +1340,7 @@ mod op_tests {
         let out = op(parse_quote! {
             /// Add tags.
             #[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add,
-                 run = f, alias(paper_tag, list_all), alias(tags))]
+                 run = f, alias(paper_tag, list_all), alias(tags), alias(a, b_c, d))]
             struct AddTags { source_id: String, tags: Vec<String> }
         })
         .unwrap();
@@ -1351,7 +1354,7 @@ mod op_tests {
         for part in [
             r#"noun : "tag""#,
             r#"mcp : "tag_add""#,
-            r#"aliases : [["paper-tag" , "list-all"] , ["tags"]]"#,
+            r#"aliases : [["paper-tag" , "list-all"] , ["tags"] , ["a" , "b-c" , "d"]]"#,
             "remote : Closed",
             "path_fields : [source_id]",
             "fields : body Fields { tags }",
@@ -1389,8 +1392,8 @@ mod op_tests {
             ),
             (
                 parse_quote! { /// x
-                #[op(GET "/a", run = f, alias(a, b, c))] struct X {} },
-                "alias(word)",
+                #[op(GET "/a", run = f, alias())] struct X {} },
+                "alias(word, ...)",
             ),
         ];
         for (input, expected) in refused {

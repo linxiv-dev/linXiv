@@ -7,8 +7,8 @@ use crate::formats::is_arxiv_id;
 use crate::sources::doi_resolve::strip_doi_url;
 use crate::sources::http::{assert_host_allowed, ARXIV_HOSTS};
 
-/// `POST /api/papers/import/recognize` response: what a pasted string is.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+/// `GET /api/papers/import/recognize` response: what a pasted string is.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecognizedInput {
     /// Bare arXiv id, extracted from an id or any arXiv-host URL.

@@ -17,7 +17,7 @@ import { SettingGroup, SettingGroupLabel } from "./SettingRow";
 function NewVersionRow({ item }: { item: NewVersion }) {
   const qc = useQueryClient();
   const ackMutation = useMutation({
-    mutationFn: () => ackNewVersion(item.source_fk),
+    mutationFn: () => ackNewVersion(item.source_id),
     onSettled: () => qc.invalidateQueries({ queryKey: ["versions", "new"] }),
   });
 

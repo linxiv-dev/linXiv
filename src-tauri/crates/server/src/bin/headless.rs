@@ -26,14 +26,14 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
 
-use linxiv_core::service::db_admin;
+use linxiv_core::service::{db_admin, feed_ops};
 use linxiv_core::storage::ImportReport;
 use linxiv_server::http::{self, detail, json, MAX_BODY};
 use linxiv_server::remote_query::{
     self, load_members, relay_allow, save_members, valid_endpoint_id, Member, Role, TransferLog,
 };
 use linxiv_server::route::share::ShareState;
-use linxiv_server::route::{feed, route, share, ApiRequest};
+use linxiv_server::route::{route, share, ApiRequest};
 use linxiv_server::state::AppState;
 use linxiv_server::{full_text_worker, journal, p2p_config, share_sync};
 
@@ -301,7 +301,7 @@ fn spawn_interval_sync(ctx: &Ctx) {
     tokio::spawn(async move {
         loop {
             share_sync::sync_all(&state, &share).await;
-            share_sync::next_sync_due().await;
+            share_sync::next_sync_due(&state, &share).await;
         }
     });
 }
@@ -337,9 +337,9 @@ fn spawn_feed_poll(state: Arc<AppState>) {
                         .filter(|u| !u.is_empty())
                         .map(String::from);
                     if let Some(url) = url {
-                        let days = s.rss_cache_retention_days();
-                        if let Err(e) = feed::refresh(&state, &url, days).await {
-                            eprintln!("feed poll {url}: {} {}", e.status, e.detail);
+                        let p = feed_ops::FeedGet { url: url.clone() };
+                        if let Err(e) = feed_ops::get(state.host(), p).await {
+                            eprintln!("feed poll {url}: {e}");
                         }
                     }
                 }
@@ -1109,8 +1109,6 @@ mod tests {
     /// localStorage, is the token-storage contract.
     #[test]
     fn admin_html_matches_api_surface() {
-        // Shared-router paths stay literal here: the CLI parity test scrapes
-        // their arms from route/*.rs and cannot see through consts.
         let shared = ["/api/settings", "/api/env", "/api/share/relay/reconnect"];
         for needle in super::ADMIN_ROUTES.iter().chain(shared.iter()) {
             assert!(super::ADMIN_HTML.contains(needle), "missing {needle}");

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use chrono::NaiveDateTime;
 use rusqlite::{params, Connection};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -235,8 +236,11 @@ pub fn prune_cache_entries(
 /// `RSS_FILTER_RULE.FIELD` -- a real enum instead of `String` so ts-rs emits
 /// the `"TITLE"|"SUMMARY"|"AUTHOR"` union in generated.ts, not `string`.
 /// `rename_all` pins the wire strings to the on-disk `TEXT` values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema, clap::ValueEnum,
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[value(rename_all = "UPPER")]
 pub enum FilterField {
     Title,
     Summary,
@@ -272,9 +276,23 @@ impl rusqlite::types::FromSql for FilterField {
 }
 
 /// `RSS_FILTER_RULE.ACTION` -- see `FilterField` for why this is an enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    TS,
+    JsonSchema,
+    clap::ValueEnum,
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[value(rename_all = "UPPER")]
 pub enum FilterAction {
+    #[default]
     Deny,
     Allow,
 }
@@ -305,7 +323,7 @@ impl rusqlite::types::FromSql for FilterAction {
     }
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, TS, JsonSchema)]
 pub struct FilterRule {
     pub rule_id: i64,
     pub field: FilterField,

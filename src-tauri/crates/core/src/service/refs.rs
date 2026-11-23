@@ -4,10 +4,14 @@
 
 use std::fmt;
 
+use clap::Args;
 use rusqlite::Connection;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
+use crate::op::{comma_list, register_op, Op};
 use crate::storage::queries::paper as store;
 
 const PREFIX: &str = "linxiv://paper/";
@@ -41,7 +45,7 @@ impl fmt::Display for PaperRef {
 }
 
 /// Resolution outcome for one ref.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RefStatus {
     /// The cited version is the latest stored one.
@@ -55,7 +59,7 @@ pub enum RefStatus {
 }
 
 /// `resolve_refs` row: the input echoed with what the library knows about it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RefResolution {
     pub r#ref: String,
     pub status: RefStatus,
@@ -65,7 +69,7 @@ pub struct RefResolution {
 }
 
 /// `paper_ref` envelope: the handle for one stored version of a paper.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaperRefOut {
     pub r#ref: String,
     pub source_id: String,
@@ -131,6 +135,38 @@ fn resolve_one(conn: &Connection, r: &str) -> Result<RefResolution> {
         RefStatus::Stale
     };
     Ok(out)
+}
+
+/// Citation handle for a saved paper, pinned to a stored version (latest by default).
+/// Paste it into notes; check it later with `ref resolve`.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+#[op(GET "/api/papers/{source_id}/ref", noun = paper, verb = r#ref, run = get_ref, remote = Read)]
+pub struct PaperRefGet {
+    /// Paper source id (e.g. "arxiv:2204.12985").
+    pub source_id: String,
+    /// Stored version to pin (defaults to latest).
+    #[arg(long)]
+    #[serde(default)]
+    pub version: Option<i64>,
+}
+
+fn get_ref(conn: &Connection, p: &PaperRefGet) -> Result<PaperRefOut> {
+    paper_ref(conn, &p.source_id, p.version)
+}
+
+/// Verify citation refs: each is current, stale (newer version stored), unknown or malformed.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/refs/resolve", verb = resolve, run = resolve, remote = Read)]
+pub struct RefResolve {
+    /// Handles `linxiv://paper/{source_fk}?v={version}`, comma-separated in a query.
+    #[arg(required = true, num_args = 1..)]
+    #[serde(deserialize_with = "comma_list")]
+    pub refs: Vec<String>,
+}
+
+fn resolve(conn: &Connection, p: &RefResolve) -> Result<Vec<RefResolution>> {
+    resolve_refs(conn, &p.refs)
 }
 
 #[cfg(test)]

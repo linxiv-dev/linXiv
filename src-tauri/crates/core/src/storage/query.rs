@@ -1,6 +1,42 @@
-//! Composable WHERE-clause builder. Plan §5.3.
+//! Composable WHERE-clause builder (plan §5.3), and the runner for compiled statements.
 
 use rusqlite::types::ToSql;
+use rusqlite::{Connection, OptionalExtension, Row};
+
+use crate::error::Result;
+
+/// A statement with SQL fixed at compile time, as junc-opt's `Select`/`Insert` derive.
+pub trait DbStatement {
+    const SQL: &'static str;
+    fn params(&self) -> Vec<&dyn ToSql>;
+
+    /// Every row, mapped.
+    fn rows<T>(
+        &self,
+        conn: &Connection,
+        map: impl FnMut(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        let rows = stmt.query_map(self.params().as_slice(), map)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The first row, mapped, or `None`.
+    fn row<T>(
+        &self,
+        conn: &Connection,
+        map: impl FnOnce(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        Ok(stmt.query_row(self.params().as_slice(), map).optional()?)
+    }
+
+    /// Runs it; the number of rows changed.
+    fn execute(&self, conn: &Connection) -> Result<usize> {
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        Ok(stmt.execute(self.params().as_slice())?)
+    }
+}
 
 /// A SQL predicate fragment plus its bound params. Compose with and/or/not.
 pub struct Q {

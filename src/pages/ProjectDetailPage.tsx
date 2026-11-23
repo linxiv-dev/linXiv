@@ -151,7 +151,7 @@ export default function ProjectDetailPage() {
     setStatusBusy(true);
     setStatusError(null);
     try {
-      const { project: created } = await createProject({
+      const created = await createProject({
         name: `${project.name} (copy)`,
         description: project.description,
         color_hex: project.color_hex,
