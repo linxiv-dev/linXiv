@@ -48,29 +48,13 @@ export type SearchResultOut = {
   entry_id: string,
 };
 
-export type ArxivSearchResponse = {
-  results: Array<SearchResultOut>,
-  /**
-   * Which results the library already holds (stripped ids).
-   */
-  saved_source_ids: Array<string>,
-};
-
-export type ArxivFetchResponse = {
+export type FetchedPaper = {
   paper: SearchResultOut,
   saved: boolean,
   /**
-   * Stripped id — the stored id when saved, else the fetched one.
+   * Stripped id: the stored id when saved, else the fetched one.
    */
   source_id: string,
-};
-
-export type OpenAlexSearchResponse = {
-  results: Array<SearchResultOut>,
-  /**
-   * Which results the library already holds (stripped ids).
-   */
-  saved_source_ids: Array<string>,
 };
 
 export type Status = "active" | "archived" | "deleted";
@@ -596,6 +580,7 @@ export type SavedPdfListing = {
 };
 
 export type DeletedPdf = {
+  source_id: string,
   deleted: boolean,
 };
 
@@ -679,15 +664,6 @@ export type PaperMetadata = {
    * where the source didn't carry one. crossref/openalex + import set it.
    */
   author_orcids: Array<string | null> | null,
-};
-
-export type OpenAlexSaveResponse = {
-  saved: boolean,
-  source_id: string,
-};
-
-export type DoiResolveResponse = {
-  metadata: PaperMetadata,
 };
 
 export type DoiSaveResponse = {
@@ -843,57 +819,6 @@ export type OrcidBackfillBody = {
   limit?: number,
 };
 
-export type StorageBackupBody = {
-  dest_path: string,
-};
-
-export type StorageRestoreBody = {
-  src_path: string,
-};
-
-export type StorageImportBody = {
-  src_path: string,
-};
-
-export type ArxivSearchBody = {
-  query: string,
-  max_results?: number,
-  save?: boolean,
-  sort?: string,
-};
-
-export type ArxivFetchBody = {
-  source_id: string,
-  save?: boolean,
-};
-
-export type OpenAlexSearchBody = {
-  query: string,
-  max_results?: number,
-  sort?: string,
-};
-
-export type OpenAlexSaveBody = {
-  source_id: string,
-};
-
-export type CrossrefSearchBody = {
-  query: string,
-  max_results?: number,
-};
-
-export type DoiResolveBody = {
-  doi: string,
-};
-
-export type DoiSaveBody = {
-  doi: string,
-  /**
-   * Publisher PDF link to try after the save; a miss never fails it.
-   */
-  pdf_url?: string | null,
-};
-
 export type FeedDismissBody = {
   arxiv_id: string,
   version: number,
@@ -1012,6 +937,17 @@ export type AuthorMerge = {
   duplicate_ids?: Array<number>,
 };
 
+export type DoiSave = {
+  /**
+   * The DOI, e.g. 10.1000/xyz.
+   */
+  doi: string,
+  /**
+   * Publisher PDF link to try after the save.
+   */
+  pdf_url?: string | null,
+};
+
 export type PaperMerge = {
   /**
    * The paper that survives (source id or numeric source_fk).
@@ -1045,11 +981,43 @@ export type PaperTagAdd = {
   tags: Array<string>,
 };
 
+export type StorageBackup = {
+  /**
+   * Absolute destination path.
+   */
+  dest_path: string,
+};
+
+export type StorageImport = {
+  /**
+   * Absolute path of the snapshot.
+   */
+  src_path: string,
+};
+
+export type StorageRestore = {
+  /**
+   * Absolute path of the snapshot.
+   */
+  src_path: string,
+};
+
 export type TagCreate = {
   /**
    * Tag label.
    */
   label: string,
+};
+
+export type SourceFetch = {
+  /**
+   * Paper id at the source, e.g. 2204.12985 or W3123456789.
+   */
+  source_id: string,
+  /**
+   * Save to the library (`--no-save` skips it).
+   */
+  save?: boolean,
 };
 
 export type FsOp = {

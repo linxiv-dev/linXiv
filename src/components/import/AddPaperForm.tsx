@@ -38,7 +38,7 @@ export function AddPaperForm({
   const resolveMutation = useMutation({
     mutationFn: (d: string) => resolveDoi(d),
     onSuccess: (data, variables) => {
-      setMetadata(data.metadata);
+      setMetadata(data);
       setResolvedDoi(variables);
       setSaveSuccess(false);
     },
