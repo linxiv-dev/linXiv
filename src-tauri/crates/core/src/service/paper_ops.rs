@@ -402,7 +402,7 @@ pub fn set_text(conn: &mut Connection, p: &PaperSetText) -> Result<FullTextRecei
 #[op(POST "/api/papers/index-sources", verb = index_sources, run = index_sources,
      remote = Provider)]
 pub struct PaperIndexSources {
-    /// Stop after this many papers; arXiv pacing puts each fetch ~7s apart.
+    /// Stop after this many papers; each source paces its own fetches.
     #[arg(long, default_value_t = 25)]
     #[serde(default = "index_limit")]
     #[ts(as = "Option<usize>", optional)]

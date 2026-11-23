@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercises the MCP backup_database / restore_database tools over real stdio JSON-RPC
+# Exercises the MCP storage_backup / storage_restore tools over real stdio JSON-RPC
 # against a throwaway data dir. These are the destructive additions and cannot be
 # covered by the in-process unit tests (restore replaces the file the tests run on).
 #
@@ -46,37 +46,36 @@ def call(i, name, args):
     return rpc(i, "tools/call", {"name": name, "arguments": args})
 
 def names(v):
-    rows = v if isinstance(v, list) else v.get("projects", [])
-    return [r.get("name") for r in rows]
+    return [r["name"] for r in v]
 
 rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                       "clientInfo": {"name": "smoke", "version": "0"}})
 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-call(2, "create_project", {"name": "Survivor"})
-print("backup     :", call(3, "backup_database", {"dest": bak}))
-call(4, "hard_delete_project_from_trash", {"project_id": 1, "force": True})
+call(2, "project_create", {"name": "Survivor"})
+print("backup     :", call(3, "storage_backup", {"dest_path": bak}))
+call(4, "trash_hard_delete_project", {"project_id": 1, "force": True})
 
-after_delete = call(5, "list_projects", {})
+after_delete = call(5, "project_list", {})
 print("after wipe :", names(after_delete))
 if names(after_delete):
     sys.exit(f"FAIL: project survived hard_delete: {after_delete}")
 
-print("restore    :", call(6, "restore_database", {"src": bak}))
-after_restore = call(7, "list_projects", {})
+print("restore    :", call(6, "storage_restore", {"src_path": bak}))
+after_restore = call(7, "project_list", {})
 print("after undo :", names(after_restore))
 if "Survivor" not in names(after_restore):
     sys.exit(f"FAIL: restore did not bring the project back: {after_restore}")
 
 # The server must keep working on its reopened handle, not just report ok.
-live = call(8, "create_project", {"name": "PostRestore"})
+live = call(8, "project_create", {"name": "PostRestore"})
 if not isinstance(live, dict) or live.get("name") != "PostRestore":
     sys.exit(f"FAIL: server unusable after restore: {live}")
 print("post-restore write: ok")
 
-rel = call(9, "backup_database", {"dest": "relative.db"})
+rel = call(9, "storage_backup", {"dest_path": "relative.db"})
 if "__rpc_error__" not in rel and not (isinstance(rel, dict) and rel.get("isError")):
-    sys.exit(f"FAIL: a relative dest was accepted: {rel}")
+    sys.exit(f"FAIL: a relative dest_path was accepted: {rel}")
 print("relative   : refused as expected")
 
 p.stdin.close()
