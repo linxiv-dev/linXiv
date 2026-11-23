@@ -177,7 +177,7 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
   // arXiv search mutation
   const arxivSearch = useMutation({
     mutationFn: ({ query, sort }: { query: string; sort: ArxivSort }) =>
-      searchArxiv(query, maxResults, false, sort),
+      searchArxiv(query, maxResults, sort),
   });
 
   // OpenAlex search mutation
@@ -232,12 +232,11 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
     const base = results ?? [];
 
     // Saved indicators come from the ["papers","saved",...] query keyed on the
-    // merged result set, so onSuccess only has to store the results; the
-    // responses' `saved_source_ids` snapshot is deliberately unused.
+    // merged result set, so onSuccess only has to store the results.
     if (source === "arxiv") {
       arxivSearch.mutate({ query, sort: prefs.arxivSort }, {
         onSuccess: (data) => {
-          const merged = mode === "append" ? mergeResults(base, data.results) : data.results;
+          const merged = mode === "append" ? mergeResults(base, data) : data;
           setResults(merged);
           persistState(query, source, maxResults, merged, prefs);
         },
@@ -246,7 +245,7 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
     } else if (source === "openalex") {
       openAlexSearch.mutate({ query, sort: prefs.openAlexSort }, {
         onSuccess: (data) => {
-          const merged = mode === "append" ? mergeResults(base, data.results) : data.results;
+          const merged = mode === "append" ? mergeResults(base, data) : data;
           setResults(merged);
           persistState(query, source, maxResults, merged, prefs);
         },

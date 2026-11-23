@@ -28,6 +28,8 @@ Source: [`linxiv_core::op::OPS`](../src-tauri/crates/core/src/op.rs)
 | POST | `/api/authors/{author_id}/papers/{paper_id}` |  |  | Attach one paper to an author without merging authors; relinking is a no-op. |
 | POST | `/api/authors/{canonical_id}/merge` |  |  | Merge duplicate authors into one, re-pointing their papers; absent ids merge to nothing. |
 | GET | `/api/categories` |  |  | Sorted distinct primary categories across the library. |
+| GET | `/api/doi/resolve` |  |  | Resolve a DOI to paper metadata without saving it. |
+| POST | `/api/doi/save` |  |  | Resolve a DOI and save the paper; with `pdf_url`, also try that PDF (a miss never fails). |
 | GET | `/api/papers` |  |  | The library's papers (latest versions), sorted and paged. |
 | GET | `/api/papers/full-text-pending` |  |  | The stored arXiv papers whose TeX source is not indexed yet. |
 | POST | `/api/papers/index-sources` |  |  | Backfill full-text search over stored arXiv papers with no TeX source yet. |
@@ -44,16 +46,27 @@ Source: [`linxiv_core::op::OPS`](../src-tauri/crates/core/src/op.rs)
 | POST | `/api/papers/{source_id}/full-text` |  |  | Fetch a paper's arXiv TeX source and index it for full-text search. |
 | PUT | `/api/papers/{source_id}/full-text` |  |  | Set a paper's full text from a file and index it for full-text search. |
 | GET | `/api/papers/{source_id}/full-text-diff` |  |  | Splice hunks turning one stored version's TeX into another's. |
+| GET | `/api/papers/{source_id}/pdf-path` |  |  | A paper's local PDF path; 404 when no file is on disk. |
 | DELETE | `/api/papers/{source_id}/tags` |  |  | Remove tags from a paper. |
 | GET | `/api/papers/{source_id}/tags` |  |  | A paper's tags; an unknown paper has none. |
 | POST | `/api/papers/{source_id}/tags` |  |  | Add tags to a paper. |
 | GET | `/api/papers/{source_id}/versions` |  |  | Every stored version of a paper, with full details. |
+| GET | `/api/pdfs` |  |  | Papers with a PDF saved on disk, largest first. |
+| GET | `/api/pdfs/storage` |  |  | Total size of the managed PDF directory. |
+| DELETE | `/api/pdfs/{source_id..}` |  |  | Delete every saved version's PDF for a paper, keeping the paper. |
+| POST | `/api/pdfs/{source_id..}` |  |  | Download a paper's PDF from a URL into the managed PDF directory. |
 | GET | `/api/stats` |  |  | Library counts and the 10 newest papers. |
+| POST | `/api/storage/backup` |  |  | Snapshot the database to a backup file, replacing any file at that path. |
+| POST | `/api/storage/import` |  |  | Merge a backup into the database (insert-only, nothing replaced). |
+| GET | `/api/storage/pre-migration-backups` |  |  | The copies taken before a schema upgrade, newest first. |
+| POST | `/api/storage/restore` |  |  | Restore the database from a backup snapshot, replacing the current library. |
 | GET | `/api/tag-labels` |  |  | Every tag label, ordered. |
 | GET | `/api/tags` |  |  | Every tag with its active-paper count. |
 | POST | `/api/tags` |  |  | Create a tag; an existing label (any case) returns its id. |
 | GET | `/api/tags/{label}` |  |  | A tag's papers and active projects, by label (any case). |
 | DELETE | `/api/tags/{tag_id}` |  |  | Delete a tag by id. |
+| POST | `/api/{source}/fetch` |  |  | Fetch one paper's metadata by id from a source, saving it unless told not to. |
+| GET | `/api/{source}/search` |  |  | Search a source by keyword; read-only (`paper saved` reports library hits). |
 
 ## annotations
 
@@ -134,16 +147,6 @@ Source: [`route/orcid.rs`](../src-tauri/crates/server/src/route/orcid.rs)
 |---|---|---|---|---|
 | POST | `/api/orcid/backfill` | `OrcidBackfillBody` | `OrcidBackfillResponse` | one pass over `limit` random ORCID-less, DOI-linked authors, via CrossRef then OpenAlex per DOI (paced, one write). |
 
-## pdfs
-
-Source: [`route/pdfs.rs`](../src-tauri/crates/server/src/route/pdfs.rs)
-
-| Method | Path | Body | Response | Notes |
-|---|---|---|---|---|
-| GET | `/api/papers/{id}/pdf-path?version=` |  |  |  |
-| GET | `/api/pdfs` |  |  | latest-version papers whose PDF is on disk, with file sizes, largest first, capped at 200. |
-| DELETE | `/api/pdfs/{id}` |  |  | drops every version's local PDF (409 if a file is outside the managed dir), keeping the paper record. |
-
 ## projects
 
 Source: [`route/projects.rs`](../src-tauri/crates/server/src/route/projects.rs)
@@ -223,31 +226,6 @@ Source: [`route/share.rs`](../src-tauri/crates/server/src/route/share.rs)
 | GET | `/api/share/projects` |  | `SharedProjectsListing` | summaries of every published shared project. `pub` so the headless bin's status aggregate reuses it. |
 | GET | `/api/share/received/{id}` |  | `ReceivedDetail` | the full subgraph of one received mirror (plain, falling back to the e2ee mirror of the same id). |
 | GET | `/api/share/{id}/settings` |  |  | the per-share sidecar (defaults if unset). |
-
-## sources
-
-Source: [`route/sources.rs`](../src-tauri/crates/server/src/route/sources.rs)
-
-| Method | Path | Body | Response | Notes |
-|---|---|---|---|---|
-| POST | `/api/arxiv/search` | `ArxivSearchBody` | `ArxivSearchResponse` | `502` on any source error. `save` bulk-saves every result; `saved_source_ids` reports library membership either way. |
-| POST | `/api/arxiv/fetch` | `ArxivFetchBody` | `ArxivFetchResponse` | `404` not-found / `502` other. The save is idempotent (INSERT OR IGNORE), so re-fetching a stored paper cannot conflict. |
-| POST | `/api/openalex/search` | `OpenAlexSearchBody` | `OpenAlexSearchResponse` | `502` on any source error. Never saves; `saved_source_ids` reports what the library already holds. |
-| POST | `/api/openalex/save` | `OpenAlexSaveBody` | `OpenAlexSaveResponse` | `404`/`400`/`502` on fetch. The save is idempotent (INSERT OR IGNORE). Returns the stripped stored source_id. |
-| POST | `/api/crossref/search` | `CrossrefSearchBody` | `CrossrefSearchResponse` | a `results`-only envelope. The wire body carries no `sort`, so this arm pins relevance; a transport failure is a 502 rather than an empty result list. |
-| POST | `/api/doi/resolve` | `DoiResolveBody` | `DoiResolveResponse` | a bad DOI is a `400` (CoreError::BadRequest via `?`). |
-| POST | `/api/doi/save` | `DoiSaveBody` | `DoiSaveResponse` | resolve then save; returns the resolved meta. With `pdf_url`, then best-effort fetches the PDF (SSRF/quota guarded) onto it. |
-
-## storage
-
-Source: [`route/storage.rs`](../src-tauri/crates/server/src/route/storage.rs)
-
-| Method | Path | Body | Response | Notes |
-|---|---|---|---|---|
-| POST | `/api/storage/backup` | `StorageBackupBody` |  | `{dest_path}` → `{path, bytes}`. Vacuums to a temp file, then renames over dest. Temp path includes process ID for collision safety. |
-| POST | `/api/storage/restore` | `StorageRestoreBody` | `OkReceipt` | `{src_path}` → `{ok}`. `db_admin::restore_in_place` owns the park/swap/reopen sequence (shared with the MCP tool); the state mutex is held throughout. The UI still tells the user to restart: in-flight frontend state is not rewound by the swap. |
-| POST | `/api/storage/import` | `StorageImportBody` |  | `{src_path}` → `ImportReport`. Merges a backup into the live DB insert-only; unlike restore, nothing is replaced and no restart is needed. |
-| GET | `/api/storage/pre-migration-backups` |  |  | → `PreMigrationBackup[]`, the copies init takes before a schema upgrade, newest first. |
 
 ## trash
 

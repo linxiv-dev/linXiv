@@ -6,15 +6,11 @@ cli	paper restore	route	route restores via /api/trash
 mcp	restore_paper	route	route restores via /api/trash
 mcp	paper_ref	route	MCP citation handles; no GUI/CLI use yet
 mcp	resolve_refs	route	MCP citation handles; no GUI/CLI use yet
-cli	pdf storage	route	GUI computes from list_pdfs
-mcp	get_pdf_storage	route	GUI computes from list_pdfs
 route	PUT /api/papers/{}/pdf	cli,mcp	GUI attach-by-bytes
 route	POST /api/papers/import/recognize	cli,mcp	GUI drop-zone sniffing
+route	POST /api/papers/import/pdf-url	cli,mcp	GUI add-by-URL; not pdf download (attaches)
 cli	zotero import	route	GUI imports Zotero via bibtex
 mcp	import_zotero	route	GUI imports Zotero via bibtex
-route	POST /api/openalex/search	cli,mcp	CLI/MCP: search --source openalex
-route	POST /api/openalex/save	cli,mcp	CLI/MCP: fetch --source openalex
-route	POST /api/crossref/search	cli,mcp	CLI/MCP: search --source crossref
 cli	project restore	route	route restores via /api/trash
 mcp	restore_project	route	route restores via /api/trash
 route	POST /api/projects/import/preview	cli,mcp	GUI two-phase import
@@ -28,8 +24,6 @@ cli	annotation get	route	GUI reads from list
 mcp	get_annotation	route	GUI reads from list
 route	POST /api/trash/.../restore	mcp	MCP: restore_paper
 route	PATCH /api/env	cli,mcp	GUI env overrides
-route	POST /api/storage/import	mcp	MCP: use restore_database
-route	GET /api/storage/pre-migration-backups	cli,mcp	GUI migration recovery
 route	GET /api/graph	cli,mcp	GUI graph view
 route	GET /api/search/history	cli,mcp	GUI search box state
 route	GET /api/search/state	cli,mcp	GUI search box state
