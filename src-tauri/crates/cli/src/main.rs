@@ -2,6 +2,8 @@
 //! plus the hidden DB-free `pdf-meta` worker.
 
 mod output;
+#[cfg(test)]
+mod weblx_calls_tests;
 
 use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 
