@@ -1,10 +1,12 @@
 //! linXiv MCP server — the library tools over stdio JSON-RPC. The tools are
-//! split across nine cluster modules, each a `#[tool_router]` impl merged here.
+//! split across nine cluster modules, each a `#[tool_router]` impl merged here,
+//! plus one tool per declared op (`ops`).
 
 mod annotations;
 mod feed;
 mod io_authors_misc;
 mod notes_pdf_trash;
+mod ops;
 mod orcid;
 mod papers;
 mod projects_tags;
@@ -52,7 +54,8 @@ impl Server {
                 + Self::tools_versions()
                 + Self::tools_orcid()
                 + Self::tools_feed()
-                + Self::tools_refs(),
+                + Self::tools_refs()
+                + ops::tools_ops(),
         })
     }
 
@@ -65,6 +68,14 @@ impl Server {
     /// blocks a tokio worker, fine for fast statements but not whole-DB file I/O.
     pub fn db(&self) -> Arc<Db> {
         Arc::clone(&self.db)
+    }
+
+    /// What an op runs against: the shared DB and the PDF directory.
+    pub fn host(&self) -> linxiv_core::op::Host {
+        linxiv_core::op::Host {
+            db: self.db(),
+            pdf_dir: self.pdf_dir.clone(),
+        }
     }
 }
 

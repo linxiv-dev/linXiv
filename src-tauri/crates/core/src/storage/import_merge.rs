@@ -18,7 +18,7 @@ use crate::error::{CoreError, Result};
 /// Rows inserted per entity by one `import_merge` run (`*_links` sums the
 /// respective link tables); `pdf_refs_cleared` counts imported papers whose
 /// PDF file was absent on this machine and had their PDF reference reset.
-#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportReport {
     pub roots: u64,
     pub papers: u64,

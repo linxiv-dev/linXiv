@@ -1,6 +1,7 @@
 //! Service layer — orchestration between the surfaces and storage.
 pub mod annotation;
 pub mod author;
+pub mod author_ops;
 pub mod db_admin;
 pub mod editor_project;
 pub mod export_import;
@@ -11,12 +12,16 @@ pub mod orcid_backfill;
 pub mod paper;
 pub mod paper_import;
 pub mod paper_merge;
+pub mod paper_ops;
+pub mod pdf_ops;
 pub mod project;
 pub mod reading_list;
 pub mod refs;
 pub mod search_state;
 pub mod source;
+pub mod source_ops;
 pub mod stats;
+pub mod storage_ops;
 pub mod tag;
 pub mod trash;
 pub mod vault;

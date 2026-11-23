@@ -513,10 +513,6 @@ export type MergeCandidates = {
   name_candidates: Array<BasicAuthorDetails>,
 };
 
-export type PapersListing = {
-  papers: Array<PaperDetails>,
-};
-
 export type PaperVersionMeta = {
   version: number,
   published: string | null,
@@ -536,6 +532,10 @@ export type DoiCandidates = {
 
 export type FullTextPending = {
   pending: number,
+  /**
+   * Up to `limit` of the backlog's source ids.
+   */
+  candidates: Array<string>,
 };
 
 export type FullTextDiffResponse = {
@@ -549,6 +549,8 @@ export type DiffHunk = {
   delete_len: number,
   insert: string,
 };
+
+export type PaperKey = string;
 
 export type SavedSourceIds = {
   saved_source_ids: Array<string>,
@@ -620,11 +622,8 @@ export type TagDetail = {
   projects: Array<ProjectOut>,
 };
 
-export type AuthorsResponse = {
-  authors: Array<AuthorWithCount>,
-};
-
 export type AuthorMergeResponse = {
+  canonical_id: number,
   merged_ids: Array<number>,
   paper_count: number,
   papers: Array<AuthorPaperPreview>,
@@ -633,6 +632,21 @@ export type AuthorMergeResponse = {
   full_name: string | null,
   first_name: string | null,
   last_name: string | null,
+};
+
+export type AuthorUpdated = {
+  updated_author_id: number,
+  paper_count: number,
+  papers: Array<AuthorPaperPreview>,
+  author_id: number,
+  orcid: string | null,
+  full_name: string | null,
+  first_name: string | null,
+  last_name: string | null,
+};
+
+export type DeletedAuthor = {
+  deleted_author_id: number,
 };
 
 export type PaperMetadata = {
@@ -763,14 +777,6 @@ export type HardDeletedProject = {
   hard_deleted_project_id: number,
 };
 
-export type PaperSavedBody = {
-  source_ids: Array<string>,
-};
-
-export type PaperMergeBody = {
-  loser_source_fk: number,
-};
-
 export type RepairFields = {
   title: string,
   authors: Array<string>,
@@ -835,14 +841,6 @@ export type ImportCommitBody = {
 
 export type OrcidBackfillBody = {
   limit?: number,
-};
-
-export type TagCreateBody = {
-  label: string,
-};
-
-export type PaperTagsBody = {
-  tags: Array<string>,
 };
 
 export type StorageBackupBody = {
@@ -933,17 +931,6 @@ export type NoteUpdateBody = {
   content?: string | null,
 };
 
-export type AuthorUpdateBody = {
-  full_name?: string | null,
-  first_name?: string | null,
-  last_name?: string | null,
-  orcid?: string | null,
-};
-
-export type AuthorMergeBody = {
-  duplicate_ids?: Array<number>,
-};
-
 export type AnnotationCreateBody = {
   source_id: string,
   project_id?: number | null,
@@ -989,6 +976,80 @@ export type ProjectAddPapersBulkBody = {
 export type ProjectExportBody = {
   dest_path?: string | null,
   include_pdfs?: boolean,
+};
+
+export type AuthorUpdate = {
+  /**
+   * Numeric author id.
+   */
+  author_id: number,
+  /**
+   * New full name.
+   */
+  full_name?: string | null,
+  /**
+   * New first name.
+   */
+  first_name?: string | null,
+  /**
+   * New last name.
+   */
+  last_name?: string | null,
+  /**
+   * New ORCID identifier.
+   */
+  orcid?: string | null,
+};
+
+export type AuthorMerge = {
+  /**
+   * The author that survives.
+   */
+  canonical_id: number,
+  /**
+   * Authors folded into it and deleted.
+   */
+  duplicate_ids?: Array<number>,
+};
+
+export type PaperMerge = {
+  /**
+   * The paper that survives (source id or numeric source_fk).
+   */
+  paper: PaperKey,
+  /**
+   * The duplicate to merge away.
+   */
+  loser: PaperKey,
+};
+
+export type PaperTagRemove = {
+  /**
+   * Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Tag labels.
+   */
+  tags: Array<string>,
+};
+
+export type PaperTagAdd = {
+  /**
+   * Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Tag labels.
+   */
+  tags: Array<string>,
+};
+
+export type TagCreate = {
+  /**
+   * Tag label.
+   */
+  label: string,
 };
 
 export type FsOp = {

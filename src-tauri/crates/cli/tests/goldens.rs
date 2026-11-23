@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use linxiv_core::op::OPS;
+
 /// Goldens live at the repo root; locate them from the crate, not the process CWD.
 fn goldens_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../goldens/cli")
@@ -163,7 +165,11 @@ fn txt_goldens_match_the_command_tree() {
                 "command `{missing}` is in the golden but not in the CLI"
             ));
         }
-        for extra in actual_cmds.difference(&golden_cmds) {
+        let ops = op_commands(&argv);
+        for extra in actual_cmds
+            .difference(&golden_cmds)
+            .filter(|c| !ops.contains(*c))
+        {
             problems.push(format!(
                 "command `{extra}` is in the CLI but not in the golden"
             ));
@@ -199,6 +205,24 @@ fn txt_goldens_match_the_command_tree() {
         failures.len(),
         failures.join("\n\n"),
     );
+}
+
+/// Commands an op declaration adds under `argv`. Goldens pin only what they name,
+/// so a new op touches its declaration alone.
+fn op_commands(argv: &[&str]) -> BTreeSet<String> {
+    let paths = OPS.iter().flat_map(|o| {
+        std::iter::once(vec![o.noun, o.verb]).chain(o.aliases.iter().map(|a| a.to_vec()))
+    });
+    match argv {
+        [] => paths.map(|p| p[0].to_string()).collect(),
+        [noun] => paths
+            .filter_map(|p| match p[..] {
+                [n, v] if n == *noun => Some(v.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => BTreeSet::new(),
+    }
 }
 
 /// argparse lists subcommands as a brace group, both in the wrapped usage line and

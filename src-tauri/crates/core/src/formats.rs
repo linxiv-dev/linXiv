@@ -171,7 +171,7 @@ fn paper_url(sid: &str, stored_url: Option<&str>) -> String {
 }
 
 /// arXiv id: `^\d{4}\.\d{4,5}(v\d+)?$ | ^[a-z\-]+(\.[A-Z]{2})?/\d{7}(v\d+)?$`.
-/// Single source of truth for `linxiv-cli`'s `validate_arxiv_id` (pub so the CLI has no copy).
+/// `source fetch` checks arXiv ids with it before any network.
 pub fn is_arxiv_id(sid: &str) -> bool {
     new_style_arxiv(sid) || old_style_arxiv(sid)
 }

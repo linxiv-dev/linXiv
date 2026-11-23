@@ -23,6 +23,8 @@ use linxiv_p2p::{
 
 use crate::route::{self, ApiRequest};
 use crate::state::AppState;
+use linxiv_core::op::Remote;
+use linxiv_core::service::pdf_ops;
 
 /// Request cap for role `read` (1 MiB); the transport answers 413 past it.
 pub const MAX_API_REQUEST: usize = 1024 * 1024;
@@ -241,8 +243,8 @@ pub fn file_member_check() -> MemberCheckFn<Member> {
 ///   role (`PATCH /api/env` writes secrets to UserSettings and the process env;
 ///   `/api/admin/db/*` backs up and replaces the whole library).
 /// - `read` is GET-only.
-/// - External Provider fetches on the node's quota — the `route/sources.rs`
-///   groups (`arxiv`/`openalex`/`crossref`/`doi`) and `GET /api/feed`, whose
+/// - External Provider fetches on the node's quota (the `remote = Provider` ops;
+///   the source groups below are a belt for unmatched paths) and `GET /api/feed`, whose
 ///   `url=` makes the node fetch an arbitrary caller-supplied URL — need
 ///   Provider Access, which `read` lacks.
 ///
@@ -253,18 +255,23 @@ pub fn file_member_check() -> MemberCheckFn<Member> {
 pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str> {
     let raw_path = path.split('?').next().unwrap_or(path);
     let segs = route::split_segments(raw_path);
+    let s: Vec<&str> = segs.iter().map(String::as_str).collect();
+    if let Some(op) = linxiv_core::op::find(method, &s) {
+        match op.remote {
+            Remote::Closed => return Some("op is not served remotely"),
+            Remote::Provider if !role.provider_access() => {
+                return Some("route requires Provider Access")
+            }
+            Remote::Write if matches!(role, Role::Read) => return Some("read role cannot write"),
+            _ => return role_denial(role, method),
+        }
+    }
     let group = segs.get(1).map(String::as_str);
     if matches!(
         group,
         Some("settings") | Some("storage") | Some("env") | Some("admin")
     ) {
         return Some("operator-only route group");
-    }
-    // `pdf-path` answers the node's absolute filesystem path — operator
-    // layout never crosses the remote surface, any role. Remote clients use
-    // the PDF byte lane; a missing PDF is the lane's 404.
-    if group == Some("papers") && segs.len() == 4 && segs[3] == "pdf-path" {
-        return Some("pdf-path is local-only; use the pdf byte lane");
     }
     let node_side_fetch = matches!(
         group,
@@ -273,6 +280,11 @@ pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str>
     if node_side_fetch && !role.provider_access() {
         return Some("route requires Provider Access");
     }
+    role_denial(role, method)
+}
+
+/// The role rule every admitted route ends on.
+fn role_denial(role: Role, method: &str) -> Option<&'static str> {
     match role {
         // Unreachable in production (the member check refuses `none` at the
         // transport); kept fail-closed for any future caller.
@@ -413,7 +425,7 @@ async fn handle(
         return ApiResponse::Json(err_env(403, reason));
     }
     // PDF byte lane: `GET /api/papers/{id}/pdf?version=`, resolved via the
-    // same path the `pdf-path` arm uses. Errors answer as a bare envelope
+    // same resolver the `pdf path` op uses. Errors answer as a bare envelope
     // (no newline, no bytes) — the client's byte-lane reader handles both.
     let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     let segs = route::split_segments(raw_path);
@@ -467,9 +479,14 @@ async fn pdf_lane(
             None => return ApiResponse::Json(err_env(422, "version must be an integer >= 1")),
         },
     };
-    let path = match route::pdfs::resolve_pdf(state, source_id, version) {
+    let pdf_dir = state.pdf_dir.clone();
+    let resolved = state.with_conn(|c| pdf_ops::resolve_pdf(c, &pdf_dir, source_id, version));
+    let path = match resolved {
         Ok((_, _, path)) => path,
-        Err(e) => return ApiResponse::Json(err_env(e.status, &e.detail)),
+        Err(e) => {
+            let e = route::ApiError::from(e);
+            return ApiResponse::Json(err_env(e.status, &e.detail));
+        }
     };
     let (file, size) = match tokio::fs::File::open(&path).await {
         Ok(f) => match f.metadata().await {
@@ -604,7 +621,11 @@ mod tests {
             denied(role, "POST", "/api/admin/db/import");
             denied(role, "GET", "/api/papers/2204.12985/pdf-path");
             denied(role, "GET", "/api/papers/2204.12985/pdf-path?version=2");
+            denied(role, "POST", "/api/storage/restore");
+            denied(role, "GET", "/api/pdfs/storage");
         }
+        denied(Role::Read, "POST", "/api/pdfs/arxiv:1");
+        ok(Role::Read, "GET", "/api/pdfs");
         // read: GET only, no Provider Access (provider groups + the feed
         // fetch, whose url= is a node-side fetch of an arbitrary URL).
         ok(Role::Read, "GET", "/api/papers");
@@ -620,11 +641,16 @@ mod tests {
         // read-write: data-plane writes + provider fetches, still no
         // operator groups.
         ok(Role::ReadWrite, "POST", "/api/projects");
-        ok(Role::ReadWrite, "POST", "/api/arxiv/search");
+        ok(Role::ReadWrite, "GET", "/api/arxiv/search");
         ok(Role::ReadWrite, "GET", "/api/feed?url=http%3A%2F%2Fx%2F");
         // none: nothing (belt — the transport refuses it first).
         denied(Role::None, "GET", "/api/papers");
         denied(Role::Admin, "GET", "/api/papers");
+        // Declared ops answer by their `remote` policy.
+        ok(Role::Read, "GET", "/api/tags/Neural%20Nets");
+        denied(Role::Read, "POST", "/api/papers/x/tags");
+        ok(Role::ReadWrite, "DELETE", "/api/tags/3");
+        denied(Role::Admin, "GET", "/api/tags");
     }
 }
 
@@ -729,7 +755,7 @@ mod proto_tests {
             .await
             .unwrap();
         assert_eq!(env["status"], 200, "got {env}");
-        assert!(env["body"]["papers"].is_array() || env["body"].is_object());
+        assert!(env["body"].is_array(), "got {env}");
         // Writes, operator groups and provider fetches: 403 before route()
         // runs (no network touched).
         for (method, path) in [

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, Result};
 
 /// Result of a successful `backup`: where it landed and how big it is.
-#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct BackupInfo {
     pub path: PathBuf,
     pub bytes: u64,
@@ -47,7 +47,7 @@ pub fn backup(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
 const PRE_MIGRATION_KEEP: usize = 5;
 
 /// One pre-migration copy in `backups/`; `modified_at` is ISO-8601 UTC.
-#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PreMigrationBackup {
     pub name: String,
     pub path: PathBuf,

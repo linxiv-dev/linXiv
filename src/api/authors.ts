@@ -4,8 +4,9 @@ import type {
   AuthorDetail,
   AuthorMergeBody,
   AuthorMergeResponse,
-  AuthorsResponse,
   AuthorUpdateBody,
+  AuthorUpdated,
+  DeletedAuthor,
   MergeCandidates,
   OkReceipt,
 } from "../types/api";
@@ -13,9 +14,8 @@ import type {
 export type { AuthorUpdateBody };
 
 export async function listAuthors(excludeSingle = false): Promise<Author[]> {
-  const query = excludeSingle ? "?exclude_single=true" : "";
-  const data = await libraryFetch<AuthorsResponse>(`/api/authors${query}`);
-  return data.authors;
+  const query = excludeSingle ? "?min_papers=2" : "";
+  return libraryFetch<Author[]>(`/api/authors${query}`);
 }
 
 export async function getAuthor(authorId: number): Promise<AuthorDetail> {
@@ -25,8 +25,8 @@ export async function getAuthor(authorId: number): Promise<AuthorDetail> {
 export async function updateAuthor(
   authorId: number,
   body: AuthorUpdateBody,
-): Promise<AuthorDetail> {
-  return libraryFetch<AuthorDetail>(`/api/authors/${authorId}`, {
+): Promise<AuthorUpdated> {
+  return libraryFetch<AuthorUpdated>(`/api/authors/${authorId}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -64,7 +64,7 @@ export async function mergeAuthors(
 }
 
 export async function deleteAuthor(authorId: number): Promise<void> {
-  await libraryFetch<OkReceipt>(`/api/authors/${authorId}`, {
+  await libraryFetch<DeletedAuthor>(`/api/authors/${authorId}`, {
     method: "DELETE",
   });
 }

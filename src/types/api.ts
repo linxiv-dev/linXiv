@@ -49,7 +49,6 @@ export type {
   ImportPreviewResponse,
   ImportedProject,
   PaperImportResult,
-  PapersListing,
   PaperVersionMeta,
   PaperVersionsResponse,
   DoiCandidates,
@@ -72,8 +71,9 @@ export type {
   BulkAddReceipt,
   TagsResponse,
   TagDetail,
-  AuthorsResponse,
   AuthorMergeResponse,
+  AuthorUpdated,
+  DeletedAuthor,
   PaperMetadata,
   OpenAlexSaveResponse,
   DoiResolveResponse,
@@ -98,16 +98,13 @@ export type {
   NoteUpdateBody,
   AnnotationCreateBody,
   AnnotationUpdateBody,
-  AuthorMergeBody,
-  AuthorUpdateBody,
   CreateEditorProjectBody,
   ProjectCreateBody,
   ProjectUpdateBody,
   ProjectAddPaperBody,
   ProjectAddPapersBulkBody,
   ProjectExportBody,
-  PaperSavedBody,
-  PaperMergeBody,
+  PaperMerge,
   UploadPdfBody,
   ImportPdfBody,
   RecognizeBody,
@@ -165,6 +162,11 @@ export type {
 // `PUT /api/papers/sfk/{fk}` body; core names it RepairFields.
 export type { RepairFields as PaperRepairBody } from "./generated";
 
+// Author op bodies: the op structs minus their path ids.
+import type { AuthorUpdate, AuthorMerge } from "./generated";
+export type AuthorUpdateBody = Omit<AuthorUpdate, "author_id">;
+export type AuthorMergeBody = Omit<AuthorMerge, "canonical_id">;
+
 // History (`/api/history`): change log, per-change diff, restore.
 export type {
   DeviceActor,
@@ -191,6 +193,10 @@ export type FeedFilterRule = FilterRule;
 // `POST /api/share/{id}/sync` returns one of two generated shapes
 // (share_sync.rs); the union has no Rust struct of its own.
 export type SyncReceipt = SyncSkipped | SyncedReceipt;
+
+// The library views' page of papers; the routes return a bare array, the
+// client wraps it so list and search results share one shape.
+export type PapersListing = { papers: Paper[] };
 
 // --- Not generated ---------------------------------------------------------
 

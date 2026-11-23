@@ -38,7 +38,8 @@ pub fn open_app_db() -> Result<Connection> {
 /// gave: without it a `restore` could run beside a sibling operation's handle in
 /// this very process and refuse itself.
 pub enum Db {
-    Lazy(Mutex<()>),
+    /// `true` once schema init has run in this process.
+    Lazy(Mutex<bool>),
     Held(Mutex<Connection>),
 }
 
@@ -48,7 +49,12 @@ impl Db {
     /// init.
     pub fn lazy() -> Result<Self> {
         open_app_db()?;
-        Ok(Db::Lazy(Mutex::new(())))
+        Ok(Db::Lazy(Mutex::new(true)))
+    }
+
+    /// Like [`Db::lazy`], but init runs on first use, so a `restore` never opens the file.
+    pub fn deferred() -> Self {
+        Db::Lazy(Mutex::new(false))
     }
 
     /// Hold `conn` for the process lifetime — the test/DI shape.
@@ -67,13 +73,39 @@ impl Db {
     /// rather than this. Open READ_WRITE without CREATE if that guess should
     /// become a hard failure instead.
     pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> T {
+        self.try_with(f)
+            .expect("reopen the app database (it was openable at startup)")
+    }
+
+    /// [`Db::with`], returning a failed open (or deferred init) as an error.
+    pub fn try_with<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> Result<T> {
         match self {
-            Db::Held(m) => f(&mut m.lock().unwrap_or_else(|e| e.into_inner())),
+            Db::Held(m) => Ok(f(&mut m.lock().unwrap_or_else(|e| e.into_inner()))),
             Db::Lazy(m) => {
-                let _guard = m.lock().unwrap_or_else(|e| e.into_inner());
-                let mut conn = storage::open(&config::db_path())
-                    .expect("reopen the app database (it was openable at startup)");
-                f(&mut conn)
+                let mut inited = m.lock().unwrap_or_else(|e| e.into_inner());
+                let mut conn = if *inited {
+                    storage::open(&config::db_path())?
+                } else {
+                    open_app_db()?
+                };
+                *inited = true;
+                Ok(f(&mut conn))
+            }
+        }
+    }
+
+    /// Replace the live database with the `src` snapshot. A `Lazy` handle swaps
+    /// the file without opening the old one, so a corrupted library restores too.
+    pub fn restore(&self, src: &Path) -> Result<()> {
+        validate_backup_source(src)?;
+        match self {
+            Db::Held(m) => restore_in_place(&mut m.lock().unwrap_or_else(|e| e.into_inner()), src),
+            Db::Lazy(m) => {
+                let mut inited = m.lock().unwrap_or_else(|e| e.into_inner());
+                restore_closed(src)?;
+                open_app_db()?;
+                *inited = true;
+                Ok(())
             }
         }
     }
@@ -117,6 +149,26 @@ pub fn reject_live_db(path: &Path, field: &str, role: &str) -> Result<()> {
 /// Snapshot the live DB to `dest` (must not exist). See `storage::backup`.
 pub fn backup(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
     storage::backup(conn, dest)
+}
+
+/// Snapshot the live DB to `dest`, replacing any file there: written to a temp
+/// sibling first, then renamed over `dest`.
+pub fn backup_replacing(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
+    let mut temp = dest.to_path_buf();
+    temp.set_extension(format!("tmp-backup-{}", std::process::id()));
+    if temp.exists() {
+        std::fs::remove_file(&temp)
+            .map_err(|e| CoreError::BadRequest(format!("cannot remove stale temp file: {e}")))?;
+    }
+    let mut info = backup(conn, &temp)?;
+    std::fs::rename(&temp, dest).map_err(|e| {
+        CoreError::BadRequest(format!(
+            "cannot finalize backup: {e} (backup file is at: {})",
+            temp.display()
+        ))
+    })?;
+    info.path = dest.to_path_buf();
+    Ok(info)
 }
 
 /// List the pre-migration copies beside the live DB, newest first.

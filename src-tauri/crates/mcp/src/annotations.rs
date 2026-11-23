@@ -67,7 +67,7 @@ impl Server {
             let source_fk =
                 svc_paper::resolve_source_fk(conn, &p.paper_id).map_err(|e| match e {
                     e @ CoreError::PaperNotFound(_) => {
-                        invalid(format!("{e}. Run fetch_paper first."))
+                        invalid(format!("{e}. Run source_fetch first."))
                     }
                     other => core_err(other),
                 })?;

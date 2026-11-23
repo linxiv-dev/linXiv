@@ -57,8 +57,9 @@ settings keys were backfilled by hand).
 - every `.json` golden: byte-compared against the command's stdout, each with
   its own fresh temp `LINXIV_DATA_DIR`;
 - every `.txt` golden: the argparse command set must match clap's `Commands:`
-  **both ways** (a new subcommand missing from the golden fails too), and every
-  long flag the golden names must still appear in `--help`.
+  **both ways** (a new subcommand missing from the golden fails too, unless an
+  op declaration adds it), and every long flag the golden names must still
+  appear in `--help`.
 
 Failures name the command, the golden path, and the first differing line. When
 a `.json` golden fails, decide whether the CLI or the golden is wrong — do not

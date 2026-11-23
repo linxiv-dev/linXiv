@@ -8,10 +8,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use linxiv_core::error::CoreError;
-use linxiv_core::models::{ProjectDetails, ProjectIn, ProjectUpdateIn, Status, TagIn};
-use linxiv_core::service::paper::{self, PaperRef};
+use linxiv_core::models::{ProjectDetails, ProjectIn, ProjectUpdateIn, Status};
 use linxiv_core::service::project::{self, Project, Projects};
-use linxiv_core::service::tag::{self, Tag};
 
 use crate::util::{core_err, guard_err};
 use crate::Server;
@@ -119,40 +117,12 @@ pub struct ProjectTagsParams {
     pub tags: Vec<String>,
 }
 
-/// Tools that take only a paper source id.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PaperIdParams {
-    /// The paper source id (e.g. "arxiv:2204.12985").
-    pub paper_id: String,
-}
-
-/// Tools that take a paper source id plus a list of tag labels.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PaperTagsParams {
-    /// The paper source id (e.g. "arxiv:2204.12985").
-    pub paper_id: String,
-    /// List of tag labels.
-    pub tags: Vec<String>,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ProjectPapersParams {
     /// Numeric project id.
     pub project_id: i64,
     /// Paper source ids to add (e.g. ["arxiv:2204.12985"]).
     pub paper_ids: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct CreateTagParams {
-    /// Tag label text.
-    pub label: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct DeleteTagParams {
-    /// Numeric tag id (from create_tag or list_all_tags).
-    pub tag_id: i64,
 }
 
 #[tool_router(router = tools_projects_tags, vis = "pub(crate)")]
@@ -415,114 +385,6 @@ impl Server {
             None => Err(crate::util::guard_err(CoreError::ProjectNotFound(id))),
         })
     }
-
-    // Route parity: `GET /api/tags`.
-    #[tool(description = "List all tags in the database.")]
-    pub async fn list_all_tags(&self) -> Result<String, ErrorData> {
-        self.with_conn(|conn| jval(tag::list_all_tags(conn).map_err(core_err)?))
-    }
-
-    #[tool(description = "Get all tags applied to a specific paper.")]
-    pub async fn get_paper_tags(
-        &self,
-        _params: Parameters<PaperIdParams>,
-    ) -> Result<String, ErrorData> {
-        let paper_id = _params.0.paper_id;
-        self.with_conn(|conn| {
-            // An absent paper yields [] (no error).
-            let tags = paper::get(conn, &PaperRef::source(paper_id.clone()))
-                .map_err(core_err)?
-                .map(|p| p.tags)
-                .unwrap_or_default();
-            jval(json!({ "paper_id": paper_id, "tags": tags }))
-        })
-    }
-
-    // Route parity: `POST /api/papers/{}/tags`.
-    #[tool(description = "Add one or more tags to a paper.")]
-    pub async fn add_tags_to_paper(
-        &self,
-        _params: Parameters<PaperTagsParams>,
-    ) -> Result<String, ErrorData> {
-        let PaperTagsParams { paper_id, tags } = _params.0;
-        self.with_conn(|conn| {
-            let updated = paper::add_paper_tags(conn, &paper_id, &tags).map_err(guard_err)?;
-            jval(json!({ "paper_id": paper_id, "tags": updated }))
-        })
-    }
-
-    // Route parity: `DELETE /api/papers/{}/tags`.
-    #[tool(description = "Remove one or more tags from a paper.")]
-    pub async fn remove_tags_from_paper(
-        &self,
-        _params: Parameters<PaperTagsParams>,
-    ) -> Result<String, ErrorData> {
-        let PaperTagsParams { paper_id, tags } = _params.0;
-        self.with_conn(|conn| {
-            let updated = paper::remove_paper_tags(conn, &paper_id, &tags).map_err(guard_err)?;
-            jval(json!({ "paper_id": paper_id, "tags": updated }))
-        })
-    }
-
-    // Route parity: `POST /api/tags`.
-    #[tool(description = "Create a new tag (or return its id if it already exists).")]
-    pub async fn create_tag(
-        &self,
-        _params: Parameters<CreateTagParams>,
-    ) -> Result<String, ErrorData> {
-        let label = _params.0.label;
-        self.with_conn(|conn| {
-            let tag_id = tag::upsert(
-                conn,
-                &TagIn {
-                    label: label.clone(),
-                },
-            )
-            .map_err(core_err)?;
-            if tag_id < 0 {
-                return Err(ErrorData::internal_error(
-                    format!("Failed to create or locate tag {label:?}."),
-                    None,
-                ));
-            }
-            jval(&linxiv_core::service::tag::CreatedTag { tag_id, label })
-        })
-    }
-
-    // Route parity: `DELETE /api/tags/{}`.
-    #[tool(description = "Delete a tag by its id.")]
-    pub async fn delete_tag(
-        &self,
-        _params: Parameters<DeleteTagParams>,
-    ) -> Result<String, ErrorData> {
-        let tag_id = _params.0.tag_id;
-        self.with_conn(|conn| {
-            if tag::get(
-                conn,
-                &Tag {
-                    tag_id: Some(tag_id),
-                    ..Default::default()
-                },
-            )
-            .map_err(core_err)?
-            .is_none()
-            {
-                return Err(ErrorData::invalid_params(
-                    format!("Tag {tag_id} not found."),
-                    None,
-                ));
-            }
-            tag::delete(
-                conn,
-                &Tag {
-                    tag_id: Some(tag_id),
-                    ..Default::default()
-                },
-            )
-            .map_err(core_err)?;
-            jval(json!({ "deleted": tag_id }))
-        })
-    }
 }
 
 #[cfg(test)]
@@ -533,6 +395,7 @@ mod tests {
     use linxiv_core::storage;
 
     use super::*;
+    use linxiv_core::service::paper;
 
     /// In-memory DB; tool methods called directly, not dispatched through `tool_router`.
     fn server() -> Server {

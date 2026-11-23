@@ -1,13 +1,13 @@
 usage: linxiv search [-h] [--source {arxiv,openalex,crossref}] [--max MAX]
-                     [--local]
+                     [--sort SORT]
                      query
 
 positional arguments:
-  query                 Search query string
+  query                 Search query.
 
 options:
   -h, --help            show this help message and exit
   --source {arxiv,openalex,crossref}
-  --max MAX             Max results
-  --local               Search the local library full-text index instead of a
-                        remote source
+  --max MAX             Most results, 1 to 100.
+  --sort SORT           relevance, newest or oldest; plus lastUpdated (arxiv)
+                        or citations (others).

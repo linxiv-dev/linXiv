@@ -77,9 +77,10 @@ fn derive_api(input: DeriveInput, method: Method) -> Result<proc_macro2::TokenSt
     // `{name}` segments are filled from the field of the same name
     let path = endpoint.path.value();
     let url_args = path_fields.iter().map(|f| f.ident.as_ref().unwrap());
-    let url_fmt = endpoint.params.iter().fold(path.clone(), |p, param| {
-        p.replace(&format!("{{{param}}}"), "{}")
-    });
+    let url_fmt = endpoint
+        .params
+        .iter()
+        .fold(path.clone(), |p, (_, seg)| p.replace(seg, "{}"));
     let url = quote! { format!(#url_fmt, #(self.#url_args),*) };
 
     // One `key=value` pair per remaining field. A field written as `Vec<...>`
@@ -145,8 +146,8 @@ fn derive_api(input: DeriveInput, method: Method) -> Result<proc_macro2::TokenSt
 struct Endpoint {
     method: Option<syn::Ident>,
     path: LitStr,
-    // `{name}` params, in path order
-    params: Vec<String>,
+    // `{name}` / `{name..}` params as (name, segment), in path order
+    params: Vec<(String, String)>,
     args: Vec<OpArg>,
 }
 
@@ -159,15 +160,21 @@ impl syn::parse::Parse for Endpoint {
         };
         let path: LitStr = input.parse()?;
         let mut params = Vec::new();
+        let mut rest = false;
         for seg in path.value().split('/') {
-            if let Some(param) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                if param.is_empty() || !param.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                // `{name..}` takes one or more segments; at most one per path
+                let param = inner.strip_suffix("..").unwrap_or(inner);
+                let bad = param.is_empty()
+                    || !param.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    || (param != inner && std::mem::replace(&mut rest, true));
+                if bad {
                     return Err(syn::Error::new_spanned(
                         &path,
                         format!("bad path param {seg:?}"),
                     ));
                 }
-                params.push(param.to_string());
+                params.push((param.to_string(), seg.to_string()));
             } else if seg.contains(['{', '}']) {
                 return Err(syn::Error::new_spanned(
                     &path,
@@ -208,7 +215,7 @@ impl Endpoint {
     fn bind<'a>(&self, fields: &[&'a Field]) -> Result<Vec<&'a Field>> {
         self.params
             .iter()
-            .map(|param| {
+            .map(|(param, _)| {
                 fields
                     .iter()
                     .find(|f| f.ident.as_ref().is_some_and(|i| i == param))
@@ -232,12 +239,15 @@ impl Endpoint {
 // decides what an operation becomes, so this crate names none of it.
 //
 // Keys: `run = path` (required), `remote = Ident` (default `Closed`),
-// `noun = ident`, `verb = ident`, `alias(noun, verb)` (repeatable).
+// `noun = ident`, `verb = ident`, `alias(noun, verb)` or `alias(word)` for a
+// top-level command (repeatable).
+// Fields: `{name}` / `{name..}` (one or more segments) bind path params;
+// the rest come from the query string on GET, the body otherwise.
 // ---------------------------------------------------------------------------
 
 enum OpArg {
     Key(syn::Ident, syn::Expr),
-    Alias(syn::Ident, syn::Ident),
+    Alias(Vec<syn::Ident>),
 }
 
 impl syn::parse::Parse for OpArg {
@@ -246,10 +256,14 @@ impl syn::parse::Parse for OpArg {
         if key == "alias" {
             let inner;
             syn::parenthesized!(inner in input);
-            let noun = inner.parse()?;
-            inner.parse::<Token![,]>()?;
-            let verb = inner.parse()?;
-            return Ok(OpArg::Alias(noun, verb));
+            let words = inner.parse_terminated(syn::Ident::parse, Token![,])?;
+            if !(1..=2).contains(&words.len()) {
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "an alias is `alias(word)` or `alias(noun, verb)`",
+                ));
+            }
+            return Ok(OpArg::Alias(words.into_iter().collect()));
         }
         input.parse::<Token![=]>()?;
         Ok(OpArg::Key(key, input.parse()?))
@@ -290,7 +304,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let mut aliases = Vec::new();
     for arg in &endpoint.args {
         match arg {
-            OpArg::Alias(n, v) => aliases.push((cli_word(n), cli_word(v))),
+            OpArg::Alias(words) => aliases.push(words.iter().map(cli_word).collect::<Vec<_>>()),
             OpArg::Key(key, value) => {
                 let slot = match key.to_string().as_str() {
                     "noun" => &mut noun,
@@ -331,33 +345,23 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         None => syn::Ident::new("Closed", proc_macro2::Span::call_site()),
     };
     let mcp = mcp_name(&noun, &verb);
-    let alias_nouns = aliases.iter().map(|(n, _)| n);
-    let alias_verbs = aliases.iter().map(|(_, v)| v);
+    let aliases = aliases.iter().map(|words| quote! { [#(#words),*] });
 
-    // path params bind to fields by name; every other field is the body
+    // path params bind to fields by name; every other field comes from the
+    // query string on GET, the JSON body otherwise
     let fields = named_fields(input)?;
     let path_fields = endpoint.bind(&fields)?;
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let path_idents = path_fields.iter().map(|f| f.ident.as_ref().unwrap());
-    let path_index = endpoint
-        .params
-        .iter()
-        .map(|p| segs.iter().position(|s| *s == format!("{{{p}}}")).unwrap())
-        .map(proc_macro2::Literal::usize_unsuffixed);
     let body: Vec<&Field> = fields
         .iter()
         .filter(|f| !path_fields.iter().any(|p| p.ident == f.ident))
         .copied()
         .collect();
-    if method == "GET" && !body.is_empty() {
-        return Err(syn::Error::new_spanned(
-            body[0],
-            "GET fields must be path params (query params not derived yet)",
-        ));
-    }
+    let from = if method == "GET" { "query" } else { "body" };
+    let from = syn::Ident::new(from, proc_macro2::Span::call_site());
 
-    // The body is read into its own struct, keeping each field's serde attrs,
-    // so a field that is also a path param never has to come from it.
+    // The non-path fields are read into their own struct, keeping each
+    // field's serde attrs, so a path param never has to come from it.
     let body_idents: Vec<_> = body.iter().map(|f| f.ident.as_ref().unwrap()).collect();
     let body_defs = body.iter().map(|f| {
         let serde = f.attrs.iter().filter(|a| a.path().is_ident("serde"));
@@ -371,7 +375,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             #[allow(dead_code)]
             #[derive(::serde::Deserialize)]
             #(#container_serde)*
-            struct Body { #(#body_defs),* }
+            struct Fields { #(#body_defs),* }
             register_op! {
                 ty: #name,
                 method: #method,
@@ -381,10 +385,10 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 mcp: #mcp,
                 doc: #doc,
                 remote: #remote,
-                aliases: [#((#alias_nouns, #alias_verbs)),*],
+                aliases: [#(#aliases),*],
                 run: #run,
-                path_fields: { #(#path_idents: #path_index),* },
-                body: Body { #(#body_idents),* },
+                path_fields: [#(#path_idents),*],
+                fields: #from Fields { #(#body_idents),* },
             }
         };
     })
@@ -1333,17 +1337,24 @@ mod op_tests {
         let out = op(parse_quote! {
             /// Add tags.
             #[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add,
-                 run = f, alias(paper_tag, list_all))]
+                 run = f, alias(paper_tag, list_all), alias(tags))]
             struct AddTags { source_id: String, tags: Vec<String> }
         })
         .unwrap();
+        let get = op(parse_quote! {
+            /// Restore one.
+            #[op(GET "/api/trash/{source_id..}/x", run = f)]
+            struct X { source_id: String, limit: i64 }
+        })
+        .unwrap();
+        assert!(get.contains("fields : query Fields { limit }"), "{get}");
         for part in [
             r#"noun : "tag""#,
             r#"mcp : "tag_add""#,
-            r#"("paper-tag" , "list-all")"#,
+            r#"aliases : [["paper-tag" , "list-all"] , ["tags"]]"#,
             "remote : Closed",
-            "source_id : 2",
-            "Body { tags }",
+            "path_fields : [source_id]",
+            "fields : body Fields { tags }",
         ] {
             assert!(out.contains(part), "{part} missing from {out}");
         }
@@ -1363,8 +1374,8 @@ mod op_tests {
             ),
             (
                 parse_quote! { /// x
-                #[op(GET "/a", run = f)] struct X { q: String } },
-                "query params",
+                #[op(GET "/a/{x..}/{y..}", run = f)] struct X { x: String, y: String } },
+                "bad path param",
             ),
             (
                 parse_quote! { /// x
@@ -1375,6 +1386,11 @@ mod op_tests {
                 parse_quote! { /// x
                 #[op(GET "/a")] struct X {} },
                 "run =",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, alias(a, b, c))] struct X {} },
+                "alias(word)",
             ),
         ];
         for (input, expected) in refused {

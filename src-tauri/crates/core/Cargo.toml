@@ -19,6 +19,9 @@ serde = { version = "1.0.228", features = ["derive"] }
 # preserve_order: serde_json Value/Map keep insertion order (IndexMap), so UserSettings::all()
 # and any json! object emit keys as written, not alphabetically.
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
+# Op query fields (`core::op::input::query`); already in the tree via reqwest.
+serde_urlencoded = "0.7"
+automerge = "0.11.0"
 thiserror = "2.0.18"
 chrono = { version = "0.4", features = ["serde"] }
 # bundled = statically compiles SQLite with FTS5 + JSON1 (no system libsqlite3 dep).
@@ -61,6 +64,14 @@ tempfile = "3"
 # serializers, rendered into the checked-in src/types/generated.ts by the
 # ts_bindings test. Derive-only at runtime — nothing here runs in the app.
 ts-rs = { version = "12", features = ["chrono-impl"] }
+
+# Operations (`op`): one `#[derive(Op)]` declaration per op, collected by linkme;
+# schemars (rmcp's version) and clap derive its MCP schema and CLI subcommand.
+junc-opt = { path = "../junc-opt" }
+# 0.3.37+ moved to syn 3; pinned so only one syn major builds.
+linkme = "=0.3.36"
+schemars = { version = "1.2", features = ["chrono04"] }
+clap = { version = "4.6", features = ["derive"] }
 
 [dev-dependencies]
 wiremock = "0.6"

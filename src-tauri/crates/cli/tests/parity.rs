@@ -2,11 +2,14 @@
 //! CLI leaf and MCP tool must mirror a route, unless `goldens/parity_exclusions.tsv`
 //! names the gap with a reason. Links are derived from `METHOD /api/path` citations
 //! in each CLI variant's comment block and each MCP tool's comment block, never
-//! hand-paired. `goldens/parity.tsv` is the generated matrix (`PARITY_REGEN=1`).
+//! hand-paired. Declared ops (`OPS`) sit on all three by construction and join from
+//! the registry. `goldens/parity.tsv` is the generated matrix (`PARITY_REGEN=1`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use linxiv_core::op::OPS;
 
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
@@ -172,6 +175,7 @@ fn cli_leaves() -> BTreeMap<String, BTreeSet<String>> {
     }
     let mut leaves = Vec::new();
     walk(vec![], &mut leaves);
+    leaves.retain(|argv| !op_leaves().any(|(leaf, _, _)| argv.join(" ") == leaf));
 
     let mut sources = rs_files(&repo_root().join("src-tauri/crates/cli/src/cmd"));
     sources.push((
@@ -203,6 +207,16 @@ fn cli_leaves() -> BTreeMap<String, BTreeSet<String>> {
             (leaf, cited)
         })
         .collect()
+}
+
+/// Every op's CLI leaves (aliases too), with its route and MCP tool.
+fn op_leaves() -> impl Iterator<Item = (String, String, &'static str)> {
+    OPS.iter().flat_map(|o| {
+        let route = format!("{} {}", o.method, o.path);
+        std::iter::once(vec![o.noun, o.verb])
+            .chain(o.aliases.iter().map(|a| a.to_vec()))
+            .map(move |words| (words.join(" "), route.clone(), o.mcp))
+    })
 }
 
 fn pascal(s: &str) -> String {
@@ -264,9 +278,15 @@ fn exclusions() -> BTreeMap<(String, String), BTreeSet<String>> {
 
 #[test]
 fn every_capability_is_on_all_three_surfaces_or_explicitly_excluded() {
-    let routes = route_arms();
-    let cli = cli_leaves();
-    let mcp = mcp_tools();
+    let mut routes = route_arms();
+    let mut cli = cli_leaves();
+    let mut mcp = mcp_tools();
+    for (leaf, route, tool) in op_leaves() {
+        let cited = citations(&route);
+        routes.extend(cited.iter().cloned());
+        cli.insert(leaf, cited.clone());
+        mcp.insert(tool.to_string(), cited);
+    }
     let excl = exclusions();
     let mut problems = Vec::new();
 

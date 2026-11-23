@@ -2,9 +2,6 @@
 # Anything not listed must exist on all three surfaces (route, cli, mcp), linked by
 # `METHOD /api/path` citations in CLI variant docs and MCP tool docs. Checked by
 # crates/cli/tests/parity.rs, which regenerates goldens/parity.tsv with PARITY_REGEN=1.
-route	POST /api/papers/saved	cli,mcp	GUI search-page saved indicator
-route	GET /api/papers/{}/full-text-diff	cli,mcp	GUI version-diff view
-route	GET /api/papers/sfk/{}	cli,mcp	GUI sfk lookup; CLI/MCP address by source_id
 cli	paper restore	route	route restores via /api/trash
 mcp	restore_paper	route	route restores via /api/trash
 mcp	paper_ref	route	MCP citation handles; no GUI/CLI use yet
@@ -21,9 +18,6 @@ route	POST /api/crossref/search	cli,mcp	CLI/MCP: search --source crossref
 cli	project restore	route	route restores via /api/trash
 mcp	restore_project	route	route restores via /api/trash
 route	POST /api/projects/import/preview	cli,mcp	GUI two-phase import
-route	GET /api/tags/{}	cli,mcp	GUI tag detail page
-cli	tag list	route	GUI reads tags off get_paper
-mcp	get_paper_tags	route	GUI reads tags off get_paper
 cli	tag add-project	route	GUI uses PATCH /api/projects/{}
 mcp	add_tags_to_project	route	GUI uses PATCH /api/projects/{}
 cli	tag remove-project	route	GUI uses PATCH /api/projects/{}
@@ -32,8 +26,6 @@ cli	tag list-project	route	GUI reads tags off get_project
 mcp	get_project_tags	route	GUI reads tags off get_project
 cli	annotation get	route	GUI reads from list
 mcp	get_annotation	route	GUI reads from list
-route	POST /api/authors/{}/papers/{}	cli,mcp	GUI manual link
-route	DELETE /api/authors/{}/papers/{}	cli,mcp	GUI manual unlink
 route	POST /api/trash/.../restore	mcp	MCP: restore_paper
 route	PATCH /api/env	cli,mcp	GUI env overrides
 route	POST /api/storage/import	mcp	MCP: use restore_database
@@ -82,6 +74,4 @@ route	POST /api/share/{}/pdf	cli,mcp	p2p share needs a live node
 route	GET /api/share/projects	cli,mcp	p2p share needs a live node
 route	GET /api/share/received/{}	cli,mcp	p2p share needs a live node
 route	GET /api/share/{}/settings	cli,mcp	p2p share needs a live node
-cli	paper set-text	route	local-paper text for harvests
-mcp	set_full_text	route	local-paper text for harvests
 route	POST /api/feed/undismiss	cli,mcp	GUI Ctrl-Z undo
