@@ -464,23 +464,27 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Database side: derive the sea-query statement an endpoint runs.
+// Database side: derive the statement an endpoint runs.
 //
 //   #[derive(Select)]  each field becomes `WHERE column = value`
 //   #[derive(Insert)]  each field becomes a column in `INSERT INTO ... VALUES`
 //
-// Both need `#[table("name")]` on the struct. Select also understands:
+// Both need `#[table("name")]` on the struct. By default they compile to
+// fixed SQL (see "compiled statements" below); `#[dynamic]` on the struct
+// builds it per call with sea-query instead. Select also understands:
 //   #[columns("users.id", ...)]   on the struct: what to return
 //   #[column("roles.name")]       on a field: what it filters
+// and, with #[dynamic] only:
 //   #[like]                       on a field: partial match
 //   #[public]                     on the struct: callable by anyone
 //   #[join("table", "left.column", "right.column")]
 //                                 on the struct: a join written out by hand
 //
 // This is where the endpoint meets the schema. While compiling, the macros
-// load the database schema (schema.sql next to Cargo.toml, or the file named
-// by `#[schema("...")]`) into a throwaway SQLite database and ask it about
-// every table and column the struct mentions. So:
+// load the database schema (schema.sql next to Cargo.toml, or the file or
+// directory of `*.sql` files named by `#[schema("...")]`) into a throwaway
+// SQLite database and ask it about every table and column the struct
+// mentions. Names match whatever their case, as in SQLite. So:
 //
 //   - a table or column that doesn't exist is a compile error
 //   - a field whose type can't hold the column's values is a compile error
@@ -489,17 +493,24 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 //   - a #[public] endpoint that filters on or returns a private column is a
 //     compile error (public columns are the schema's column_visibility rows)
 //
-// And each call fetches only what it asks for: the columns requested, and
-// only the joins that a filter in use or a returned column needs.
+// With #[dynamic], each call fetches only what it asks for: the columns
+// requested, and only the joins that a filter in use or a returned column
+// needs. A filter's joins are INNER; a returned column's are LEFT, so a row
+// with nothing to join still comes back.
 //
-// The generated code names columns with `sea_query::Alias`, so sea-query's
-// own derive feature isn't needed. The crate using these derives must depend
-// on `sea-query` and have the `DbCommand` trait (and for Select, `DbSelect`)
-// in scope.
+// With #[dynamic], the generated code names columns with `sea_query::Alias`,
+// so sea-query's own derive feature isn't needed. The crate using it must
+// depend on `sea-query` and have the `DbCommand` trait (and for Select,
+// `DbSelect`) in scope.
 // ---------------------------------------------------------------------------
 // TODO: Increase speed by implementing compiled lookup table
 
-#[proc_macro_derive(Select, attributes(schema, table, public, join, columns, column, like))]
+#[proc_macro_derive(
+    Select,
+    attributes(
+        schema, table, dynamic, public, join, columns, column, like, nocase, not, order_by
+    )
+)]
 pub fn derive_select(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     select_impl(&input)
@@ -507,7 +518,7 @@ pub fn derive_select(input: TokenStream) -> TokenStream {
         .into()
 }
 
-#[proc_macro_derive(Insert, attributes(schema, table))]
+#[proc_macro_derive(Insert, attributes(schema, table, dynamic))]
 pub fn derive_insert(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     insert_impl(&input)
@@ -518,9 +529,26 @@ pub fn derive_insert(input: TokenStream) -> TokenStream {
 fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let name = &input.ident;
     let schema = Schema::load(input)?;
+    if !has_attr(&input.attrs, "dynamic") {
+        return select_compiled(input, &schema);
+    }
+    refuse_attr(
+        &input.attrs,
+        "order_by",
+        "is for compiled statements; drop #[dynamic]",
+    )?;
+    for field in named_fields(input)? {
+        for word in ["nocase", "not"] {
+            refuse_attr(
+                &field.attrs,
+                word,
+                "is for compiled statements; drop #[dynamic]",
+            )?;
+        }
+    }
     let table_lit = table_name(input)?;
-    let table = table_lit.value();
-    let info = schema.table(&table, &table_lit)?;
+    let info = schema.table(&table_lit.value(), &table_lit)?;
+    let table = info.name.clone();
 
     // `#[public]`: an endpoint anyone may call. It can't touch a private column.
     let public_endpoint = input.attrs.iter().any(|a| a.path().is_ident("public"));
@@ -694,13 +722,19 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     } else {
         JoinPlan::default()
     };
-    let mark = |column: &ColumnRef| {
+    // A filter in use needs its joins to match (INNER); a returned column
+    // only needs them to look (LEFT), so rows without a match still come back.
+    let mark = |column: &ColumnRef, filtering: bool| {
         let steps = plan.route(&column.table);
-        quote! { #( needed[#steps] = true; )* }
+        if filtering {
+            quote! { #( needed[#steps] = true; inner[#steps] = true; )* }
+        } else {
+            quote! { #( needed[#steps] = true; )* }
+        }
     };
 
     let filter_code = filters.iter().map(|filter| {
-        let (marks, condition) = (mark(&filter.column), &filter.condition);
+        let (marks, condition) = (mark(&filter.column, true), &filter.condition);
         match &filter.active {
             Some(active) => quote! { if #active { #marks #condition } },
             None => quote! { #marks #condition },
@@ -709,9 +743,24 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
 
     let default_columns = match &returned {
         Some(columns) => {
-            let (exprs, marks): (Vec<_>, Vec<_>) =
-                columns.iter().map(|c| (c.tokens(), mark(c))).unzip();
-            quote! { #( query.column(#exprs); #marks )* }
+            // another table's column comes back as "table.column", so it
+            // can't shadow a main-table column of the same name
+            let code = columns.iter().map(|c| {
+                let (expr, marks) = (c.tokens(), mark(c, false));
+                if c.table == table {
+                    quote! { query.column(#expr); #marks }
+                } else {
+                    let alias = c.to_string();
+                    quote! {
+                        query.expr_as(
+                            ::sea_query::Expr::col(#expr),
+                            ::sea_query::Alias::new(#alias),
+                        );
+                        #marks
+                    }
+                }
+            });
+            quote! { #( #code )* }
         }
         None => quote! { query.column(::sea_query::Asterisk); },
     };
@@ -722,7 +771,10 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         let public: Vec<&str> = info
             .columns
             .iter()
-            .filter(|c| schema.public.contains(&(table.clone(), c.name.clone())))
+            .filter(|c| {
+                let key = (table.to_lowercase(), c.name.to_lowercase());
+                schema.public.contains(&key)
+            })
             .map(|c| c.name.as_str())
             .collect();
         quote! { [#(#public),*].contains(&column.as_str()) }
@@ -740,16 +792,18 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         } = step;
         quote! {
             if needed[#index] {
-                query.inner_join(
-                    ::sea_query::Alias::new(#joined),
-                    ::sea_query::ExprTrait::equals(
-                        ::sea_query::Expr::col((
-                            ::sea_query::Alias::new(#joined),
-                            ::sea_query::Alias::new(#column),
-                        )),
-                        (::sea_query::Alias::new(#parent), ::sea_query::Alias::new(#parent_column)),
-                    ),
+                let on = ::sea_query::ExprTrait::equals(
+                    ::sea_query::Expr::col((
+                        ::sea_query::Alias::new(#joined),
+                        ::sea_query::Alias::new(#column),
+                    )),
+                    (::sea_query::Alias::new(#parent), ::sea_query::Alias::new(#parent_column)),
                 );
+                if inner[#index] {
+                    query.inner_join(::sea_query::Alias::new(#joined), on);
+                } else {
+                    query.left_join(::sea_query::Alias::new(#joined), on);
+                }
             }
         }
     });
@@ -768,11 +822,13 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             // `only` is what the caller asked for: columns of the main table.
             // Just those are fetched. With `None` the endpoint's usual
             // columns are.
-            #[allow(unused_mut)]
+            #[allow(unused_mut, unused_variables)]
             fn select(&self, only: Option<&[String]>) -> (String, ::sea_query::Values) {
                 let mut query = ::sea_query::Query::select();
                 // which of the possible joins this particular call needs
                 let mut needed = [false; #steps];
+                // and which of those must match for a row to come back
+                let mut inner = [false; #steps];
                 match only {
                     Some(columns) => {
                         let mut any = false;
@@ -813,8 +869,8 @@ fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let name = &input.ident;
     let schema = Schema::load(input)?;
     let table_lit = table_name(input)?;
-    let table = table_lit.value();
-    let info = schema.table(&table, &table_lit)?;
+    let info = schema.table(&table_lit.value(), &table_lit)?;
+    let table = info.name.clone();
 
     let mut idents = Vec::new();
     let mut columns = Vec::new();
@@ -844,6 +900,22 @@ fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     }
     let tracked = schema.tracked();
 
+    if !has_attr(&input.attrs, "dynamic") {
+        let quoted: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+        let sql = if columns.is_empty() {
+            format!("INSERT INTO {} DEFAULT VALUES", quote_ident(&table))
+        } else {
+            let marks: Vec<String> = (1..=columns.len()).map(|n| format!("?{n}")).collect();
+            format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                quote_ident(&table),
+                quoted.join(", "),
+                marks.join(", ")
+            )
+        };
+        return compiled(input, &schema, &sql, &idents);
+    }
+
     Ok(quote! {
         #tracked
 
@@ -860,13 +932,186 @@ fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     })
 }
 
+// ---- compiled statements ---------------------------------------------------
+//
+// Without `#[dynamic]`, Select and Insert write their SQL once, while
+// compiling: a `const SQL` with numbered `?N` placeholders, one per field in
+// order, and `params()` handing over the fields. SQLite itself checks the
+// whole statement against the schema before the code compiles. The crate
+// using them needs a `DbStatement` trait with that shape in scope.
+//
+// Select's filters are all applied, every call. On a field:
+//   #[nocase]   compare text ignoring case (`COLLATE NOCASE`)
+//   #[not]      keep rows that DON'T equal the value (`IS NOT`, NULL-safe)
+// and on the struct, `#[order_by("column", ...)]`. Joins come from the
+// foreign keys: INNER for a filter's table, LEFT for one only returned.
+
+fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::TokenStream> {
+    let table_lit = table_name(input)?;
+    let table = schema.table(&table_lit.value(), &table_lit)?.name.clone();
+    let fixed = "needs #[dynamic]: a compiled statement's text can't change per call";
+    for word in ["public", "join"] {
+        refuse_attr(&input.attrs, word, fixed)?;
+    }
+
+    let returned = match string_list_attr(input, "columns")? {
+        Some(columns) => columns
+            .iter()
+            .map(|c| schema.column(&table, c))
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+
+    let mut filters = Vec::new();
+    let mut conditions = Vec::new();
+    let mut idents = Vec::new();
+    for (index, field) in named_fields(input)?.into_iter().enumerate() {
+        let ident = field.ident.as_ref().unwrap();
+        refuse_attr(&field.attrs, "like", fixed)?;
+        if is_vec(&field.ty) {
+            return Err(syn::Error::new_spanned(
+                field,
+                format!("a Vec field {fixed}"),
+            ));
+        }
+        let column_lit = match field.attrs.iter().find(|a| a.path().is_ident("column")) {
+            Some(attr) => attr.parse_args()?,
+            None => LitStr::new(&ident.to_string(), ident.span()),
+        };
+        let column = schema.column(&table, &column_lit)?;
+        column.check_type(&field.ty)?;
+        let nocase = has_attr(&field.attrs, "nocase");
+        if nocase && column.affinity != Affinity::Text {
+            return Err(syn::Error::new_spanned(
+                field,
+                format!(
+                    "#[nocase] needs a text column, but {column} is declared `{}`",
+                    column.declared
+                ),
+            ));
+        }
+        let op = if has_attr(&field.attrs, "not") {
+            "IS NOT"
+        } else {
+            "="
+        };
+        let collate = if nocase { " COLLATE NOCASE" } else { "" };
+        conditions.push(format!("{} {op} ?{}{collate}", column.sql(), index + 1));
+        filters.push(column);
+        idents.push(ident);
+    }
+
+    let order = match string_list_attr(input, "order_by")? {
+        Some(columns) => columns
+            .iter()
+            .map(|c| schema.column(&table, c))
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+
+    let mentioned: Vec<&ColumnRef> = returned.iter().chain(&filters).chain(&order).collect();
+    let plan = schema.join_plan(&table, &mentioned)?;
+    let inner: std::collections::BTreeSet<usize> =
+        filters.iter().flat_map(|c| plan.route(&c.table)).collect();
+
+    let mut sql = String::from("SELECT ");
+    if !plan.steps.is_empty() {
+        // a row can match once per joined row, so ask for each result only once
+        sql.push_str("DISTINCT ");
+    }
+    let list: Vec<String> = if returned.is_empty() {
+        vec![format!("{}.*", quote_ident(&table))]
+    } else {
+        returned
+            .iter()
+            .map(|c| match c.table == table {
+                true => c.sql(),
+                false => format!("{} AS {}", c.sql(), quote_ident(&c.to_string())),
+            })
+            .collect()
+    };
+    sql.push_str(&list.join(", "));
+    sql.push_str(&format!(" FROM {}", quote_ident(&table)));
+    for (index, step) in plan.steps.iter().enumerate() {
+        let kind = if inner.contains(&index) {
+            "INNER"
+        } else {
+            "LEFT"
+        };
+        let joined = quote_ident(&step.table);
+        sql.push_str(&format!(
+            " {kind} JOIN {joined} ON {joined}.{} = {}.{}",
+            quote_ident(&step.column),
+            quote_ident(&step.parent),
+            quote_ident(&step.parent_column),
+        ));
+    }
+    if !conditions.is_empty() {
+        sql.push_str(&format!(" WHERE {}", conditions.join(" AND ")));
+    }
+    if !order.is_empty() {
+        let order: Vec<String> = order.iter().map(ColumnRef::sql).collect();
+        sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
+    }
+    compiled(input, schema, &sql, &idents)
+}
+
+// `impl DbStatement`, once SQLite has accepted `sql` against the schema.
+fn compiled(
+    input: &DeriveInput,
+    schema: &Schema,
+    sql: &str,
+    fields: &[&syn::Ident],
+) -> Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    if let Err(e) = schema.db.prepare(sql) {
+        return Err(syn::Error::new_spanned(
+            name,
+            format!("SQLite refuses `{sql}`: {e}"),
+        ));
+    }
+    let tracked = schema.tracked();
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        #tracked
+
+        impl #impl_generics DbStatement for #name #ty_generics #where_clause {
+            const SQL: &'static str = #sql;
+            fn params(&self) -> ::std::vec::Vec<&dyn ::rusqlite::ToSql> {
+                ::std::vec![ #( &self.#fields as &dyn ::rusqlite::ToSql ),* ]
+            }
+        }
+    })
+}
+
+// `"name"`, with any `"` inside doubled, as SQL quotes an identifier
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
+    attrs.iter().any(|a| a.path().is_ident(name))
+}
+
+// a compile error at `#[name]`, if it is there
+fn refuse_attr(attrs: &[syn::Attribute], name: &str, why: &str) -> Result<()> {
+    match attrs.iter().find(|a| a.path().is_ident(name)) {
+        Some(attr) => Err(syn::Error::new_spanned(attr, format!("#[{name}] {why}"))),
+        None => Ok(()),
+    }
+}
+
 // ---- the schema, as the macros see it --------------------------------------
 
 struct Schema {
-    path: String,
+    /// every file the schema was read from
+    files: Vec<String>,
+    /// keyed by lowercased name: SQLite identifiers ignore case
     tables: std::collections::BTreeMap<String, TableInfo>,
-    /// (table, column) pairs the schema's column_visibility rows mark public
+    /// lowercased (table, column) pairs the column_visibility rows mark public
     public: std::collections::BTreeSet<(String, String)>,
+    /// the loaded schema, kept so whole statements can be checked against it
+    db: rusqlite::Connection,
 }
 
 /// The joins an endpoint might need, and which of them each table requires.
@@ -884,6 +1129,8 @@ impl JoinPlan {
 }
 
 struct TableInfo {
+    /// the name as the schema spells it
+    name: String,
     columns: Vec<ColumnInfo>,
     foreign_keys: Vec<ForeignKey>,
 }
@@ -961,6 +1208,11 @@ impl std::fmt::Display for ColumnRef {
 }
 
 impl ColumnRef {
+    // `"table"."column"`, for compiled SQL
+    fn sql(&self) -> String {
+        format!("{}.{}", quote_ident(&self.table), quote_ident(&self.column))
+    }
+
     // the sea-query expression naming this column
     fn tokens(&self) -> proc_macro2::TokenStream {
         let (table, column) = (&self.table, &self.column);
@@ -1038,11 +1290,53 @@ impl Schema {
         let path = std::path::Path::new(&root).join(file);
         let shown = path.display().to_string();
 
-        let sql = std::fs::read_to_string(&path)
-            .map_err(|e| fail(format!("can't read the schema at {shown}: {e}")))?;
+        // A directory holds one file per table: every `*.sql` in it, by name.
+        let files: Vec<std::path::PathBuf> = if path.is_dir() {
+            let mut files: Vec<_> = std::fs::read_dir(&path)
+                .map_err(|e| fail(format!("can't read the schema at {shown}: {e}")))?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|file| file.extension().is_some_and(|ext| ext == "sql"))
+                .collect();
+            files.sort();
+            files
+        } else {
+            vec![path.clone()]
+        };
+        let mut pending = Vec::new();
+        for file in &files {
+            let sql = std::fs::read_to_string(file)
+                .map_err(|e| fail(format!("can't read the schema at {}: {e}", file.display())))?;
+            pending.push((file.display().to_string(), sql));
+        }
         let bad = |e: rusqlite::Error| fail(format!("the schema at {shown} didn't load: {e}"));
         let db = rusqlite::Connection::open_in_memory().map_err(bad)?;
-        db.execute_batch(&sql).map_err(bad)?;
+        let files: Vec<String> = pending.iter().map(|(file, _)| file.clone()).collect();
+
+        // A file may need one that sorts after it (a trigger on a later
+        // table), so failed files are retried while any file still loads.
+        // Each runs in a savepoint, so a failed one leaves nothing behind.
+        while !pending.is_empty() {
+            let before = pending.len();
+            let mut first_error = None;
+            pending.retain(|(file, sql)| {
+                let run = db
+                    .execute_batch("SAVEPOINT schema_file")
+                    .and_then(|()| db.execute_batch(sql))
+                    .and_then(|()| db.execute_batch("RELEASE schema_file"));
+                match run {
+                    Ok(()) => false,
+                    Err(e) => {
+                        let _ = db.execute_batch("ROLLBACK TO schema_file; RELEASE schema_file");
+                        first_error.get_or_insert_with(|| format!("{file}: {e}"));
+                        true
+                    }
+                }
+            });
+            if pending.len() == before {
+                let error = first_error.unwrap_or_default();
+                return Err(fail(format!("the schema at {shown} didn't load: {error}")));
+            }
+        }
 
         let names: Vec<String> = db
             .prepare(
@@ -1077,9 +1371,15 @@ impl Schema {
                 })
                 .collect();
 
-            // (column here, table referred to, column there or NULL for its primary key)
+            // (column here, table referred to, column there or NULL for its
+            // primary key). A key over several columns can't be one join, so
+            // only single-column keys are kept.
             let keys: Vec<(String, String, Option<String>)> = db
-                .prepare("SELECT \"from\", \"table\", \"to\" FROM pragma_foreign_key_list(?1)")
+                .prepare(
+                    "SELECT \"from\", \"table\", \"to\" FROM pragma_foreign_key_list(?1) \
+                     WHERE id IN (SELECT id FROM pragma_foreign_key_list(?1) \
+                                  GROUP BY id HAVING COUNT(*) = 1)",
+                )
                 .and_then(|mut s| {
                     s.query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                         .collect()
@@ -1101,18 +1401,45 @@ impl Schema {
             }
 
             tables.insert(
-                name,
+                name.to_lowercase(),
                 TableInfo {
+                    name,
                     columns,
                     foreign_keys,
                 },
             );
         }
+        // Foreign keys name tables and columns as their REFERENCES clause
+        // spells them; use the spelling the tables themselves have.
+        let spelled: std::collections::BTreeMap<(String, String), (String, String)> = tables
+            .values()
+            .flat_map(|t| {
+                t.columns.iter().map(|c| {
+                    let key = (t.name.to_lowercase(), c.name.to_lowercase());
+                    (key, (t.name.clone(), c.name.clone()))
+                })
+            })
+            .collect();
+        for info in tables.values_mut() {
+            let here = info.name.to_lowercase();
+            info.foreign_keys.retain_mut(|key| {
+                let from = spelled.get(&(here.clone(), key.from.to_lowercase()));
+                let to = spelled.get(&(key.table.to_lowercase(), key.to.to_lowercase()));
+                match (from, to) {
+                    (Some((_, from)), Some((table, to))) => {
+                        (key.from, key.table, key.to) = (from.clone(), table.clone(), to.clone());
+                        true
+                    }
+                    _ => false,
+                }
+            });
+        }
         // Visibility is part of the schema: the rows the schema file puts in
         // column_visibility. A column with no `public` row is private.
         let public = if tables.contains_key("column_visibility") {
             db.prepare(
-                "SELECT table_name, column_name FROM column_visibility WHERE visibility = 'public'",
+                "SELECT lower(table_name), lower(column_name) FROM column_visibility \
+                 WHERE visibility = 'public'",
             )
             .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
             .map_err(bad)?
@@ -1121,26 +1448,31 @@ impl Schema {
         };
 
         Ok(Schema {
-            path: shown,
+            files,
             tables,
             public,
+            db,
         })
     }
 
     fn is_public(&self, column: &ColumnRef) -> bool {
         self.public
-            .contains(&(column.table.clone(), column.column.clone()))
+            .contains(&(column.table.to_lowercase(), column.column.to_lowercase()))
     }
 
-    // Makes cargo recompile the endpoint when the schema file changes.
+    // Makes cargo recompile the endpoint when a schema file changes.
     fn tracked(&self) -> proc_macro2::TokenStream {
-        let path = &self.path;
-        quote! { const _: &[u8] = include_bytes!(#path); }
+        let files = &self.files;
+        quote! { #( const _: &[u8] = include_bytes!(#files); )* }
+    }
+
+    fn get(&self, name: &str) -> Option<&TableInfo> {
+        self.tables.get(&name.to_lowercase())
     }
 
     fn table(&self, name: &str, at: &LitStr) -> Result<&TableInfo> {
-        self.tables.get(name).ok_or_else(|| {
-            let known: Vec<&str> = self.tables.keys().map(String::as_str).collect();
+        self.get(name).ok_or_else(|| {
+            let known: Vec<&str> = self.tables.values().map(|t| t.name.as_str()).collect();
             syn::Error::new_spanned(
                 at,
                 format!(
@@ -1162,7 +1494,7 @@ impl Schema {
         let found = info
             .columns
             .iter()
-            .find(|c| c.name == column)
+            .find(|c| c.name.eq_ignore_ascii_case(column))
             .ok_or_else(|| {
                 let known: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
                 syn::Error::new_spanned(
@@ -1174,8 +1506,8 @@ impl Schema {
                 )
             })?;
         Ok(ColumnRef {
-            table: table.to_string(),
-            column: column.to_string(),
+            table: info.name.clone(),
+            column: found.name.clone(),
             qualified,
             declared: found.declared.clone(),
             affinity: affinity(&found.declared),
@@ -1193,7 +1525,8 @@ impl Schema {
         let mut reached: BTreeMap<&str, Option<Step>> = BTreeMap::from([(main, None)]);
         let mut queue = VecDeque::from([main]);
         while let Some(current) = queue.pop_front() {
-            for (name, info) in &self.tables {
+            for info in self.tables.values() {
+                let name = &info.name;
                 for key in &info.foreign_keys {
                     // `name.from` refers to `key.table.to`; walk it both ways
                     let (next, column, parent_column) = if name == current {
@@ -1203,7 +1536,7 @@ impl Schema {
                     } else {
                         continue;
                     };
-                    if self.tables.contains_key(next) && !reached.contains_key(next) {
+                    if !reached.contains_key(next) {
                         reached.insert(
                             next,
                             Some(Step {
@@ -1425,9 +1758,42 @@ mod schema_tests {
     }
 
     #[test]
+    fn compiled_statements_refuse_what_varies_per_call() {
+        let message = select_error(parse_quote! {
+            #[table("users")]
+            struct Search { #[like] name: String }
+        });
+        assert!(message.contains("#[like] needs #[dynamic]"), "{message}");
+
+        let message = select_error(parse_quote! {
+            #[table("users")]
+            struct ByIds { id: Vec<i64> }
+        });
+        assert!(message.contains("Vec field needs #[dynamic]"), "{message}");
+
+        let message = select_error(parse_quote! {
+            #[table("users")]
+            struct ByAge { #[nocase] age: i64 }
+        });
+        assert!(
+            message.contains("#[nocase] needs a text column"),
+            "{message}"
+        );
+
+        let message = select_error(parse_quote! {
+            #[table("users")]
+            #[dynamic]
+            #[order_by("name")]
+            struct Sorted { id: i64 }
+        });
+        assert!(message.contains("#[order_by] is for compiled"), "{message}");
+    }
+
+    #[test]
     fn a_correct_endpoint_is_accepted() {
         let ok: DeriveInput = parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct GetUser { id: i64 }
         };
         assert!(select_impl(&ok).is_ok());
@@ -1437,6 +1803,7 @@ mod schema_tests {
     fn unknown_tables_and_columns_are_refused() {
         let message = select_error(parse_quote! {
             #[table("user")]
+            #[dynamic]
             struct GetUser { id: i64 }
         });
         assert!(message.contains("no table `user`"), "{message}");
@@ -1444,6 +1811,7 @@ mod schema_tests {
 
         let message = select_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct GetUser { nickname: String }
         });
         assert!(
@@ -1454,6 +1822,7 @@ mod schema_tests {
 
         let message = select_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             #[columns("users.id", "roles.title")]
             struct GetUser { id: i64 }
         });
@@ -1467,6 +1836,7 @@ mod schema_tests {
     fn a_field_must_be_able_to_hold_its_column() {
         let message = select_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct GetUser { id: String }
         });
         assert!(
@@ -1476,12 +1846,14 @@ mod schema_tests {
 
         let message = select_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct ByName { name: Vec<i64> }
         });
         assert!(message.contains("`i64` can't hold users.name"), "{message}");
 
         let message = select_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct ByAge { #[like] age: String }
         });
         assert!(message.contains("can't hold users.age"), "{message}");
@@ -1491,6 +1863,7 @@ mod schema_tests {
     fn an_insert_must_supply_every_required_column() {
         let message = insert_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct CreateUser { name: String }
         });
         // id is assigned by SQLite, so it isn't asked for
@@ -1501,6 +1874,7 @@ mod schema_tests {
 
         let ok: DeriveInput = parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct CreateUser { name: String, age: u8, email: String }
         };
         assert!(insert_impl(&ok).is_ok());
@@ -1510,6 +1884,7 @@ mod schema_tests {
     fn a_public_endpoint_cant_touch_private_columns() {
         let message = select_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             #[public]
             struct ByEmail { email: String }
         });
@@ -1519,6 +1894,7 @@ mod schema_tests {
         // age has no visibility row at all, which also means private
         let message = select_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             #[public]
             #[columns("users.name", "users.age")]
             struct Names { id: i64 }
@@ -1528,6 +1904,7 @@ mod schema_tests {
 
         let message = select_error(parse_quote! {
             #[table("user_roles")]
+            #[dynamic]
             #[public]
             struct Links { user_id: i64 }
         });
@@ -1539,6 +1916,7 @@ mod schema_tests {
         // the same struct without #[public] is fine
         let trusted: DeriveInput = parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct ByEmail { email: String }
         };
         assert!(select_impl(&trusted).is_ok());
@@ -1548,6 +1926,7 @@ mod schema_tests {
     fn joins_come_from_the_foreign_keys() {
         let input: DeriveInput = parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct ByRole { #[column("roles.name")] role: String }
         };
         let code = select_impl(&input).unwrap().to_string();
@@ -1556,6 +1935,7 @@ mod schema_tests {
 
         let message = select_error(parse_quote! {
             #[table("users")]
+            #[dynamic]
             struct Odd { #[column("column_visibility.visibility")] visibility: String }
         });
         assert!(

@@ -34,6 +34,7 @@ trait DbSelect {
 #[derive(POST, Insert)]
 #[endpoint("/users")]
 #[table("users")]
+#[dynamic]
 struct CreateUser {
     name: String,
     age: u8,
@@ -43,6 +44,7 @@ struct CreateUser {
 #[derive(POST, Insert)]
 #[endpoint("/roles")]
 #[table("roles")]
+#[dynamic]
 struct CreateRole {
     name: String,
 }
@@ -50,6 +52,7 @@ struct CreateRole {
 #[derive(POST, Insert)]
 #[endpoint("/users/roles")]
 #[table("user_roles")]
+#[dynamic]
 struct AssignRole {
     user_id: i64,
     role_id: i64,
@@ -57,6 +60,7 @@ struct AssignRole {
 
 #[derive(Insert)]
 #[table("column_visibility")]
+#[dynamic]
 struct SetVisibility {
     table_name: String,
     column_name: String,
@@ -69,6 +73,7 @@ struct SetVisibility {
 #[derive(GET, Select)]
 #[endpoint("/users")]
 #[table("users")]
+#[dynamic]
 struct GetUser {
     id: i64,
 }
@@ -77,6 +82,7 @@ struct GetUser {
 #[derive(GET, Select)]
 #[endpoint("/users/roles")]
 #[table("roles")]
+#[dynamic]
 #[columns("roles.name")]
 struct RolesOfUser {
     #[column("user_roles.user_id")]
@@ -88,6 +94,7 @@ struct RolesOfUser {
 #[derive(GET, Select)]
 #[endpoint("/users/search")]
 #[table("users")]
+#[dynamic]
 #[columns("users.id", "users.name", "users.age")]
 struct SearchUsers {
     #[column("users.name")]
@@ -103,6 +110,7 @@ struct SearchUsers {
 #[derive(GET, Select)]
 #[endpoint("/users/with-roles")]
 #[table("users")]
+#[dynamic]
 #[columns("users.id", "users.name", "users.age")]
 struct UsersWithRoles {
     #[column("roles.name")]
@@ -112,6 +120,7 @@ struct UsersWithRoles {
 // every user with the roles they hold, whether they hold any or not
 #[derive(Select)]
 #[table("users")]
+#[dynamic]
 #[columns("users.id", "users.name", "roles.id", "roles.name")]
 struct UserDirectory {
     #[like]
@@ -122,6 +131,7 @@ struct UserDirectory {
 // the names of the columns of one table that have a given visibility
 #[derive(Select)]
 #[table("column_visibility")]
+#[dynamic]
 #[columns("column_name")]
 struct ColumnsMarked {
     table_name: String,
@@ -133,6 +143,7 @@ struct ColumnsMarked {
 #[derive(GET, Select)]
 #[endpoint("/public/users")]
 #[table("users")]
+#[dynamic]
 #[public]
 struct PublicUsers {
     #[column("users.name")]
