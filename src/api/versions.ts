@@ -8,10 +8,10 @@ import type {
   VersionCheck,
 } from "../types/api";
 
-/** A newly discovered arXiv version, captured into the library by a poll pass. */
+/** A newly discovered version, captured into the library by a poll pass. */
 export type { NewVersion };
 
-/** Run one on-demand poll pass over the stalest `limit` saved arXiv papers. */
+/** Run one on-demand poll pass over the stalest `limit` saved papers of sources with versions. */
 export async function checkNewVersions(limit?: number): Promise<VersionCheckResponse> {
   const body: VersionCheck = limit !== undefined ? { limit } : {};
   return libraryFetch<VersionCheckResponse>("/api/versions/check", {

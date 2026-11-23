@@ -40,7 +40,9 @@ import { Card, MonoLabel } from "../components/ui/card";
 import { NoteCard } from "../components/notes/NoteCard";
 import { NoteEditor } from "../components/notes/NoteEditor";
 import { PaperMetadataEditor } from "../components/papers/PaperMetadataEditor";
+import { useSources } from "../hooks/useSources";
 import { labelForSource } from "../lib/papers";
+import { sourceOfId } from "../lib/sources";
 import { MathText } from "../lib/tex";
 import { formatDate } from "../lib/date";
 import { TagBadge } from "../components/tags/TagBadge";
@@ -63,6 +65,7 @@ const MAX_RIGHT_PANE = 720;
 const DEFAULT_RIGHT_PANE = 388;
 
 export default function PaperDetailPage() {
+  const sources = useSources();
   const { sfk } = useParams<{ sfk: string }>();
   const navigate = useNavigate();
   const location = useLocation();
@@ -210,7 +213,7 @@ export default function PaperDetailPage() {
   const versions = versionsData?.versions ?? [];
 
   // Other paper roots sharing this one's DOI — same work, different source
-  // (e.g. arXiv vs OpenAlex/Crossref). Each candidate carries a confirm-guarded
+  // (e.g. preprint vs journal record). Each candidate carries a confirm-guarded
   // "Merge into this paper" action (POST sfk/{fk}/merge).
   const { data: doiCandidates } = useQuery({
     queryKey: ["paper", "doi-candidates", sfk],
@@ -267,9 +270,9 @@ export default function PaperDetailPage() {
     },
   });
 
-  // Pulls the paper's arXiv TeX source into papers_fts, so library search
-  // matches the body and not just the metadata. On demand rather than on save:
-  // arXiv paces requests ~7s apart and the tarballs run to megabytes.
+  // Pulls the paper's full text into papers_fts, so library search matches the
+  // body and not just the metadata. On demand rather than on save: sources pace
+  // requests seconds apart and the downloads run to megabytes.
   const indexFullTextMutation = useMutation({
     mutationFn: (force: boolean) => fetchFullText(paper!.source_id, force),
     onSuccess: () => {
@@ -446,10 +449,9 @@ export default function PaperDetailPage() {
 
   const hasPdfContent = paper.has_pdf || showPdfPreview;
 
-  // Mirrors the backend guard (service::paper::source_fetch_url): only arXiv
-  // publishes a TeX tarball, and only a /pdf/ URL can be rewritten to /src/.
+  // The backend refuses, with a reason, when the stored URL leads to no text.
   const canIndexFullText =
-    isViewingLatest && paper.source === "arxiv" && !!paper.url?.includes("/pdf/");
+    isViewingLatest && !!sourceOfId(sources, paper.source_id)?.full_text && !!paper.url;
   const indexResult = indexFullTextMutation.data;
 
   const fadeStyle = {
@@ -480,7 +482,7 @@ export default function PaperDetailPage() {
           <MathText forceInline>{paper.title}</MathText>
         </h1>
         <span className="font-mono text-xs text-ink3 shrink-0">
-          {labelForSource(paper)}
+          {labelForSource(paper, sources)}
         </span>
         {paper.has_pdf && isTauri && (
           <Button variant="muted" size="sm" onClick={handleOpenNative} disabled={openNativeLoading}>
@@ -496,7 +498,7 @@ export default function PaperDetailPage() {
             size="sm"
             onClick={() => indexFullTextMutation.mutate(paper.downloaded_source)}
             disabled={indexFullTextMutation.isPending || !isOnline}
-            title="Download the arXiv TeX source so library search can match the paper's body"
+            title="Download the paper's full text so library search can match the paper's body"
           >
             {indexFullTextMutation.isPending
               ? "Indexing…"
@@ -515,7 +517,7 @@ export default function PaperDetailPage() {
           <span className="text-xs text-ink3 shrink-0">
             {indexResult.indexed
               ? (indexResult.chars ?? 0) === 0
-                ? "No TeX source found; marked as checked"
+                ? "No full text found; marked as checked"
                 : `Indexed ${(indexResult.chars ?? 0).toLocaleString()} characters`
               : indexResult.reason}
           </span>
@@ -1102,6 +1104,7 @@ function PdfPane({
   projectId,
   asStrip,
 }: PdfPaneProps) {
+  const sources = useSources();
   const zoom = useUiStore((s) => s.zoom);
   const previewScrollRafRef = useRef<number | null>(null);
   useEffect(
@@ -1175,8 +1178,9 @@ function PdfPane({
     );
   }
 
-  // arXiv latest, no saved PDF: preview via react-pdf with save-to-library.
-  if (paper.source === "arxiv" && isViewingLatest) {
+  // Latest of a source that streams PDFs, none saved: preview via react-pdf
+  // with save-to-library.
+  if (isViewingLatest && sourceOfId(sources, paper.source_id)?.pdfs) {
     return (
       <div className={asStrip ? "flex items-center gap-3 flex-wrap" : "relative w-full h-full min-h-0 flex flex-col gap-3"}>
         {!showPdfPreview && (

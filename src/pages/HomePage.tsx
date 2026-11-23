@@ -4,7 +4,7 @@ import { useNavigate } from "react-router";
 import { Globe } from "lucide-react";
 import { getSettings, getStats } from "../api/settings";
 import { dismissFeedEntry, getFeed, undismissFeedEntry } from "../api/feed";
-import { fetchArxiv } from "../api/search";
+import { fetchSource } from "../api/search";
 import { getPaperPdfUrl } from "../api/papers";
 import { useBackendStore } from "../stores/backend";
 import { LogoMark } from "../components/ui/logo-mark";
@@ -13,7 +13,10 @@ import { Dialog } from "../components/ui/dialog";
 import { PaperList } from "../components/papers/PaperList";
 import { Card, MonoLabel, SectionTitle } from "../components/ui/card";
 import { DismissControls } from "../components/feed/DismissControls";
-import type { FeedDismiss, FeedEntry, Paper, SearchResult } from "../types/api";
+import type { FeedDismiss, FeedEntry, Paper, SourceInfo } from "../types/api";
+import { useSources } from "../hooks/useSources";
+import { bareId, sourceOfId } from "../lib/sources";
+import type { PdfPreviewResult } from "./PdfPreviewPage";
 import { MathText } from "../lib/tex";
 import { invalidatePaperMutationQueries } from "../lib/paperMutations";
 import { errText } from "../lib/errText";
@@ -75,11 +78,14 @@ function FeedRow({
   const [dismissing, setDismissing] = useState(false);
   const [dismissError, setDismissError] = useState(false);
   const [confirmPermanent, setConfirmPermanent] = useState(false);
+  const sources = useSources();
+  const id = entry.source_id;
+  const source = id === null ? undefined : sourceOfId(sources, id);
 
-  async function handleSave(arxivId: string) {
+  async function handleSave(source: SourceInfo, id: string) {
     setSaveState("saving");
     try {
-      await fetchArxiv(arxivId, true);
+      await fetchSource(source.name, bareId(source, id));
       setSaveState("saved");
       invalidatePaperMutationQueries(queryClient);
     } catch (err) {
@@ -89,28 +95,18 @@ function FeedRow({
   }
 
   // Same in-house preview machinery the search page uses (/pdf-preview): a
-  // saved paper reads through our own PDF proxy, an unsaved one hits arXiv
+  // saved paper reads through our own PDF proxy, an unsaved one from its source
   // directly (with a CORS-proxy fallback baked into PdfPreviewPage itself).
   // Remote default backend: `alreadySaved` then reflects the REMOTE library,
-  // but linxiv:// serves only the LOCAL one — preview straight from arXiv
-  // (feed entries are always arXiv), like an unsaved paper.
-  function handlePreview() {
-    if (entry.arxiv_id === null || entry.version === null) return;
+  // but linxiv:// serves only the LOCAL one, so preview from the source, like
+  // an unsaved paper.
+  function handlePreview(id: string, version: number, pdfUrl: string) {
     const remote = useBackendStore.getState().defaultBackend !== null;
-    const paperUrl =
-      alreadySaved && !remote
-        ? getPaperPdfUrl(entry.arxiv_id, entry.version)
-        : `https://arxiv.org/pdf/${entry.arxiv_id}v${entry.version}`;
-    const result: SearchResult = {
-      source_id: entry.arxiv_id,
-      version: entry.version,
+    const result: PdfPreviewResult = {
+      entry_id: id,
+      version,
       title: entry.title,
-      summary: entry.summary,
-      authors: entry.authors,
-      published: entry.published,
-      paper_url: paperUrl,
-      primary_category: "",
-      entry_id: `arxiv:${entry.arxiv_id}`,
+      paper_url: alreadySaved && !remote ? getPaperPdfUrl(id, version) : pdfUrl,
     };
     navigate("/pdf-preview", { state: { result, isSaved: alreadySaved ?? false } });
   }
@@ -164,24 +160,24 @@ function FeedRow({
                 ↑
               </a>
             )}
-            {entry.arxiv_id !== null && (
-              (() => {
-                const arxivId = entry.arxiv_id;
-                return (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="my-auto"
-                    disabled={alreadySaved || (saveState !== "idle" && saveState !== "error")}
-                    onClick={() => handleSave(arxivId)}
-                  >
-                    {(alreadySaved || saveState === "saved") ? "Saved" : saveState === "saving" ? "Saving…" : "Save"}
-                  </Button>
-                );
-              })()
+            {id !== null && source && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="my-auto"
+                disabled={alreadySaved || (saveState !== "idle" && saveState !== "error")}
+                onClick={() => handleSave(source, id)}
+              >
+                {(alreadySaved || saveState === "saved") ? "Saved" : saveState === "saving" ? "Saving…" : "Save"}
+              </Button>
             )}
-            {entry.arxiv_id !== null && entry.version !== null && (
-              <Button type="button" variant="outline" size="sm" onClick={handlePreview}>
+            {id !== null && entry.version !== null && entry.pdf_url && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => handlePreview(id, entry.version as number, entry.pdf_url as string)}
+              >
                 → PDF
               </Button>
             )}

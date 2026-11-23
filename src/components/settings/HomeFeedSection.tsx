@@ -280,7 +280,7 @@ export function HomeFeedSection() {
                   setError("");
                 }}
                 onBlur={() => saveFeedUrl(input)}
-                placeholder="https://rss.arxiv.org/rss/cs.LG"
+                placeholder="https://example.org/feed.xml"
                 aria-label="Home feed URL"
                 aria-describedby={error ? "home-feed-url-desc home-feed-url-error" : "home-feed-url-desc"}
                 aria-invalid={!!error}

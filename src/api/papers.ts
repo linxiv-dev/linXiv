@@ -151,7 +151,7 @@ export async function searchLibrary(
 /** Core's `FullTextReceipt`. */
 export type { FullTextReceipt as FullTextResult } from "../types/api";
 
-/** Downloads a paper's arXiv TeX source and indexes it, so `searchLibrary` can
+/** Downloads a paper's full text and indexes it, so `searchLibrary` can
  *  match the body and not just the metadata. Already-indexed papers are skipped
  *  unless `force`. */
 export async function fetchFullText(
@@ -164,7 +164,7 @@ export async function fetchFullText(
   );
 }
 
-/** How many stored arXiv papers still have no indexed TeX source — the backlog
+/** How many stored papers still have no indexed full text their source serves — the backlog
  *  the background full-text worker chews through. */
 export async function fullTextPending(): Promise<FullTextPending> {
   return libraryFetch<FullTextPending>("/api/papers/full-text-pending");
@@ -183,7 +183,7 @@ export function getPaperPdfUrl(sourceId: string, version?: number): string {
   return `${BASE_URL}/api/papers/${id}/pdf${query}`;
 }
 
-/** URL that streams an external (arXiv) PDF through the host-allowlisted proxy —
+/** URL that streams an external PDF through the host-allowlisted proxy —
  *  the preview pages' CORS fallback. linxiv:// in the app, HTTP in dev. */
 export function getPdfProxyUrl(remoteUrl: string): string {
   const url = encodeURIComponent(remoteUrl);

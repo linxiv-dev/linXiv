@@ -1,10 +1,13 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { getSettings, updateSettings } from "../../api/settings";
+import { useSources } from "../../hooks/useSources";
+import { sourceLabels } from "../../lib/sources";
 import { fullTextPending } from "../../api/papers";
 import { Toggle } from "../ui/toggle";
 import { SettingGroup, SettingGroupLabel, SettingRow } from "./SettingRow";
 
 export function FullTextSection() {
+  const sources = useSources();
   const { data: settings, isLoading } = useQuery({
     queryKey: ["settings"],
     queryFn: getSettings,
@@ -29,11 +32,12 @@ export function FullTextSection() {
     <div>
       <SettingGroupLabel>Full-text indexing</SettingGroupLabel>
       <p className="mb-2.5 text-xs text-muted">
-        Downloads the TeX source of arXiv papers that aren&rsquo;t indexed yet, one
-        at a time, so full-text search reaches inside them. It respects
-        arXiv&rsquo;s rate limits, so a large library takes hours — it just keeps
+        Downloads the full text of papers from{" "}
+        {sourceLabels(sources, (s) => s.full_text, "and")} that aren&rsquo;t indexed yet, one
+        at a time, so full-text search reaches inside them. It respects each
+        source&rsquo;s rate limits, so a large library takes hours — it just keeps
         working in the background until it&rsquo;s done. Papers from other sources
-        publish no TeX and aren&rsquo;t counted. One that fails is retried a few
+        serve no full text and aren&rsquo;t counted. One that fails is retried a few
         times, then left until linXiv is restarted — so the count can settle
         above zero if some papers can&rsquo;t be fetched at all.
       </p>
