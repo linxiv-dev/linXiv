@@ -5,19 +5,13 @@ import { Spinner } from "../components/ui/spinner";
 import { LogoMark } from "../components/ui/logo-mark";
 import { QueryBuilder, makeClause } from "../components/search/QueryBuilder";
 import { ResultRow } from "../components/search/ResultRow";
-import {
-  searchArxiv,
-  fetchArxiv,
-  searchOpenAlex,
-  saveOpenAlex,
-  type ArxivSort,
-  type OpenAlexSort,
-} from "../api/search";
+import { fetchSource, searchSource } from "../api/search";
 import { getSearchState, saveSearchState } from "../api/searchState";
 import { getSettings } from "../api/settings";
 import { listPapers, getSavedSourceIds } from "../api/papers";
-import type { Clause, SearchResult, Paper } from "../types/api";
-import { isArxivId } from "../lib/papers";
+import type { Clause, SearchResult, Paper, SourceInfo } from "../types/api";
+import { bareId, sourceOfId } from "../lib/sources";
+import { SOURCES_QUERY } from "../hooks/useSources";
 import { invalidatePaperMutationQueries } from "../lib/paperMutations";
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -52,8 +46,9 @@ function paperToSearchResult(paper: Paper): SearchResult {
 }
 
 function mergeResults(existing: SearchResult[] | null, incoming: SearchResult[]): SearchResult[] {
-  const seen = new Set((existing ?? []).map((r) => r.source_id));
-  return [...(existing ?? []), ...incoming.filter((r) => !seen.has(r.source_id))];
+  // Keyed on the stored id: two sources may share a bare one.
+  const seen = new Set((existing ?? []).map((r) => r.entry_id));
+  return [...(existing ?? []), ...incoming.filter((r) => !seen.has(r.entry_id))];
 }
 
 // ── view sort (client-side, all sources) ─────────────────────────────────────
@@ -76,36 +71,21 @@ function applyViewSort(list: SearchResult[], sort: ViewSort): SearchResult[] {
 
 // ── sort prefs ────────────────────────────────────────────────────────────────
 
-const ARXIV_SORT_VALUES = ["relevance", "newest", "oldest", "lastUpdated"] as const;
-const OPENALEX_SORT_VALUES = ["relevance", "newest", "oldest", "citations"] as const;
+/** Chosen sort by source name. */
+type SortPrefs = Record<string, string>;
 
-interface SortPrefs extends Record<string, string> {
-  arxivSort: ArxivSort;
-  openAlexSort: OpenAlexSort;
-}
-
-const SORT_DEFAULTS: SortPrefs = {
-  arxivSort: "relevance",
-  openAlexSort: "relevance",
-};
-
-function parseSortPrefs(raw: Record<string, string> | null | undefined): SortPrefs {
-  if (!raw) return SORT_DEFAULTS;
-  return {
-    arxivSort: (ARXIV_SORT_VALUES as readonly string[]).includes(raw["arxivSort"] ?? "")
-      ? (raw["arxivSort"] as ArxivSort)
-      : SORT_DEFAULTS.arxivSort,
-    openAlexSort: (OPENALEX_SORT_VALUES as readonly string[]).includes(raw["openAlexSort"] ?? "")
-      ? (raw["openAlexSort"] as OpenAlexSort)
-      : SORT_DEFAULTS.openAlexSort,
-  };
+/** The preferred sort, else the source's first. */
+function sortOf(source: SourceInfo, prefs: SortPrefs): string {
+  const sorts = source.search?.sorts ?? [];
+  return (sorts.find((s) => s.value === prefs[source.name]) ?? sorts[0])?.value ?? "";
 }
 
 // ── constants ────────────────────────────────────────────────────────────────
 
 const LOCAL_SEARCH_PAPER_LIMIT = 500;
-const SOURCES = ["arxiv", "openalex", "local"] as const;
-type Source = (typeof SOURCES)[number];
+/** Searches the library itself; no source has this name. */
+const LOCAL = "local";
+const NO_SOURCES: SourceInfo[] = [];
 const MAX_RESULT_OPTIONS = [10, 25, 50, 100] as const;
 
 // ── component ────────────────────────────────────────────────────────────────
@@ -114,15 +94,28 @@ export default function SearchPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [queryText, setQueryText] = useState("");
-  const [source, setSource] = useState<Source>("arxiv");
+  const [picked, setPicked] = useState<string | null>(null);
   const [maxResults, setMaxResults] = useState<number>(25);
-  const [sortPrefs, setSortPrefs] = useState<SortPrefs>(SORT_DEFAULTS);
+  const [sortPrefs, setSortPrefs] = useState<SortPrefs>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advClauses, setAdvClauses] = useState<Clause[]>([makeClause()]);
 
   const [results, setResults] = useState<SearchResult[] | null>(null);
   const [isAppending, setIsAppending] = useState(false);
   const [viewSort, setViewSort] = useState<ViewSort>("default");
+
+  const sourcesQuery = useQuery(SOURCES_QUERY);
+  const sources = sourcesQuery.data ?? NO_SOURCES;
+  const searchable = sources.filter((s) => s.search !== null);
+  // Undefined while searching the library itself.
+  const source =
+    picked === LOCAL
+      ? undefined
+      : searchable.find((s) => s.name === picked) ??
+        searchable.find((s) => s.default) ??
+        searchable[0];
+  const sourceName = source?.name ?? LOCAL;
+  const syntax = source?.search?.syntax ?? null;
 
   const displayedResults = useMemo(
     () => (results ? applyViewSort(results, viewSort) : null),
@@ -157,33 +150,25 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
           // Restore query text from first persisted clause
           const firstClause = state.clauses?.[0];
           if (firstClause?.value) setQueryText(firstClause.value);
-          if (SOURCES.includes(state.source as Source)) setSource(state.source as Source);
+          setPicked(state.source);
           setMaxResults(state.max_results);
           // A namespaced source_id IS the canonical stored id (remote results
           // carry a stripped one) — pre-existing persisted rows prefixed source
-          // onto it again ("arxiv:arxiv:X", "crossref:doi:X") and would never
-          // match the saved lookup.
+          // onto it again and would never match the saved lookup.
           setResults(state.results.map((r) => ({
             ...r,
             entry_id: r.source_id.includes(":") ? r.source_id : r.entry_id,
           })));
-          setSortPrefs(parseSortPrefs(state.sort_prefs));
+          setSortPrefs(state.sort_prefs ?? {});
         }
       })
       .catch((err) => console.warn("Failed to restore search state:", err))
       .finally(() => setRestored(true));
   }, []);
 
-  // arXiv search mutation
-  const arxivSearch = useMutation({
-    mutationFn: ({ query, sort }: { query: string; sort: ArxivSort }) =>
-      searchArxiv(query, maxResults, sort),
-  });
-
-  // OpenAlex search mutation
-  const openAlexSearch = useMutation({
-    mutationFn: ({ query, sort }: { query: string; sort: OpenAlexSort }) =>
-      searchOpenAlex(query, maxResults, sort),
+  const sourceSearch = useMutation({
+    mutationFn: ({ query, source, sort }: { query: string; source: string; sort: string }) =>
+      searchSource(source, query, maxResults, sort),
   });
 
   // Local search mutation
@@ -196,17 +181,17 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
     },
   });
 
-  const isLoading = arxivSearch.isPending || openAlexSearch.isPending || localSearch.isPending;
+  const isLoading = sourceSearch.isPending || localSearch.isPending;
   const isReplacing = isLoading && !isAppending;
   const error =
-    (arxivSearch.error as Error | null)?.message ??
-    (openAlexSearch.error as Error | null)?.message ??
+    (sourcesQuery.error as Error | null)?.message ??
+    (sourceSearch.error as Error | null)?.message ??
     (localSearch.error as Error | null)?.message ??
     null;
 
   function persistState(
     query: string,
-    src: Source,
+    src: string,
     max: number,
     res: SearchResult[],
     prefs: SortPrefs,
@@ -215,11 +200,9 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
     saveSearchState(clause, src, max, res, prefs).catch(() => {});
   }
 
-  // Core search runner — overridePrefs, when passed, beats the sortPrefs state.
-  function runSearch(mode: "replace" | "append", overridePrefs?: SortPrefs) {
+  function runSearch(mode: "replace" | "append") {
     const query = queryText.trim();
     if (!query) return;
-    const prefs = overridePrefs ?? sortPrefs;
 
     if (mode === "replace") {
       setResults(null);
@@ -233,33 +216,18 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
 
     // Saved indicators come from the ["papers","saved",...] query keyed on the
     // merged result set, so onSuccess only has to store the results.
-    if (source === "arxiv") {
-      arxivSearch.mutate({ query, sort: prefs.arxivSort }, {
-        onSuccess: (data) => {
-          const merged = mode === "append" ? mergeResults(base, data) : data;
-          setResults(merged);
-          persistState(query, source, maxResults, merged, prefs);
-        },
-        onSettled: () => { if (mode === "append") setIsAppending(false); },
-      });
-    } else if (source === "openalex") {
-      openAlexSearch.mutate({ query, sort: prefs.openAlexSort }, {
-        onSuccess: (data) => {
-          const merged = mode === "append" ? mergeResults(base, data) : data;
-          setResults(merged);
-          persistState(query, source, maxResults, merged, prefs);
-        },
-        onSettled: () => { if (mode === "append") setIsAppending(false); },
-      });
+    const callbacks = {
+      onSuccess: (data: SearchResult[]) => {
+        const merged = mode === "append" ? mergeResults(base, data) : data;
+        setResults(merged);
+        persistState(query, sourceName, maxResults, merged, sortPrefs);
+      },
+      onSettled: () => { if (mode === "append") setIsAppending(false); },
+    };
+    if (source) {
+      sourceSearch.mutate({ query, source: source.name, sort: sortOf(source, sortPrefs) }, callbacks);
     } else {
-      localSearch.mutate(query, {
-        onSuccess: (data) => {
-          const merged = mode === "append" ? mergeResults(base, data) : data;
-          setResults(merged);
-          persistState(query, source, maxResults, merged, prefs);
-        },
-        onSettled: () => { if (mode === "append") setIsAppending(false); },
-      });
+      localSearch.mutate(query, callbacks);
     }
   }
 
@@ -269,38 +237,25 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
   function handleClear() {
     setResults(null);
     setIsAppending(false);
-    persistState(queryText, source, maxResults, [], sortPrefs);
+    persistState(queryText, sourceName, maxResults, [], sortPrefs);
   }
 
-  function handleSortChange(field: "arxivSort" | "openAlexSort", value: string) {
-    setSortPrefs((p) => ({ ...p, [field]: value } as SortPrefs));
-  }
-
-  const handleSavePaper = useCallback(async (sourceId: string) => {
-    if (isArxivId(sourceId)) {
-      await fetchArxiv(sourceId, true);
-    } else if (/^W\d+$/.test(sourceId)) {
-      await saveOpenAlex(sourceId);
-    } else if (sourceId.startsWith("arxiv:")) {
-      // Namespaced ids arrive when a row offers save before the saved lookup
-      // resolves (or after it failed); re-saving a stored version is a no-op.
-      await fetchArxiv(sourceId.slice("arxiv:".length), true);
-    } else if (/^openalex:W\d+$/.test(sourceId)) {
-      await saveOpenAlex(sourceId.slice("openalex:".length));
-    }
-    // Any other id (doi:/local:) exists only as a library paper — nothing
+  const handleSavePaper = useCallback(async (entryId: string) => {
+    const from = sourceOfId(sources, entryId);
+    // No source: the id exists only as a library paper, so there is nothing
     // remote to save; the refetch below corrects the row's indicator.
+    if (from) await fetchSource(from.name, bareId(from, entryId));
     // Await the fan-out so the saved query has refetched (and the row's
     // indicator flipped) before the row's saving spinner clears — the query
     // cache is the only saved state there is.
     await invalidatePaperMutationQueries(queryClient);
-  }, [queryClient]);
+  }, [queryClient, sources]);
 
   const handleViewPdf = useCallback((result: SearchResult, isSaved: boolean) => {
     navigate("/pdf-preview", { state: { result, isSaved } });
   }, [navigate]);
 
-  if (!restored) {
+  if (!restored || sourcesQuery.isPending) {
     return (
       <div role="status" aria-label="Loading" className="flex flex-col h-full items-center justify-center text-muted">
         <LogoMark size={48} className="animate-pulse" />
@@ -321,26 +276,26 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
         </h1>
 
         {/* Row 1: source + search input + advanced toggle */}
-        <div className="flex items-center gap-2 mb-2">
+        <div className="flex items-center gap-2 mb-2 flex-wrap">
           {/* Source segmented control */}
           <div className="flex rounded-md border border-border overflow-hidden text-sm shrink-0">
-            {SOURCES.map((s) => (
+            {[...searchable, { name: LOCAL, label: "Local" }].map((s) => (
               <button
-                key={s}
+                key={s.name}
                 type="button"
                 onClick={() => {
-                  setSource(s);
-                  if (s !== "arxiv") setAdvancedOpen(false);
+                  setPicked(s.name);
+                  setAdvancedOpen(false);
                 }}
                 disabled={isLoading}
                 className={[
                   "px-3 py-1.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                  source === s
+                  sourceName === s.name
                     ? "bg-accent text-white font-medium"
                     : "bg-panel text-muted hover:text-text",
                 ].join(" ")}
               >
-                {s === "arxiv" ? "arXiv" : s === "openalex" ? "OpenAlex" : "Local"}
+                {s.label}
               </button>
             ))}
           </div>
@@ -348,22 +303,16 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
           {/* Main search text input */}
           <input
             type="text"
-            className="flex-1 h-[34px] rounded-md px-3 text-sm bg-bg text-text border border-border focus:outline-none focus:border-accent disabled:opacity-50"
-            placeholder={
-              source === "arxiv"
-                ? "Search arXiv…"
-                : source === "openalex"
-                ? "Search OpenAlex…"
-                : "Search local library…"
-            }
+            className="flex-1 min-w-64 h-[34px] rounded-md px-3 text-sm bg-bg text-text border border-border focus:outline-none focus:border-accent disabled:opacity-50"
+            placeholder={source ? `Search ${source.label}…` : "Search local library…"}
             value={queryText}
             onChange={(e) => setQueryText(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") handleSearch(); }}
             disabled={isLoading}
           />
 
-          {/* Advanced toggle — arXiv only */}
-          {source === "arxiv" && (
+          {/* Advanced toggle */}
+          {syntax && (
             <button
               type="button"
               onClick={() => setAdvancedOpen((v) => !v)}
@@ -374,12 +323,13 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
           )}
         </div>
 
-        {/* Advanced panel — arXiv only */}
-        {source === "arxiv" && advancedOpen && (
+        {/* Advanced panel */}
+        {syntax && advancedOpen && (
           <div
             className="mb-3 p-3 rounded-md border border-border bg-panel"
           >
             <QueryBuilder
+              syntax={syntax}
               clauses={advClauses}
               onChange={setAdvClauses}
               onInsert={(q) => { setQueryText(q); setAdvancedOpen(false); }}
@@ -391,7 +341,7 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
         {/* Row 2: options + search buttons */}
         <div className="flex items-center gap-3 flex-wrap">
           {/* Max results */}
-          {source !== "local" && (
+          {source && (
             <div className="flex items-center gap-1.5 text-sm text-muted">
               <span>Max</span>
               <select
@@ -408,39 +358,20 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
             </div>
           )}
 
-          {/* Sort — per source */}
-          {source === "arxiv" && (
+          {/* Sort */}
+          {source?.search && (
             <div className="flex items-center gap-1.5 text-sm text-muted">
               <span>Sort</span>
               <select
                 className="h-[30px] rounded-md px-2 text-sm bg-bg text-text border border-border focus:outline-none focus:border-accent disabled:opacity-50 disabled:cursor-not-allowed"
-                value={sortPrefs.arxivSort}
-                onChange={(e) => handleSortChange("arxivSort", e.target.value)}
+                value={sortOf(source, sortPrefs)}
+                onChange={(e) => setSortPrefs((p) => ({ ...p, [source.name]: e.target.value }))}
                 disabled={isLoading}
                 aria-label="Sort by"
               >
-                <option value="relevance">Relevance</option>
-                <option value="newest">Newest</option>
-                <option value="oldest">Oldest</option>
-                <option value="lastUpdated">Last Updated</option>
-              </select>
-            </div>
-          )}
-
-          {source === "openalex" && (
-            <div className="flex items-center gap-1.5 text-sm text-muted">
-              <span>Sort</span>
-              <select
-                className="h-[30px] rounded-md px-2 text-sm bg-bg text-text border border-border focus:outline-none focus:border-accent disabled:opacity-50 disabled:cursor-not-allowed"
-                value={sortPrefs.openAlexSort}
-                onChange={(e) => handleSortChange("openAlexSort", e.target.value)}
-                disabled={isLoading}
-                aria-label="Sort by"
-              >
-                <option value="relevance">Relevance</option>
-                <option value="newest">Newest</option>
-                <option value="oldest">Oldest</option>
-                <option value="citations">Most Cited</option>
+                {source.search.sorts.map(({ value, label }) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
               </select>
             </div>
           )}
@@ -529,8 +460,9 @@ const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: getSettin
             </div>
             {displayedResults.map((result) => (
               <ResultRow
-                key={result.source_id}
+                key={result.entry_id}
                 result={result}
+                streamsPdf={sourceOfId(sources, result.entry_id)?.pdfs ?? false}
                 saved={savedIds.has(result.entry_id)}
                 onSave={handleSavePaper}
                 onViewPdf={handleViewPdf}

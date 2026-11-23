@@ -9,7 +9,7 @@ import type {
 export type { UpdatedOrcidAuthor };
 
 /** Run one on-demand pass: fill ORCIDs onto authors that have none, via the
- * DOI of a paper they're linked to (CrossRef then OpenAlex per DOI). */
+ * DOI of a paper they're linked to (asking each source that looks papers up by DOI). */
 export async function backfillOrcids(limit?: number): Promise<OrcidBackfillResponse> {
   const body: OrcidBackfill = limit !== undefined ? { limit } : {};
   return libraryFetch<OrcidBackfillResponse>("/api/orcid/backfill", {

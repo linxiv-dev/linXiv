@@ -55,6 +55,13 @@ pub fn of_id(source_id: &str) -> Option<SourceName> {
         .copied()
 }
 
+/// Link to the PDF of a stored id, where its source lets the app stream PDFs.
+pub fn pdf_link(source_id: &str, version: i64) -> Option<String> {
+    let source = of_id(source_id)?;
+    let id = &source_id[source.id_prefix().len()..];
+    Some(source.0.pdfs()?.link(id, version))
+}
+
 /// Sources that look papers up by DOI, in the order they are asked.
 pub fn by_doi() -> Vec<(SourceName, &'static dyn ByDoi)> {
     let mut found: Vec<_> = all()
@@ -248,6 +255,8 @@ pub trait Ids: Send + Sync {
 pub trait Pdfs: Send + Sync {
     /// Hosts whose links it serves (subdomains included).
     fn hosts(&self) -> &'static [&'static str];
+    /// Link to the PDF of a bare id.
+    fn link(&self, id: &str, version: i64) -> String;
     fn get(&self, url: String) -> BoxFuture<Result<reqwest::Response>>;
 }
 

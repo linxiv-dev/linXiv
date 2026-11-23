@@ -24,6 +24,9 @@ export type {
   NoteDetails,
   AnnotationDetails,
   SearchResultOut,
+  SourceInfo,
+  QuerySyntax,
+  QueryWord,
   FetchedPaper,
   SavedPdf,
   MergeCandidates,
@@ -203,10 +206,6 @@ export interface Settings {
   home_feed_url?: string;
   rss_cache_retention_days?: number;
   update_check_frequency?: string;
-  /** Overlaid from the process env; set via `PATCH /api/env`. */
-  CROSSREF_MAILTO?: string;
-  OPENALEX_MAILTO?: string;
-  ARXIV_MAILTO?: string;
   /** Self-hosted iroh relay override; empty keeps n0's public relays. */
   p2p_relay_url?: string;
   /** Write-only: GET returns `p2p_relay_auth_token_SET` instead. */
@@ -219,6 +218,8 @@ export interface Settings {
   /** History attribution: actor hex (lowercase) → display name, overriding a
    *  remote node's host-assigned display_name. */
   actor_names?: Record<string, string>;
+  /** Incl. each source's `mailto_key`, overlaid from the process env and set
+   *  via `PATCH /api/env`. */
   [key: string]: unknown;
 }
 
@@ -239,6 +240,8 @@ export interface FeedEntry {
   /** Alias for one release: the bare id of an arXiv entry. */
   arxiv_id: string | null;
   version: number | null;
+  /** Null unless its source lets the app stream PDFs. */
+  pdf_url: string | null;
 }
 
 export interface FeedResponse {
@@ -252,8 +255,9 @@ export interface FeedResponse {
 // Request-side only: the search form's clause rows. route/search.rs takes them
 // as an untyped `Vec<Map<String, Value>>`.
 export interface Clause {
-  operator: "AND" | "OR" | "AND NOT";
-  field: "all" | "ti" | "au" | "abs";
+  /** `QueryWord` values of the searched source. */
+  operator: string;
+  field: string;
   value: string;
   uid: string;
 }

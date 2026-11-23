@@ -523,6 +523,9 @@ impl Pdfs for Arxiv {
     fn hosts(&self) -> &'static [&'static str] {
         HOSTS
     }
+    fn link(&self, id: &str, version: i64) -> String {
+        format!("https://arxiv.org/pdf/{id}v{version}")
+    }
     fn get(&self, url: String) -> BoxFuture<Result<reqwest::Response>> {
         Box::pin(async move { arxiv_downloads::get_pdf(&url).await })
     }

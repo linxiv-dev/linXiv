@@ -6,9 +6,10 @@ import { invalidatePaperMutationQueries } from "../../lib/paperMutations";
 import { Input } from "../ui/input";
 import { Spinner } from "../ui/spinner";
 import { LogoMark } from "../ui/logo-mark";
-import { fetchArxiv, resolveDoi, saveDoi } from "../../api/search";
+import { fetchSource, resolveDoi, saveDoi } from "../../api/search";
 import { importPdfUrl, recognizePaperInput } from "../../api/exportImport";
-import { addPaper } from "../../lib/addPaper";
+import { acceptedReferences, addPaper } from "../../lib/addPaper";
+import { SOURCES_QUERY, useSources } from "../../hooks/useSources";
 import type { PaperMetadata } from "../../types/api";
 
 /** Paste-a-reference add flow, shared by the /doi page and the sidebar popover.
@@ -23,6 +24,7 @@ export function AddPaperForm({
   autoSubmit?: boolean;
 }) {
   const queryClient = useQueryClient();
+  const sources = useSources();
   const [input, setInput] = useState(initialInput);
   const autoSubmittedRef = useRef(false);
   // Capture the exact DOI string that was resolved, so Save always uses it
@@ -44,11 +46,16 @@ export function AddPaperForm({
     },
   });
 
-  // Recognize + dispatch: a DOI hands off to the preview flow above; arXiv ids
-  // and direct PDF URLs save immediately.
+  // Recognize + dispatch: a DOI hands off to the preview flow above; source
+  // ids and direct PDF URLs save immediately.
   const addMutation = useMutation({
     mutationFn: (raw: string) =>
-      addPaper(raw, { recognize: recognizePaperInput, fetchArxiv, importPdfUrl }),
+      addPaper(raw, {
+        sources: () => queryClient.fetchQuery(SOURCES_QUERY),
+        recognize: recognizePaperInput,
+        fetchSource,
+        importPdfUrl,
+      }),
     onSuccess: (outcome) => {
       if ("doi" in outcome) {
         setPdfUrl(outcome.pdfUrl);
@@ -117,18 +124,18 @@ export function AddPaperForm({
   return (
     <>
       <p className="text-sm mb-4 text-muted">
-        Paste an arXiv link or ID, a DOI or doi.org link, or a direct PDF link.
+        Paste {acceptedReferences(sources)}.
       </p>
 
       {/* Input form */}
       <form onSubmit={handleSubmit} onKeyDown={formSubmitOnCtrlEnter} className="flex gap-2 mb-2">
         <Input
-          placeholder="https://arxiv.org/abs/2312.00752"
+          placeholder="https://doi.org/10.1000/xyz"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           disabled={pending}
           className="flex-1 h-9"
-          aria-label="Paper link, DOI, or arXiv ID"
+          aria-label="Paper link, DOI, or ID"
         />
         <Button
           type="submit"
@@ -155,7 +162,7 @@ export function AddPaperForm({
         </div>
       )}
 
-      {/* Direct-save confirmation (arXiv id / PDF URL paths) */}
+      {/* Direct-save confirmation (source id / PDF URL paths) */}
       {!pending && savedTitle !== null && (
         <div className="flex items-center gap-3 mt-4">
           <p className="text-sm font-medium text-success">

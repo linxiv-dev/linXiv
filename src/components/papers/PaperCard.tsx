@@ -1,6 +1,7 @@
 import { memo } from "react";
 import type { Paper } from "../../types/api";
 import { clickMods, noShiftTextSelect, useSelectionStore, type ClickMods } from "../../stores/selection";
+import { useSources } from "../../hooks/useSources";
 import { labelForSource } from "../../lib/papers";
 import { MathText } from "../../lib/tex";
 
@@ -38,7 +39,7 @@ export const PaperCard = memo(function PaperCard({
   const venueYear =
     paper.journal_ref?.trim() || (publishedYear ? String(publishedYear) : "");
 
-  const sourceLabel = labelForSource(paper);
+  const sourceLabel = labelForSource(paper, useSources());
   const hasMetaRow = Boolean(
     paper.category || sourceLabel || venueYear || paper.has_pdf,
   );
@@ -80,7 +81,7 @@ export const PaperCard = memo(function PaperCard({
         }}
         className="flex-1 text-left hover:brightness-110 cursor-pointer min-w-0"
       >
-        {/* Meta row: category · arXiv id · venue/year · status badge */}
+        {/* Meta row: category · source id · venue/year · status badge */}
         {hasMetaRow && (
         <span className="flex items-center gap-2.5 mb-2">
           {paper.category && (

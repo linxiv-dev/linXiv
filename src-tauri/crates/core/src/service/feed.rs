@@ -14,7 +14,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::{CoreError, Result};
-use crate::sources::{feed as src_feed, stored_id};
+use crate::sources::{feed as src_feed, pdf_link, stored_id};
 use crate::storage::queries::paper;
 use crate::storage::queries::rss;
 
@@ -213,11 +213,21 @@ pub fn read_page(conn: &mut Connection, url: &str, retention_days: i64) -> Resul
     entries.iter_mut().for_each(read_old_key);
     let window_was_empty = entries.is_empty();
     let saved_source_ids = annotate_and_filter(conn, &mut entries);
+    entries.iter_mut().for_each(add_pdf_url);
     Ok(FeedPage {
         entries,
         saved_source_ids,
         window_was_empty,
     })
+}
+
+/// Computed on read: not part of what the cache holds.
+fn add_pdf_url(entry: &mut Value) {
+    let (source_id, version) = entry_identity(entry);
+    let link = source_id.zip(version).and_then(|(id, v)| pdf_link(&id, v));
+    if let Some(entry) = entry.as_object_mut() {
+        entry.insert("pdf_url".into(), link.into());
+    }
 }
 
 /// Drops dismissed/rule-hidden entries, records survivors as seen, and
@@ -404,6 +414,10 @@ mod tests {
             .filter_map(|e| e.get("title").and_then(|t| t.as_str()))
             .collect();
         assert_eq!(titles, ["Keep"]);
+        assert_eq!(
+            page.entries[0]["pdf_url"],
+            "https://arxiv.org/pdf/1111.00001v1"
+        );
 
         let empty = read_page(&mut c, "https://example.com/other", 30).unwrap();
         assert!(empty.window_was_empty);
