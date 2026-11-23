@@ -1,7 +1,7 @@
-//! Export/import + DOI + authors + bibtex import + system tools cluster.
+//! Export/import + DOI + bibtex import + system tools cluster.
 //! User-facing refusals map to `invalid_params` with the exact message; DB/FS faults stay internal.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_router, ErrorData};
@@ -9,15 +9,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use linxiv_core::config::{self, UserSettings};
+use linxiv_core::config::UserSettings;
 use linxiv_core::error::CoreError;
-use linxiv_core::service::author::{self as svc_author, Author};
-use linxiv_core::service::db_admin;
 use linxiv_core::service::export_import::{self as svc_ei, OnConflict};
-use linxiv_core::service::paper as svc_paper;
 use linxiv_core::service::paper_import as svc_paper_import;
 use linxiv_core::service::project::{self as svc_project};
-use linxiv_core::service::source as svc_source;
 
 use crate::Server;
 
@@ -30,7 +26,7 @@ fn map_core(e: CoreError) -> ErrorData {
     }
 }
 
-use crate::util::{blocking, guard_err, json_ok};
+use crate::util::{guard_err, json_ok};
 
 /// Resolve a project to its papers, erroring when the project is missing.
 /// Empty `source_fks` yields no papers without a query.
@@ -44,12 +40,6 @@ fn project_papers(
 }
 
 use linxiv_core::formats::with_default_ext;
-
-/// Refuse a relative/non-UTF-8 path or one that resolves to the live database —
-/// `db_admin` owns the rule, this maps its refusals to `invalid_params`.
-fn reject_live_db(path: &Path, field: &str, role: &str) -> Result<(), ErrorData> {
-    db_admin::reject_live_db(path, field, role).map_err(map_core)
-}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExportProjectParams {
@@ -88,44 +78,6 @@ pub struct ExportProjectDestParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct DoiParams {
-    /// DOI string (e.g. "10.1038/nature12373").
-    pub doi: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct AuthorIdParams {
-    /// Numeric author id.
-    pub author_id: i64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct UpdateAuthorParams {
-    /// Numeric author id.
-    pub author_id: i64,
-    /// New full name.
-    #[serde(default)]
-    pub full_name: Option<String>,
-    /// New first name.
-    #[serde(default)]
-    pub first_name: Option<String>,
-    /// New last name.
-    #[serde(default)]
-    pub last_name: Option<String>,
-    /// New ORCID identifier.
-    #[serde(default)]
-    pub orcid: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct MergeAuthorsParams {
-    /// Canonical author id to keep.
-    pub canonical_id: i64,
-    /// Duplicate author ids to merge into the canonical author and delete.
-    pub duplicate_ids: Vec<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ImportBibtexParams {
     /// Path to the .bib file on disk.
     pub file: String,
@@ -141,18 +93,6 @@ pub struct ImportZoteroParams {
     /// Optionally link all imported papers to this project.
     #[serde(default)]
     pub project_id: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct BackupDatabaseParams {
-    /// Absolute destination path for the snapshot. Must not already exist.
-    pub dest: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct RestoreDatabaseParams {
-    /// Absolute path to the backup snapshot to restore from.
-    pub src: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -263,216 +203,6 @@ impl Server {
         json_ok(&json!({ "path": out.to_string_lossy(), "project_id": project_id }))
     }
 
-    // Route parity: `POST /api/doi/resolve`.
-    #[tool(description = "Resolve a DOI to paper metadata without saving it to the library.")]
-    pub async fn resolve_doi(&self, params: Parameters<DoiParams>) -> Result<String, ErrorData> {
-        let meta = svc_source::resolve_doi(&params.0.doi)
-            .await
-            .map_err(map_core)?;
-        json_ok(&meta)
-    }
-
-    // Route parity: `POST /api/doi/save`.
-    #[tool(description = "Resolve a DOI and save the resulting paper to the local library.")]
-    pub async fn save_doi(&self, params: Parameters<DoiParams>) -> Result<String, ErrorData> {
-        let meta = svc_source::resolve_doi(&params.0.doi)
-            .await
-            .map_err(map_core)?;
-        self.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
-            .map_err(map_core)?;
-        // Route parity (`POST /api/doi/save`): the resolved metadata + saved flag.
-        json_ok(&linxiv_core::models::DoiSaveResponse {
-            metadata: meta,
-            saved: true,
-            pdf_saved: None,
-        })
-    }
-
-    // Route parity: `GET /api/authors`.
-    #[tool(
-        description = "List authors that have at least one active paper in the library, with their paper counts."
-    )]
-    pub async fn list_authors(&self) -> Result<String, ErrorData> {
-        let authors = self
-            .with_conn(|conn| svc_author::list_with_paper_count(conn, 1))
-            .map_err(map_core)?;
-        json_ok(&authors)
-    }
-
-    // Route parity: `GET /api/authors/{}`.
-    #[tool(description = "Get an author's details together with a preview of their papers.")]
-    pub async fn get_author(
-        &self,
-        params: Parameters<AuthorIdParams>,
-    ) -> Result<String, ErrorData> {
-        let author_id = params.0.author_id;
-        // The canonical AuthorWithPapers composite, shared with route + CLI.
-        let detail = self
-            .with_conn(|conn| svc_author::get_with_papers(conn, author_id))
-            .map_err(map_core)?
-            .ok_or_else(|| {
-                ErrorData::invalid_params(format!("Author {author_id} not found."), None)
-            })?;
-        json_ok(&detail)
-    }
-
-    // Route parity: `PATCH /api/authors/{}`.
-    #[tool(description = "Update an author's fields. At least one field must be provided.")]
-    pub async fn update_author(
-        &self,
-        params: Parameters<UpdateAuthorParams>,
-    ) -> Result<String, ErrorData> {
-        let UpdateAuthorParams {
-            author_id,
-            full_name,
-            first_name,
-            last_name,
-            orcid,
-        } = params.0;
-        // update_fields owns the "exists" + "at least one field" guards (core).
-        self.with_conn(|conn| -> Result<(), ErrorData> {
-            svc_author::update_fields(
-                conn,
-                author_id,
-                full_name.as_deref(),
-                first_name.as_deref(),
-                last_name.as_deref(),
-                orcid.as_deref(),
-            )
-            .map_err(guard_err)
-        })?;
-        json_ok(&json!({ "updated_author_id": author_id }))
-    }
-
-    // Route parity: `DELETE /api/authors/{}`.
-    #[tool(description = "Delete an author. Blocked if the author is still linked to any papers.")]
-    pub async fn delete_author(
-        &self,
-        params: Parameters<AuthorIdParams>,
-    ) -> Result<String, ErrorData> {
-        let author_id = params.0.author_id;
-        // svc_author::delete owns the "exists" + "still linked" guards (core).
-        self.with_conn(|conn| -> Result<(), ErrorData> {
-            svc_author::delete(
-                conn,
-                &Author {
-                    author_id: Some(author_id),
-                    ..Default::default()
-                },
-            )
-            .map_err(guard_err)
-        })?;
-        json_ok(&json!({ "deleted_author_id": author_id }))
-    }
-
-    // Route parity: `POST /api/authors/{}/merge`.
-    #[tool(
-        description = "Merge duplicate authors into one canonical author, re-pointing all their papers."
-    )]
-    pub async fn merge_authors(
-        &self,
-        params: Parameters<MergeAuthorsParams>,
-    ) -> Result<String, ErrorData> {
-        let MergeAuthorsParams {
-            canonical_id,
-            duplicate_ids,
-        } = params.0;
-        let merged = self.with_conn(|conn| -> Result<Vec<i64>, ErrorData> {
-            if svc_author::get(
-                conn,
-                &Author {
-                    author_id: Some(canonical_id),
-                    ..Default::default()
-                },
-            )
-            .map_err(map_core)?
-            .is_none()
-            {
-                return Err(ErrorData::invalid_params(
-                    format!("Author {canonical_id} not found."),
-                    None,
-                ));
-            }
-            svc_author::merge(conn, canonical_id, &duplicate_ids).map_err(map_core)
-        })?;
-        json_ok(&json!({ "canonical_id": canonical_id, "merged_ids": merged }))
-    }
-
-    // Route parity: `GET /api/authors/{}/merge-candidates`.
-    #[tool(
-        description = "Find likely duplicate authors — other authors sharing this author's ORCID. \
-                       Feed the result to merge_authors."
-    )]
-    pub async fn author_merge_candidates(
-        &self,
-        params: Parameters<AuthorIdParams>,
-    ) -> Result<String, ErrorData> {
-        let author_id = params.0.author_id;
-        let candidates = self.with_conn(|conn| -> Result<_, ErrorData> {
-            if svc_author::get(
-                conn,
-                &Author {
-                    author_id: Some(author_id),
-                    ..Default::default()
-                },
-            )
-            .map_err(map_core)?
-            .is_none()
-            {
-                return Err(ErrorData::invalid_params(
-                    format!("Author {author_id} not found."),
-                    None,
-                ));
-            }
-            svc_author::orcid_merge_candidates(conn, author_id).map_err(map_core)
-        })?;
-        json_ok(&json!({ "author_id": author_id, "candidates": candidates }))
-    }
-
-    // Route parity: `POST /api/storage/backup`.
-    #[tool(
-        description = "Snapshot the database to a backup file. `dest` must be an absolute path \
-                       that does not already exist."
-    )]
-    pub async fn backup_database(
-        &self,
-        params: Parameters<BackupDatabaseParams>,
-    ) -> Result<String, ErrorData> {
-        let dest = PathBuf::from(params.0.dest);
-        reject_live_db(&dest, "dest", "destination")?;
-        // spawn_blocking: VACUUM INTO of a large library runs for seconds to minutes,
-        // and with_conn would hold a tokio worker (and the shared mutex) for all of it.
-        let db = self.db();
-        let info =
-            blocking(move || db.with(|conn| db_admin::backup(conn, &dest).map_err(map_core)))
-                .await??;
-        json_ok(&info)
-    }
-
-    // Route parity: `POST /api/storage/restore`.
-    #[tool(
-        description = "Restore the database from a backup snapshot, replacing the current library. \
-                       Refused while another process holds the database open."
-    )]
-    pub async fn restore_database(
-        &self,
-        params: Parameters<RestoreDatabaseParams>,
-    ) -> Result<String, ErrorData> {
-        let src = PathBuf::from(params.0.src);
-        reject_live_db(&src, "src", "source")?;
-        let db_path = config::db_path();
-        // Validate the snapshot before parking the live connection.
-        db_admin::validate_backup_source(&src).map_err(map_core)?;
-        // spawn_blocking for the same reason as backup_database: `restore_in_place`
-        // holds the mutex across two full-file copies and a rename.
-        let db = self.db();
-        blocking(move || -> Result<String, ErrorData> {
-            db.with(|conn| db_admin::restore_in_place(conn, &src).map_err(map_core))?;
-            json_ok(&json!({ "ok": true, "restored": db_path.to_string_lossy() }))
-        })
-        .await?
-    }
-
     // Route parity: `POST /api/papers/import/bibtex`.
     #[tool(description = "Bulk-import papers from a BibTeX (.bib) file into the library.")]
     pub async fn import_bibtex(
@@ -504,27 +234,6 @@ impl Server {
         json_ok(&receipt)
     }
 
-    // Route parity: `GET /api/stats`.
-    #[tool(
-        description = "Report library statistics: paper, tag, category, and downloaded-PDF counts, \
-                       plus the 10 newest papers."
-    )]
-    pub async fn get_stats(&self) -> Result<String, ErrorData> {
-        self.with_conn(|conn| {
-            let s = linxiv_core::service::stats::stats(conn).map_err(map_core)?;
-            json_ok(&s)
-        })
-    }
-
-    // Route parity: `GET /api/categories`.
-    #[tool(description = "List all distinct paper categories present in the library.")]
-    pub async fn list_categories(&self) -> Result<String, ErrorData> {
-        let categories = self
-            .with_conn(|conn| svc_paper::get_categories(conn))
-            .map_err(map_core)?;
-        json_ok(&categories)
-    }
-
     // Route parity: `GET /api/settings`.
     #[tool(
         description = "Get all current user settings. Secrets (keys like *_KEY, *_TOKEN, *_hash) \
@@ -548,69 +257,5 @@ impl Server {
             .set_from_str(key.clone(), value)
             .map_err(map_core)?;
         json_ok(&json!({ key: parsed }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use linxiv_core::storage;
-
-    use super::*;
-
-    /// In-memory DB; tool methods called directly, not dispatched through `tool_router`.
-    fn server() -> Server {
-        let conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        Server {
-            db: Arc::new(linxiv_core::service::db_admin::Db::held(conn)),
-            pdf_dir: std::env::temp_dir(),
-            tool_router: Server::tools_io_authors_misc(),
-        }
-    }
-
-    fn scratch_dest() -> PathBuf {
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("linxiv_mcp_backup_{n}.db"))
-    }
-
-    /// Relative destinations are refused before core; absolute ones write a snapshot.
-    /// Restore is not exercised: it would overwrite the real `config::db_path()`.
-    #[tokio::test]
-    async fn backup_rejects_relative_paths_and_writes_a_snapshot() {
-        let srv = server();
-        let err = srv
-            .backup_database(Parameters(BackupDatabaseParams {
-                dest: "backup.db".to_string(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.message.as_ref(), "dest must be absolute");
-
-        let dest = scratch_dest();
-        let out = srv
-            .backup_database(Parameters(BackupDatabaseParams {
-                dest: dest.to_string_lossy().into_owned(),
-            }))
-            .await
-            .unwrap();
-        let out: Value = serde_json::from_str(&out).unwrap();
-        assert!(dest.exists());
-        assert!(out["bytes"].as_u64().unwrap() > 0);
-        std::fs::remove_file(&dest).ok();
-    }
-
-    /// The existence check runs before the candidate query.
-    #[tokio::test]
-    async fn merge_candidates_rejects_unknown_authors() {
-        let err = server()
-            .author_merge_candidates(Parameters(AuthorIdParams { author_id: 999 }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.message.as_ref(), "Author 999 not found.");
     }
 }

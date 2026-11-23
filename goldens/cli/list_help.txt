@@ -1,10 +1,12 @@
 usage: linxiv list [-h] [--limit LIMIT] [--offset OFFSET]
-                   [--category CATEGORY] [--sort SORT] [--dir DIR]
+                   [--category CATEGORY] [--project PROJECT] [--sort SORT]
+                   [--dir DIR]
 
 options:
   -h, --help           show this help message and exit
   --limit LIMIT        Max papers to return
   --offset OFFSET      Offset for pagination
   --category CATEGORY  Filter by category
+  --project PROJECT    Only papers in this project
   --sort SORT          Sort metric
   --dir DIR            Sort direction

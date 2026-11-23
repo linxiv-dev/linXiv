@@ -8,6 +8,7 @@
 //! tags) are `Vec<String>` here — JSON-string (de)serialization is storage's concern.
 
 use chrono::{NaiveDate, NaiveDateTime};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -83,7 +84,7 @@ pub(crate) fn date_min() -> NaiveDate {
 /// Normalized paper shape the `sources/` fetchers produce.
 /// `categories`/`tags` stay `Option` here, unlike the DB-row `PaperDetails`
 /// where they default to an empty `Vec`.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct PaperMetadata {
     /// Namespaced ID, e.g. "arxiv:2204.12985", "openalex:W31...", "local:{hash}".
     pub source_id: String,
@@ -151,7 +152,7 @@ fn is_orcid_shaped(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Search-result wire shape. D16: distinct from `PaperDetails`; do not unify.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct SearchResultOut {
     pub source_id: String,
     pub version: i64,
@@ -186,51 +187,8 @@ impl From<PaperMetadata> for SearchResultOut {
     }
 }
 
-/// `POST /api/arxiv/search` envelope (route/sources.rs).
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct ArxivSearchResponse {
-    pub results: Vec<SearchResultOut>,
-    /// Which results the library already holds (stripped ids).
-    pub saved_source_ids: Vec<String>,
-}
-
-/// `POST /api/arxiv/fetch` envelope (route/sources.rs).
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct ArxivFetchResponse {
-    pub paper: SearchResultOut,
-    pub saved: bool,
-    /// Stripped id — the stored id when saved, else the fetched one.
-    pub source_id: String,
-}
-
-/// `POST /api/openalex/search` envelope (route/sources.rs).
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct OpenAlexSearchResponse {
-    pub results: Vec<SearchResultOut>,
-    /// Which results the library already holds (stripped ids).
-    pub saved_source_ids: Vec<String>,
-}
-
-/// `POST /api/openalex/save` envelope (route/sources.rs); `source_id` is the stripped stored id.
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct OpenAlexSaveResponse {
-    pub saved: bool,
-    pub source_id: String,
-}
-
-/// `POST /api/crossref/search` envelope (route/sources.rs) — no frontend caller, so not TS-exported.
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct CrossrefSearchResponse {
-    pub results: Vec<SearchResultOut>,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct DoiResolveResponse {
-    pub metadata: PaperMetadata,
-}
-
-/// `POST /api/doi/save` envelope — one shape for route, CLI, and MCP `save_doi`.
-#[derive(Debug, Clone, Serialize, TS)]
+/// `doi save` reply.
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct DoiSaveResponse {
     pub metadata: PaperMetadata,
     pub saved: bool,
@@ -239,7 +197,7 @@ pub struct DoiSaveResponse {
 }
 
 /// `{"ok": true}` — the bare acknowledgement for writes with nothing else to report.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct OkReceipt {
     pub ok: bool,
 }
@@ -250,7 +208,7 @@ pub struct OkReceipt {
 
 /// Full paper view. D16: distinct from `SearchResultOut`; do not unify.
 /// `published`/`updated` are `Option<NaiveDate>` -> ISO string or `null`.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct PaperDetails {
     pub paper_id: i64,
     pub source_id: String,
@@ -299,7 +257,7 @@ pub struct PaperDetails {
 
 /// Aggregate of all stored versions. Latest version's display fields, except
 /// `published` (oldest); `versions` is oldest-first.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaperDetailsAll {
     pub source_id: String,
     pub latest_version: i64,
@@ -336,7 +294,7 @@ pub struct PaperDetailsAll {
 // Authors
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct BasicAuthorDetails {
     pub author_id: i64,
     #[serde(default)]
@@ -350,7 +308,7 @@ pub struct BasicAuthorDetails {
 }
 
 /// Flattened `BasicAuthorDetails` base + `paper_count`.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct AuthorWithCount {
     #[serde(flatten)]
     pub base: BasicAuthorDetails,
@@ -359,13 +317,13 @@ pub struct AuthorWithCount {
 }
 
 /// A tag label with its distinct *active*-paper count, for the Tags index table.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct TagWithCount {
     pub label: String,
     pub paper_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct AuthorPaperPreview {
     pub paper_id: i64,
     pub source_id: String,
@@ -376,8 +334,8 @@ pub struct AuthorPaperPreview {
 }
 
 /// Flattened author + `paper_count` + `papers` — the author-detail composite every
-/// surface (route GET/PATCH, `linxiv author get`, MCP `get_author`) emits.
-#[derive(Debug, Clone, Serialize, TS)]
+/// surface of the author get op emits.
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct AuthorWithPapers {
     #[serde(flatten)]
     pub base: BasicAuthorDetails,
@@ -385,16 +343,12 @@ pub struct AuthorWithPapers {
     pub papers: Vec<AuthorPaperPreview>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct AuthorsResponse {
-    pub authors: Vec<AuthorWithCount>,
-}
-
-/// `POST /api/authors/{id}/merge` envelope (route/authors.rs) — canonical detail + folded-in ids.
-#[derive(Debug, Clone, Serialize, TS)]
+/// Author merge reply: the canonical author's detail, its id and the ids folded in.
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct AuthorMergeResponse {
     #[serde(flatten)]
     pub detail: AuthorWithPapers,
+    pub canonical_id: i64,
     pub merged_ids: Vec<i64>,
 }
 
@@ -403,7 +357,7 @@ pub struct AuthorMergeResponse {
 // ---------------------------------------------------------------------------
 
 /// One of "active"/"archived"/"deleted" — validates at deserialize.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     #[default]
@@ -462,7 +416,7 @@ pub struct ProjectDetails {
 // deliberately NOT Serialize so no surface can bypass this shape. Built only by
 // `service::project::to_out{,_many}`: `source_fks` → namespaced `source_ids`,
 // `color` → `color_hex`.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct ProjectOut {
     /// Never null: `ProjectDetails.id` is optional only because that struct
     /// doubles as the pre-insert shape; `to_out` refuses a row without an id.
@@ -637,11 +591,6 @@ pub struct AuthorIn {
     pub last_name: Option<String>,
     #[serde(default)]
     pub orcid: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct TagIn {
-    pub label: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

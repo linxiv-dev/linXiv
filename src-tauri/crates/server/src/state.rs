@@ -2,14 +2,16 @@
 //! roots. Every router arm reaches the DB via `with_conn`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rusqlite::Connection;
 
 use linxiv_core::config;
+use linxiv_core::op::Host;
 use linxiv_core::service::db_admin::Db;
 
 pub struct AppState {
-    db: Db,
+    db: Arc<Db>,
     /// Managed PDF directory (`config::pdf_dir()`), used by the PDF/export arms.
     pub pdf_dir: PathBuf,
     /// LaTeX vault root (`config::vault_dir()`), used by the editor arms.
@@ -28,7 +30,7 @@ impl AppState {
         // Lazy: init (and its migrations) run once here, then the connection is
         // released, so an idle app or node does not block `restore`.
         Ok(Self {
-            db: Db::lazy()?,
+            db: Arc::new(Db::lazy()?),
             pdf_dir: config::pdf_dir(),
             vault_root: config::vault_dir(),
         })
@@ -38,7 +40,7 @@ impl AppState {
     /// because downstream crates' tests (linxiv-app) build through it too.
     pub fn from_parts(conn: Connection, pdf_dir: PathBuf, vault_root: PathBuf) -> Self {
         Self {
-            db: Db::held(conn),
+            db: Arc::new(Db::held(conn)),
             pdf_dir,
             vault_root,
         }
@@ -51,5 +53,13 @@ impl AppState {
     /// TODO: maybe parallel reads, serial writes if peers contend.
     pub fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> T {
         self.db.with(f)
+    }
+
+    /// What an async op runs against: the shared DB and the PDF directory.
+    pub fn host(&self) -> Host {
+        Host {
+            db: self.db.clone(),
+            pdf_dir: self.pdf_dir.clone(),
+        }
     }
 }

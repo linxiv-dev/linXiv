@@ -14,14 +14,12 @@ fn pdf_file(pdf_dir: &Path, paper_id: &str, version: i64) -> PathBuf {
     pdf_dir.join(crate::service::paper::pdf_on_disk_name(paper_id, version))
 }
 
-/// "Where is this paper's PDF" wire envelope — `pdf path`/`pdf download` (CLI),
-/// `get_pdf_path`/`download_pdf` (MCP), and `GET /api/papers/{id}/pdf-path` all
-/// emit this shape.
-#[derive(Debug, serde::Serialize)]
+/// Where a paper's PDF is on disk: `pdf path` and `pdf download` reply.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct PdfLocation {
     pub source_id: String,
     pub version: i64,
-    pub path: Option<PathBuf>,
+    pub path: PathBuf,
 }
 
 /// Local path to a paper's PDF if the file is actually present, else `None`. Checks
@@ -164,20 +162,21 @@ pub fn pdf_storage_mb(pdf_dir: &Path) -> f64 {
     pdf_storage_bytes(pdf_dir) as f64 / (1024.0 * 1024.0)
 }
 
-/// `GET /api/pdfs` envelope — CLI `pdf list` and MCP `list_pdfs` emit the same shape.
-#[derive(Debug, serde::Serialize, ts_rs::TS)]
+/// `pdf list` reply.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct SavedPdfListing {
     pub pdfs: Vec<SavedPdf>,
 }
 
-/// Delete-saved-PDF receipt — `DELETE /api/pdfs/{id}` (route/pdfs.rs).
-#[derive(Debug, serde::Serialize, ts_rs::TS)]
+/// `pdf delete` reply.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedPdf {
+    pub source_id: String,
     pub deleted: bool,
 }
 
 /// One row of the saved-PDF list — paper identity plus on-disk file size.
-#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct SavedPdf {
     pub source_id: String,
     pub source_fk: i64,
@@ -189,7 +188,7 @@ pub struct SavedPdf {
 
 /// Saved-PDF listing rows from `paper::list_pdf_papers` output: stat each paper's
 /// on-disk PDF (dropping rows whose file is missing), sorted size desc then source_id
-/// asc. Uncapped here; the route and MCP cap at 200, the CLI lists everything.
+/// asc. Uncapped; `pdf list` takes an optional limit.
 pub fn saved_pdf_sizes(pdf_dir: &Path, papers: Vec<crate::models::PaperDetails>) -> Vec<SavedPdf> {
     let mut out: Vec<SavedPdf> = Vec::new();
     for p in papers {
@@ -323,17 +322,17 @@ mod tests {
         p
     }
 
-    /// Wire-shape pin: `{"source_id", "version", "path"}`, path nullable.
+    /// Wire-shape pin: `{"source_id", "version", "path"}`.
     #[test]
     fn pdf_location_wire_shape() {
         let loc = PdfLocation {
             source_id: "arxiv:1".into(),
             version: 2,
-            path: None,
+            path: "/p/a.pdf".into(),
         };
         assert_eq!(
             serde_json::to_string(&loc).unwrap(),
-            r#"{"source_id":"arxiv:1","version":2,"path":null}"#
+            r#"{"source_id":"arxiv:1","version":2,"path":"/p/a.pdf"}"#
         );
     }
 

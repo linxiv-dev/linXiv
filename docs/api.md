@@ -13,6 +13,48 @@ HTTP, and the dev shim serves all but `/api/share/*`. Errors carry
 when the handler names one directly; blank means not statically named. **Notes**
 is the handler's doc comment.
 
+## ops
+
+Source: [`linxiv_core::op::OPS`](../src-tauri/crates/core/src/op.rs)
+
+| Method | Path | Body | Response | Notes |
+|---|---|---|---|---|
+| GET | `/api/authors` |  |  | Authors with their active-paper counts. |
+| DELETE | `/api/authors/{author_id}` |  |  | Delete an author; blocked while it is linked to papers. |
+| GET | `/api/authors/{author_id}` |  |  | An author's details with a preview of their papers. |
+| PATCH | `/api/authors/{author_id}` |  |  | Update an author's fields; at least one is required. |
+| GET | `/api/authors/{author_id}/merge-candidates` |  |  | Likely duplicates of an author: same ORCID, then same full name (case-insensitive). |
+| DELETE | `/api/authors/{author_id}/papers/{paper_id}` |  |  | Detach a paper (every stored version) from an author; an absent link is a no-op. |
+| POST | `/api/authors/{author_id}/papers/{paper_id}` |  |  | Attach one paper to an author without merging authors; relinking is a no-op. |
+| POST | `/api/authors/{canonical_id}/merge` |  |  | Merge duplicate authors into one, re-pointing their papers; absent ids merge to nothing. |
+| GET | `/api/categories` |  |  | Sorted distinct primary categories across the library. |
+| GET | `/api/papers` |  |  | The library's papers (latest versions), sorted and paged. |
+| GET | `/api/papers/full-text-pending` |  |  | The stored arXiv papers whose TeX source is not indexed yet. |
+| POST | `/api/papers/index-sources` |  |  | Backfill full-text search over stored arXiv papers with no TeX source yet. |
+| GET | `/api/papers/saved` |  |  | Which of the given stored ids the library holds active, echoed verbatim. |
+| GET | `/api/papers/search` |  |  | Full-text search over the library: metadata, indexed TeX and notes. |
+| GET | `/api/papers/sfk/{paper}` |  |  | A paper by key, at `version` or its latest. |
+| PUT | `/api/papers/sfk/{paper}` |  |  | Overwrite a paper's metadata in place; its identity stays. |
+| GET | `/api/papers/sfk/{paper}/doi-candidates` |  |  | Other papers sharing this paper's DOI: merge candidates. |
+| POST | `/api/papers/sfk/{paper}/merge` |  |  | Merge a duplicate into this paper: its notes, annotations, memberships, tags, missing versions and PDFs move over, then the duplicate is deleted. |
+| DELETE | `/api/papers/sfk/{paper}/projects` |  |  | Remove a paper from every project it is in. |
+| GET | `/api/papers/sfk/{paper}/versions` |  |  | A paper's stored versions as scalars, oldest first. |
+| DELETE | `/api/papers/{source_id}` |  |  | Soft-delete a paper into the trash. |
+| GET | `/api/papers/{source_id}` |  |  | A paper's details, latest version. |
+| POST | `/api/papers/{source_id}/full-text` |  |  | Fetch a paper's arXiv TeX source and index it for full-text search. |
+| PUT | `/api/papers/{source_id}/full-text` |  |  | Set a paper's full text from a file and index it for full-text search. |
+| GET | `/api/papers/{source_id}/full-text-diff` |  |  | Splice hunks turning one stored version's TeX into another's. |
+| DELETE | `/api/papers/{source_id}/tags` |  |  | Remove tags from a paper. |
+| GET | `/api/papers/{source_id}/tags` |  |  | A paper's tags; an unknown paper has none. |
+| POST | `/api/papers/{source_id}/tags` |  |  | Add tags to a paper. |
+| GET | `/api/papers/{source_id}/versions` |  |  | Every stored version of a paper, with full details. |
+| GET | `/api/stats` |  |  | Library counts and the 10 newest papers. |
+| GET | `/api/tag-labels` |  |  | Every tag label, ordered. |
+| GET | `/api/tags` |  |  | Every tag with its active-paper count. |
+| POST | `/api/tags` |  |  | Create a tag; an existing label (any case) returns its id. |
+| GET | `/api/tags/{label}` |  |  | A tag's papers and active projects, by label (any case). |
+| DELETE | `/api/tags/{tag_id}` |  |  | Delete a tag by id. |
+
 ## annotations
 
 Source: [`route/annotations.rs`](../src-tauri/crates/server/src/route/annotations.rs)
@@ -23,21 +65,6 @@ Source: [`route/annotations.rs`](../src-tauri/crates/server/src/route/annotation
 | POST | `/api/annotations` | `AnnotationCreateBody` |  | 404 if the paper is not in the library. |
 | PATCH | `/api/annotations/{id}` | `AnnotationUpdateBody` | `OkReceipt` | edit the comment and optionally the anchor. 404 if no row matched. |
 | DELETE | `/api/annotations/{id}` |  | `OkReceipt` | 404 if no row matched. |
-
-## authors
-
-Source: [`route/authors.rs`](../src-tauri/crates/server/src/route/authors.rs)
-
-| Method | Path | Body | Response | Notes |
-|---|---|---|---|---|
-| GET | `/api/authors?exclude_single=` |  | `AuthorsResponse` |  |
-| GET | `/api/authors/{id}` |  |  |  |
-| GET | `/api/authors/{id}/merge-candidates` |  | `MergeCandidates` | likely-duplicate suggestions for the merge UI, split by evidence strength: `candidates` shares this author's ORCID (near-certain duplicate), `name_candidates` only its exact full name (NOCASE — weak evidence). An author matching both surfaces once, as ORCID. |
-| PATCH | `/api/authors/{id}` | `AuthorUpdateBody` |  | forwards the (all-optional) fields to `update_fields`, then returns the same detail shape as GET. |
-| POST | `/api/authors/{id}/merge` | `AuthorMergeBody` | `AuthorMergeResponse` | fold `duplicate_ids` into author `{id}`, re-pointing their papers, then returns the canonical author's detail shape. |
-| POST | `/api/authors/{id}/papers/{pid}` |  | `OkReceipt` | attach one paper to an author without merging whole author records. Idempotent: relinking a pair is a no-op under the unique link index. 404 if either side is absent — the FK constraint would otherwise surface as a 500. |
-| DELETE | `/api/authors/{id}/papers/{pid}` |  | `OkReceipt` | detach one paper from an author. Unlinks every stored version of the paper's root: link rows are per-version and the author detail page shows latest-version ids, so an author linked only to v1 must still detach when addressed by v2's id. Idempotent on an absent link; unlinking a paper's last author is allowed (author-less papers are a legal state — `delete` requires it). |
-| DELETE | `/api/authors/{id}` |  | `OkReceipt` | 404 if absent, 409 if still linked to papers; both guards live in `svc_author::delete`. |
 
 ## editor
 
@@ -87,15 +114,6 @@ Source: [`route/history.rs`](../src-tauri/crates/server/src/route/history.rs)
 | GET | `/api/history/share/{id}` |  |  |  |
 | GET | `/api/history/share/{id}/diff` |  |  |  |
 
-## top-level
-
-Source: [`route/mod.rs`](../src-tauri/crates/server/src/route/mod.rs)
-
-| Method | Path | Body | Response | Notes |
-|---|---|---|---|---|
-| GET | `/api/stats` |  |  | `service::stats` owns the envelope; all three surfaces emit it. |
-| GET | `/api/categories` |  |  | wraps the list in `{"categories": …}` (the CLI emits a bare array; the envelope divergence is deliberate). |
-
 ## notes
 
 Source: [`route/notes.rs`](../src-tauri/crates/server/src/route/notes.rs)
@@ -115,27 +133,6 @@ Source: [`route/orcid.rs`](../src-tauri/crates/server/src/route/orcid.rs)
 | Method | Path | Body | Response | Notes |
 |---|---|---|---|---|
 | POST | `/api/orcid/backfill` | `OrcidBackfillBody` | `OrcidBackfillResponse` | one pass over `limit` random ORCID-less, DOI-linked authors, via CrossRef then OpenAlex per DOI (paced, one write). |
-
-## papers
-
-Source: [`route/papers.rs`](../src-tauri/crates/server/src/route/papers.rs)
-
-| Method | Path | Body | Response | Notes |
-|---|---|---|---|---|
-| GET | `/api/papers?limit=&offset=&sort=&dir=&project=` |  |  | `sort`: `published` (default) / `added` / `title`; `dir` defaults per metric (newest first, titles A–Z). `project` narrows in SQL; an unknown id yields []. |
-| GET | `/api/papers/sfk/{fk}/versions` |  |  |  |
-| GET | `/api/papers/sfk/{fk}/doi-candidates` |  |  | other paper roots sharing this one's DOI, i.e. merge candidates. |
-| GET | `/api/papers/sfk/{fk}?version=` |  |  | the bare paper object, no envelope. |
-| PUT | `/api/papers/sfk/{fk}` |  |  | rebuilds metadata from the existing paper's identity (source_id/version/source) + the PUT body. |
-| POST | `/api/papers/sfk/{fk}/merge` | `PaperMergeBody` |  | `merge_papers`. Merges the duplicate root named in the body INTO this paper (this paper's metadata is canonical; the duplicate's notes, annotations, memberships, tags, missing versions and PDFs move over, then the duplicate root is deleted). 404 on unknown roots, 409 on a self-merge, a trashed root, or a shared-project loser. |
-| DELETE | `/api/papers/sfk/{fk}/projects` |  |  | remove the paper from every project. |
-| GET | `/api/papers/search?q=&limit=` |  |  |  |
-| POST | `/api/papers/saved` | `PaperSavedBody` |  | which of the given canonical stored ids (`arxiv:2204.12985`-style, the wire `entry_id`) the library holds active. Matches are echoed verbatim; trashed and unknown ids are simply absent. The search page's saved-indicator query is the caller. |
-| GET | `/api/papers/full-text-pending` |  |  | how many fetchable arXiv papers still lack TeX, i.e. `full_text_worker`'s remaining backlog. |
-| POST | `/api/papers/{id}/full-text?force=` |  |  | download the paper's arXiv TeX tarball, extract, and store the text so `papers_fts` has something to match. Not automatic on save (arXiv pacing + tarball size); the opt-in background path is `full_text_worker`, which chews through the same backlog. |
-| GET | `/api/papers/{id}/full-text-diff?from=&to=` |  | `FullTextDiffResponse` | the splice hunks between two stored versions' TeX bodies, computed per request (no storage). 404 when either version has no stored text; 422 on bad/equal versions. |
-| GET | `/api/papers/{id}` |  |  | the bare paper object, no envelope. |
-| DELETE | `/api/papers/{id}` |  |  | soft-delete into the trash. |
 
 ## pdfs
 
@@ -251,19 +248,6 @@ Source: [`route/storage.rs`](../src-tauri/crates/server/src/route/storage.rs)
 | POST | `/api/storage/restore` | `StorageRestoreBody` | `OkReceipt` | `{src_path}` → `{ok}`. `db_admin::restore_in_place` owns the park/swap/reopen sequence (shared with the MCP tool); the state mutex is held throughout. The UI still tells the user to restart: in-flight frontend state is not rewound by the swap. |
 | POST | `/api/storage/import` | `StorageImportBody` |  | `{src_path}` → `ImportReport`. Merges a backup into the live DB insert-only; unlike restore, nothing is replaced and no restart is needed. |
 | GET | `/api/storage/pre-migration-backups` |  |  | → `PreMigrationBackup[]`, the copies init takes before a schema upgrade, newest first. |
-
-## tags
-
-Source: [`route/tags.rs`](../src-tauri/crates/server/src/route/tags.rs)
-
-| Method | Path | Body | Response | Notes |
-|---|---|---|---|---|
-| GET | `/api/tags` |  |  | each tag carries its active-paper count so the index can render a table sortable by name or by count. |
-| POST | `/api/tags` | `TagCreateBody` | `CreatedTag` | `svc_tag::upsert`, same envelope as the CLI `tag create`. Upsert semantics: an existing label returns its id instead of erroring. |
-| GET | `/api/tags/{label}` |  |  | canonical label via `tag::get`. |
-| DELETE | `/api/tags/{id}` |  | `DeletedTag` | `svc_tag::delete` by numeric id. Core's delete is a silent no-op on an unknown id, so existence is checked first for the 404. |
-| POST | `/api/papers/{source_id}/tags` |  | `PaperTags` | `svc_paper::add_paper_tags`; returns the paper's full tag list after the union. Unknown paper → `PaperNotFound` → 404. |
-| DELETE | `/api/papers/{source_id}/tags` |  | `PaperTags` | `svc_paper::remove_paper_tags`; returns the remaining tags. Unknown paper → `PaperNotFound` → 404. |
 
 ## trash
 

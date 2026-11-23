@@ -281,23 +281,31 @@ pub fn parse_published(s: &str) -> Result<NaiveDate> {
 /// `PUT /api/papers/sfk/{fk}` (paper repair) body — the user-editable fields,
 /// shared by route body, CLI flags and MCP params. `published` stays a `String`,
 /// parsed by [`parse_published`] the same way on each.
-#[derive(Debug, Deserialize, ts_rs::TS)]
+#[derive(Debug, Clone, Deserialize, clap::Args, schemars::JsonSchema, ts_rs::TS)]
 #[ts(optional_fields = nullable)]
 pub struct RepairFields {
+    #[arg(long)]
     pub title: String,
+    #[arg(long, required = true, num_args = 1..)]
     pub authors: Vec<String>,
     /// Publication date (YYYY-MM-DD).
+    #[arg(long)]
     pub published: String,
     #[serde(default)]
+    #[arg(long, default_value = "")]
     #[ts(as = "Option<String>", optional)]
     pub summary: String,
     #[serde(default)]
+    #[arg(long)]
     pub category: Option<String>,
     #[serde(default)]
+    #[arg(long)]
     pub doi: Option<String>,
     #[serde(default)]
+    #[arg(long)]
     pub url: Option<String>,
     #[serde(default)]
+    #[arg(long, num_args = 0..)]
     pub tags: Option<Vec<String>>,
 }
 
@@ -544,12 +552,6 @@ pub fn get_categories(conn: &Connection) -> Result<Vec<String>> {
     store::get_categories(conn)
 }
 
-/// `GET /api/categories` envelope; the CLI `categories` command emits the bare array.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct CategoriesResponse {
-    pub categories: Vec<String>,
-}
-
 /// Latest papers whose JSON tags include `label`, case-insensitively. Order:
 /// published DESC (undated last), then paper_id DESC for determinism.
 pub fn get_papers_by_tag(conn: &Connection, label: &str) -> Result<Vec<PaperDetails>> {
@@ -748,7 +750,7 @@ pub fn source_fetch_url(paper: &PaperDetails) -> Result<&str> {
 
 /// Receipt for one full-text ingest attempt — the wire shape route, CLI and MCP
 /// all emit (`{source_id, version, indexed}` + `chars` or `reason`).
-#[derive(Debug, Serialize, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct FullTextReceipt {
     pub source_id: String,
     pub version: i64,
@@ -865,12 +867,7 @@ pub fn full_text_backfill_count(conn: &Connection) -> Result<i64> {
 
 // ── route envelopes ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
-pub struct PapersListing {
-    pub papers: Vec<PaperDetails>,
-}
-
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PaperVersionsResponse {
     pub source_id: String,
     pub latest_version: i64,
@@ -891,23 +888,25 @@ pub fn version_listing(
     )
 }
 
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DoiCandidates {
     pub candidates: Vec<store::DoiVersionCandidate>,
 }
 
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct FullTextPending {
     pub pending: i64,
+    /// Up to `limit` of the backlog's source ids.
+    pub candidates: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct SavedSourceIds {
     pub saved_source_ids: Vec<String>,
 }
 
 /// Delete-paper receipt — `DELETE /api/papers/{id}` and MCP `delete_paper`.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedPaperReceipt {
     pub deleted: String,
 }

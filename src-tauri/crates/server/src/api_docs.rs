@@ -298,7 +298,7 @@ fn cell(s: &str) -> String {
 /// One `##` section: a table of `arms`, joined to `docs` by method + path.
 fn section(
     title: &str,
-    link: &str,
+    source: &str,
     arms: &[(String, String)],
     docs: &HashMap<String, Handler>,
     seen: &mut HashSet<String>,
@@ -330,9 +330,37 @@ fn section(
         return String::new();
     }
     format!(
-        "\n## {title}\n\nSource: [`{link}`](../src-tauri/crates/server/src/{link})\n\n\
+        "\n## {title}\n\nSource: {source}\n\n\
          | Method | Path | Body | Response | Notes |\n|---|---|---|---|---|\n{rows}"
     )
+}
+
+/// `[`{link}`](...)` for a file under `crates/server/src`.
+fn server_source(link: &str) -> String {
+    format!("[`{link}`](../src-tauri/crates/server/src/{link})")
+}
+
+/// The declared ops (`#[derive(Op)]`), routed before every arm; sorted, since
+/// link order isn't stable.
+fn ops_section(seen: &mut HashSet<String>) -> String {
+    let mut ops: Vec<_> = linxiv_core::op::OPS.iter().collect();
+    ops.sort_by_key(|o| (o.path, o.method));
+    let arms: Vec<_> = ops
+        .iter()
+        .map(|o| (o.method.to_string(), o.path.to_string()))
+        .collect();
+    let docs = ops
+        .iter()
+        .map(|o| {
+            let h = Handler {
+                notes: o.doc.to_string(),
+                ..Handler::default()
+            };
+            (key(o.method, o.path), h)
+        })
+        .collect();
+    let source = "[`linxiv_core::op::OPS`](../src-tauri/crates/core/src/op.rs)";
+    section("ops", source, &arms, &docs, seen)
 }
 
 pub(crate) fn render() -> String {
@@ -345,6 +373,7 @@ pub(crate) fn render() -> String {
     files.sort();
     let mut seen = HashSet::new();
     let mut out = HEADER.to_string();
+    out.push_str(&ops_section(&mut seen));
     for path in files {
         let src = std::fs::read_to_string(&path).expect("read route file");
         let src = non_test(&src);
@@ -354,10 +383,9 @@ pub(crate) fn render() -> String {
         } else {
             stem.replace('_', "-")
         };
-        let link = format!("route/{stem}.rs");
         out.push_str(&section(
             &title,
-            &link,
+            &server_source(&format!("route/{stem}.rs")),
             &segment_arms(src),
             &handlers(src),
             &mut seen,
@@ -368,7 +396,7 @@ pub(crate) fn render() -> String {
     let headless = non_test(&headless);
     out.push_str(&section(
         "headless only",
-        "bin/headless.rs",
+        &server_source("bin/headless.rs"),
         &headless_arms(headless),
         &handlers(headless),
         &mut seen,

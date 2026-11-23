@@ -3,6 +3,7 @@ pub mod error;
 pub mod formats;
 pub mod graph;
 pub mod models;
+pub mod op;
 pub mod recognize;
 pub mod service;
 pub mod sources;

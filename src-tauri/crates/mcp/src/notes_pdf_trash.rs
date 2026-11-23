@@ -1,25 +1,21 @@
-//! Notes + PDF + trash + import_pdf tools cluster. Wire shapes are the canonical
+//! Notes + trash + import_pdf tools cluster. Wire shapes are the canonical
 //! core serializers shared with route/CLI; refusals map to `invalid_params` with the exact message.
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_router, ErrorData};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
 
 use linxiv_core::config;
 use linxiv_core::error::CoreError;
 use linxiv_core::models::{NoteIn, NoteUpdateIn};
 use linxiv_core::service::{
-    editor_project as svc_editor, files as svc_files, note as svc_note, paper as svc_paper,
-    paper_import, project as svc_project,
+    editor_project as svc_editor, note as svc_note, paper as svc_paper, paper_import,
+    project as svc_project,
 };
 
 use crate::util::{core_err, guard_err, invalid, json_ok};
 use crate::Server;
-
-/// Cap on `list_pdfs` rows, matching `GET /api/pdfs`.
-const SAVED_PDF_LIST_CAP: usize = 200;
 
 /// Shared trash-tool guard: the project must exist and be soft-deleted.
 fn require_trashed_project(conn: &rusqlite::Connection, id: i64) -> Result<(), ErrorData> {
@@ -85,13 +81,6 @@ pub struct ProjectIdParams {
     pub project_id: i64,
 }
 
-/// Tools that take only a paper source id.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PaperIdParams {
-    /// The paper source id (e.g. "arxiv:2204.12985").
-    pub paper_id: String,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct HardDeletePaperParams {
     /// The paper source id (e.g. "arxiv:2204.12985").
@@ -108,26 +97,6 @@ pub struct HardDeleteProjectParams {
     /// Skip the trash: delete even if the project is active. Irreversible.
     #[serde(default)]
     pub force: bool,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct GetPdfPathParams {
-    /// The paper source id (e.g. "arxiv:2204.12985").
-    pub paper_id: String,
-    /// Specific version number (defaults to latest).
-    #[serde(default)]
-    pub version: Option<i64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct DownloadPdfParams {
-    /// The paper source id (e.g. "arxiv:2204.12985").
-    pub paper_id: String,
-    /// Direct URL to the PDF file.
-    pub url: String,
-    /// Specific version number (defaults to latest).
-    #[serde(default)]
-    pub version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -151,7 +120,7 @@ impl Server {
             let source_fk =
                 svc_paper::resolve_source_fk(conn, &p.paper_id).map_err(|e| match e {
                     e @ CoreError::PaperNotFound(_) => {
-                        invalid(format!("{e}. Run fetch_paper first."))
+                        invalid(format!("{e}. Run source_fetch first."))
                     }
                     other => core_err(other),
                 })?;
@@ -270,108 +239,6 @@ impl Server {
             .map_err(core_err)?;
             json_ok(&notes)
         })
-    }
-
-    // Route parity: `GET /api/papers/{}/pdf-path`.
-    #[tool(description = "Get the local filesystem path for a paper's PDF, if downloaded.")]
-    pub async fn get_pdf_path(
-        &self,
-        Parameters(p): Parameters<GetPdfPathParams>,
-    ) -> Result<String, ErrorData> {
-        let pdf_dir = self.pdf_dir.clone();
-        self.with_conn(|conn| {
-            let (sid, ver, custom) = svc_paper::pdf_ref(conn, &p.paper_id, p.version)
-                .map_err(core_err)?
-                .ok_or_else(|| {
-                    crate::util::guard_err(CoreError::PaperNotFound(p.paper_id.clone()))
-                })?;
-            let path = svc_files::pdf_path(&pdf_dir, &sid, ver, custom.as_deref());
-            // Canonical location envelope, shared with `pdf path` and the route.
-            json_ok(&svc_files::PdfLocation {
-                source_id: sid,
-                version: ver,
-                path,
-            })
-        })
-    }
-
-    // Route parity: `POST /api/papers/import/pdf-url`.
-    #[tool(description = "Download a PDF for a paper and save it to the managed PDF directory.")]
-    pub async fn download_pdf(
-        &self,
-        Parameters(p): Parameters<DownloadPdfParams>,
-    ) -> Result<String, ErrorData> {
-        let pdf_dir = self.pdf_dir.clone();
-        // Resolve the paper (and its concrete version) under the lock, then drop
-        // it before the network download — the mutex must not span the await.
-        let (source_id, ver) = self.with_conn(|conn| {
-            svc_paper::pdf_ref(conn, &p.paper_id, p.version)
-                .map_err(core_err)?
-                .ok_or_else(|| crate::util::guard_err(CoreError::PaperNotFound(p.paper_id.clone())))
-                .map(|(sid, ver, _)| (sid, ver))
-        })?;
-        let max_pdf_bytes = config::UserSettings::load()
-            .map_err(core_err)?
-            .pdf_save_limit_bytes();
-        let path = svc_files::download_pdf(&pdf_dir, &source_id, ver, &p.url, max_pdf_bytes)
-            .await
-            .map_err(core_err)?;
-        let path_str = path.to_string_lossy().into_owned();
-        self.with_conn(|conn| {
-            svc_paper::mark_pdf_saved(conn, &source_id, &path_str, ver).map_err(core_err)
-        })?;
-        json_ok(&svc_files::PdfLocation {
-            source_id,
-            version: ver,
-            path: Some(path),
-        })
-    }
-
-    // Route parity: `GET /api/pdfs`.
-    #[tool(
-        description = "List every paper whose PDF is stored on disk, with file sizes, largest \
-                       first (capped at 200)."
-    )]
-    pub async fn list_pdfs(&self) -> Result<String, ErrorData> {
-        let pdf_dir = self.pdf_dir.clone();
-        // Pull the rows under the lock; the files are stat'd after it is released.
-        let papers = self
-            .with_conn(|conn| svc_paper::list_pdf_papers(conn))
-            .map_err(core_err)?;
-        let mut pdfs = svc_files::saved_pdf_sizes(&pdf_dir, papers);
-        pdfs.truncate(SAVED_PDF_LIST_CAP);
-        json_ok(&svc_files::SavedPdfListing { pdfs })
-    }
-
-    // Route parity: `DELETE /api/pdfs/{}`.
-    #[tool(
-        description = "Delete a paper's stored PDF files from disk — every version — keeping the \
-                       paper record itself."
-    )]
-    pub async fn delete_pdf(
-        &self,
-        Parameters(p): Parameters<PaperIdParams>,
-    ) -> Result<String, ErrorData> {
-        let pdf_dir = self.pdf_dir.clone();
-        self.with_conn(|conn| {
-            // guard_err: PaperNotFound → invalid-params, Internal (DB/FS) stays internal.
-            if !svc_paper::delete_saved_pdfs(conn, &pdf_dir, &p.paper_id)
-                .map_err(crate::util::guard_err)?
-            {
-                return Err(invalid("PDF is outside managed storage"));
-            }
-            json_ok(&json!({ "deleted": true, "paper_id": p.paper_id }))
-        })
-    }
-
-    #[tool(description = "Report total PDF storage usage for all managed PDFs.")]
-    pub async fn get_pdf_storage(&self) -> Result<String, ErrorData> {
-        let mb = svc_files::pdf_storage_mb(&self.pdf_dir);
-        let storage_mb = (mb * 1000.0).round() / 1000.0;
-        json_ok(&json!({
-            "storage_mb": storage_mb,
-            "pdf_dir": self.pdf_dir.to_string_lossy(),
-        }))
     }
 
     // Route parity: `GET /api/trash`.
@@ -518,9 +385,9 @@ mod tests {
 
     use linxiv_core::models::PaperMetadata;
     use linxiv_core::storage;
-    use serde_json::Value;
 
     use super::*;
+    use serde_json::json;
 
     /// In-memory DB with a scratch PDF dir; tool methods called directly,
     /// not dispatched through the router.
@@ -532,17 +399,6 @@ mod tests {
             pdf_dir,
             tool_router: Server::tools_notes_pdf_trash(),
         }
-    }
-
-    /// Unique scratch dir (no tempfile dep): nanos-suffixed under the system temp.
-    fn scratch() -> std::path::PathBuf {
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let d = std::env::temp_dir().join(format!("linxiv_mcp_pdfs_{n}"));
-        std::fs::create_dir_all(&d).unwrap();
-        d
     }
 
     /// Hard-deleting an active paper/project is refused without `force` and
@@ -612,53 +468,5 @@ mod tests {
         srv.hard_delete_project_from_trash(Parameters(project(true)))
             .await
             .unwrap_err();
-    }
-
-    /// A managed PDF is listed with its size, then deleted off disk while the
-    /// paper row survives; an unknown id is refused.
-    #[tokio::test]
-    async fn list_then_delete_a_managed_pdf() {
-        let dir = scratch();
-        let srv = server(dir.clone());
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:1",
-            "version": 1,
-            "title": "T",
-            "authors": ["A"],
-            "published": "2024-01-01",
-            "summary": "S",
-        }))
-        .unwrap();
-        srv.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
-            .unwrap();
-        let path = dir.join(svc_paper::pdf_on_disk_name("arxiv:1", 1));
-        std::fs::write(&path, b"%PDF").unwrap();
-        srv.with_conn(|conn| {
-            svc_paper::mark_pdf_saved(conn, "arxiv:1", &path.to_string_lossy(), 1)
-        })
-        .unwrap();
-
-        let listed: Value = serde_json::from_str(&srv.list_pdfs().await.unwrap()).unwrap();
-        assert_eq!(listed["pdfs"].as_array().unwrap().len(), 1);
-        assert_eq!(listed["pdfs"][0]["source_id"], json!("arxiv:1"));
-        assert_eq!(listed["pdfs"][0]["size_bytes"], json!(4));
-
-        srv.delete_pdf(Parameters(PaperIdParams {
-            paper_id: "arxiv:1".to_string(),
-        }))
-        .await
-        .unwrap();
-        assert!(!path.exists());
-        let listed: Value = serde_json::from_str(&srv.list_pdfs().await.unwrap()).unwrap();
-        assert_eq!(listed["pdfs"], json!([]));
-
-        let err = srv
-            .delete_pdf(Parameters(PaperIdParams {
-                paper_id: "arxiv:nope".to_string(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.message.as_ref(), "Paper arxiv:nope not found");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

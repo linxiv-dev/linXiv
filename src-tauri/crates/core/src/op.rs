@@ -1,0 +1,449 @@
+//! Operations: one `#[derive(Op)]` declaration per params struct, collected in
+//! [`OPS`]. The router, CLI and MCP server build their surfaces from it.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use rusqlite::Connection as Conn;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+use crate::error::{CoreError, Result};
+use crate::service::db_admin::Db;
+
+pub use crate::register_op;
+pub use junc_opt::Op;
+#[doc(hidden)]
+pub use {clap, linkme, rusqlite::Connection, serde_json::Value};
+
+/// Every declared operation, collected at link time.
+#[linkme::distributed_slice]
+pub static OPS: [OpEntry];
+
+/// A declared operation: built from the request, then run by a door.
+pub trait Op: Sized + Send + 'static {
+    /// Path segments (the whole path, split on `/`), the raw query string, the JSON body.
+    fn from_route(segs: &[&str], query: &str, body: Option<&Value>) -> Result<Self>;
+    /// The work this op does.
+    fn run(self) -> Job;
+}
+
+/// Who may call an op over iroh Remote Query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remote {
+    /// Not served remotely.
+    Closed,
+    /// Any querying role.
+    Read,
+    /// The read-write role.
+    Write,
+    /// Fetches from an external provider on the node's quota.
+    Provider,
+}
+
+/// What an async op gets: the shared database and the managed PDF directory.
+#[derive(Clone)]
+pub struct Host {
+    pub db: Arc<Db>,
+    pub pdf_dir: PathBuf,
+}
+
+impl Host {
+    /// Run `f` with the connection on a blocking thread (long file work).
+    pub async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || db.try_with(f)?)
+            .await
+            .map_err(|e| CoreError::Internal(e.to_string()))?
+    }
+}
+
+/// A boxed `Send` future, as async ops return.
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Parsed input, ready to run.
+pub enum Job {
+    /// Runs under the connection lock.
+    Db(Box<dyn FnOnce(&mut Connection) -> Result<Value> + Send>),
+    /// Awaits outside the lock (network); takes the lock itself when needed.
+    Host(Box<dyn FnOnce(Host) -> BoxFuture<Result<Value>> + Send>),
+}
+
+impl Job {
+    /// Run on `host`; a `Db` job blocks on the lock in place.
+    pub async fn exec(self, host: Host) -> Result<Value> {
+        match self {
+            Job::Db(f) => host.db.try_with(f)?,
+            Job::Host(f) => f(host).await,
+        }
+    }
+}
+
+/// One operation, type-erased. Built by `#[derive(Op)]`.
+pub struct OpEntry {
+    pub method: &'static str,
+    /// `{name}` segments bind to the field of that name.
+    pub path: &'static str,
+    pub noun: &'static str,
+    pub verb: &'static str,
+    /// Back-compat CLI paths: `[noun, verb]`, or `[word]` for a top-level command.
+    pub aliases: &'static [&'static [&'static str]],
+    pub mcp: &'static str,
+    /// The struct's doc comment.
+    pub doc: &'static str,
+    pub remote: Remote,
+    /// Schema of the whole params struct (MCP input).
+    pub input: fn(&mut SchemaGenerator) -> Schema,
+    /// Schema of what `run` returns.
+    pub output: fn(&mut SchemaGenerator) -> Schema,
+    pub route: fn(&[&str], &str, Option<&Value>) -> Result<Job>,
+    /// From the params struct as one JSON object (MCP arguments).
+    pub call: fn(Value) -> Result<Job>,
+    pub cli_args: fn(clap::Command) -> clap::Command,
+    pub cli_call: fn(&clap::ArgMatches) -> Result<Job>,
+    /// The params struct's TypeScript declaration, when it derives `TS`.
+    pub ts: fn(&ts_rs::Config) -> Option<String>,
+}
+
+impl OpEntry {
+    /// Whether a successful call changes state (and so nudges share sync).
+    pub fn mutates(&self) -> bool {
+        self.method != "GET"
+    }
+
+    fn literal_segments(&self) -> usize {
+        pattern(self.path).filter(|s| !s.starts_with('{')).count()
+    }
+
+    fn matches(&self, segs: &[&str]) -> bool {
+        let want: Vec<&str> = pattern(self.path).collect();
+        let Some(spans) = spans(&want, segs.len()) else {
+            return false;
+        };
+        want.iter().zip(spans).all(|(w, (a, b))| {
+            if w.starts_with('{') {
+                segs[a..b].iter().all(|g| !g.is_empty())
+            } else {
+                segs[a..b] == [*w]
+            }
+        })
+    }
+}
+
+impl std::fmt::Debug for OpEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.method, self.path)
+    }
+}
+
+/// The op serving `method` on these path segments; literal segments beat params.
+pub fn find(method: &str, segs: &[&str]) -> Option<&'static OpEntry> {
+    OPS.iter()
+        .filter(|o| o.method == method && o.matches(segs))
+        .max_by_key(|o| o.literal_segments())
+}
+
+fn pattern(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|s| !s.is_empty())
+}
+
+/// The `segs` range each pattern segment covers: one each, except a `{name..}`
+/// segment, which takes one or more. None when the counts can't line up.
+fn spans(want: &[&str], got: usize) -> Option<Vec<(usize, usize)>> {
+    let rest = want.iter().position(|w| w.ends_with("..}"));
+    let fixed = want.len() - usize::from(rest.is_some());
+    let wide = match rest {
+        Some(_) if got > fixed => got - fixed,
+        None if got == fixed => 1,
+        _ => return None,
+    };
+    let mut at = 0;
+    Some(
+        (0..want.len())
+            .map(|i| {
+                let n = if Some(i) == rest { wide } else { 1 };
+                at += n;
+                (at - n, at)
+            })
+            .collect(),
+    )
+}
+
+// ---- what the `register_op!` expansion calls ----------------------------
+
+#[doc(hidden)]
+pub struct ByRef;
+#[doc(hidden)]
+pub struct ByMut;
+#[doc(hidden)]
+pub struct NoArgs;
+#[doc(hidden)]
+pub struct NoArgsMut;
+#[doc(hidden)]
+pub struct Async;
+
+/// A run fn: `(&Connection | &mut Connection [, &Params]) -> Result<Output>`,
+/// or `async (Host, Params) -> Result<Output>`. `M` only tells the shapes apart.
+pub trait Run<P, O, M> {
+    fn job(self, p: P) -> Job;
+}
+
+fn to_value<O: Serialize>(out: Result<O>) -> Result<Value> {
+    serde_json::to_value(out?).map_err(|e| CoreError::Internal(e.to_string()))
+}
+
+impl<P, O, F> Run<P, O, ByRef> for F
+where
+    P: Send + 'static,
+    O: Serialize,
+    F: Fn(&Conn, &P) -> Result<O> + Send + 'static,
+{
+    fn job(self, p: P) -> Job {
+        Job::Db(Box::new(move |conn| to_value(self(conn, &p))))
+    }
+}
+
+impl<P, O, F> Run<P, O, ByMut> for F
+where
+    P: Send + 'static,
+    O: Serialize,
+    F: Fn(&mut Conn, &P) -> Result<O> + Send + 'static,
+{
+    fn job(self, p: P) -> Job {
+        Job::Db(Box::new(move |conn| to_value(self(conn, &p))))
+    }
+}
+
+impl<P, O, F> Run<P, O, NoArgs> for F
+where
+    O: Serialize,
+    F: Fn(&Conn) -> Result<O> + Send + 'static,
+{
+    fn job(self, _: P) -> Job {
+        Job::Db(Box::new(move |conn| to_value(self(conn))))
+    }
+}
+
+impl<P, O, F> Run<P, O, NoArgsMut> for F
+where
+    O: Serialize,
+    F: Fn(&mut Conn) -> Result<O> + Send + 'static,
+{
+    fn job(self, _: P) -> Job {
+        Job::Db(Box::new(move |conn| to_value(self(conn))))
+    }
+}
+
+impl<P, O, F, Fut> Run<P, O, Async> for F
+where
+    P: Send + 'static,
+    O: Serialize,
+    F: Fn(Host, P) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<O>> + Send + 'static,
+{
+    fn job(self, p: P) -> Job {
+        Job::Host(Box::new(move |host| {
+            Box::pin(async move { to_value(self(host, p).await) })
+        }))
+    }
+}
+
+#[doc(hidden)]
+pub fn output_schema<P, O: JsonSchema, M>(_: impl Run<P, O, M>, g: &mut SchemaGenerator) -> Schema {
+    g.subschema_for::<O>()
+}
+
+/// Picks [`HasTs`] when `T: TS`, else falls back to [`NoTs`] (autoref).
+#[doc(hidden)]
+pub struct TsProbe<T>(pub std::marker::PhantomData<T>);
+
+#[doc(hidden)]
+pub trait HasTs {
+    fn ts_decl(&self, cfg: &ts_rs::Config) -> Option<String>;
+}
+
+impl<T: ts_rs::TS> HasTs for TsProbe<T> {
+    fn ts_decl(&self, cfg: &ts_rs::Config) -> Option<String> {
+        Some(T::decl(cfg))
+    }
+}
+
+#[doc(hidden)]
+pub trait NoTs {
+    fn ts_decl(&self, _: &ts_rs::Config) -> Option<String> {
+        None
+    }
+}
+
+impl<T> NoTs for &TsProbe<T> {}
+
+#[doc(hidden)]
+pub fn route_job<T: Op>(segs: &[&str], query: &str, body: Option<&Value>) -> Result<Job> {
+    T::from_route(segs, query, body).map(Op::run)
+}
+
+#[doc(hidden)]
+pub fn args_job<T: Op + DeserializeOwned>(args: Value) -> Result<Job> {
+    T::deserialize(args)
+        .map(Op::run)
+        .map_err(|e| CoreError::Validation(e.to_string()))
+}
+
+#[doc(hidden)]
+pub fn cli_job<T: Op + clap::FromArgMatches>(m: &clap::ArgMatches) -> Result<Job> {
+    T::from_arg_matches(m)
+        .map(Op::run)
+        .map_err(|e| CoreError::Validation(e.to_string()))
+}
+
+/// Where an op's non-path fields come from: the query string or the JSON body.
+#[doc(hidden)]
+pub mod input {
+    use super::*;
+
+    /// The raw query string as `T`.
+    pub fn query<T: DeserializeOwned>(query: &str, _: Option<&Value>) -> Result<T> {
+        serde_urlencoded::from_str(query).map_err(|e| CoreError::Validation(e.to_string()))
+    }
+
+    /// The JSON body as `T`; no body reads as `{}`.
+    pub fn body<T: DeserializeOwned>(_: &str, body: Option<&Value>) -> Result<T> {
+        match body {
+            Some(v) => T::deserialize(v),
+            None => T::deserialize(Value::Object(Default::default())),
+        }
+        .map_err(|e| CoreError::Validation(e.to_string()))
+    }
+}
+
+/// A list field read from a JSON array or one comma-separated string (a query value).
+pub fn comma_list<'de, D, T>(de: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: std::str::FromStr + serde::Deserialize<'de>,
+    T::Err: std::fmt::Display,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Raw<T> {
+        List(Vec<T>),
+        Joined(String),
+    }
+    match <Raw<T> as serde::Deserialize>::deserialize(de)? {
+        Raw::List(v) => Ok(v),
+        Raw::Joined(s) => s
+            .split(',')
+            .filter(|w| !w.is_empty())
+            .map(|w| w.parse().map_err(serde::de::Error::custom))
+            .collect(),
+    }
+}
+
+/// Path param `name` of `path`, read from `segs` (a `{name..}` param joins its segments).
+#[doc(hidden)]
+pub fn path_param<T: std::str::FromStr>(path: &str, segs: &[&str], name: &str) -> Result<T> {
+    let want: Vec<&str> = pattern(path).collect();
+    let raw = spans(&want, segs.len())
+        .and_then(|spans| {
+            let i = want.iter().position(|w| {
+                w.strip_prefix('{')
+                    .and_then(|w| w.strip_suffix('}'))
+                    .is_some_and(|w| w.trim_end_matches("..") == name)
+            })?;
+            let (a, b) = spans[i];
+            Some(segs[a..b].join("/"))
+        })
+        .unwrap_or_default();
+    raw.parse()
+        .map_err(|_| CoreError::Validation(format!("Invalid path parameter: {raw:?}")))
+}
+
+/// What `#[derive(Op)]` expands to: the `Op` impl and the registry entry.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! register_op {
+    (
+        ty: $ty:ident, method: $method:ident, path: $path:literal,
+        noun: $noun:literal, verb: $verb:literal, mcp: $mcp:literal, doc: $doc:literal,
+        remote: $remote:ident, aliases: [$([$($aw:literal),+]),*], run: $run:expr,
+        path_fields: [$($pf:ident),*], fields: $from:ident $fields:ident { $($ff:ident),* },
+    ) => {
+        impl $crate::op::Op for $ty {
+            fn from_route(
+                _segs: &[&str],
+                query: &str,
+                body: Option<&$crate::op::Value>,
+            ) -> $crate::error::Result<Self> {
+                let _fields: $fields = $crate::op::input::$from(query, body)?;
+                Ok($ty {
+                    $($pf: $crate::op::path_param($path, _segs, stringify!($pf))?,)*
+                    $($ff: _fields.$ff,)*
+                })
+            }
+            fn run(self) -> $crate::op::Job {
+                $crate::op::Run::<$ty, _, _>::job($run, self)
+            }
+        }
+
+        #[$crate::op::linkme::distributed_slice($crate::op::OPS)]
+        #[linkme(crate = $crate::op::linkme)]
+        static ENTRY: $crate::op::OpEntry = $crate::op::OpEntry {
+            method: stringify!($method),
+            path: $path,
+            noun: $noun,
+            verb: $verb,
+            aliases: &[$(&[$($aw),+]),*],
+            mcp: $mcp,
+            doc: $doc,
+            remote: $crate::op::Remote::$remote,
+            input: |g| g.root_schema_for::<$ty>(),
+            output: |g| $crate::op::output_schema::<$ty, _, _>($run, g),
+            route: $crate::op::route_job::<$ty>,
+            call: $crate::op::args_job::<$ty>,
+            cli_args: <$ty as $crate::op::clap::Args>::augment_args,
+            cli_call: $crate::op::cli_job::<$ty>,
+            ts: |cfg| {
+                #[allow(unused_imports)] // only one of the two resolves per type
+                use $crate::op::{HasTs as _, NoTs as _};
+                (&$crate::op::TsProbe::<$ty>(::std::marker::PhantomData)).ts_decl(cfg)
+            },
+        };
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comma_lists_read_arrays_and_joined_strings() {
+        #[derive(serde::Deserialize)]
+        struct Q {
+            #[serde(default, deserialize_with = "comma_list")]
+            ids: Vec<String>,
+        }
+        let q: Q = input::query("ids=a,,b%2Fc", None).unwrap();
+        assert_eq!(q.ids, ["a", "b/c"]);
+        let q: Q = input::body("", Some(&serde_json::json!({"ids": ["a,b"]}))).unwrap();
+        assert_eq!(q.ids, ["a,b"]);
+        let q: Q = input::query("", None).unwrap();
+        assert!(q.ids.is_empty());
+    }
+
+    #[test]
+    fn rest_params_take_the_middle_segments() {
+        let path = "/api/trash/{source_id..}/restore";
+        let segs = ["api", "trash", "math-ph", "0309136", "restore"];
+        let id: String = path_param(path, &segs, "source_id").unwrap();
+        assert_eq!(id, "math-ph/0309136");
+        let want: Vec<&str> = pattern(path).collect();
+        assert!(spans(&want, 3).is_none());
+        assert_eq!(spans(&want, 4).unwrap()[2], (2, 3));
+    }
+}

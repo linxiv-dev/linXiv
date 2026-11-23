@@ -17,7 +17,11 @@ const HEADER: &str = "\
 
 /// `export type X = ...;` for one `TS` type, blank-line separated.
 fn decl<T: TS + ?Sized>() -> String {
-    format!("\nexport {}\n", pretty(T::decl(&cfg())))
+    export(T::decl(&cfg()))
+}
+
+fn export(decl: String) -> String {
+    format!("\nexport {}\n", pretty(decl))
 }
 
 /// Break ts-rs's one-line object body to one member per line so a drifted
@@ -85,9 +89,7 @@ pub(crate) fn render() -> String {
     let mut out = String::from(HEADER);
     out.push_str(&decl::<PaperDetails>());
     out.push_str(&decl::<SearchResultOut>());
-    out.push_str(&decl::<ArxivSearchResponse>());
-    out.push_str(&decl::<ArxivFetchResponse>());
-    out.push_str(&decl::<OpenAlexSearchResponse>());
+    out.push_str(&decl::<linxiv_core::service::source_ops::FetchedPaper>());
     out.push_str(&decl::<Status>());
     out.push_str(&decl::<ProjectOut>());
     out.push_str(&decl::<NoteDetails>());
@@ -134,15 +136,15 @@ pub(crate) fn render() -> String {
     out.push_str(&decl::<linxiv_core::service::files::SavedPdf>());
     out.push_str(&decl::<linxiv_core::service::author::MergeCandidates>());
     // papers / uploads / pdfs route group
-    out.push_str(&decl::<linxiv_core::service::paper::PapersListing>());
     out.push_str(&decl::<
         linxiv_core::storage::queries::paper::PaperVersionMeta,
     >());
     out.push_str(&decl::<linxiv_core::service::paper::PaperVersionsResponse>());
     out.push_str(&decl::<linxiv_core::service::paper::DoiCandidates>());
     out.push_str(&decl::<linxiv_core::service::paper::FullTextPending>());
-    out.push_str(&decl::<crate::route::papers::FullTextDiffResponse>());
-    out.push_str(&decl::<crate::route::papers::DiffHunk>());
+    out.push_str(&decl::<linxiv_core::service::paper_ops::FullTextDiffResponse>());
+    out.push_str(&decl::<linxiv_core::service::paper_ops::DiffHunk>());
+    out.push_str(&decl::<linxiv_core::service::paper_ops::PaperKey>());
     out.push_str(&decl::<linxiv_core::service::paper::SavedSourceIds>());
     out.push_str(&decl::<linxiv_core::service::paper::DeletedPaperReceipt>());
     out.push_str(&decl::<linxiv_core::service::project::RemovedFromProjects>());
@@ -160,12 +162,11 @@ pub(crate) fn render() -> String {
     out.push_str(&decl::<linxiv_core::service::project::BulkAddReceipt>());
     out.push_str(&decl::<linxiv_core::service::tag::TagsResponse>());
     out.push_str(&decl::<linxiv_core::service::tag::TagDetail>());
-    out.push_str(&decl::<AuthorsResponse>());
     out.push_str(&decl::<AuthorMergeResponse>());
+    out.push_str(&decl::<linxiv_core::service::author_ops::AuthorUpdated>());
+    out.push_str(&decl::<linxiv_core::service::author_ops::DeletedAuthor>());
     // sources/notes/reading-status/annotations route envelopes
     out.push_str(&decl::<PaperMetadata>());
-    out.push_str(&decl::<OpenAlexSaveResponse>());
-    out.push_str(&decl::<DoiResolveResponse>());
     out.push_str(&decl::<DoiSaveResponse>());
     out.push_str(&decl::<linxiv_core::service::note::NoteListResponse>());
     out.push_str(&decl::<linxiv_core::service::note::NoteGetResponse>());
@@ -205,8 +206,6 @@ pub(crate) fn render() -> String {
     // `parse_body` structs. Share's bodies stay hand-parsed (bespoke per-field
     // 422 contract); SearchStateBody and the free-form settings patch carry
     // untyped JSON and stay hand-written in src/types/api.ts.
-    out.push_str(&decl::<crate::route::papers::PaperSavedBody>());
-    out.push_str(&decl::<crate::route::papers::PaperMergeBody>());
     out.push_str(&decl::<linxiv_core::service::paper::RepairFields>());
     out.push_str(&decl::<crate::route::versions::VersionsCheckBody>());
     out.push_str(&decl::<crate::route::versions::VersionsAckBody>());
@@ -219,26 +218,12 @@ pub(crate) fn render() -> String {
     out.push_str(&decl::<crate::route::uploads::ImportPreviewBody>());
     out.push_str(&decl::<crate::route::uploads::ImportCommitBody>());
     out.push_str(&decl::<crate::route::orcid::OrcidBackfillBody>());
-    out.push_str(&decl::<crate::route::tags::TagCreateBody>());
-    out.push_str(&decl::<crate::route::tags::PaperTagsBody>());
-    out.push_str(&decl::<crate::route::storage::StorageBackupBody>());
-    out.push_str(&decl::<crate::route::storage::StorageRestoreBody>());
-    out.push_str(&decl::<crate::route::storage::StorageImportBody>());
-    out.push_str(&decl::<crate::route::sources::ArxivSearchBody>());
-    out.push_str(&decl::<crate::route::sources::ArxivFetchBody>());
-    out.push_str(&decl::<crate::route::sources::OpenAlexSearchBody>());
-    out.push_str(&decl::<crate::route::sources::OpenAlexSaveBody>());
-    out.push_str(&decl::<crate::route::sources::CrossrefSearchBody>());
-    out.push_str(&decl::<crate::route::sources::DoiResolveBody>());
-    out.push_str(&decl::<crate::route::sources::DoiSaveBody>());
     out.push_str(&decl::<crate::route::feed::FeedDismissBody>());
     out.push_str(&decl::<crate::route::feed::FeedRuleCreateBody>());
     out.push_str(&decl::<crate::route::editor::CreateEditorProjectBody>());
     out.push_str(&decl::<crate::route::settings::EnvPatchBody>());
     out.push_str(&decl::<crate::route::notes::NoteCreateBody>());
     out.push_str(&decl::<crate::route::notes::NoteUpdateBody>());
-    out.push_str(&decl::<crate::route::authors::AuthorUpdateBody>());
-    out.push_str(&decl::<crate::route::authors::AuthorMergeBody>());
     out.push_str(&decl::<crate::route::annotations::AnnotationCreateBody>());
     out.push_str(&decl::<crate::route::annotations::AnnotationUpdateBody>());
     out.push_str(&decl::<crate::route::reading_status::ReadingStatusPutBody>());
@@ -247,6 +232,12 @@ pub(crate) fn render() -> String {
     out.push_str(&decl::<crate::route::projects::ProjectAddPaperBody>());
     out.push_str(&decl::<crate::route::projects::ProjectAddPapersBulkBody>());
     out.push_str(&decl::<crate::route::projects::ProjectExportBody>());
+    // Op params structs that derive `TS`, in path order.
+    let mut ops: Vec<_> = linxiv_core::op::OPS.iter().collect();
+    ops.sort_by_key(|o| (o.path, o.method));
+    for d in ops.iter().filter_map(|o| (o.ts)(&cfg())) {
+        out.push_str(&export(d));
+    }
     // Editor vault filesystem RPC (route/editor.rs) — request op + response.
     out.push_str(&decl::<linxiv_core::service::vault::FsOp>());
     out.push_str(&decl::<linxiv_core::service::vault::DirEntry>());

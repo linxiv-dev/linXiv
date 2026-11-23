@@ -21,28 +21,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use linxiv_core::error::CoreError;
-use linxiv_core::service::paper as svc_paper;
 
 use crate::state::AppState;
 
 pub(crate) mod annotations; // request-body structs rendered by ts_bindings
-pub(crate) mod authors; // request-body structs rendered by ts_bindings
+#[cfg(test)]
+mod authors; // author ops through route()
 pub(crate) mod editor; // request-body structs rendered by ts_bindings
 pub mod feed; // refresh reused by the headless bin's feed poll loop
 mod graph;
 pub(crate) mod history; // response + body types via ts_bindings
 pub(crate) mod notes; // request-body structs rendered by ts_bindings
 pub(crate) mod orcid; // request-body structs rendered by ts_bindings
-pub(crate) mod papers; // ingest_full_text reused by the background full-text worker
-pub(crate) mod pdfs; // resolve_pdf reused by remote_query's byte lane
+#[cfg(test)]
+mod papers; // paper ops through route()
+#[cfg(test)]
+mod pdfs; // pdf ops through route()
 pub(crate) mod projects; // request-body structs rendered by ts_bindings
 pub(crate) mod reading_status; // request-body structs rendered by ts_bindings
 mod search;
 pub(crate) mod settings; // request-body structs rendered by ts_bindings
 pub mod share; // ShareState + share_api command, managed beside AppState in main.rs
-pub(crate) mod sources; // request-body structs rendered by ts_bindings
-pub(crate) mod storage; // request-body structs rendered by ts_bindings
-pub(crate) mod tags; // request-body structs rendered by ts_bindings
+#[cfg(test)]
+mod sources; // source ops through route()
+#[cfg(test)]
+mod storage; // storage ops through route()
 mod trash;
 pub(crate) mod uploads; // request-body structs rendered by ts_bindings
 pub(crate) mod versions; // request-body structs rendered by ts_bindings
@@ -130,26 +133,17 @@ fn nudges_share_sync(req: &ApiRequest) -> bool {
     }
     let path = req.path.split('?').next().unwrap_or("");
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if let Some(op) = linxiv_core::op::find(&req.method, &segs) {
+        return op.mutates();
+    }
     match segs.as_slice() {
-        // arxiv search is the only search that can save (its body's `save`
-        // flag bulk-saves results); openalex saves via its separate /save arm.
-        ["api", "arxiv", "search"] => req
-            .body
-            .as_ref()
-            .and_then(|b| sources::ArxivSearchBody::deserialize(b).ok())
-            .is_some_and(|b| b.save),
-        ["api", "openalex" | "crossref", "search"]
-        | ["api", "doi", "resolve"]
-        | ["api", "papers", "saved"] => false,
         // Writes to state that shares never mirror (PAPER_TO_READING, search
         // UI state, the LaTeX editor's vault) — status clicks, every search,
         // and editor file ops would otherwise dial peers a few seconds later.
         ["api", "reading-status", ..] | ["api", "search", "state"] | ["api", "editor", ..] => false,
         // POSTs that write no library row, only an external file (or a
-        // throwaway temp): import preview, project export, DB backup.
-        ["api", "projects", "import", "preview"]
-        | ["api", "projects", _, "export"]
-        | ["api", "storage", "backup"] => false,
+        // throwaway temp): import preview, project export.
+        ["api", "projects", "import", "preview"] | ["api", "projects", _, "export"] => false,
         _ => true,
     }
 }
@@ -185,15 +179,14 @@ async fn route_inner(state: &AppState, req: &ApiRequest) -> Result<Value, ApiErr
         body: req.body.as_ref(),
     };
 
-    // Flat top-level arms (no resource subtree).
-    match (ctx.method, ctx.segs) {
-        ("GET", ["api", "stats"]) => return stats(state),
-        ("GET", ["api", "categories"]) => return categories(state),
-        _ => {}
+    // Declared ops (`linxiv_core::op::OPS`) first, then the hand-written groups.
+    if let Some(op) = linxiv_core::op::find(ctx.method, ctx.segs) {
+        let job = (op.route)(ctx.segs, raw_query, ctx.body)?;
+        return Ok(job.exec(state.host()).await?);
     }
 
     // Resource groups return None to pass. No two claim the same (method, path)
-    // — pdfs, uploads and papers all hold `/api/papers/*` arms — so try order is
+    // (several hold `/api/papers/*` arms), so try order is
     // free here; inside a group the generic `{id}` arms must come last.
     macro_rules! try_groups {
         ($($group:ident),+ $(,)?) => {$(
@@ -204,18 +197,12 @@ async fn route_inner(state: &AppState, req: &ApiRequest) -> Result<Value, ApiErr
     }
     try_groups!(
         uploads,
-        pdfs,
-        papers,
         projects,
         reading_status,
         notes,
         annotations,
-        tags,
-        authors,
-        sources,
         search,
         settings,
-        storage,
         trash,
         editor,
         feed,
@@ -226,21 +213,6 @@ async fn route_inner(state: &AppState, req: &ApiRequest) -> Result<Value, ApiErr
     );
 
     Err(ApiError::not_routed())
-}
-
-// ── reference arms (the worked example every group arm copies) ───────────────
-
-/// `GET /api/stats` — `service::stats` owns the envelope; all three surfaces emit it.
-fn stats(state: &AppState) -> Result<Value, ApiError> {
-    let s = state.with_conn(|conn| linxiv_core::service::stats::stats(conn))?;
-    serde_json::to_value(s).map_err(|e| ApiError::new(500, e.to_string()))
-}
-
-/// `GET /api/categories` — wraps the list in `{"categories": …}` (the CLI emits
-/// a bare array; the envelope divergence is deliberate).
-fn categories(state: &AppState) -> Result<Value, ApiError> {
-    let cats = state.with_conn(|conn| svc_paper::get_categories(conn))?;
-    to_value(&svc_paper::CategoriesResponse { categories: cats })
 }
 
 // ── path/query helpers ──────────────────────────────────────────────────────
@@ -259,19 +231,6 @@ pub fn split_segments(raw_path: &str) -> Vec<String> {
 /// Serialize a domain struct to JSON; an encode failure is a 500.
 pub(crate) fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, ApiError> {
     serde_json::to_value(v).map_err(|e| ApiError::new(500, e.to_string()))
-}
-
-/// `?version=` semantics: absent → None; present must be an int >= 1, else a
-/// 422 (not a silent fall-through to latest).
-pub(crate) fn q_version(ctx: &ReqCtx<'_>) -> Result<Option<i64>, ApiError> {
-    ctx.q("version")
-        .map(|v| {
-            v.parse::<i64>()
-                .ok()
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| ApiError::new(422, "version must be an integer >= 1"))
-        })
-        .transpose()
 }
 
 /// Parse a raw `k=v&k2=v2` query string, percent-decoding keys and values.
@@ -342,6 +301,9 @@ pub(crate) mod testutil {
 }
 
 #[cfg(test)]
+mod op_tests;
+
+#[cfg(test)]
 mod tests {
     use super::testutil::state;
     use super::*;
@@ -380,11 +342,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn categories_on_empty_db_wraps_empty_array() {
-        assert_eq!(
-            get(&state(), "/api/categories").await.unwrap(),
-            json!({ "categories": [] })
-        );
+    async fn categories_on_empty_db_is_an_empty_array() {
+        assert_eq!(get(&state(), "/api/categories").await.unwrap(), json!([]));
     }
 
     #[tokio::test]
@@ -419,32 +378,14 @@ mod tests {
             "/api/papers/arxiv:1",
             None
         )));
-        // POST-shaped lookups/searches are read-only — no nudge…
-        for p in [
-            "/api/arxiv/search",
-            "/api/openalex/search",
-            "/api/crossref/search",
-            "/api/doi/resolve",
-            "/api/papers/saved",
-        ] {
-            assert!(!nudges_share_sync(&nudge_req("POST", p, None)), "{p}");
+        // Source searches and DOI resolve are GETs now; a fetch that saves nudges.
+        for p in ["/api/arxiv/search", "/api/doi/resolve"] {
+            assert!(!nudges_share_sync(&nudge_req("GET", p, None)), "{p}");
         }
-        assert!(!nudges_share_sync(&nudge_req(
-            "POST",
-            "/api/arxiv/search?x=1",
-            Some(json!({ "save": false }))
-        )));
-        // …unless arxiv search's body actually saves the results. openalex
-        // has no save field on its search — always read-only.
         assert!(nudges_share_sync(&nudge_req(
             "POST",
-            "/api/arxiv/search",
-            Some(json!({ "query": "q", "save": true }))
-        )));
-        assert!(!nudges_share_sync(&nudge_req(
-            "POST",
-            "/api/openalex/search",
-            Some(json!({ "query": "q", "save": true }))
+            "/api/openalex/fetch",
+            None
         )));
         // Writes shares never mirror don't nudge either.
         assert!(!nudges_share_sync(&nudge_req(
@@ -463,11 +404,7 @@ mod tests {
             None
         )));
         // Read-the-DB, write-an-external-file POSTs don't nudge either.
-        for p in [
-            "/api/projects/import/preview",
-            "/api/projects/3/export",
-            "/api/storage/backup",
-        ] {
+        for p in ["/api/projects/import/preview", "/api/projects/3/export"] {
             assert!(!nudges_share_sync(&nudge_req("POST", p, None)), "{p}");
         }
         // But the actual project import (the real DB write) still does.

@@ -11,8 +11,7 @@ import type {
   FullTextReceipt,
   MergeReceipt,
   OkReceipt,
-  PaperMergeBody,
-  PaperSavedBody,
+  PaperMerge,
   SavedSourceIds,
   DeletedPaperReceipt,
   RemovedFromProjects,
@@ -48,13 +47,14 @@ export async function listPapers(
 ): Promise<PapersListing> {
   const order = sort ? `&sort=${sort.split("_")[0]}&dir=${sort.split("_")[1]}` : "";
   const proj = project !== undefined ? `&project=${project}` : "";
-  return libraryFetch<PapersListing>(
+  const papers = await libraryFetch<Paper[]>(
     `/api/papers?limit=${limit}&offset=${offset}${order}${proj}`
   );
+  return { papers };
 }
 
-// Server-side cap on GET /api/papers?limit=; project-scoped fetches use it so
-// membership, not a 200-paper window, decides what a page shows.
+// The window project-scoped fetches ask for, so membership, not a 200-paper
+// window, decides what a page shows.
 // ponytail: a single project >5000 papers is still windowed; page with offset=
 // if that ever becomes real.
 export const PAPER_LIMIT_MAX = 5000;
@@ -69,11 +69,8 @@ export function listProjectPapers(projectId: number): Promise<PapersListing> {
  *  Backs the search page's saved indicator. */
 export async function getSavedSourceIds(entryIds: string[]): Promise<string[]> {
   if (entryIds.length === 0) return [];
-  const body: PaperSavedBody = { source_ids: entryIds };
-  const data = await libraryFetch<SavedSourceIds>(
-    "/api/papers/saved",
-    { method: "POST", body: JSON.stringify(body) }
-  );
+  const ids = entryIds.map(encodeURIComponent).join(",");
+  const data = await libraryFetch<SavedSourceIds>(`/api/papers/saved?source_ids=${ids}`);
   return data.saved_source_ids;
 }
 
@@ -105,7 +102,7 @@ export async function mergePapers(
   winnerSfk: number,
   loserSfk: number
 ): Promise<MergeReceipt> {
-  const body: PaperMergeBody = { loser_source_fk: loserSfk };
+  const body: Omit<PaperMerge, "paper"> = { loser: String(loserSfk) };
   return libraryFetch<MergeReceipt>(`/api/papers/sfk/${winnerSfk}/merge`, {
     method: "POST",
     body: JSON.stringify(body),
@@ -145,9 +142,10 @@ export async function searchLibrary(
   q: string,
   limit = 50
 ): Promise<PapersListing> {
-  return libraryFetch<PapersListing>(
+  const papers = await libraryFetch<Paper[]>(
     `/api/papers/search?q=${encodeURIComponent(q)}&limit=${limit}`
   );
+  return { papers };
 }
 
 /** Core's `FullTextReceipt`. */
@@ -161,8 +159,8 @@ export async function fetchFullText(
   force = false
 ): Promise<FullTextReceipt> {
   return libraryFetch<FullTextReceipt>(
-    `/api/papers/${encodeURIComponent(sourceId)}/full-text${force ? "?force=true" : ""}`,
-    { method: "POST" }
+    `/api/papers/${encodeURIComponent(sourceId)}/full-text`,
+    { method: "POST", body: JSON.stringify({ force }) }
   );
 }
 

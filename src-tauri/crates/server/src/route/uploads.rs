@@ -66,7 +66,7 @@ fn attach_pdf(state: &AppState, source_id: &str, ctx: &ReqCtx<'_>) -> Result<Val
     let content = decode_b64(&b.file_b64)?;
     let pdf_dir = state.pdf_dir.clone();
     state.with_conn(|conn| -> Result<Value, ApiError> {
-        let paper = svc_paper::get(conn, &sid_key(source_id))?
+        let paper = svc_paper::get(conn, &svc_paper::PaperRef::source(source_id.to_string()))?
             .ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
         if !content.starts_with(b"%PDF") {
             return Err(ApiError::new(400, "Not a valid PDF"));
@@ -315,8 +315,6 @@ fn write_temp_lxproj(content: &[u8]) -> Result<PathBuf, ApiError> {
     }
     Err(ApiError::new(500, "could not create a unique temp file"))
 }
-
-use crate::route::papers::sid_key;
 
 #[cfg(test)]
 mod tests {

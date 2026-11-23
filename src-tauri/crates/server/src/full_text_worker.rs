@@ -20,7 +20,8 @@ use linxiv_core::models::PaperDetails;
 use linxiv_core::service::paper as svc_paper;
 use rusqlite::Connection;
 
-use crate::route::papers::{ingest_full_text, sid_key};
+use linxiv_core::service::paper_ops::ingest_full_text;
+
 use crate::state::AppState;
 
 const SETTING: &str = "full_text_worker_enabled";
@@ -140,7 +141,7 @@ pub async fn run(state: &AppState) {
             continue;
         }
         let sid = paper.source_id.clone();
-        match ingest_full_text(state, &paper).await {
+        match ingest_full_text(&state.host().db, &paper).await {
             Ok(receipt) => {
                 match (receipt.indexed, receipt.chars) {
                     (true, Some(0)) => {
@@ -165,7 +166,7 @@ pub async fn run(state: &AppState) {
                 nap(GAP).await;
             }
             Err(e) => {
-                eprintln!("[full-text] {sid} failed: {} {}", e.status, e.detail);
+                eprintln!("[full-text] {sid} failed: {} {e}", e.http_status());
                 // Only a failure that stands alone counts against this paper.
                 // During an outage every paper fails, and burning one attempt
                 // each would drop healthy papers for the rest of the session.
@@ -257,7 +258,7 @@ fn take_next(
         if !is_due(parked.get(&id), now) {
             continue;
         }
-        match svc_paper::get(conn, &sid_key(&id)) {
+        match svc_paper::get(conn, &svc_paper::PaperRef::source(id.clone())) {
             Ok(Some(paper)) if !paper.downloaded_source => return Some(paper),
             Ok(_) => {} // deleted, or indexed by another path since the rebuild
             Err(e) => eprintln!("[full-text] {id} unreadable: {e}"),

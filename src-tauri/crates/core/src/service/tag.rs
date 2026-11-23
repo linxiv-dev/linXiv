@@ -1,45 +1,180 @@
 //! tag service — lookup seam (D17): the `Tag` / `Tags` query objects are the ONE
 //! lookup form. All DB access delegates to `storage::queries::tag`; no raw SQL here.
 
+use clap::Args;
 use rusqlite::Connection;
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::error::Result;
-use crate::models::{PaperDetails, ProjectOut, Status, TagDetails, TagIn, TagWithCount};
+use crate::error::{CoreError, Result};
+use crate::models::{PaperDetails, ProjectOut, Status, TagDetails, TagWithCount};
+use crate::op::{register_op, Op};
+use crate::service::paper::{self, PaperRef};
 use crate::storage::queries::tag as q;
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct TagsResponse {
     pub tags: Vec<TagWithCount>,
 }
 
-/// `GET /api/tags/{label}` envelope (route/tags.rs) — see [`detail`]; `label` is the canonical stored casing, or the raw query label when unknown.
-#[derive(Debug, Clone, Serialize, TS)]
+/// [`TagGet`] reply; `label` is the stored casing, or the queried one when unknown.
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct TagDetail {
     pub label: String,
     pub papers: Vec<PaperDetails>,
     pub projects: Vec<ProjectOut>,
 }
 
-/// `POST /api/tags` / `linxiv tag create` envelope.
-#[derive(Debug, Clone, Serialize)]
+/// [`TagCreate`] reply.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CreatedTag {
     pub tag_id: i64,
     pub label: String,
 }
 
-/// `DELETE /api/tags/{id}` / `linxiv tag delete` envelope.
-#[derive(Debug, Clone, Serialize)]
+/// [`TagDelete`] reply.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DeletedTag {
     pub deleted_tag_id: i64,
 }
 
-/// A paper's tag list after a tag mutation — `POST`/`DELETE /api/papers/{id}/tags`.
-#[derive(Debug, Clone, Serialize)]
+/// A paper's tags, after any change.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct PaperTags {
     pub source_id: String,
     pub tags: Vec<String>,
+}
+
+/// Every tag with its active-paper count.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/tags", verb = counts, run = counts, remote = Read)]
+pub struct TagCounts {}
+
+pub fn counts(conn: &Connection) -> Result<TagsResponse> {
+    Ok(TagsResponse {
+        tags: q::list_tags_with_count(conn)?,
+    })
+}
+
+/// Every tag label, ordered.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/tag-labels", run = list_all_tags, remote = Read, alias(tag, list_all))]
+pub struct TagLabels {}
+
+/// Create a tag; an existing label (any case) returns its id.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/tags", run = create, remote = Write)]
+pub struct TagCreate {
+    /// Tag label.
+    pub label: String,
+}
+
+pub fn create(conn: &mut Connection, p: &TagCreate) -> Result<CreatedTag> {
+    let label = p.label.trim();
+    if label.is_empty() {
+        return Err(CoreError::Validation("label must not be empty".into()));
+    }
+    let tag_id = q::create_tag(conn, label)?;
+    Ok(CreatedTag {
+        tag_id,
+        label: label.to_string(),
+    })
+}
+
+/// A tag's papers and active projects, by label (any case).
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/tags/{label}", run = detail, remote = Read)]
+pub struct TagGet {
+    /// Tag label, any case.
+    pub label: String,
+}
+
+/// Delete a tag by id.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(DELETE "/api/tags/{tag_id}", run = delete, remote = Write)]
+pub struct TagDelete {
+    /// Numeric tag id.
+    pub tag_id: i64,
+}
+
+pub fn delete(conn: &mut Connection, p: &TagDelete) -> Result<DeletedTag> {
+    if q::get_tag(conn, p.tag_id)?.is_none() {
+        return Err(CoreError::NotFound(format!("Tag {} not found", p.tag_id)));
+    }
+    q::delete_tag(conn, p.tag_id)?;
+    Ok(DeletedTag {
+        deleted_tag_id: p.tag_id,
+    })
+}
+
+/// A paper's tags; an unknown paper has none.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/papers/{source_id}/tags", noun = tag, run = paper_tags, remote = Read)]
+pub struct PaperTagList {
+    /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+    pub source_id: String,
+}
+
+pub fn paper_tags(conn: &Connection, p: &PaperTagList) -> Result<PaperTags> {
+    let source_id = paper::canonical_source_id(conn, &p.source_id);
+    let tags = paper::get(conn, &PaperRef::source(source_id.clone()))?
+        .map(|d| d.tags)
+        .unwrap_or_default();
+    Ok(PaperTags { source_id, tags })
+}
+
+/// Add tags to a paper.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add, run = add_to_paper,
+     remote = Write)]
+pub struct PaperTagAdd {
+    /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+    pub source_id: String,
+    /// Tag labels.
+    #[arg(required = true, num_args = 1..)]
+    pub tags: Vec<String>,
+}
+
+pub fn add_to_paper(conn: &mut Connection, p: &PaperTagAdd) -> Result<PaperTags> {
+    let tags = clean_tags(&p.tags)?;
+    let source_id = paper::canonical_source_id(conn, &p.source_id);
+    let tags = paper::add_paper_tags(conn, &source_id, &tags)?;
+    Ok(PaperTags { source_id, tags })
+}
+
+/// Remove tags from a paper.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/papers/{source_id}/tags", noun = tag, verb = remove,
+     run = remove_from_paper, remote = Write)]
+pub struct PaperTagRemove {
+    /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+    pub source_id: String,
+    /// Tag labels.
+    #[arg(required = true, num_args = 1..)]
+    pub tags: Vec<String>,
+}
+
+pub fn remove_from_paper(conn: &mut Connection, p: &PaperTagRemove) -> Result<PaperTags> {
+    let tags = clean_tags(&p.tags)?;
+    let source_id = paper::canonical_source_id(conn, &p.source_id);
+    let tags = paper::remove_paper_tags(conn, &source_id, &tags)?;
+    Ok(PaperTags { source_id, tags })
+}
+
+/// Trimmed, blanks dropped, case-deduped; nothing left is a validation error.
+fn clean_tags(tags: &[String]) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let tags: Vec<String> = tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
+        .map(str::to_string)
+        .collect();
+    if tags.is_empty() {
+        return Err(CoreError::Validation("tags must not be empty".into()));
+    }
+    Ok(tags)
 }
 
 /// Single-tag lookup. Resolution order: tag_id -> label.
@@ -105,20 +240,6 @@ pub fn get_many(conn: &Connection, tags: &Tags) -> Result<Vec<TagDetails>> {
     get_tags(conn, tags)
 }
 
-/// Case-insensitive get-or-create; returns the TAG_FK. `storage::tag::create_tag`
-/// does the NOCASE get-or-create (UNIQUE NOCASE index, select+insert in one tx).
-pub fn upsert(conn: &mut Connection, tag: &TagIn) -> Result<i64> {
-    q::create_tag(conn, &tag.label)
-}
-
-/// Delete by tag_id; no-op when tag_id is absent.
-pub fn delete(conn: &mut Connection, tag: &Tag) -> Result<()> {
-    if let Some(id) = tag.tag_id {
-        q::delete_tag(conn, id)?;
-    }
-    Ok(())
-}
-
 /// Tag labels, ordered. Nulls and `reading-list` excluded.
 pub fn list_all_tags(conn: &Connection) -> Result<Vec<String>> {
     Ok(q::list_tags(conn)?
@@ -132,13 +253,9 @@ pub fn project_fks_by_label(conn: &Connection, label: &str) -> Result<Vec<i64>> 
     q::project_fks_by_tag(conn, label)
 }
 
-/// Named tags minus `reading-list`, with active-paper counts.
-pub fn list_tags_with_count(conn: &Connection) -> Result<Vec<TagWithCount>> {
-    q::list_tags_with_count(conn)
-}
-
-/// `GET /api/tags/{label}` composite: canonical label, tagged papers, active tagged projects.
-pub fn detail(conn: &Connection, label: &str) -> Result<TagDetail> {
+/// Canonical label, tagged papers, active tagged projects.
+pub fn detail(conn: &Connection, p: &TagGet) -> Result<TagDetail> {
+    let label = p.label.as_str();
     let canonical = get(
         conn,
         &Tag {
@@ -247,60 +364,45 @@ mod tests {
     }
 
     #[test]
-    fn upsert_dedups_case_insensitively() {
+    fn ops_apply_one_rule_on_every_surface() {
         let mut conn = seeded();
-        let id = upsert(
-            &mut conn,
-            &TagIn {
-                label: "neural".into(),
+        paper::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
+        let label = |l: &str| TagCreate { label: l.into() };
+        assert_eq!(
+            create(&mut conn, &label("  Graphs ")).unwrap().label,
+            "Graphs"
+        );
+        assert!(matches!(
+            create(&mut conn, &label(" ")),
+            Err(CoreError::Validation(_))
+        ));
+
+        let gone = TagDelete { tag_id: 999 };
+        let err = delete(&mut conn, &gone).unwrap_err();
+        assert_eq!(err.to_string(), "Tag 999 not found");
+
+        // a bare id resolves; an unknown paper lists no tags
+        let listed = paper_tags(
+            &conn,
+            &PaperTagList {
+                source_id: "1".into(),
             },
         )
         .unwrap();
-        // returns the existing Neural row, no new TAG inserted
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM TAG", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 3);
-        let neural = get(
+        assert_eq!(listed.source_id, "arxiv:1");
+        assert!(paper_tags(
             &conn,
-            &Tag {
-                tag_id: Some(id),
-                ..Default::default()
-            },
+            &PaperTagList {
+                source_id: "nope".into()
+            }
         )
         .unwrap()
-        .unwrap();
-        assert_eq!(neural.label.as_deref(), Some("Neural"));
-        // a genuinely new label inserts
-        let new_id = upsert(
-            &mut conn,
-            &TagIn {
-                label: "Diffusion".into(),
-            },
-        )
-        .unwrap();
-        assert_ne!(new_id, id);
-        let n2: i64 = conn
-            .query_row("SELECT COUNT(*) FROM TAG", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n2, 4);
-    }
-
-    #[test]
-    fn delete_removes_then_noops() {
-        let mut conn = seeded();
-        let id = q::create_tag(&mut conn, "Doomed").unwrap();
-        delete(
-            &mut conn,
-            &Tag {
-                tag_id: Some(id),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(q::get_tag(&conn, id).unwrap().is_none());
-        // no tag_id -> no-op, no error
-        delete(&mut conn, &Tag::default()).unwrap();
+        .tags
+        .is_empty());
+        let blank = vec![" ".to_string()];
+        assert!(matches!(clean_tags(&blank), Err(CoreError::Validation(_))));
+        let dupes = vec![" a".to_string(), "A".into(), "b ".into()];
+        assert_eq!(clean_tags(&dupes).unwrap(), ["a", "b"]);
     }
 
     #[test]

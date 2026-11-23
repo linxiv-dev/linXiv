@@ -516,7 +516,7 @@ pub fn link_imported(conn: &Connection, project_fk: i64, source_ids: &[String]) 
 pub use crate::storage::queries::project::remove_paper_from_all_projects;
 
 /// `DELETE /api/papers/sfk/{fk}/projects` receipt; MCP emits the same shape.
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct RemovedFromProjects {
     pub ok: bool,
     pub removed_from_projects: Vec<i64>,

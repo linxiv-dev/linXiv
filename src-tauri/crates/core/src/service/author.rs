@@ -26,9 +26,8 @@ pub struct Authors {
     pub author_ids: Option<Vec<i64>>,
 }
 
-/// `GET /api/authors/{id}/merge-candidates` envelope — likely duplicates for
-/// the merge UI, split by evidence strength.
-#[derive(Debug, serde::Serialize, ts_rs::TS)]
+/// Likely duplicates of an author, split by evidence strength.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct MergeCandidates {
     /// Shares this author's ORCID — near-certain duplicate.
     pub candidates: Vec<BasicAuthorDetails>,

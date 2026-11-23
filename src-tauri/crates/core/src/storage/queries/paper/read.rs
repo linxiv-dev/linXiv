@@ -118,16 +118,6 @@ pub enum PaperSort {
 }
 
 impl PaperSort {
-    /// Wire key (`?sort=`); anything unrecognised falls back to the default.
-    /// Parsing here is what keeps the ORDER BY free of caller-supplied text.
-    pub fn from_key(key: &str) -> Self {
-        match key {
-            "added" => Self::Added,
-            "title" => Self::Title,
-            _ => Self::Published,
-        }
-    }
-
     /// The direction to use when the caller names no explicit one: newest first
     /// for dates, A–Z for titles.
     pub fn default_desc(self) -> bool {
@@ -353,7 +343,7 @@ pub fn get_all_versions(conn: &Connection, source_id: &str) -> Result<Vec<PaperD
 }
 
 /// One `version_meta` row: the four scalars the versions listing needs.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PaperVersionMeta {
     pub version: i64,
     pub published: Option<NaiveDate>,
@@ -391,7 +381,7 @@ pub fn version_meta(conn: &Connection, source_id: &str) -> Result<Vec<PaperVersi
 
 /// Another paper root sharing this root's DOI — same underlying work resolved
 /// independently by a different source (e.g. arXiv vs OpenAlex/Crossref).
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DoiVersionCandidate {
     pub source_fk: i64,
     pub source_id: String,
@@ -757,9 +747,6 @@ mod tests {
             ["durian", "cherry", "Banana", "apple"]
         );
 
-        // Unknown wire keys can't reach the ORDER BY: they resolve to the default.
-        assert_eq!(PaperSort::from_key("title; DROP"), PaperSort::Published);
-        assert_eq!(PaperSort::from_key("added"), PaperSort::Added);
         assert!(PaperSort::Added.default_desc());
         assert!(!PaperSort::Title.default_desc());
     }

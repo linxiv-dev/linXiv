@@ -3,14 +3,22 @@
 
 use crate::error::Result;
 use crate::models::PaperDetails;
+use crate::op::{register_op, Op};
 use crate::service::{paper, tag};
+use clap::Args;
 use rusqlite::Connection;
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+/// Library counts and the 10 newest papers.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/stats", noun = library, verb = stats, run = stats, remote = Read, alias(stats))]
+pub struct LibraryStats {}
 
 /// `GET /api/stats` wire shape. `recent_papers` is the 10 newest latest-version
 /// rows, full `PaperDetails`.
-#[derive(Debug, Serialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct Stats {
     pub paper_count: usize,
     pub tag_count: usize,
