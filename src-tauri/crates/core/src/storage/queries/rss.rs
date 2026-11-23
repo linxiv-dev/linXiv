@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use chrono::NaiveDateTime;
+use junc_opt::FromRow;
 use rusqlite::{params, Connection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::error::Result;
+use crate::storage::db::{enum_from_sql, EnumSql};
 
 /// Record that a feed entry was seen: INSERT OR IGNORE the root + version row.
 /// Runs once per surviving entry on every feed page, so both statements are
@@ -90,7 +92,7 @@ pub fn blocked_source_ids(conn: &Connection) -> Result<HashSet<String>> {
 pub fn dismissed_versions(conn: &Connection) -> Result<HashSet<(String, i64)>> {
     let mut stmt =
         conn.prepare("SELECT SOURCE_ID, VERSION FROM RSS_PAPER WHERE REMOVAL_TYPE = 'VER'")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows = stmt.query_map([], |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -203,7 +205,7 @@ pub fn load_cache_entries(
          LIMIT ?3",
     )?;
     let rows = stmt.query_map(params![feed_url, retention_days, MAX_LOADED_ENTRIES], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        r.try_into()
     })?;
     Ok(rows
         .collect::<rusqlite::Result<Vec<(i64, String)>>>()?
@@ -247,34 +249,6 @@ pub enum FilterField {
     Author,
 }
 
-impl FilterField {
-    /// The canonical on-disk `TEXT` value (matches the wire string).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            FilterField::Title => "TITLE",
-            FilterField::Summary => "SUMMARY",
-            FilterField::Author => "AUTHOR",
-        }
-    }
-}
-
-impl rusqlite::types::ToSql for FilterField {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(self.as_str().into())
-    }
-}
-
-impl rusqlite::types::FromSql for FilterField {
-    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        match value.as_str()? {
-            "TITLE" => Ok(FilterField::Title),
-            "SUMMARY" => Ok(FilterField::Summary),
-            "AUTHOR" => Ok(FilterField::Author),
-            _ => Err(rusqlite::types::FromSqlError::InvalidType),
-        }
-    }
-}
-
 /// `RSS_FILTER_RULE.ACTION` -- see `FilterField` for why this is an enum.
 #[derive(
     Debug,
@@ -297,56 +271,25 @@ pub enum FilterAction {
     Allow,
 }
 
-impl FilterAction {
-    /// The canonical on-disk `TEXT` value (matches the wire string).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            FilterAction::Deny => "DENY",
-            FilterAction::Allow => "ALLOW",
-        }
-    }
-}
-
-impl rusqlite::types::ToSql for FilterAction {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(self.as_str().into())
-    }
-}
-
-impl rusqlite::types::FromSql for FilterAction {
-    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        match value.as_str()? {
-            "DENY" => Ok(FilterAction::Deny),
-            "ALLOW" => Ok(FilterAction::Allow),
-            _ => Err(rusqlite::types::FromSqlError::InvalidType),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, TS, JsonSchema)]
+#[derive(Debug, Clone, Serialize, TS, JsonSchema, FromRow)]
+#[schema("sql/tables")]
+#[table("RSS_FILTER_RULE")]
 pub struct FilterRule {
     pub rule_id: i64,
+    #[from_sql(enum_from_sql)]
     pub field: FilterField,
     pub keywords: String,
+    #[from_sql(enum_from_sql)]
     pub action: FilterAction,
     pub enabled: bool,
 }
 
-fn row_to_rule(r: &rusqlite::Row) -> rusqlite::Result<FilterRule> {
-    Ok(FilterRule {
-        rule_id: r.get(0)?,
-        field: r.get(1)?,
-        keywords: r.get(2)?,
-        action: r.get(3)?,
-        enabled: r.get::<_, i64>(4)? != 0,
-    })
-}
-
 pub fn list_rules(conn: &Connection) -> Result<Vec<FilterRule>> {
-    let mut stmt = conn.prepare(
-        "SELECT RULE_ID, FIELD, KEYWORDS, ACTION, ENABLED FROM RSS_FILTER_RULE ORDER BY RULE_ID",
-    )?;
-    let rows = stmt.query_map([], row_to_rule)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM RSS_FILTER_RULE ORDER BY RULE_ID",
+        FilterRule::COLUMNS
+    ))?;
+    let rows = stmt.query_map([], |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -358,7 +301,7 @@ pub fn create_rule(
 ) -> Result<i64> {
     conn.execute(
         "INSERT INTO RSS_FILTER_RULE (FIELD, KEYWORDS, ACTION) VALUES (?1, ?2, ?3)",
-        params![field, keywords, action],
+        params![EnumSql(field), keywords, EnumSql(action)],
     )?;
     Ok(conn.last_insert_rowid())
 }

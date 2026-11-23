@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use linxiv_core::error::CoreError;
 use linxiv_core::op::Host;
+pub use linxiv_core::sources::http::pct_decode;
 
 use crate::state::AppState;
 
@@ -186,30 +187,6 @@ pub(crate) fn parse_query(raw: &str) -> HashMap<String, String> {
             (pct_decode(k), pct_decode(v))
         })
         .collect()
-}
-
-/// Decode `%XX` escapes (and nothing else — `encodeURIComponent` never emits `+`
-/// for space).
-/// Shared with the `linxiv://` protocol handler.
-pub fn pct_decode(s: &str) -> String {
-    if !s.contains('%') {
-        return s.to_owned();
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 3 <= b.len() {
-            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Shared test helpers for the per-group route test modules.

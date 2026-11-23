@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use clap::Args;
+use junc_opt::FromRow;
+use rusqlite::types::{FromSql, FromSqlResult, ValueRef};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,7 @@ use crate::op::{register_op, Op};
 use crate::service::paper as svc_paper;
 use crate::service::project::{self, Projects};
 use crate::service::tag as svc_tag;
-use crate::storage::db::list_from_sql;
+use crate::storage::db::{list_from_sql, or_default};
 use crate::storage::queries::tag::READING_LIST_TAG;
 
 const DEFAULT_PROJECT_COLOR: &str = "#5b8dee";
@@ -38,7 +40,7 @@ fn tag_node_id(key: &str) -> String {
 }
 
 /// One paper on the canvas: the latest version of an active root.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
 pub struct GraphPaper {
     /// Node id — `PAPER_ROOTS.SOURCE_FK` as a string, so every id in the payload is
     /// one comparable type; [`Self::source_fk`] is the `/library/:sfk` route param.
@@ -48,39 +50,49 @@ pub struct GraphPaper {
     pub source_id: String,
     /// `PAPER.TITLE` (NOT NULL); an empty string stays empty so the title
     /// filter can compare it unguarded.
+    #[column("title")]
+    #[from_sql(or_default)]
     pub label: String,
     pub category: Option<String>,
     /// Display spellings of this paper's tags, deduped on [`norm_tag`] and resolved
     /// to the TAG table's casing — the canvas chips, in [`Self::tag_keys`] order.
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
     /// [`norm_tag`] of each entry in [`Self::tags`] — what a tag filter row is
     /// compared against, so the client needs no normalization pass.
+    #[skip]
     pub tag_keys: Vec<String>,
     pub has_pdf: bool,
     /// `PAPER_META.PUBLISHED`, with the [`NO_PUBLISHED_DATE`] sentinel folded to
     /// `None` so a Date-range filter cannot drop undated papers as year-1 "too old".
+    #[from_sql(graph_date)]
     pub published: Option<String>,
     pub url: Option<String>,
     pub doi: Option<String>,
     pub summary: Option<String>,
     /// Ids of the ACTIVE projects holding this paper, ascending.
+    #[skip]
     pub project_ids: Vec<i64>,
     /// Lowercased names of this paper's authors — what the Author highlight
     /// filter substring-matches.
+    #[skip]
     pub author_keys: Vec<String>,
 }
 
 /// One AUTHOR row linked to at least one paper on the canvas.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
 pub struct GraphAuthor {
     /// `author::<AUTHOR_FK>`.
     pub id: String,
     /// AUTHOR_FK, the `/authors/:id` route param.
+    #[column("author_fk")]
     pub author_id: i64,
     /// `AUTHOR.AUTHOR_FULL_NAME` — the canonical spelling, so it follows renames
     /// and merges that `PAPER_META.AUTHORS` does not see.
+    #[column("author_name")]
     pub label: String,
     /// Papers on THIS canvas joined to this author — the hover inspector's degree line.
+    #[skip]
     pub paper_count: usize,
 }
 
@@ -141,23 +153,9 @@ impl GraphView {
     }
 }
 
-/// One paper row, before its tags and projects are resolved.
-struct PaperRow {
-    source_fk: i64,
-    source_id: String,
-    label: String,
-    category: Option<String>,
-    raw_tags: Vec<String>,
-    has_pdf: bool,
-    published: Option<String>,
-    url: Option<String>,
-    doi: Option<String>,
-    summary: Option<String>,
-}
-
 /// Paper rows: the latest version of each active root.
 const PAPER_NODES_SQL: &str = "\
-    SELECT r.SOURCE_FK AS source_fk, r.SOURCE_ID AS source_id, \
+    SELECT CAST(r.SOURCE_FK AS TEXT) AS id, r.SOURCE_FK AS source_fk, r.SOURCE_ID AS source_id, \
            p.TITLE AS title, p.CATEGORY AS category, \
            m.TAGS AS tags, p.HAS_PDF AS has_pdf, m.PUBLISHED AS published, \
            m.URL AS url, m.DOI AS doi, m.SUMMARY AS summary \
@@ -178,7 +176,7 @@ fn author_rows_sql(exclude_single_authors: bool) -> String {
         ""
     };
     format!(
-        "SELECT r.SOURCE_FK AS source_fk, a.AUTHOR_FK AS author_fk, \
+        "SELECT r.SOURCE_FK AS source_fk, 'author::' || a.AUTHOR_FK AS id, a.AUTHOR_FK AS author_fk, \
                 a.AUTHOR_FULL_NAME AS author_name \
          FROM PAPER_ROOTS r \
          JOIN PAPER p ON p.SOURCE_FK = r.SOURCE_FK \
@@ -209,7 +207,7 @@ pub fn get(conn: &Connection, p: &GraphGet) -> Result<GraphView> {
 
 /// Build the whole `GET /api/graph` answer.
 pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<GraphView> {
-    let rows = paper_rows(conn)?;
+    let mut papers = paper_rows(conn)?;
 
     // Canonical tag spellings, indexed by key. `list_all_tags` walks the TAG
     // table, so this answers for tags no paper carries too — the narrowing
@@ -239,7 +237,6 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
     let (authors_by_paper, mut authors) = author_rows(conn, exclude_single_authors)?;
 
     let mut edges: Vec<GraphEdge> = Vec::new();
-    let mut papers: Vec<GraphPaper> = Vec::with_capacity(rows.len());
     // key -> (display label, paper count). BTreeMap so tag nodes come out in a
     // stable, sorted order rather than first-seen order.
     let mut tag_acc: BTreeMap<String, (String, usize)> = BTreeMap::new();
@@ -248,24 +245,21 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
     let mut author_degree: HashMap<String, usize> = HashMap::new();
     let mut on_graph_projects: HashSet<i64> = HashSet::new();
 
-    for row in rows {
-        let node_id = row.source_fk.to_string();
-
+    for paper in &mut papers {
         let mut projects: Vec<i64> = paper_to_projects
-            .get(&row.source_fk)
+            .get(&paper.source_fk)
             .cloned()
             .unwrap_or_default();
         projects.sort_unstable();
         projects.dedup();
         on_graph_projects.extend(projects.iter().copied());
+        paper.project_ids = projects;
 
         // Tags: normalize, drop blanks, dedup on the key, and resolve the
         // display spelling — the TAG table's casing wins where it has one.
-        let mut tags = Vec::new();
-        let mut tag_keys = Vec::new();
-        for raw in &row.raw_tags {
-            let key = norm_tag(raw);
-            if key.is_empty() || tag_keys.contains(&key) {
+        for raw in std::mem::take(&mut paper.tags) {
+            let key = norm_tag(&raw);
+            if key.is_empty() || paper.tag_keys.contains(&key) {
                 continue;
             }
             let label = canonical
@@ -275,39 +269,21 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
             let entry = tag_acc.entry(key.clone()).or_insert((label.clone(), 0));
             entry.1 += 1;
             edges.push(GraphEdge {
-                source: node_id.clone(),
+                source: paper.id.clone(),
                 target: tag_node_id(&key),
             });
-            tags.push(label);
-            tag_keys.push(key);
+            paper.tags.push(label);
+            paper.tag_keys.push(key);
         }
 
-        let mut author_keys = Vec::new();
-        for author in authors_by_paper.get(&row.source_fk).into_iter().flatten() {
-            author_keys.push(author.label.to_lowercase());
+        for author in authors_by_paper.get(&paper.source_fk).into_iter().flatten() {
+            paper.author_keys.push(author.label.to_lowercase());
             *author_degree.entry(author.id.clone()).or_insert(0) += 1;
             edges.push(GraphEdge {
-                source: node_id.clone(),
+                source: paper.id.clone(),
                 target: author.id.clone(),
             });
         }
-
-        papers.push(GraphPaper {
-            id: node_id,
-            source_fk: row.source_fk,
-            source_id: row.source_id,
-            label: row.label,
-            category: row.category,
-            tags,
-            tag_keys,
-            has_pdf: row.has_pdf,
-            published: row.published,
-            url: row.url,
-            doi: row.doi,
-            summary: row.summary,
-            project_ids: projects,
-            author_keys,
-        });
     }
 
     for author in &mut authors {
@@ -359,34 +335,16 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
     })
 }
 
-fn paper_rows(conn: &Connection) -> Result<Vec<PaperRow>> {
+fn paper_rows(conn: &Connection) -> Result<Vec<GraphPaper>> {
     let mut stmt = conn.prepare(PAPER_NODES_SQL)?;
-    let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let raw_tags: Vec<String> = row
-            .get::<_, Option<String>>("tags")?
-            .as_deref()
-            .map(list_from_sql)
-            .transpose()?
-            .unwrap_or_default();
-        let published = row
-            .get::<_, Option<String>>("published")?
-            .filter(|p| !p.is_empty() && p != NO_PUBLISHED_DATE);
-        out.push(PaperRow {
-            source_fk: row.get("source_fk")?,
-            source_id: row.get("source_id")?,
-            label: row.get::<_, Option<String>>("title")?.unwrap_or_default(),
-            category: row.get("category")?,
-            raw_tags,
-            has_pdf: row.get::<_, i64>("has_pdf")? != 0,
-            published,
-            url: row.get("url")?,
-            doi: row.get("doi")?,
-            summary: row.get("summary")?,
-        });
-    }
-    Ok(out)
+    let rows = stmt.query_map([], |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// "" and the sentinel read as no date.
+fn graph_date(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
+    let date: Option<String> = FromSql::column_result(v)?;
+    Ok(date.filter(|p| !p.is_empty() && p != NO_PUBLISHED_DATE))
 }
 
 /// `(paper SOURCE_FK -> its authors in author order, every distinct author)`.
@@ -402,20 +360,12 @@ fn author_rows(
     let mut seen: HashSet<i64> = HashSet::new();
     let mut all = Vec::new();
     while let Some(row) = rows.next()? {
-        let source_fk: i64 = row.get("source_fk")?;
-        let author_id: i64 = row.get("author_fk")?;
-        let label: String = row.get("author_name")?;
-        let author = GraphAuthor {
-            id: format!("author::{author_id}"),
-            author_id,
-            label,
-            paper_count: 0,
-        };
-        if seen.insert(author_id) {
+        let author: GraphAuthor = row.try_into()?;
+        if seen.insert(author.author_id) {
             all.push(author.clone());
         }
-        let list = by_paper.entry(source_fk).or_default();
-        if !list.iter().any(|a| a.author_id == author_id) {
+        let list = by_paper.entry(row.get("source_fk")?).or_default();
+        if !list.iter().any(|a| a.author_id == author.author_id) {
             list.push(author);
         }
     }
@@ -488,7 +438,7 @@ mod tests {
             rusqlite::params![pid, authors_json, tags_json, published],
         )
         .unwrap();
-        let names = list_from_sql(authors_json).unwrap();
+        let names = list_from_sql(authors_json.into()).unwrap();
         for (i, name) in names.iter().enumerate() {
             let fk = author_fk(conn, name);
             // OR IGNORE mirrors write.rs: the unique link index drops a

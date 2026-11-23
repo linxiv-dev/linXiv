@@ -177,7 +177,7 @@ fn default_limit() -> i64 {
 /// Poll sources for new versions of the stalest saved papers
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/versions/check", noun = version, verb = check, run = check, remote = Provider,
-     alias(versions, check))]
+     alias(versions, check), alias(mcp = check_versions))]
 pub struct VersionCheck {
     /// Papers to poll in this pass (1 to 100)
     #[arg(long, default_value_t = DEFAULT_LIMIT)]
@@ -209,7 +209,7 @@ pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> 
 /// List papers with an unacknowledged new version
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/versions/new", noun = version, verb = new, run = list_new, remote = Read,
-     alias(versions, new))]
+     alias(versions, new), alias(mcp = list_new_versions))]
 pub struct VersionNew {}
 
 pub fn list_new(conn: &Connection) -> Result<NewVersionsResponse> {
@@ -221,9 +221,10 @@ pub fn list_new(conn: &Connection) -> Result<NewVersionsResponse> {
 /// Clear the new-version flag on one paper
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/versions/ack", noun = version, verb = ack, run = ack_op, remote = Write,
-     alias(versions, ack))]
+     alias(versions, ack), alias(mcp = ack_version))]
 pub struct VersionAck {
     /// Paper source id (e.g. arxiv:2204.12985).
+    #[serde(alias = "paper_id")]
     pub source_id: String,
 }
 

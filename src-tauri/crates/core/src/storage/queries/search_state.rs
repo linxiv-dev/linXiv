@@ -43,22 +43,13 @@ pub fn save_state(
 /// The ID = 1 row as a JSON object with a pinned key order, or `None` if
 /// unsaved or any stored JSON column fails to parse.
 pub fn load_state(conn: &Connection) -> Result<Option<Value>> {
-    let row = conn
+    type Row = (String, String, i64, String, String, Option<String>, String);
+    let row: Option<Row> = conn
         .query_row(
             "SELECT CLAUSES_JSON, SOURCE, MAX_RESULTS, RESULTS_JSON, SAVED_IDS_JSON, SORT_JSON, UPDATED_AT \
              FROM SEARCH_STATE WHERE ID = 1",
             [],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            },
+            |r| r.try_into(),
         )
         .optional()?;
     let Some((clauses, source, max_results, results, saved_ids, sort, updated_at)) = row else {

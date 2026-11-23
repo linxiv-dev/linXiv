@@ -907,6 +907,9 @@ pub fn version_listing(
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DoiCandidates {
     pub candidates: Vec<store::DoiVersionCandidate>,
+    /// The `paper` asked for, kept for one release.
+    #[ts(skip)]
+    pub paper_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]

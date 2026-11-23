@@ -17,12 +17,11 @@ pub use merge::{merge_paper_roots, merge_plan, MergePlan, MergeStats, VersionAct
 pub use pdf::{
     mark_pdf_saved, pdf_path_for_source, pdf_path_for_version, set_has_pdf, set_pdf_path,
 };
-pub(in crate::storage::queries) use read::row_to_paper;
 pub use read::{
     existing_source_ids, find_doi_version_candidates, get_all_versions, get_categories, get_paper,
     get_paper_by_id, get_papers_by_json_tag, get_papers_by_source_fks, list_papers,
     list_papers_sorted, list_pdf_papers, version_meta, DoiVersionCandidate, PaperSort,
-    PaperVersionMeta, PAPER_COLUMNS_NO_TEXT,
+    PaperVersionMeta,
 };
 pub use roots::{
     active_source_fks, ensure_paper_root, get_paper_root, get_source_id, source_fks_by_id,

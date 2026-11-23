@@ -112,7 +112,7 @@ async fn delete_removes_the_tag_and_404s_when_unknown() {
     let v = send(&st, "DELETE", &format!("/api/tags/{id}"), None)
         .await
         .unwrap();
-    assert_eq!(v, json!({ "deleted_tag_id": id }));
+    assert_eq!(v, json!({ "deleted_tag_id": id, "deleted": id }));
     assert_eq!(get(&st, "/api/tags").await.unwrap(), json!({ "tags": [] }));
 
     let err = send(&st, "DELETE", &format!("/api/tags/{id}"), None)
@@ -255,7 +255,7 @@ async fn paper_tag_list_and_labels_read_back_a_write() {
     // A paper keeps insertion order; the label list is sorted.
     assert_eq!(
         get(&st, "/api/papers/p1/tags").await.unwrap(),
-        json!({ "source_id": "p1", "tags": ["b", "a"] })
+        json!({ "source_id": "p1", "tags": ["b", "a"], "paper_id": "p1" })
     );
     assert_eq!(
         get(&st, "/api/tag-labels").await.unwrap(),

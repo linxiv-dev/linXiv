@@ -15,6 +15,7 @@ use crate::service::paper as svc_paper;
 use crate::service::project::{self as svc, PaperMembershipReceipt, Project, Projects};
 use crate::service::tag::clean_tags;
 use crate::service::trash::RestoredProject;
+use crate::storage::queries::project as pq;
 
 /// `--status` parser: `Status: FromStr` owns the message.
 fn status_arg(s: &str) -> Result<Status> {
@@ -54,7 +55,7 @@ fn out(conn: &Connection, project_id: i64) -> Result<ProjectOut> {
 // Differs by design: a bare array (weblx reads it).
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/projects", run = list, remote = Read)]
+#[op(GET "/api/projects", run = list, remote = Read, alias(mcp = list_projects))]
 pub struct ProjectList {
     /// active, archived, or deleted
     #[arg(long, value_parser = status_arg)]
@@ -75,7 +76,7 @@ pub fn list(conn: &Connection, p: &ProjectList) -> Result<Vec<ProjectOut>> {
 
 /// Get one project by id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/projects/{project_id}", run = get, remote = Read)]
+#[op(GET "/api/projects/{project_id}", run = get, remote = Read, alias(mcp = get_project))]
 pub struct ProjectGet {
     /// Numeric project id.
     pub project_id: i64,
@@ -88,7 +89,7 @@ pub fn get(conn: &Connection, p: &ProjectGet) -> Result<ProjectOut> {
 /// Create a project; returns the stored row.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/projects", run = create, remote = Write)]
+#[op(POST "/api/projects", run = create, remote = Write, alias(mcp = create_project))]
 pub struct ProjectCreate {
     /// Project name.
     pub name: String,
@@ -122,7 +123,7 @@ pub fn create(conn: &mut Connection, p: &ProjectCreate) -> Result<ProjectOut> {
 /// Update project fields; returns the updated row.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(PATCH "/api/projects/{project_id}", run = update, remote = Write)]
+#[op(PATCH "/api/projects/{project_id}", run = update, remote = Write, alias(mcp = update_project))]
 pub struct ProjectUpdate {
     /// Numeric project id.
     pub project_id: i64,
@@ -134,9 +135,11 @@ pub struct ProjectUpdate {
     pub description: Option<String>,
     /// Hex color (e.g. #4f86f7); empty clears it.
     #[arg(long = "color")]
+    #[serde(alias = "color")]
     pub color_hex: Option<String>,
     /// Project tags (replaces existing; pass no values to clear).
     #[arg(long = "tags", num_args = 0..)]
+    #[serde(alias = "tags")]
     pub project_tags: Option<Vec<String>>,
     /// active, archived, or deleted
     #[arg(long, value_parser = status_arg)]
@@ -160,11 +163,15 @@ pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
 #[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct DeletedProject {
     pub deleted_project_id: i64,
+    /// Old name of `deleted_project_id`, kept for one release.
+    #[ts(skip)]
+    pub deleted: i64,
 }
 
 /// Soft-delete a project (moves it to the trash).
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/projects/{project_id}", run = delete, remote = Write)]
+#[op(DELETE "/api/projects/{project_id}", run = delete, remote = Write,
+     alias(mcp = delete_project))]
 pub struct ProjectDelete {
     /// Numeric project id.
     pub project_id: i64,
@@ -175,6 +182,7 @@ pub fn delete(conn: &Connection, p: &ProjectDelete) -> Result<DeletedProject> {
     svc::delete(conn, &by_id(p.project_id))?;
     Ok(DeletedProject {
         deleted_project_id: p.project_id,
+        deleted: p.project_id,
     })
 }
 
@@ -186,7 +194,8 @@ pub struct ArchivedProject {
 
 /// Archive a project (read-only, still listed).
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/archive", verb = archive, run = archive, remote = Write)]
+#[op(POST "/api/projects/{project_id}/archive", verb = archive, run = archive, remote = Write,
+     alias(mcp = archive_project))]
 pub struct ProjectArchive {
     /// Numeric project id.
     pub project_id: i64,
@@ -202,7 +211,8 @@ pub fn archive(conn: &Connection, p: &ProjectArchive) -> Result<ArchivedProject>
 
 /// Restore an archived or deleted project to active.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/restore", verb = restore, run = restore, remote = Write)]
+#[op(POST "/api/projects/{project_id}/restore", verb = restore, run = restore, remote = Write,
+     alias(mcp = restore_project))]
 pub struct ProjectRestore {
     /// Numeric project id.
     pub project_id: i64,
@@ -220,11 +230,12 @@ pub fn restore(conn: &Connection, p: &ProjectRestore) -> Result<RestoredProject>
 /// Add a paper to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/papers", verb = add_paper, run = add_paper,
-     remote = Write)]
+     remote = Write, alias(mcp = add_paper_to_project))]
 pub struct ProjectAddPaper {
     /// Numeric project id.
     pub project_id: i64,
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
 }
 
@@ -240,17 +251,21 @@ pub struct AddedPapers {
     pub ok: bool,
     pub added: Vec<String>,
     pub failed: Vec<String>,
+    /// Kept for one release.
+    #[ts(skip)]
+    pub paper_count: usize,
 }
 
 /// Add several papers to a project in one call.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/papers/bulk", verb = add_papers, run = add_papers,
-     remote = Write)]
+     remote = Write, alias(mcp = add_papers_to_project))]
 pub struct ProjectAddPapers {
     /// Numeric project id.
     pub project_id: i64,
     /// Paper source ids; bare ids resolve.
     #[arg(required = true, num_args = 1..)]
+    #[serde(alias = "paper_ids")]
     pub source_ids: Vec<String>,
 }
 
@@ -270,17 +285,20 @@ pub fn add_papers(conn: &Connection, p: &ProjectAddPapers) -> Result<AddedPapers
         ok: failed.is_empty(),
         added,
         failed,
+        paper_count: pq::active_paper_count(conn, p.project_id)?
+            .ok_or(CoreError::ProjectNotFound(p.project_id))?,
     })
 }
 
 /// Remove a paper from a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/papers/{source_id}", verb = remove_paper,
-     run = remove_paper, remote = Write)]
+     run = remove_paper, remote = Write, alias(mcp = remove_paper_from_project))]
 pub struct ProjectRemovePaper {
     /// Numeric project id.
     pub project_id: i64,
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
 }
 
@@ -299,7 +317,7 @@ pub struct ProjectTags {
 /// List a project's tags.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/projects/{project_id}/tags", noun = tag, verb = list_project,
-     run = project_tags, remote = Read)]
+     run = project_tags, remote = Read, alias(mcp = get_project_tags))]
 pub struct ProjectTagList {
     /// Numeric project id.
     pub project_id: i64,
@@ -315,7 +333,7 @@ pub fn project_tags(conn: &Connection, p: &ProjectTagList) -> Result<ProjectTags
 /// Add tags to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/tags", noun = tag, verb = add_project,
-     run = add_project_tags, remote = Write)]
+     run = add_project_tags, remote = Write, alias(mcp = add_tags_to_project))]
 pub struct ProjectTagAdd {
     /// Numeric project id.
     pub project_id: i64,
@@ -335,7 +353,7 @@ pub fn add_project_tags(conn: &mut Connection, p: &ProjectTagAdd) -> Result<Proj
 /// Remove tags from a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/tags", noun = tag, verb = remove_project,
-     run = remove_project_tags, remote = Write)]
+     run = remove_project_tags, remote = Write, alias(mcp = remove_tags_from_project))]
 pub struct ProjectTagRemove {
     /// Numeric project id.
     pub project_id: i64,

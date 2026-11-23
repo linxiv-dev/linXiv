@@ -1,85 +1,12 @@
 use std::collections::HashMap;
 
 use chrono::{NaiveDateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::models::{ProjectDetails, Status};
-use crate::storage::db::{timestamp_from_sql, timestamp_to_sql, transaction};
+use crate::storage::db::{timestamp_to_sql, transaction, EnumSql};
 use crate::storage::query::Q;
-
-// Column list + FROM, in the order `raw_from_row` indexes.
-const SELECT_COLS: &str =
-    "PROJECT_FK, NAME, DESCRIPTION, COLOR, STATUS, CREATED_AT, UPDATED_AT, ARCHIVED_AT, SHARE_ID FROM PROJECT";
-
-/// Raw column values as SQLite returns them (closure stays in rusqlite-error
-/// land; `to_model` does the CoreError-returning conversions).
-struct RawProject {
-    id: i64,
-    name: String,
-    description: Option<String>,
-    color: Option<i64>,
-    status: String,
-    created_at: String,
-    updated_at: String,
-    archived_at: Option<String>,
-    share_id: Option<String>,
-}
-
-fn raw_from_row(r: &Row) -> rusqlite::Result<RawProject> {
-    Ok(RawProject {
-        id: r.get(0)?,
-        name: r.get(1)?,
-        description: r.get(2)?,
-        color: r.get(3)?,
-        status: r.get(4)?,
-        created_at: r.get(5)?,
-        updated_at: r.get(6)?,
-        archived_at: r.get(7)?,
-        share_id: r.get(8)?,
-    })
-}
-
-fn status_from_sql(s: &str) -> Result<Status> {
-    match s {
-        "active" => Ok(Status::Active),
-        "archived" => Ok(Status::Archived),
-        "deleted" => Ok(Status::Deleted),
-        other => Err(CoreError::Internal(format!(
-            "unknown project status {other:?}"
-        ))),
-    }
-}
-
-pub(crate) fn status_to_sql(s: Status) -> &'static str {
-    match s {
-        Status::Active => "active",
-        Status::Archived => "archived",
-        Status::Deleted => "deleted",
-    }
-}
-
-/// Maps a row to ProjectDetails. `source_fks` and `project_tags` are left empty
-/// for the caller to fill.
-fn to_model(raw: RawProject) -> Result<ProjectDetails> {
-    Ok(ProjectDetails {
-        id: Some(raw.id),
-        name: raw.name,
-        description: raw.description.unwrap_or_default(), // NULL DESCRIPTION -> ""
-        color: raw.color.map(|c| c as i32),
-        project_tags: Vec::new(),
-        source_fks: Vec::new(),
-        status: status_from_sql(&raw.status)?,
-        created_at: Some(timestamp_from_sql(&raw.created_at)?),
-        updated_at: Some(timestamp_from_sql(&raw.updated_at)?),
-        archived_at: raw
-            .archived_at
-            .as_deref()
-            .map(timestamp_from_sql)
-            .transpose()?,
-        share_id: raw.share_id,
-    })
-}
 
 /// Set SHARE_ID to `candidate` only if the row has none, then return the stored
 /// value (existing wins over the candidate). `None` if the project is absent.
@@ -172,9 +99,7 @@ pub fn source_fks_by_project(
              ORDER BY p2p.PROJECT_TO_PAPER_FK"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
         for row in rows {
             let (pfk, sfk) = row?;
             by_project.entry(pfk).or_default().push(sfk);
@@ -220,17 +145,19 @@ pub fn get_project(
     project_id: i64,
     load_sources: bool,
 ) -> Result<Option<ProjectDetails>> {
-    let Some(raw) = conn
+    let Some(mut proj) = conn
         .query_row(
-            &format!("SELECT {SELECT_COLS} WHERE PROJECT_FK = ?"),
+            &format!(
+                "SELECT {} FROM PROJECT WHERE PROJECT_FK = ?",
+                ProjectDetails::COLUMNS
+            ),
             [project_id],
-            raw_from_row,
+            |r| ProjectDetails::try_from(r),
         )
         .optional()?
     else {
         return Ok(None);
     };
-    let mut proj = to_model(raw)?;
     if load_sources {
         proj.source_fks = load_source_fks(conn, project_id)?;
     }
@@ -244,33 +171,29 @@ pub fn list_projects(
     condition: Option<Q>,
     load_sources: bool,
 ) -> Result<Vec<ProjectDetails>> {
-    let sql = match &condition {
-        None => format!("SELECT {SELECT_COLS}"),
-        Some(q) => format!("SELECT {SELECT_COLS} WHERE {}", q.sql),
-    };
+    let filter = condition
+        .as_ref()
+        .map(|q| format!(" WHERE {}", q.sql))
+        .unwrap_or_default();
+    let sql = format!("SELECT {} FROM PROJECT{filter}", ProjectDetails::COLUMNS);
     let params = condition
         .as_ref()
         .map(|q| q.params_slice())
         .unwrap_or_default();
 
     let mut stmt = conn.prepare(&sql)?;
-    let raws = stmt
-        .query_map(params.as_slice(), raw_from_row)?
-        .collect::<rusqlite::Result<Vec<RawProject>>>()?;
+    let mut out = stmt
+        .query_map(params.as_slice(), |r| r.try_into())?
+        .collect::<rusqlite::Result<Vec<ProjectDetails>>>()?;
 
-    let mut by_project = if load_sources {
-        source_fks_by_project(conn, &raws.iter().map(|r| r.id).collect::<Vec<_>>())?
-    } else {
-        HashMap::new()
-    };
-    let mut out = Vec::with_capacity(raws.len());
-    for raw in raws {
-        let id = raw.id;
-        let mut proj = to_model(raw)?;
-        if load_sources {
-            proj.source_fks = by_project.remove(&id).unwrap_or_default();
+    if load_sources {
+        let ids: Vec<i64> = out.iter().filter_map(|p| p.id).collect();
+        let mut by_project = source_fks_by_project(conn, &ids)?;
+        for p in &mut out {
+            p.source_fks =
+                p.id.and_then(|id| by_project.remove(&id))
+                    .unwrap_or_default();
         }
-        out.push(proj);
     }
     Ok(out)
 }
@@ -291,7 +214,7 @@ pub fn insert_project(
     conn.execute(
         "INSERT INTO PROJECT (NAME, DESCRIPTION, COLOR, STATUS, CREATED_AT, UPDATED_AT, ARCHIVED_AT) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-        params![name, description, color, status_to_sql(status), now, archived_at.map(timestamp_to_sql)],
+        params![name, description, color, EnumSql(status), now, archived_at.map(timestamp_to_sql)],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -317,7 +240,7 @@ pub fn update_project_fields(
             name,
             description,
             color,
-            status_to_sql(status),
+            EnumSql(status),
             now,
             archived_at.map(timestamp_to_sql),
             project_fk
@@ -409,9 +332,7 @@ pub fn project_fks_by_source_fk(
              WHERE SOURCE_FK IN ({placeholders}) ORDER BY PROJECT_TO_PAPER_FK"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
         for row in rows {
             let (sfk, pfk) = row?;
             by_paper.entry(sfk).or_default().push(pfk);

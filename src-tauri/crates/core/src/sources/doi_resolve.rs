@@ -5,19 +5,45 @@
 //! NON-NEGOTIABLE: a source's 429 in strategy 1 or in 2's id branch is
 //! RE-RAISED as a user-facing error, never swallowed into the fallback chain.
 
-use chrono::{NaiveDate, Utc};
-use reqwest::StatusCode;
-use serde_json::Value;
+use std::collections::BTreeMap;
 
-use super::{http, ByDoi, Env, SourceName};
+use chrono::{NaiveDate, Utc};
+use junc_opt::GET;
+use serde::Deserialize;
+
+use super::http::{self, ApiCommand};
+use super::reply::{Each, Lenient};
+use super::{ByDoi, Env, SourceName};
 use crate::error::{CoreError, Result};
 use crate::models::{doi_source_id, PaperMetadata, DOI_ID_PREFIX};
 
-/// Fields requested from the Semantic Scholar graph API.
-const S2_FIELDS: &str = "title,authors,year,abstract,externalIds,venue,publicationDate,url";
-const S2_BASE: &str = "https://api.semanticscholar.org/graph/v1/paper/DOI:";
-/// Semantic Scholar is reached over exactly one host; the http guard enforces it.
-const S2_HOSTS: &[&str] = &["api.semanticscholar.org"];
+/// A paper at Semantic Scholar, by `DOI:<doi>`.
+#[derive(GET)]
+#[endpoint(GET "/graph/v1/paper/{id..}?fields=title,authors,year,abstract,externalIds,venue,publicationDate,url",
+    host = "https://api.semanticscholar.org", reply = S2Paper)]
+struct GetS2Paper {
+    id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct S2Paper {
+    paper_id: Lenient<String>,
+    title: Lenient<String>,
+    authors: Each<S2Author>,
+    year: Lenient<i64>,
+    #[serde(rename = "abstract")]
+    summary: Lenient<String>,
+    external_ids: Lenient<BTreeMap<String, Lenient<String>>>,
+    venue: Lenient<String>,
+    publication_date: Lenient<String>,
+    url: Lenient<String>,
+}
+
+#[derive(Deserialize)]
+struct S2Author {
+    name: String,
+}
 
 // ---------------------------------------------------------------------------
 // Pure helpers (sync, unit-tested).
@@ -43,78 +69,42 @@ fn is_ratelimited(e: &CoreError) -> bool {
     e.to_string().contains("429")
 }
 
-/// Published date from a Semantic Scholar record: a valid ISO `publicationDate`
-/// wins (an invalid one falls to `year`), else `year` -> Jan 1, else today.
-fn s2_published(data: &Value) -> NaiveDate {
-    let today = Utc::now().date_naive();
-    let year_jan1 = || {
-        data.get("year")
-            .and_then(Value::as_i64)
-            .and_then(|y| NaiveDate::from_ymd_opt(y as i32, 1, 1))
-    };
-    match data.get("publicationDate").and_then(Value::as_str) {
-        Some(raw) if !raw.is_empty() => NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-            .ok()
-            .or_else(year_jan1)
-            .unwrap_or(today),
-        _ => year_jan1().unwrap_or(today),
+impl S2Paper {
+    /// A valid ISO `publicationDate` wins (an invalid one falls to `year`), else
+    /// `year` -> Jan 1, else today.
+    fn published(&self) -> NaiveDate {
+        let exact = self.publication_date.as_deref();
+        exact
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            .or_else(|| NaiveDate::from_ymd_opt((*self.year)? as i32, 1, 1))
+            .unwrap_or_else(|| Utc::now().date_naive())
     }
-}
 
-/// Build `PaperMetadata` from Semantic Scholar's own fields (the non-arXiv path);
-/// `None` when the record has no `title`. The arXiv-id branch lives in `try_semantic_scholar`.
-fn parse_s2(data: &Value, doi: &str) -> Option<PaperMetadata> {
-    let title = data.get("title").and_then(Value::as_str)?;
-
-    let authors = data
-        .get("authors")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|a| a.get("name").and_then(Value::as_str))
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
+    /// The paper from Semantic Scholar's own fields; `None` without a title.
+    fn paper(&self, doi: &str) -> Option<PaperMetadata> {
+        let authors = self.authors.each().map(|a| a.name.clone());
+        let url = self.url.clone().filter(|s| !s.is_empty());
+        let id = self.paper_id.as_deref().unwrap_or_default();
+        let url = url.unwrap_or_else(|| format!("https://www.semanticscholar.org/paper/{id}"));
+        Some(PaperMetadata {
+            source_id: doi_source_id(doi),
+            version: 1,
+            title: self.title.clone()?,
+            authors: authors.filter(|n| !n.is_empty()).collect(),
+            published: self.published(),
+            updated: None,
+            summary: self.summary.clone().unwrap_or_default(),
+            category: self.venue.clone().filter(|v| !v.is_empty()),
+            categories: None,
+            doi: Some(doi.to_string()),
+            journal_ref: None,
+            comment: None,
+            url: Some(url),
+            tags: None,
+            source: Some("semanticscholar".to_string()),
+            author_orcids: None,
         })
-        .unwrap_or_default();
-
-    let venue = data
-        .get("venue")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-
-    let url = data
-        .get("url")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let pid = data.get("paperId").and_then(Value::as_str).unwrap_or("");
-            format!("https://www.semanticscholar.org/paper/{pid}")
-        });
-
-    Some(PaperMetadata {
-        source_id: doi_source_id(doi),
-        version: 1,
-        title: title.to_string(),
-        authors,
-        published: s2_published(data),
-        updated: None,
-        summary: data
-            .get("abstract")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        category: venue.map(str::to_string),
-        categories: None,
-        doi: Some(doi.to_string()),
-        journal_ref: None,
-        comment: None,
-        url: Some(url),
-        tags: None,
-        source: Some("semanticscholar".to_string()),
-        author_orcids: None,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -138,29 +128,24 @@ async fn try_source(source: SourceName, id: &str, env: &Env) -> Result<Option<Pa
 /// it, fetch that source's full record; otherwise build from S2's own fields.
 /// Any fetch/parse failure resolves to `Ok(None)`.
 async fn try_semantic_scholar(doi: &str, env: &Env) -> Result<Option<PaperMetadata>> {
-    let url = format!("{S2_BASE}{doi}?fields={S2_FIELDS}");
-    let resp = match http::get_guarded(&url, S2_HOSTS).await {
-        Ok(r) if r.status() == StatusCode::OK => r,
-        _ => return Ok(None),
+    let request = GetS2Paper {
+        id: format!("DOI:{}", http::pct_decode(doi)),
     };
-    let Ok(data) = resp.json::<Value>().await else {
+    let Ok(found) = http::fetch(&request, &env.data_dir, "Semantic Scholar").await else {
         return Ok(None);
     };
-    if data.get("title").is_none() {
-        return Ok(None);
-    }
 
     for source in super::all() {
         let id = source
             .s2_key()
-            .and_then(|key| data.get("externalIds")?.get(key)?.as_str());
+            .and_then(|key| found.external_ids.as_ref()?.get(key)?.as_deref());
         if let Some(id) = id {
             if let Some(m) = try_source(*source, id, env).await? {
                 return Ok(Some(m));
             }
         }
     }
-    Ok(parse_s2(&data, doi))
+    Ok(found.paper(doi))
 }
 
 /// DOI lookups whose records are filed under the DOI itself.
@@ -238,6 +223,7 @@ pub async fn resolve_doi(doi: &str, env: &Env) -> Result<PaperMetadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     // ---- strip_doi_url ----
     #[test]
@@ -266,7 +252,11 @@ mod tests {
         )));
     }
 
-    // ---- parse_s2 ----
+    // ---- S2Paper ----
+    fn parse_s2(data: &Value, doi: &str) -> Option<PaperMetadata> {
+        S2Paper::deserialize(data).unwrap().paper(doi)
+    }
+
     #[test]
     fn s2_builds_metadata_without_arxiv_id() {
         let data: Value = serde_json::json!({

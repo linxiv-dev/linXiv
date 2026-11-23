@@ -1,14 +1,14 @@
 //! Soft/hard delete and the trash lifecycle over PAPER_ROOTS.
 
 use chrono::{NaiveDate, NaiveDateTime};
+use junc_opt::FromRow;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::storage::db::{bool_from_sql, date_from_sql, list_from_sql, transaction};
+use crate::storage::db::{date_from_sql, list_from_sql, timestamp_from_sql, transaction};
 
 use super::fts::refresh_fts;
-use super::roots::opt_ts;
 
 /// Latest-version PDF_PATH for a paper (helper for the delete fns).
 fn latest_pdf_path(tx: &Transaction, source_id: &str) -> Result<Option<String>> {
@@ -120,13 +120,16 @@ pub fn deleted_source_ids(
 
 /// A soft-deleted paper from the `deleted_papers` view. Local struct (no model;
 /// models.rs out of scope this phase).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, FromRow)]
 pub struct DeletedPaper {
     pub source_fk: i64,
     pub source_id: String,
+    #[from_sql(timestamp_from_sql)]
     pub deleted_at: Option<NaiveDateTime>,
     pub title: String,
+    #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
+    #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
     pub pdf_path: Option<String>,
     pub had_pdf: bool,
@@ -135,29 +138,8 @@ pub struct DeletedPaper {
 /// All soft-deleted papers, newest-deleted first.
 pub fn list_deleted_papers(conn: &Connection) -> Result<Vec<DeletedPaper>> {
     let mut stmt = conn.prepare("SELECT * FROM deleted_papers ORDER BY deleted_at DESC")?;
-    let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let authors = row
-            .get::<_, Option<String>>("authors")?
-            .map_or(Ok(Vec::new()), |s| list_from_sql(&s))?;
-        let published = row
-            .get::<_, Option<String>>("published")?
-            .as_deref()
-            .map(date_from_sql)
-            .transpose()?;
-        out.push(DeletedPaper {
-            source_fk: row.get("source_fk")?,
-            source_id: row.get("source_id")?,
-            deleted_at: opt_ts(row.get::<_, Option<String>>("deleted_at")?)?,
-            title: row.get("title")?,
-            authors,
-            published,
-            pdf_path: row.get("pdf_path")?,
-            had_pdf: bool_from_sql(row.get::<_, i64>("had_pdf")?),
-        });
-    }
-    Ok(out)
+    let rows = stmt.query_map([], |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

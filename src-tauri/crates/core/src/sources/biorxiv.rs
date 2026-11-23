@@ -3,17 +3,19 @@
 use std::time::Duration;
 
 use chrono::NaiveDate;
-use serde_json::Value;
+use junc_opt::GET;
+use serde::Deserialize;
 
 use super::doi_resolve::strip_doi_url;
-use super::{given_first, http, Ctx, HostPolicy, Source, SOURCES};
+use super::http::{self, ApiCommand};
+use super::reply::{Each, Lenient};
+use super::{given_first, Ctx, HostPolicy, Source, SOURCES};
 use crate::error::{CoreError, Result};
 use crate::models::{date_min, strip_provider_prefix, PaperMetadata, DOI_ID_PREFIX};
 use crate::op::BoxFuture;
 
 /// Its own namespace: `doi:` would make its papers the DOI source's.
 const ID_PREFIX: &str = "biorxiv:";
-const API: &str = "https://api.biorxiv.org/details";
 /// Its DOI registrants; medRxiv shares the first.
 const REGISTRANTS: &[&str] = &["10.1101", "10.64898"];
 /// The API's servers.
@@ -58,19 +60,12 @@ impl Source for Biorxiv {
     fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>> {
         Box::pin(async move {
             for server in SERVERS {
-                let url = format!("{API}/{server}/{id}/na/json");
-                let resp = http::source_get(&Biorxiv, &url, &cx.data_dir).await?;
-                if resp.status() != reqwest::StatusCode::OK {
-                    let status = resp.status().as_u16();
-                    return Err(CoreError::Upstream(format!(
-                        "bioRxiv failed: HTTP {status}"
-                    )));
-                }
-                let body = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| CoreError::Upstream(format!("bioRxiv read body: {e}")))?;
-                if let Some(meta) = parse(&body, server, &id)? {
+                let request = Details {
+                    server,
+                    doi: id.clone(),
+                };
+                let reply = http::fetch(&request, &cx.data_dir, "bioRxiv").await?;
+                if let Some(meta) = reply.paper(server, &id) {
                     return Ok(meta);
                 }
             }
@@ -94,45 +89,76 @@ impl HostPolicy for Biorxiv {
     }
 }
 
-/// The newest of a reply's versions; `None` when the server has no such preprint.
-fn parse(body: &[u8], server: &str, doi: &str) -> Result<Option<PaperMetadata>> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|e| CoreError::Upstream(format!("bioRxiv bad reply: {e}")))?;
-    let version = |row: &&Value| -> i64 {
-        let text = row["version"].as_str().unwrap_or_default();
-        text.parse().unwrap_or(1)
-    };
-    let rows = || v["collection"].as_array().into_iter().flatten();
-    let (Some(first), Some(latest)) = (rows().min_by_key(version), rows().max_by_key(version))
-    else {
-        return Ok(None);
-    };
-    let text = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().trim().to_string();
-    let date = |row: &Value| NaiveDate::parse_from_str(&text(row, "date"), "%Y-%m-%d").ok();
-    let number = version(&latest);
-    Ok(Some(PaperMetadata {
-        source_id: format!("{ID_PREFIX}{doi}"),
-        version: number,
-        title: text(latest, "title"),
-        authors: text(latest, "authors")
-            .split(';')
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .map(given_first)
-            .collect(),
-        published: date(first).unwrap_or_else(date_min),
-        updated: date(latest),
-        summary: text(latest, "abstract"),
-        category: Some(text(latest, "category")).filter(|c| !c.is_empty()),
-        categories: None,
-        doi: Some(doi.to_string()),
-        journal_ref: None,
-        comment: None,
-        url: Some(format!("https://www.{server}.org/content/{doi}v{number}")),
-        tags: None,
-        source: Some("biorxiv".into()),
-        author_orcids: None,
-    }))
+#[derive(GET)]
+#[endpoint(GET "/details/{server}/{doi..}/na/json", host = "https://api.biorxiv.org", reply = Preprints)]
+struct Details {
+    server: &'static str,
+    doi: String,
+}
+
+#[derive(Deserialize)]
+struct Preprints {
+    #[serde(default)]
+    collection: Each<Preprint>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Preprint {
+    version: Lenient<String>,
+    title: Lenient<String>,
+    authors: Lenient<String>,
+    date: Lenient<String>,
+    #[serde(rename = "abstract")]
+    summary: Lenient<String>,
+    category: Lenient<String>,
+}
+
+impl Preprint {
+    fn number(&self) -> i64 {
+        let number = self.version.as_deref().and_then(|v| v.parse().ok());
+        number.unwrap_or(1)
+    }
+
+    fn date(&self) -> Option<NaiveDate> {
+        NaiveDate::parse_from_str(text(&self.date), "%Y-%m-%d").ok()
+    }
+}
+
+fn text(field: &Lenient<String>) -> &str {
+    field.as_deref().unwrap_or_default().trim()
+}
+
+impl Preprints {
+    /// The newest of the versions; `None` when the server has no such preprint.
+    fn paper(&self, server: &str, doi: &str) -> Option<PaperMetadata> {
+        let first = self.collection.each().min_by_key(|p| p.number())?;
+        let latest = self.collection.each().max_by_key(|p| p.number())?;
+        let number = latest.number();
+        Some(PaperMetadata {
+            source_id: format!("{ID_PREFIX}{doi}"),
+            version: number,
+            title: text(&latest.title).to_string(),
+            authors: text(&latest.authors)
+                .split(';')
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(given_first)
+                .collect(),
+            published: first.date().unwrap_or_else(date_min),
+            updated: latest.date(),
+            summary: text(&latest.summary).to_string(),
+            category: Some(text(&latest.category).to_string()).filter(|c| !c.is_empty()),
+            categories: None,
+            doi: Some(doi.to_string()),
+            journal_ref: None,
+            comment: None,
+            url: Some(format!("https://www.{server}.org/content/{doi}v{number}")),
+            tags: None,
+            source: Some("biorxiv".into()),
+            author_orcids: None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -144,7 +170,8 @@ mod tests {
     #[test]
     fn parses_the_newest_version_dated_from_the_first() {
         let body = include_bytes!("testdata/biorxiv/details.json");
-        let m = parse(body, "biorxiv", DOI).unwrap().unwrap();
+        let parse = |body| serde_json::from_slice::<Preprints>(body).unwrap();
+        let m = parse(body).paper("biorxiv", DOI).unwrap();
         assert_eq!(m.source_id, format!("biorxiv:{DOI}"));
         assert_eq!(
             (m.version, m.title.as_str()),
@@ -153,7 +180,7 @@ mod tests {
         assert_eq!(m.authors, ["J. E. Doe", "R. Roe"]);
         assert_eq!(m.published, NaiveDate::from_ymd_opt(2020, 1, 3).unwrap());
         assert_eq!(m.updated, NaiveDate::from_ymd_opt(2020, 2, 4));
-        let none = parse(br#"{"collection": []}"#, "medrxiv", DOI).unwrap();
+        let none = parse(br#"{"collection": []}"#).paper("medrxiv", DOI);
         assert!(none.is_none());
     }
 

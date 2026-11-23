@@ -204,7 +204,7 @@ async fn merge_maps_guards_to_404_409_and_returns_the_receipt() {
     )
     .await
     .unwrap();
-    assert_eq!(cands, json!({ "candidates": [] }));
+    assert_eq!(cands["candidates"], json!([]));
 }
 
 /// The guards that run BEFORE any network call, so they are the testable part

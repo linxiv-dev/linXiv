@@ -198,7 +198,9 @@ async fn bulk_add_reports_failed_verbatim() {
     .unwrap();
     assert_eq!(
         out,
-        json!({ "project_id": pid, "ok": false, "added": [], "failed": ["ghost"] })
+        json!({
+            "project_id": pid, "ok": false, "added": [], "failed": ["ghost"], "paper_count": 0
+        })
     );
 }
 

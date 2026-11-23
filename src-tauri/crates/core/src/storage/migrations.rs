@@ -85,10 +85,10 @@ fn paper_to_reading_has_cascade_fk(conn: &Connection) -> Result<bool> {
 fn note_has_lineage_fk(conn: &Connection) -> Result<bool> {
     Ok(conn
         .prepare("PRAGMA foreign_key_list(NOTE)")?
-        .query_map([], |r| Ok((r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
-        .collect::<rusqlite::Result<Vec<(String, String)>>>()?
+        .query_map([], |r| r.try_into())?
+        .collect::<rusqlite::Result<Vec<(i64, i64, String, String)>>>()?
         .iter()
-        .any(|(table, from)| {
+        .any(|(_, _, table, from)| {
             table.eq_ignore_ascii_case("PAPER") && from.eq_ignore_ascii_case("SOURCE_FK")
         }))
 }
@@ -143,7 +143,7 @@ fn tag_label_unique_index(conn: &Connection) -> Result<()> {
     // fetchall first; the remap loop issues writes that would invalidate a live cursor.
     let rows: Vec<(i64, Option<String>)> = conn
         .prepare("SELECT TAG_FK, TAG FROM TAG ORDER BY TAG_FK")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| r.try_into())?
         .collect::<rusqlite::Result<_>>()?;
 
     // canonical = min TAG_FK per lowercased label (rows are FK-ordered).

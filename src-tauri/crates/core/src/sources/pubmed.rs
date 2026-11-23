@@ -4,18 +4,21 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate};
+use junc_opt::GET;
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use serde_json::Value;
+use serde::Deserialize;
 
 use super::feed::{attr, handle_general_ref_event};
-use super::{http, Ctx, HostPolicy, Search, Sort, Source, SOURCES};
+use super::http::{self, ApiCommand};
+use super::reply::Lenient;
+use super::{Ctx, HostPolicy, Search, Sort, Source, SOURCES};
 use crate::error::{CoreError, Result};
 use crate::models::{date_min, normalize_orcid, strip_provider_prefix, PaperMetadata};
 use crate::op::BoxFuture;
 
 const ID_PREFIX: &str = "pubmed:";
-const API: &str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils";
+const HOST: &str = "https://eutils.ncbi.nlm.nih.gov";
 
 #[linkme::distributed_slice(SOURCES)]
 static PUBMED: &'static dyn Source = &Pubmed;
@@ -87,14 +90,13 @@ impl Search for Pubmed {
     ) -> BoxFuture<Result<Vec<PaperMetadata>>> {
         Box::pin(async move {
             let by = Sort::find(SORTS, &sort).map_or("relevance", |s| s.by);
-            let params = [
-                ("db", "pubmed"),
-                ("retmode", "json"),
-                ("retmax", &max.to_string()),
-                ("sort", by),
-                ("term", &query),
-            ];
-            let ids = parse_ids(&get("esearch.fcgi", &params, &cx.data_dir).await?)?;
+            let request = Esearch {
+                retmax: max,
+                sort: by,
+                term: query,
+            };
+            let found = http::fetch(&request, &cx.data_dir, "PubMed").await?;
+            let ids = found.ids();
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
@@ -108,36 +110,40 @@ const SORTS: &[Sort] = &[
     Sort::new("newest", "Newest", "pub_date", ""),
 ];
 
-async fn records(ids: &str, data_dir: &Path) -> Result<Vec<PaperMetadata>> {
-    let params = [("db", "pubmed"), ("retmode", "xml"), ("id", ids)];
-    parse(&get("efetch.fcgi", &params, data_dir).await?)
+#[derive(GET)]
+#[endpoint(GET "/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json", host = HOST, reply = Found)]
+struct Esearch {
+    retmax: u32,
+    sort: &'static str,
+    term: String,
 }
 
-async fn get(tool: &str, params: &[(&str, &str)], data_dir: &Path) -> Result<Vec<u8>> {
-    let url = reqwest::Url::parse_with_params(&format!("{API}/{tool}"), params)
-        .map_err(|e| CoreError::Upstream(format!("PubMed URL: {e}")))?;
-    let resp = http::source_get(&Pubmed, url.as_str(), data_dir).await?;
-    if resp.status() != reqwest::StatusCode::OK {
-        let status = resp.status().as_u16();
-        return Err(CoreError::Upstream(format!("PubMed failed: HTTP {status}")));
+#[derive(GET)]
+#[endpoint(GET "/entrez/eutils/efetch.fcgi?db=pubmed&retmode=xml", host = HOST)]
+struct Efetch<'a> {
+    id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    esearchresult: IdList,
+}
+
+#[derive(Deserialize)]
+struct IdList {
+    idlist: Vec<Lenient<String>>,
+}
+
+impl Found {
+    fn ids(&self) -> Vec<&str> {
+        let ids = &self.esearchresult.idlist;
+        ids.iter().filter_map(|i| i.as_deref()).collect()
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("PubMed read body: {e}")))?;
-    Ok(body.to_vec())
 }
 
-fn parse_ids(body: &[u8]) -> Result<Vec<String>> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|e| CoreError::Upstream(format!("PubMed bad reply: {e}")))?;
-    let ids = v["esearchresult"]["idlist"]
-        .as_array()
-        .ok_or_else(|| CoreError::Upstream("PubMed bad reply: no id list".into()))?;
-    Ok(ids
-        .iter()
-        .filter_map(|i| i.as_str().map(str::to_string))
-        .collect())
+async fn records(ids: &str, data_dir: &Path) -> Result<Vec<PaperMetadata>> {
+    let resp = http::send(&Efetch { id: ids }, data_dir).await?;
+    parse(&http::body(resp, "PubMed").await?)
 }
 
 /// An element still open: its name, the one attribute read off it, its text so far.
@@ -338,8 +344,9 @@ mod tests {
 
     #[test]
     fn parses_an_id_list_and_refuses_an_error_reply() {
-        let ids = parse_ids(br#"{"esearchresult": {"idlist": ["1", "2"]}}"#).unwrap();
-        assert_eq!(ids, ["1", "2"]);
-        assert!(parse_ids(br#"{"esearchresult": {"ERROR": "x"}}"#).is_err());
+        let parse_ids = |body: &str| serde_json::from_str::<Found>(body);
+        let found = parse_ids(r#"{"esearchresult": {"idlist": ["1", "2"]}}"#).unwrap();
+        assert_eq!(found.ids(), ["1", "2"]);
+        assert!(parse_ids(r#"{"esearchresult": {"ERROR": "x"}}"#).is_err());
     }
 }

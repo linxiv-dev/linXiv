@@ -49,9 +49,11 @@ pub fn resolve_pdf(
 /// A paper's local PDF path; 404 when no file is on disk.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/papers/{source_id}/pdf-path", noun = pdf, verb = path, run = path)]
+#[op(GET "/api/papers/{source_id}/pdf-path", noun = pdf, verb = path, run = path,
+     alias(mcp = get_pdf_path))]
 pub struct PdfPath {
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// Paper version, from 1 (defaults to latest).
     #[arg(long)]
@@ -73,7 +75,7 @@ pub async fn path(host: Host, p: PdfPath) -> Result<PdfLocation> {
 /// Papers with a PDF saved on disk, largest first.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/pdfs", run = list, remote = Read)]
+#[op(GET "/api/pdfs", run = list, remote = Read, alias(mcp = list_pdfs))]
 pub struct PdfList {
     /// Most rows to return (all when absent).
     #[arg(long)]
@@ -93,9 +95,10 @@ pub async fn list(host: Host, p: PdfList) -> Result<SavedPdfListing> {
 
 /// Delete every saved version's PDF for a paper, keeping the paper.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/pdfs/{source_id..}", run = delete, remote = Write)]
+#[op(DELETE "/api/pdfs/{source_id..}", run = delete, remote = Write, alias(mcp = delete_pdf))]
 pub struct PdfDelete {
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
 }
 
@@ -106,6 +109,7 @@ pub async fn delete(host: Host, p: PdfDelete) -> Result<DeletedPdf> {
             return Err(CoreError::Conflict("PDF is outside managed storage".into()));
         }
         Ok(DeletedPdf {
+            paper_id: source_id.clone(),
             source_id,
             deleted: true,
         })
@@ -114,7 +118,7 @@ pub async fn delete(host: Host, p: PdfDelete) -> Result<DeletedPdf> {
 
 /// Total size of the managed PDF directory.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/pdfs/storage", verb = storage, run = storage)]
+#[op(GET "/api/pdfs/storage", verb = storage, run = storage, alias(mcp = get_pdf_storage))]
 pub struct PdfStorage {}
 
 pub async fn storage(host: Host, _: PdfStorage) -> Result<PdfStorageInfo> {
@@ -128,9 +132,11 @@ pub async fn storage(host: Host, _: PdfStorage) -> Result<PdfStorageInfo> {
 /// Download a paper's PDF from a URL into the managed PDF directory.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/pdfs/{source_id..}", verb = download, run = download, remote = Provider)]
+#[op(POST "/api/pdfs/{source_id..}", verb = download, run = download, remote = Provider,
+     alias(mcp = download_pdf))]
 pub struct PdfDownload {
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// PDF download URL.
     pub url: String,

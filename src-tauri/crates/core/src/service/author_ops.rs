@@ -35,7 +35,7 @@ fn require(conn: &Connection, author_id: i64) -> Result<()> {
 // By design the floor differs: the CLI lists paperless authors (weblx deletes them),
 // the route and MCP hide them (trash-linked or orphaned rows, ADR-0009).
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/authors", run = list, remote = Read)]
+#[op(GET "/api/authors", run = list, remote = Read, alias(mcp = list_authors))]
 pub struct AuthorList {
     /// Fewest active papers an author needs to be listed.
     #[arg(long, default_value_t = 0)]
@@ -54,7 +54,7 @@ pub fn list(conn: &Connection, p: &AuthorList) -> Result<Vec<AuthorWithCount>> {
 
 /// An author's details with a preview of their papers.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/authors/{author_id}", run = get, remote = Read)]
+#[op(GET "/api/authors/{author_id}", run = get, remote = Read, alias(mcp = get_author))]
 pub struct AuthorGet {
     /// Numeric author id.
     pub author_id: i64,
@@ -101,13 +101,14 @@ pub fn merge_candidates(conn: &Connection, p: &AuthorMergeCandidates) -> Result<
     Ok(MergeCandidates {
         candidates,
         name_candidates,
+        author_id: p.author_id,
     })
 }
 
 /// Update an author's fields; at least one is required.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(PATCH "/api/authors/{author_id}", run = update, remote = Write)]
+#[op(PATCH "/api/authors/{author_id}", run = update, remote = Write, alias(mcp = update_author))]
 pub struct AuthorUpdate {
     /// Numeric author id.
     pub author_id: i64,
@@ -150,7 +151,7 @@ pub fn update(conn: &mut Connection, p: &AuthorUpdate) -> Result<AuthorUpdated> 
 
 /// Delete an author; blocked while it is linked to papers.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/authors/{author_id}", run = delete, remote = Write)]
+#[op(DELETE "/api/authors/{author_id}", run = delete, remote = Write, alias(mcp = delete_author))]
 pub struct AuthorDelete {
     /// Numeric author id.
     pub author_id: i64,
@@ -172,7 +173,8 @@ pub fn delete(conn: &mut Connection, p: &AuthorDelete) -> Result<DeletedAuthor> 
 
 /// Merge duplicate authors into one, re-pointing their papers; absent ids merge to nothing.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/authors/{canonical_id}/merge", verb = merge, run = merge, remote = Write)]
+#[op(POST "/api/authors/{canonical_id}/merge", verb = merge, run = merge, remote = Write,
+     alias(mcp = merge_authors))]
 pub struct AuthorMerge {
     /// The author that survives.
     pub canonical_id: i64,

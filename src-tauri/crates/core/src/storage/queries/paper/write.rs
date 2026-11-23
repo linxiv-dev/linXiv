@@ -261,21 +261,17 @@ pub fn add_paper_tags(
     tags: &[String],
 ) -> Result<Vec<String>> {
     transaction(conn, |tx| {
-        let current: Option<Option<String>> = tx
+        let current = tx
             .query_row(
                 "SELECT tags FROM latest_papers WHERE source_id = ?",
                 [source_id],
-                |r| r.get::<_, Option<String>>(0),
+                |r| Ok(list_from_sql(r.get_ref(0)?)?),
             )
             .optional()?;
-        let Some(current_json) = current else {
+        let Some(mut merged) = current else {
             return Err(CoreError::NotFound(format!(
                 "paper {source_id:?} not found"
             )));
-        };
-        let mut merged = match current_json {
-            Some(s) => list_from_sql(&s)?,
-            None => Vec::new(),
         };
         for t in tags {
             if !merged.contains(t) {
@@ -289,7 +285,7 @@ pub fn add_paper_tags(
         )?;
         let versions: Vec<(i64, i64)> = {
             let mut stmt = tx.prepare("SELECT PAPER_ID, VERSION FROM PAPER WHERE SOURCE_ID = ?")?;
-            let rows = stmt.query_map([source_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt.query_map([source_id], |r| r.try_into())?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         sync_paper_tags_for_versions(tx, &versions, source_id, Some(&merged))?;
@@ -307,25 +303,19 @@ pub fn remove_paper_tags(
 ) -> Result<Vec<String>> {
     let remove: std::collections::HashSet<&str> = tags.iter().map(String::as_str).collect();
     transaction(conn, |tx| {
-        let current: Option<Option<String>> = tx
+        let current = tx
             .query_row(
                 "SELECT tags FROM latest_papers WHERE source_id = ?",
                 [source_id],
-                |r| r.get::<_, Option<String>>(0),
+                |r| Ok(list_from_sql(r.get_ref(0)?)?),
             )
             .optional()?;
-        let Some(current_json) = current else {
+        let Some(mut updated) = current else {
             return Err(CoreError::NotFound(format!(
                 "paper {source_id:?} not found"
             )));
         };
-        let updated: Vec<String> = match current_json {
-            Some(s) => list_from_sql(&s)?
-                .into_iter()
-                .filter(|t| !remove.contains(t.as_str()))
-                .collect(),
-            None => Vec::new(),
-        };
+        updated.retain(|t| !remove.contains(t.as_str()));
         tx.execute(
             "UPDATE PAPER_META SET TAGS = ? WHERE PAPER_ID IN \
              (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ?)",
@@ -333,7 +323,7 @@ pub fn remove_paper_tags(
         )?;
         let versions: Vec<(i64, i64)> = {
             let mut stmt = tx.prepare("SELECT PAPER_ID, VERSION FROM PAPER WHERE SOURCE_ID = ?")?;
-            let rows = stmt.query_map([source_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt.query_map([source_id], |r| r.try_into())?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         sync_paper_tags_for_versions(tx, &versions, source_id, Some(&updated))?;
@@ -384,7 +374,7 @@ pub fn repair_paper(
             .query_row(
                 "SELECT PAPER_ID, VERSION FROM PAPER WHERE SOURCE_FK = ? ORDER BY VERSION DESC LIMIT 1",
                 [source_fk],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .optional()?;
         let Some((pid, ver)) = row else { return Ok(()) };

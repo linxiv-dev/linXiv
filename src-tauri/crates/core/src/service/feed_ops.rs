@@ -16,7 +16,7 @@ use crate::service::feed::{
 
 /// Fetch a feed URL (at most once per 5 minutes per URL), merge it into the cached window, return the filtered page.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/feed", verb = get, run = get, remote = Provider)]
+#[op(GET "/api/feed", verb = get, run = get, remote = Provider, alias(mcp = get_feed))]
 pub struct FeedGet {
     /// Feed URL, http(s) only, e.g. https://rss.arxiv.org/rss/cs.LG.
     pub url: String,
@@ -56,7 +56,8 @@ pub async fn get(host: Host, p: FeedGet) -> Result<FeedResponse> {
 
 /// Hide a feed entry (this version), or block the whole paper with `permanent`.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/feed/dismiss", verb = dismiss, run = dismiss, remote = Write)]
+#[op(POST "/api/feed/dismiss", verb = dismiss, run = dismiss, remote = Write,
+     alias(mcp = dismiss_feed_entry))]
 pub struct FeedDismiss {
     /// The entry's `source_id`, e.g. arxiv:2204.12985; a bare id resolves.
     // `arxiv_id` is an alias for one release.
@@ -95,7 +96,7 @@ pub fn undismiss(conn: &Connection, p: &FeedUndismiss) -> Result<OkReceipt> {
 /// List the feed auto-filter rules.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/feed/rules", noun = feed_rule, run = list_rules, remote = Read,
-     alias(feed, rules, list))]
+     alias(feed, rules, list), alias(mcp = list_feed_rules))]
 pub struct FeedRuleList {}
 
 pub fn list_rules(conn: &Connection) -> Result<FeedRulesResponse> {
@@ -107,7 +108,7 @@ pub fn list_rules(conn: &Connection) -> Result<FeedRulesResponse> {
 /// Add a feed auto-filter rule: keywords matched against a field, DENY (default) or ALLOW.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/feed/rules", noun = feed_rule, run = create_rule, remote = Write,
-     alias(feed, rules, add))]
+     alias(feed, rules, add), alias(mcp = create_feed_rule))]
 pub struct FeedRuleCreate {
     /// Entry field the keywords match against.
     #[arg(long, value_enum)]
@@ -130,7 +131,7 @@ pub fn create_rule(conn: &Connection, p: &FeedRuleCreate) -> Result<CreatedFeedR
 /// Delete a feed auto-filter rule by id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/feed/rules/{rule_id}", noun = feed_rule, run = delete_rule,
-     remote = Write, alias(feed, rules, delete))]
+     remote = Write, alias(feed, rules, delete), alias(mcp = delete_feed_rule))]
 pub struct FeedRuleDelete {
     /// Numeric rule id.
     pub rule_id: i64,

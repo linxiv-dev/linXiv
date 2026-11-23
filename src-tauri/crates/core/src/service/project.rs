@@ -15,7 +15,7 @@ use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
 use crate::models::{PaperDetails, ProjectDetails, ProjectIn, ProjectOut, ProjectUpdateIn, Status};
-use crate::storage::db::transaction;
+use crate::storage::db::{transaction, EnumSql};
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
 use crate::storage::query::{self, Q};
 
@@ -205,9 +205,7 @@ pub fn get_many(conn: &Connection, projects: &Projects) -> Result<Vec<ProjectDet
             .as_deref()
             .filter(|fks| !fks.is_empty())
             .map(|fks| query::_in("PROJECT_FK", fks.iter().copied())),
-        projects
-            .status
-            .map(|s| Q::new("STATUS = ?", pq::status_to_sql(s))),
+        projects.status.map(|s| Q::new("STATUS = ?", EnumSql(s))),
     ]
     .into_iter()
     .flatten()

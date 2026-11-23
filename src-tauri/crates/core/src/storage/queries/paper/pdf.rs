@@ -68,12 +68,12 @@ pub fn pdf_path_for_source(
         Some(v) => conn.query_row(
             "SELECT version, pdf_path FROM papers WHERE source_id = ?1 AND version = ?2",
             params![source_id, v],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| r.try_into(),
         ),
         None => conn.query_row(
             "SELECT version, pdf_path FROM latest_papers WHERE source_id = ?1",
             params![source_id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| r.try_into(),
         ),
     };
     Ok(row.optional()?)

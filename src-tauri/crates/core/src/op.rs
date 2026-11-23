@@ -107,6 +107,8 @@ pub struct OpEntry {
     /// Back-compat route paths, with the same method and params.
     pub route_aliases: &'static [&'static str],
     pub mcp: &'static str,
+    /// Back-compat MCP tool names, each with the JSON keys it lacks.
+    pub mcp_aliases: &'static [(&'static str, &'static [&'static str])],
     /// The struct's doc comment.
     pub doc: &'static str,
     pub remote: Remote,
@@ -137,9 +139,71 @@ impl OpEntry {
         self.remote == Remote::Closed || (self.takes_path)()
     }
 
+    /// Every MCP tool of this op, the declared one first.
+    pub fn tools(&'static self) -> impl Iterator<Item = OpTool> {
+        std::iter::once((self.mcp, [].as_slice()))
+            .chain(self.mcp_aliases.iter().copied())
+            .map(move |(name, without)| OpTool {
+                op: self,
+                name,
+                without,
+            })
+    }
+
     /// Every path this op is served under, the declared one first.
     pub fn paths(&self) -> impl Iterator<Item = &'static str> {
         std::iter::once(self.path).chain(self.route_aliases.iter().copied())
+    }
+}
+
+/// One MCP tool of an op: under its own name, or under an alias that may lack some fields.
+#[derive(Clone, Copy, Debug)]
+pub struct OpTool {
+    pub op: &'static OpEntry,
+    pub name: &'static str,
+    /// JSON keys left out of the schema and refused in a call.
+    without: &'static [&'static str],
+}
+
+impl OpTool {
+    /// The op's doc; an alias says what it is an alias of and what it lacks.
+    pub fn doc(&self) -> String {
+        if self.name == self.op.mcp {
+            return self.op.doc.to_owned();
+        }
+        let lacks = match self.without {
+            [] => String::new(),
+            keys => format!(" without `{}`", keys.join("`, `")),
+        };
+        format!(
+            "Alias of `{}`{lacks}, kept for one release. {}",
+            self.op.mcp, self.op.doc
+        )
+    }
+
+    /// Schema of the arguments.
+    pub fn input(&self, g: &mut SchemaGenerator) -> Schema {
+        let mut schema = (self.op.input)(g);
+        for key in self.without {
+            if let Some(Value::Object(props)) = schema.get_mut("properties") {
+                props.remove(*key);
+            }
+            if let Some(Value::Array(required)) = schema.get_mut("required") {
+                required.retain(|name| name != key);
+            }
+        }
+        schema
+    }
+
+    /// The job for a call with these arguments.
+    pub fn call(&self, args: Value) -> Result<Job> {
+        if let Some(key) = self.without.iter().find(|key| args.get(**key).is_some()) {
+            return Err(CoreError::Validation(format!(
+                "{} takes no `{key}`",
+                self.name
+            )));
+        }
+        (self.op.call)(args)
     }
 }
 
@@ -502,7 +566,8 @@ macro_rules! register_op {
         ty: $ty:ident, method: $method:ident, path: $path:literal,
         noun: $noun:literal, verb: $verb:literal, mcp: $mcp:literal, doc: $doc:literal,
         remote: $remote:ident, aliases: [$([$($aw:literal),+]),*],
-        route_aliases: [$($ap:literal),*], run: $run:expr,
+        route_aliases: [$($ap:literal),*], mcp_aliases: [$($ma:literal without [$($mw:literal),*]),*],
+        run: $run:expr,
         path_fields: [$($pf:ident),*], fields: $from:ident $fields:ident { $($ff:ident),* },
         flattened: [$($flat:ty),*],
     ) => {
@@ -534,6 +599,7 @@ macro_rules! register_op {
             aliases: &[$(&[$($aw),+]),*],
             route_aliases: &[$($ap),*],
             mcp: $mcp,
+            mcp_aliases: &[$(($ma, &[$($mw),*])),*],
             doc: $doc,
             remote: $crate::op::Remote::$remote,
             input: |g| g.root_schema_for::<$ty>(),
@@ -596,7 +662,8 @@ mod tests {
             let leaves = std::iter::once(vec![o.noun, o.verb])
                 .chain(o.aliases.iter().map(|a| a.to_vec()))
                 .map(|words| format!("cli {}", words.join(" ")));
-            let names = leaves.chain(routes).chain([format!("mcp {}", o.mcp)]);
+            let tools = o.tools().map(|tool| format!("mcp {}", tool.name));
+            let names = leaves.chain(routes).chain(tools);
             for name in names {
                 assert!(seen.insert(name.clone()), "{name} is claimed twice ({o:?})");
             }

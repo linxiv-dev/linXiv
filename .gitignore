@@ -69,6 +69,9 @@ build/
 # ACL snapshots); capabilities/default.json uses the hosted $schema instead.
 src-tauri/gen/schemas/
 
+# Module lists written by crates/core/build.rs
+src-tauri/crates/core/src/*.mods.rs
+
 # pdfium native lib (fetched per-host by scripts/fetch_pdfium.sh)
 src-tauri/vendor/pdfium/
 

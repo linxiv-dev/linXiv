@@ -144,6 +144,7 @@ fn resolve_one(conn: &Connection, r: &str) -> Result<RefResolution> {
 #[op(GET "/api/papers/{source_id}/ref", noun = paper, verb = r#ref, run = get_ref, remote = Read)]
 pub struct PaperRefGet {
     /// Paper source id (e.g. "arxiv:2204.12985").
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// Stored version to pin (defaults to latest).
     #[arg(long)]
@@ -157,7 +158,8 @@ fn get_ref(conn: &Connection, p: &PaperRefGet) -> Result<PaperRefOut> {
 
 /// Verify citation refs: each is current, stale (newer version stored), unknown or malformed.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/refs/resolve", verb = resolve, run = resolve, remote = Read)]
+#[op(GET "/api/refs/resolve", verb = resolve, run = resolve, remote = Read,
+     alias(mcp = resolve_refs))]
 pub struct RefResolve {
     /// Handles `linxiv://paper/{source_fk}?v={version}`, comma-separated in a query.
     #[arg(required = true, num_args = 1..)]

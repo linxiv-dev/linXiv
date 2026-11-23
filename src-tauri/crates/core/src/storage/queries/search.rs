@@ -69,17 +69,14 @@ pub fn search_full_text(conn: &Connection, query: &str, limit: i64) -> Result<Ve
 
     let sql = format!(
         "SELECT {} FROM latest_papers WHERE source_id IN ({})",
-        super::paper::PAPER_COLUMNS_NO_TEXT,
+        PaperDetails::COLUMNS,
         vec!["?"; scored.len()].join(", ")
     );
     let mut stmt = conn.prepare(&sql)?;
     let ids: Vec<&str> = scored.iter().map(|(sid, _)| sid.as_str()).collect();
-    // Manual loop (not query_map): row_to_paper returns CoreError on a bad
-    // DATE/LIST decode, which query_map's rusqlite::Result closure can't carry.
-    let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
     let mut by_source_id: HashMap<String, PaperDetails> = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let details = super::paper::row_to_paper(row)?;
+    for paper in stmt.query_map(rusqlite::params_from_iter(ids), |r| r.try_into())? {
+        let details: PaperDetails = paper?;
         by_source_id.insert(details.source_id.clone(), details);
     }
     Ok(scored
@@ -179,12 +176,8 @@ fn fts_matches(
     limit: i64,
 ) -> Result<Vec<(String, f64)>> {
     let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query((query, limit))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push((row.get(0)?, row.get(1)?));
-    }
-    Ok(out)
+    let rows = stmt.query_map((query, limit), |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

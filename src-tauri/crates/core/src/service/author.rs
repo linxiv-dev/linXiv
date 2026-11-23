@@ -33,6 +33,9 @@ pub struct MergeCandidates {
     pub candidates: Vec<BasicAuthorDetails>,
     /// Shares only the exact full name — weak evidence, never overlaps `candidates`.
     pub name_candidates: Vec<BasicAuthorDetails>,
+    /// The author asked for, kept for one release.
+    #[ts(skip)]
+    pub author_id: i64,
 }
 
 // Priority: paper_id wins (name ignored), else name exact-match (NOCASE in

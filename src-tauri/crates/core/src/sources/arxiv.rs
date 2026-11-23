@@ -18,6 +18,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use junc_opt::GET;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
@@ -25,8 +26,9 @@ use crate::error::{CoreError, Result};
 use crate::models::{strip_namespace, strip_provider_prefix, PaperMetadata};
 use crate::op::BoxFuture;
 use crate::sources::feed::{attr, local};
+use crate::sources::http::{self, ApiCommand};
 use crate::sources::{
-    arxiv_downloads, http, Block, Ctx, DoiIssuer, FullText, HostPolicy, Ids, Pdfs, QuerySyntax,
+    arxiv_downloads, Block, Ctx, DoiIssuer, FullText, HostPolicy, Ids, Pdfs, QuerySyntax,
     QueryWord, Search, Sort, Source, Versions, SOURCES,
 };
 use tracing::warn;
@@ -325,7 +327,18 @@ const MAX_ID_LIST: usize = 100;
 /// Its hosts; subdomains count, and a refused link's error prints the list.
 pub(super) const HOSTS: &[&str] = &["arxiv.org", "ar5iv.labs.arxiv.org", "export.arxiv.org"];
 
-const QUERY_URL: &str = "https://export.arxiv.org/api/query";
+#[derive(GET, Default)]
+#[endpoint(GET "/api/query", host = "https://export.arxiv.org")]
+struct Query {
+    search_query: Option<String>,
+    id_list: Option<String>,
+    start: Option<u32>,
+    max_results: Option<usize>,
+    #[serde(rename = "sortBy")]
+    sort_by: Option<&'static str>,
+    #[serde(rename = "sortOrder")]
+    sort_order: Option<&'static str>,
+}
 
 #[linkme::distributed_slice(SOURCES)]
 static ARXIV: &'static dyn Source = &Arxiv;
@@ -358,7 +371,7 @@ impl Source for Arxiv {
         Ok(bare.to_string())
     }
     fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>> {
-        Box::pin(async move { fetch_by_id(&id, &cx.data_dir).await })
+        Box::pin(fetch_by_id(cx, id))
     }
     fn search(&self) -> Option<&dyn Search> {
         Some(self)
@@ -505,7 +518,7 @@ impl Versions for Arxiv {
         MAX_ID_LIST
     }
     fn latest(&self, cx: Ctx, ids: Vec<String>) -> BoxFuture<Result<Vec<PaperMetadata>>> {
-        Box::pin(async move { fetch_by_ids(&ids, &cx.data_dir).await })
+        Box::pin(fetch_by_ids(cx, ids))
     }
 }
 
@@ -583,7 +596,7 @@ impl Search for Arxiv {
         max: u32,
         sort: String,
     ) -> BoxFuture<Result<Vec<PaperMetadata>>> {
-        Box::pin(async move { search(&query, max, &sort, &cx.data_dir).await })
+        Box::pin(search(cx, query, max, sort))
     }
 }
 
@@ -626,46 +639,52 @@ fn sort_params(sort: &str) -> Result<(&'static str, &'static str)> {
 
 /// Paced GET at arXiv's hosts.
 pub(super) async fn get(url: &str, data_dir: &Path) -> Result<reqwest::Response> {
-    http::source_get(&Arxiv, url, data_dir).await
+    http::source_get(&Arxiv, url, &[], data_dir).await
 }
 
-async fn body(resp: reqwest::Response) -> Result<String> {
-    resp.text()
+/// Ask export.arxiv.org and parse the Atom feed, whatever its status.
+async fn query(request: Query, cx: Ctx) -> Result<Vec<PaperMetadata>> {
+    let resp = http::send(&request, &cx.data_dir).await?;
+    let body = resp
+        .text()
         .await
-        .map_err(|e| CoreError::Upstream(format!("arXiv read body: {e}")))
+        .map_err(|e| CoreError::Upstream(format!("arXiv read body: {e}")))?;
+    parse_atom(body.as_bytes())
 }
 
-/// Query export.arxiv.org and parse the Atom feed.
+/// Search arXiv.
 pub async fn search(
-    query: &str,
+    cx: Ctx,
+    search_query: String,
     max_results: u32,
-    sort: &str,
-    data_dir: &Path,
+    sort: String,
 ) -> Result<Vec<PaperMetadata>> {
-    let (sort_by, sort_order) = sort_params(sort)?;
-    let mut url = reqwest::Url::parse(QUERY_URL).expect("static URL");
-    url.query_pairs_mut()
-        .append_pair("search_query", query)
-        .append_pair("start", "0")
-        .append_pair("max_results", &max_results.to_string())
-        .append_pair("sortBy", sort_by)
-        .append_pair("sortOrder", sort_order);
-    let resp = get(url.as_str(), data_dir).await?;
-    parse_atom(body(resp).await?.as_bytes())
+    let (sort_by, sort_order) = sort_params(&sort)?;
+    let request = Query {
+        search_query: Some(search_query),
+        start: Some(0),
+        max_results: Some(max_results as usize),
+        sort_by: Some(sort_by),
+        sort_order: Some(sort_order),
+        ..Default::default()
+    };
+    query(request, cx).await
 }
 
 /// Strip the `arxiv:` prefix, fetch by id_list; `NotFound` on an empty feed.
-pub async fn fetch_by_id(source_id: &str, data_dir: &Path) -> Result<PaperMetadata> {
-    let bare = strip_namespace(source_id);
+pub async fn fetch_by_id(cx: Ctx, source_id: String) -> Result<PaperMetadata> {
+    let bare = strip_namespace(&source_id);
     if bare.is_empty() {
         return Err(CoreError::Validation(format!(
             "source_id '{source_id}' resolves to an empty arXiv ID."
         )));
     }
-    let mut url = reqwest::Url::parse(QUERY_URL).expect("static URL");
-    url.query_pairs_mut().append_pair("id_list", &bare);
-    let resp = get(url.as_str(), data_dir).await?;
-    parse_atom(body(resp).await?.as_bytes())?
+    let request = Query {
+        id_list: Some(bare),
+        ..Default::default()
+    };
+    query(request, cx)
+        .await?
         .into_iter()
         .next()
         .ok_or_else(|| CoreError::NotFound(format!("Paper '{source_id}' not found on arXiv.")))
@@ -680,27 +699,21 @@ fn prepare_id_list(source_ids: &[String]) -> Option<(String, usize)> {
         .map(|s| strip_namespace(s))
         .filter(|s| !s.is_empty())
         .collect();
-    if bare.is_empty() {
-        None
-    } else {
-        let count = bare.len();
-        Some((bare.join(","), count))
-    }
+    (!bare.is_empty()).then(|| (bare.join(","), bare.len()))
 }
 
 /// Fetch metadata for many ids in ONE rate-limited request. Ids arXiv doesn't
 /// recognize are simply absent — the caller matches results back by `source_id`.
-pub async fn fetch_by_ids(source_ids: &[String], data_dir: &Path) -> Result<Vec<PaperMetadata>> {
-    let (id_list, count) = match prepare_id_list(source_ids) {
-        Some(pair) => pair,
-        None => return Ok(Vec::new()),
+pub async fn fetch_by_ids(cx: Ctx, source_ids: Vec<String>) -> Result<Vec<PaperMetadata>> {
+    let Some((id_list, count)) = prepare_id_list(&source_ids) else {
+        return Ok(Vec::new());
     };
-    let mut url = reqwest::Url::parse(QUERY_URL).expect("static URL");
-    url.query_pairs_mut()
-        .append_pair("id_list", &id_list)
-        .append_pair("max_results", &count.to_string());
-    let resp = get(url.as_str(), data_dir).await?;
-    parse_atom(body(resp).await?.as_bytes())
+    let request = Query {
+        id_list: Some(id_list),
+        max_results: Some(count),
+        ..Default::default()
+    };
+    query(request, cx).await
 }
 
 // ---------------------------------------------------------------------------

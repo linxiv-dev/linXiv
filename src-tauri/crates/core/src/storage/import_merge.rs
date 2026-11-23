@@ -266,10 +266,8 @@ fn merge_attached(conn: &mut Connection) -> Result<ImportReport> {
              LEFT JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID
              WHERE p.HAS_PDF = 1 OR m.PDF_PATH IS NOT NULL",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        rows.filter_map(|row| match row {
+        let rows = stmt.query_map([], |r| r.try_into())?;
+        rows.filter_map(|row: rusqlite::Result<(i64, Option<String>)>| match row {
             Ok((id, path)) => match path {
                 Some(p) if Path::new(&p).exists() => None,
                 _ => Some(Ok(id)),

@@ -61,14 +61,11 @@ pub struct ReadingStatusesResponse {
 
 /// [`statuses`] in the wire envelope shape.
 pub fn statuses_response(conn: &Connection) -> Result<ReadingStatusesResponse> {
-    let mut map = serde_json::Map::new();
-    for (sid, status) in statuses(conn)? {
-        // as_str is Some for every stored row (Unread is never stored).
-        if let Some(s) = status.as_str() {
-            map.insert(sid, serde_json::Value::String(s.to_string()));
-        }
-    }
-    Ok(ReadingStatusesResponse { statuses: map })
+    let statuses = statuses(conn)?
+        .into_iter()
+        .map(|(sid, status)| Ok((sid, serde_json::to_value(status)?)))
+        .collect::<Result<_>>()?;
+    Ok(ReadingStatusesResponse { statuses })
 }
 
 /// `PUT /api/reading-status/{source_id}` envelope; `applied` = reading lists written (0 = no-op).
