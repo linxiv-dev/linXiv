@@ -8,9 +8,14 @@
 //! tags) are `Vec<String>` here — JSON-string (de)serialization is storage's concern.
 
 use chrono::{NaiveDate, NaiveDateTime};
+use junc_opt::FromRow;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+use crate::storage::db::{
+    color_from_sql, date_from_sql, enum_from_sql, list_from_sql, or_default, timestamp_from_sql,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -189,7 +194,7 @@ pub struct OkReceipt {
 
 /// Full paper view. D16: distinct from `SearchResultOut`; do not unify.
 /// `published`/`updated` are `Option<NaiveDate>` -> ISO string or `null`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
 pub struct PaperDetails {
     pub paper_id: i64,
     pub source_id: String,
@@ -198,8 +203,10 @@ pub struct PaperDetails {
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
     #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub updated: Option<NaiveDate>,
     #[serde(default)]
     pub url: Option<String>,
@@ -208,14 +215,17 @@ pub struct PaperDetails {
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub categories: Vec<String>,
     #[serde(default)]
     pub journal_ref: Option<String>,
     #[serde(default)]
     pub comment: Option<String>,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub has_pdf: bool,
@@ -228,8 +238,10 @@ pub struct PaperDetails {
     /// serde-compat only understands the unconditional `skip`.
     #[serde(default, skip_serializing)]
     #[ts(skip)]
+    #[skip]
     pub full_text: Option<String>,
     #[serde(default)]
+    #[from_sql(or_default)]
     pub downloaded_source: bool,
     /// Never null: PAPER.SOURCE_FK is NOT NULL and every reader selects from
     /// the `papers` view.
@@ -275,16 +287,23 @@ pub struct PaperDetailsAll {
 // Authors
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
+#[schema("sql/tables")]
+#[table("AUTHOR")]
 pub struct BasicAuthorDetails {
+    #[column("AUTHOR_FK")]
     pub author_id: i64,
     #[serde(default)]
+    #[column("AUTHOR_ORCID")]
     pub orcid: Option<String>,
     #[serde(default)]
+    #[column("AUTHOR_FULL_NAME")]
     pub full_name: Option<String>,
     #[serde(default)]
+    #[column("AUTHOR_FIRST")]
     pub first_name: Option<String>,
     #[serde(default)]
+    #[column("AUTHOR_LAST")]
     pub last_name: Option<String>,
 }
 
@@ -298,13 +317,13 @@ pub struct AuthorWithCount {
 }
 
 /// A tag label with its distinct *active*-paper count, for the Tags index table.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
 pub struct TagWithCount {
     pub label: String,
     pub paper_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
 pub struct AuthorPaperPreview {
     pub paper_id: i64,
     pub source_id: String,
@@ -353,39 +372,47 @@ impl std::str::FromStr for Status {
     type Err = crate::error::CoreError;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
-            "active" => Ok(Status::Active),
-            "archived" => Ok(Status::Archived),
-            "deleted" => Ok(Status::Deleted),
-            _ => Err(crate::error::CoreError::Validation(format!(
+        enum_from_sql(s.into()).map_err(|_| {
+            crate::error::CoreError::Validation(format!(
                 "Invalid status {}. Use 'active', 'archived', or 'deleted'.",
                 crate::formats::pyrepr(s)
-            ))),
-        }
+            ))
+        })
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, FromRow)]
+#[schema("sql/tables")]
+#[table("PROJECT")]
 pub struct ProjectDetails {
     #[serde(default)]
+    #[column("PROJECT_FK")]
     pub id: Option<i64>,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    #[from_sql(or_default)]
     pub description: String,
     #[serde(default)]
+    #[from_sql(color_from_sql)]
     pub color: Option<i32>,
     #[serde(default)]
+    #[skip]
     pub project_tags: Vec<String>,
     #[serde(default)]
+    #[skip]
     pub source_fks: Vec<i64>,
     #[serde(default)]
+    #[from_sql(enum_from_sql)]
     pub status: Status,
     #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
     #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
     #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub archived_at: Option<NaiveDateTime>,
     /// Share identity (uuid v4); NULL until publish or import.
     #[serde(default)]
@@ -419,24 +446,35 @@ pub struct ProjectOut {
 // Note — `note_id` serializes as "id"
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
+#[schema("sql/tables")]
+#[table("NOTE")]
 pub struct NoteDetails {
     /// NOTE_SK is the primary key; a read row always has one.
     #[serde(rename = "id")]
+    #[column("NOTE_SK")]
     pub note_id: i64,
     /// Stable identity (uuid v4) surviving export/import + share.
     #[serde(default)]
+    #[column("NOTE_UUID")]
+    #[from_sql(or_default)]
     pub uuid: String,
     pub source_fk: i64,
     #[serde(default)]
     pub paper_id_fk: Option<i64>,
     #[serde(default)]
+    #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
+    #[from_sql(or_default)]
     pub title: String,
+    #[column("NOTE")]
+    #[from_sql(or_default)]
     pub content: String,
     #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
     #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
 }
 
@@ -446,21 +484,29 @@ pub struct NoteDetails {
 // frontend renderer reads its structure); COMMENT defaults "".
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
+#[schema("sql/tables")]
+#[table("ANNOTATION")]
 pub struct AnnotationDetails {
     #[serde(rename = "id")]
+    #[column("ANNOTATION_SK")]
     pub annotation_id: i64,
     /// Stable identity (uuid v4) surviving export/import + share.
     #[serde(default)]
+    #[column("ANNOTATION_UUID")]
+    #[from_sql(or_default)]
     pub uuid: String,
     pub source_fk: i64,
     #[serde(default)]
+    #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
     pub anchor: String,
     pub comment: String,
     #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
     #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
 }
 
@@ -522,10 +568,14 @@ pub struct AnnotationUpdateIn {
 // Tag
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[schema("sql/tables")]
+#[table("TAG")]
 pub struct TagDetails {
+    #[column("TAG_FK")]
     pub tag_id: i64,
     #[serde(default)]
+    #[column("TAG")]
     pub label: Option<String>,
 }
 

@@ -1,40 +1,11 @@
 use chrono::Utc;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 use crate::error::Result;
 use crate::models::NoteDetails;
-use crate::storage::db::{timestamp_from_sql, timestamp_to_sql};
+use crate::storage::db::timestamp_to_sql;
 
-/// The named SELECT for every note reader, spelled out so the column-type
-/// converters line up with the model.
-const NOTE_COLS: &str =
-    "NOTE_SK, NOTE_UUID, SOURCE_FK, PAPER_ID_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT";
-
-/// TITLE is nullable and NOTE is a BLOB holding text — both coalesce to "";
-/// TIMESTAMP cols are NOT NULL.
-fn note_from_row(row: &Row) -> rusqlite::Result<NoteDetails> {
-    let created: String = row.get("CREATED_AT")?;
-    let updated: String = row.get("UPDATED_AT")?;
-    Ok(NoteDetails {
-        note_id: row.get("NOTE_SK")?,
-        uuid: row
-            .get::<_, Option<String>>("NOTE_UUID")?
-            .unwrap_or_default(),
-        source_fk: row.get("SOURCE_FK")?,
-        paper_id_fk: row.get::<_, Option<i64>>("PAPER_ID_FK")?,
-        project_id: row.get::<_, Option<i64>>("PROJECT_FK")?,
-        title: row.get::<_, Option<String>>("TITLE")?.unwrap_or_default(),
-        content: row.get::<_, Option<String>>("NOTE")?.unwrap_or_default(),
-        created_at: Some(
-            timestamp_from_sql(&created)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-        ),
-        updated_at: Some(
-            timestamp_from_sql(&updated)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-        ),
-    })
-}
+const NOTE_COLS: &str = NoteDetails::COLUMNS;
 
 /// Notes for a paper, 3-way scoped:
 ///   * `all_projects` true    → SOURCE_FK only (library + all projects)
@@ -76,7 +47,7 @@ pub fn get_note(conn: &Connection, note_id: i64) -> Result<Option<NoteDetails>> 
         .query_row(
             &format!("SELECT {NOTE_COLS} FROM NOTE WHERE NOTE_SK = ?1"),
             [note_id],
-            note_from_row,
+            |r| r.try_into(),
         )
         .optional()?)
 }
@@ -113,7 +84,7 @@ pub fn create_note(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) RETURNING {NOTE_COLS}"
         ),
         params![source_fk, paper_id_fk, project_id, title, content, uuid, now],
-        note_from_row,
+        |r| r.try_into(),
     )?)
 }
 
@@ -133,7 +104,7 @@ pub fn patch_note(
                  UPDATED_AT = ?3 WHERE NOTE_SK = ?4 RETURNING {NOTE_COLS}"
             ),
             params![title, content, now, note_id],
-            note_from_row,
+            |r| r.try_into(),
         )
         .optional()?)
 }
@@ -165,13 +136,8 @@ pub fn ids_by_uuid(
         let mut stmt = conn.prepare(&format!(
             "SELECT NOTE_UUID, NOTE_SK FROM NOTE WHERE NOTE_UUID IN ({placeholders})"
         ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (uuid, id) = row?;
-            out.insert(uuid, id);
-        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
+        out.extend(rows.collect::<rusqlite::Result<Vec<(String, i64)>>>()?);
     }
     Ok(out)
 }
@@ -187,10 +153,10 @@ pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
         .is_some())
 }
 
-/// Map a `SELECT {NOTE_COLS}` statement (with its params) to NoteDetails rows.
+/// Map a `SELECT` of `NoteDetails::COLUMNS` (with its params) to NoteDetails rows.
 fn query_notes(conn: &Connection, sql: &str, params: &[i64]) -> Result<Vec<NoteDetails>> {
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params_from_iter(params.iter().copied()), note_from_row)?;
+    let rows = stmt.query_map(params_from_iter(params.iter().copied()), |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -216,7 +182,7 @@ pub fn list_notes_containing(
          WHERE instr(NOTE, ?1) > 0 AND (?2 IS NULL OR PROJECT_FK = ?2) \
          ORDER BY CREATED_AT ASC"
     ))?;
-    let rows = stmt.query_map(params![needle, project_id], note_from_row)?;
+    let rows = stmt.query_map(params![needle, project_id], |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -258,12 +224,7 @@ pub fn note_counts_by_paper_for_project(
          WHERE pp.PROJECT_FK = ?1 AND r.STATUS = 'active' \
          ORDER BY pp.PROJECT_TO_PAPER_FK",
     )?;
-    let rows = stmt.query_map([project_id], |r| {
-        Ok((
-            r.get::<_, i64>("source_fk")?,
-            r.get::<_, i64>("note_count")?,
-        ))
-    })?;
+    let rows = stmt.query_map([project_id], |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

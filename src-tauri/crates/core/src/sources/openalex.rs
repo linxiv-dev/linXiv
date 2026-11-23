@@ -1,8 +1,11 @@
 //! openalex — OpenAlex REST source. Plan §5.4. `api.openalex.org` only, via
 //! `sources::http`'s guarded GET with the polite-pool UA.
 
+use std::collections::BTreeMap;
+
 use chrono::NaiveDate;
-use serde_json::Value;
+use junc_opt::GET;
+use serde::Deserialize;
 
 use crate::error::{CoreError, Result};
 use crate::models::{
@@ -10,10 +13,11 @@ use crate::models::{
     OPENALEX_ID_PREFIX,
 };
 use crate::op::BoxFuture;
-use crate::sources::{http, ByDoi, Ctx, Search, Sort, Source, SOURCES};
+use crate::sources::http::{self, ApiCommand};
+use crate::sources::reply::{Each, Lenient};
+use crate::sources::{ByDoi, Ctx, Search, Sort, Source, SOURCES};
 
-const BASE_URL: &str = "https://api.openalex.org";
-const ALLOW: &[&str] = &["api.openalex.org"];
+const HOST: &str = "https://api.openalex.org";
 
 /// Fixed `select` field list — only the fields `work_to_metadata` reads.
 const WORK_FIELDS: &str =
@@ -91,7 +95,7 @@ impl Source for OpenAlex {
         work_id(id)
     }
     fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>> {
-        Box::pin(async move { fetch_by_id(&id, &cx.mailto).await })
+        Box::pin(fetch_by_id(cx, id))
     }
     fn search(&self) -> Option<&dyn Search> {
         Some(self)
@@ -107,7 +111,7 @@ impl ByDoi for OpenAlex {
     }
     fn lookup(&self, cx: Ctx, doi: String) -> BoxFuture<Result<Option<PaperMetadata>>> {
         Box::pin(async move {
-            match fetch_by_doi(&doi, &cx.mailto).await {
+            match fetch_by_doi(cx, doi).await {
                 Err(CoreError::NotFound(_)) => Ok(None),
                 found => found.map(Some),
             }
@@ -126,106 +130,131 @@ impl Search for OpenAlex {
         max: u32,
         sort: String,
     ) -> BoxFuture<Result<Vec<PaperMetadata>>> {
-        Box::pin(async move { search(&query, max, &sort, &cx.mailto).await })
+        Box::pin(search(cx, query, max, sort))
     }
 }
 
-/// Reconstruct abstract text from OpenAlex's `abstract_inverted_index`
-/// (`{word: [positions...]}`). Sorts by (position, word) and joins with spaces;
-/// `None`/empty/non-object → `None`.
-fn reconstruct_abstract(inverted: Option<&Value>) -> Option<String> {
-    let obj = inverted?.as_object()?;
-    if obj.is_empty() {
-        return None;
-    }
-    let mut pairs: Vec<(i64, &str)> = Vec::new();
-    for (word, positions) in obj {
-        if let Some(arr) = positions.as_array() {
-            for p in arr {
-                if let Some(pos) = p.as_i64() {
-                    pairs.push((pos, word.as_str()));
-                }
-            }
-        }
-    }
-    if pairs.is_empty() {
-        return None;
-    }
-    pairs.sort();
-    Some(pairs.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(" "))
+#[derive(GET)]
+#[endpoint(GET "/works", host = HOST, reply = Works)]
+struct ListWorks {
+    search: Option<String>,
+    filter: Option<String>,
+    per_page: u32,
+    select: &'static str,
+    sort: Option<&'static str>,
+    #[header("User-Agent")]
+    agent: String,
 }
 
-/// Convert an OpenAlex Work object to `PaperMetadata`. Errors (mapped to the
-/// search skip-loop) only when the Work has no usable ID.
-fn work_to_metadata(work: &Value) -> Result<PaperMetadata> {
-    let openalex_id = work
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|s| s.rsplit('/').next())
-        .unwrap_or("");
-    if openalex_id.is_empty() {
-        return Err(CoreError::BadRequest(format!(
-            "OpenAlex work has no valid ID: {work}"
-        )));
-    }
+#[derive(GET)]
+#[endpoint(GET "/works/{id}", host = HOST, reply = Work)]
+struct GetWork {
+    id: String,
+    select: &'static str,
+    #[header("User-Agent")]
+    agent: String,
+}
 
-    // Paired so `author_orcids` stays index-aligned with `authors` after the
-    // no-display-name filter drops entries.
-    let author_pairs: Vec<(String, Option<String>)> = work
-        .get("authorships")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|x| {
-            let author = x.get("author")?;
-            let name = author.get("display_name")?.as_str()?;
-            (!name.is_empty()).then(|| {
-                let orcid = author
-                    .get("orcid")
-                    .and_then(Value::as_str)
-                    .and_then(normalize_orcid);
-                (name.to_string(), orcid)
-            })
-        })
+#[derive(Deserialize)]
+struct Works {
+    #[serde(default)]
+    results: Each<Work>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Work {
+    id: Lenient<String>,
+    title: Lenient<String>,
+    authorships: Each<Authorship>,
+    publication_date: Lenient<String>,
+    doi: Lenient<String>,
+    primary_topic: Lenient<Topic>,
+    abstract_inverted_index: Lenient<InvertedIndex>,
+}
+
+#[derive(Deserialize)]
+struct Authorship {
+    author: Author,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    display_name: String,
+    #[serde(default)]
+    orcid: Lenient<String>,
+}
+
+#[derive(Deserialize)]
+struct Topic {
+    subfield: Subfield,
+}
+
+#[derive(Deserialize)]
+struct Subfield {
+    display_name: String,
+}
+
+/// Each word of an abstract and where it stands.
+type InvertedIndex = BTreeMap<String, Each<i64>>;
+
+/// An abstract's text; `None` when it has no words.
+fn reconstruct_abstract(inverted: &InvertedIndex) -> Option<String> {
+    let mut pairs: Vec<(i64, &str)> = inverted
+        .iter()
+        .flat_map(|(word, at)| at.each().map(move |p| (*p, word.as_str())))
         .collect();
-    let authors: Vec<String> = author_pairs.iter().map(|(n, _)| n.clone()).collect();
-    let author_orcids =
-        (!author_pairs.is_empty()).then(|| author_pairs.into_iter().map(|(_, o)| o).collect());
+    pairs.sort();
+    let words: Vec<_> = pairs.iter().map(|(_, w)| *w).collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Convert an OpenAlex Work to `PaperMetadata`. Errors (mapped to the
+/// search skip-loop) only when the Work has no usable ID.
+fn work_to_metadata(work: &Work) -> Result<PaperMetadata> {
+    let openalex_id = work.id.as_deref().and_then(|s| s.rsplit('/').next());
+    let openalex_id = openalex_id.unwrap_or_default();
+    if openalex_id.is_empty() {
+        return Err(CoreError::BadRequest(
+            "OpenAlex work has no valid ID.".into(),
+        ));
+    }
+
+    // Unzipped together so `author_orcids` stays index-aligned with `authors`
+    // after the no-display-name filter drops entries.
+    let (authors, orcids): (Vec<_>, Vec<_>) = work
+        .authorships
+        .each()
+        .map(|a| &a.author)
+        .filter(|a| !a.display_name.is_empty())
+        .map(|a| {
+            let orcid = a.orcid.as_deref().and_then(normalize_orcid);
+            (a.display_name.clone(), orcid)
+        })
+        .unzip();
+    let author_orcids = (!authors.is_empty()).then_some(orcids);
 
     let published = work
-        .get("publication_date")
-        .and_then(Value::as_str)
+        .publication_date
+        .as_deref()
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
         .unwrap_or_else(date_min);
 
     // Category — the primary topic's subfield display name, if any.
-    let category = work
-        .get("primary_topic")
-        .and_then(|pt| pt.get("subfield"))
-        .and_then(|sf| sf.get("display_name"))
-        .and_then(Value::as_str)
-        .map(String::from);
+    let category = work.primary_topic.as_ref();
+    let category = category.map(|t| t.subfield.display_name.clone());
 
     // URL — prefer the DOI landing page, fall back to the OpenAlex id URL.
-    let doi = work
-        .get("doi")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let url = doi
-        .clone()
-        .or_else(|| work.get("id").and_then(Value::as_str).map(String::from));
+    let doi = work.doi.clone().filter(|s| !s.is_empty());
+    let url = doi.clone().or_else(|| work.id.clone());
 
-    let summary = reconstruct_abstract(work.get("abstract_inverted_index")).unwrap_or_default();
+    let summary = work.abstract_inverted_index.as_ref();
+    let summary = summary.and_then(reconstruct_abstract).unwrap_or_default();
 
     Ok(PaperMetadata {
         source_id: openalex_source_id(openalex_id),
         version: 1,
-        title: work
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        title: work.title.clone().unwrap_or_default(),
         authors,
         published,
         updated: None,
@@ -242,150 +271,73 @@ fn work_to_metadata(work: &Value) -> Result<PaperMetadata> {
     })
 }
 
-/// Parse a `/works` search body, skipping malformed records.
-fn parse_search_results(body: &Value) -> Vec<PaperMetadata> {
-    body.get("results")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|w| work_to_metadata(w).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+/// The papers of a `/works` reply, skipping malformed records.
+fn parse_search_results(works: &Works) -> Vec<PaperMetadata> {
+    let papers = works.results.each().map(work_to_metadata);
+    papers.filter_map(Result::ok).collect()
 }
 
-/// Search OpenAlex `/works`. `mailto` selects the polite pool (caller-injected).
+/// Search OpenAlex `/works`. The contact address selects the polite pool.
 pub async fn search(
-    query: &str,
+    cx: Ctx,
+    query: String,
     max_results: u32,
-    sort: &str,
-    mailto: &str,
-) -> Result<Vec<PaperMetadata>> {
-    search_at(BASE_URL, ALLOW, query, max_results, sort, mailto).await
-}
-
-/// `search` against an injected base URL + host allowlist (the seam wiremock
-/// tests drive). Production passes `BASE_URL`/`ALLOW`.
-async fn search_at(
-    base_url: &str,
-    allow: &[&str],
-    query: &str,
-    max_results: u32,
-    sort: &str,
-    mailto: &str,
+    sort: String,
 ) -> Result<Vec<PaperMetadata>> {
     let sort_value =
-        sort_param(sort).ok_or_else(|| CoreError::BadRequest(format!("unknown sort '{sort}'")))?;
-    let sanitized = sanitize_search_query(query);
+        sort_param(&sort).ok_or_else(|| CoreError::BadRequest(format!("unknown sort '{sort}'")))?;
+    let sanitized = sanitize_search_query(&query);
     // An empty search returns OpenAlex's unfiltered list; skip the call.
     if sanitized.is_empty() {
         return Ok(Vec::new());
     }
-    // Polite-pool UA carried as a per-request header; CR/LF already stripped
-    // in `http::polite_user_agent`.
-    let ua = http::polite_user_agent(mailto);
-    let url = reqwest::Url::parse_with_params(
-        &format!("{base_url}/works"),
-        &[
-            ("search", sanitized.as_str()),
-            ("per_page", &max_results.to_string()),
-            ("select", WORK_FIELDS),
-            ("sort", sort_value),
-        ],
-    )
-    .map_err(|e| CoreError::BadRequest(format!("bad OpenAlex search URL: {e}")))?;
-
-    let resp = http::get_guarded_with(url.as_str(), allow, &[("User-Agent", &ua)]).await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(CoreError::Upstream(format!(
-            "OpenAlex search failed: HTTP {}",
-            status.as_u16()
-        )));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("OpenAlex search failed: {e}")))?;
-    Ok(parse_search_results(&body))
+    let request = ListWorks {
+        search: Some(sanitized),
+        filter: None,
+        per_page: max_results,
+        select: WORK_FIELDS,
+        sort: Some(sort_value),
+        agent: http::polite_user_agent(&cx.mailto),
+    };
+    let works = http::fetch(&request, &cx.data_dir, "OpenAlex search").await?;
+    Ok(parse_search_results(&works))
 }
 
 /// Fetch a single Work by source_id (`openalex:Wnnn`, bare `Wnnn`, or a URL).
-pub async fn fetch_by_id(source_id: &str, mailto: &str) -> Result<PaperMetadata> {
-    fetch_by_id_at(BASE_URL, ALLOW, source_id, mailto).await
-}
-
-/// `fetch_by_id` against an injected base URL + host allowlist (test seam).
-async fn fetch_by_id_at(
-    base_url: &str,
-    allow: &[&str],
-    source_id: &str,
-    mailto: &str,
-) -> Result<PaperMetadata> {
-    let bare = work_id(source_id)?;
-    let ua = http::polite_user_agent(mailto);
-    let url = reqwest::Url::parse_with_params(
-        &format!("{base_url}/works/{bare}"),
-        &[("select", WORK_FIELDS)],
-    )
-    .map_err(|e| CoreError::BadRequest(format!("bad OpenAlex work URL: {e}")))?;
-
-    let resp = http::get_guarded_with(url.as_str(), allow, &[("User-Agent", &ua)]).await?;
-    let status = resp.status();
-    if status.as_u16() == 404 {
+pub async fn fetch_by_id(cx: Ctx, source_id: String) -> Result<PaperMetadata> {
+    let request = GetWork {
+        id: work_id(&source_id)?,
+        select: WORK_FIELDS,
+        agent: http::polite_user_agent(&cx.mailto),
+    };
+    let resp = http::send(&request, &cx.data_dir).await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(CoreError::NotFound(format!(
             "Paper '{source_id}' not found on OpenAlex."
         )));
     }
-    if !status.is_success() {
+    if !resp.status().is_success() {
         return Err(CoreError::Upstream(format!(
             "OpenAlex returned HTTP {} for '{source_id}'.",
-            status.as_u16()
+            resp.status().as_u16()
         )));
     }
-    let work: Value = resp.json().await.map_err(|e| {
-        CoreError::Upstream(format!("OpenAlex fetch failed for '{source_id}': {e}"))
-    })?;
-    work_to_metadata(&work)
+    work_to_metadata(&http::reply(resp, &format!("OpenAlex fetch for '{source_id}'")).await?)
 }
 
 /// Look up a Work by DOI via `filter=doi:`, the closest OpenAlex offers to a
 /// direct-by-DOI GET. Errors `NotFound` when the filter has no hits.
-pub async fn fetch_by_doi(doi: &str, mailto: &str) -> Result<PaperMetadata> {
-    fetch_by_doi_at(BASE_URL, ALLOW, doi, mailto).await
-}
-
-/// `fetch_by_doi` against an injected base URL + host allowlist (test seam).
-async fn fetch_by_doi_at(
-    base_url: &str,
-    allow: &[&str],
-    doi: &str,
-    mailto: &str,
-) -> Result<PaperMetadata> {
-    let ua = http::polite_user_agent(mailto);
-    let filter = format!("doi:{doi}");
-    let url = reqwest::Url::parse_with_params(
-        &format!("{base_url}/works"),
-        &[
-            ("filter", filter.as_str()),
-            ("select", WORK_FIELDS),
-            ("per_page", "1"),
-        ],
-    )
-    .map_err(|e| CoreError::BadRequest(format!("bad OpenAlex DOI filter URL: {e}")))?;
-
-    let resp = http::get_guarded_with(url.as_str(), allow, &[("User-Agent", &ua)]).await?;
-    if !resp.status().is_success() {
-        return Err(CoreError::Upstream(format!(
-            "OpenAlex DOI lookup failed: HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("OpenAlex DOI lookup failed: {e}")))?;
-    parse_search_results(&body)
+pub async fn fetch_by_doi(cx: Ctx, doi: String) -> Result<PaperMetadata> {
+    let request = ListWorks {
+        search: None,
+        filter: Some(format!("doi:{doi}")),
+        per_page: 1,
+        select: WORK_FIELDS,
+        sort: None,
+        agent: http::polite_user_agent(&cx.mailto),
+    };
+    let works = http::fetch(&request, &cx.data_dir, "OpenAlex DOI lookup").await?;
+    parse_search_results(&works)
         .into_iter()
         .next()
         .ok_or_else(|| CoreError::NotFound(format!("No OpenAlex work found for DOI '{doi}'")))
@@ -397,44 +349,39 @@ async fn fetch_by_doi_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     // A representative /works search response (wire shape: {"results":[...]}).
     const SEARCH_RESPONSE: &str = include_str!("testdata/openalex/search_response.json");
 
     // ── reconstruct_abstract ──────────────────────────────────────────────
+    fn reconstruct(inverted: Value) -> Option<String> {
+        let w = work(json!({ "abstract_inverted_index": inverted }));
+        reconstruct_abstract(w.abstract_inverted_index.as_ref()?)
+    }
+
     #[test]
     fn reconstructs_simple_sentence() {
         let inv = json!({"The": [0], "quick": [1], "fox": [2]});
-        assert_eq!(
-            reconstruct_abstract(Some(&inv)).as_deref(),
-            Some("The quick fox")
-        );
+        assert_eq!(reconstruct(inv).as_deref(), Some("The quick fox"));
     }
 
     #[test]
     fn handles_word_at_multiple_positions() {
         let inv = json!({"the": [0, 3], "cat": [1], "sat": [2]});
-        assert_eq!(
-            reconstruct_abstract(Some(&inv)).as_deref(),
-            Some("the cat sat the")
-        );
+        assert_eq!(reconstruct(inv).as_deref(), Some("the cat sat the"));
     }
 
     #[test]
     fn reconstruct_none_and_empty_yield_none() {
-        assert_eq!(reconstruct_abstract(None), None);
-        assert_eq!(reconstruct_abstract(Some(&json!({}))), None);
-        assert_eq!(reconstruct_abstract(Some(&Value::Null)), None);
+        assert_eq!(reconstruct(json!({})), None);
+        assert_eq!(reconstruct(Value::Null), None);
     }
 
     #[test]
     fn preserves_punctuation_as_words() {
         let inv = json!({"Hello": [0], "world.": [1]});
-        assert_eq!(
-            reconstruct_abstract(Some(&inv)).as_deref(),
-            Some("Hello world.")
-        );
+        assert_eq!(reconstruct(inv).as_deref(), Some("Hello world."));
     }
 
     // ── sanitize_search_query ─────────────────────────────────────────────
@@ -468,7 +415,7 @@ mod tests {
     }
 
     // ── work_to_metadata ──────────────────────────────────────────────────
-    fn work(extra: Value) -> Value {
+    fn work(extra: Value) -> Work {
         let mut base = json!({
             "id": "https://openalex.org/W3123456789",
             "title": "OpenAlex Paper",
@@ -482,7 +429,7 @@ mod tests {
         for (k, v) in extra.as_object().unwrap().clone() {
             obj.insert(k, v);
         }
-        base
+        serde_json::from_value(base).unwrap()
     }
 
     #[test]
@@ -581,7 +528,7 @@ mod tests {
     // ── parse_search_results (skips malformed) ────────────────────────────
     #[test]
     fn search_response_parses_and_skips_malformed() {
-        let body: Value = serde_json::from_str(SEARCH_RESPONSE).unwrap();
+        let body = serde_json::from_str(SEARCH_RESPONSE).unwrap();
         let results = parse_search_results(&body);
         // Second result has an empty id -> skipped.
         assert_eq!(results.len(), 1);
@@ -594,9 +541,16 @@ mod tests {
     }
 
     // ── async wrappers against a wiremock server (no live network) ─────────
-    // ALLOW pointed at 127.0.0.1, like the http.rs guarded-GET tests.
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn at(server: &MockServer, mailto: &str) -> Ctx {
+        http::mock(&server.uri());
+        Ctx {
+            data_dir: std::env::temp_dir(),
+            mailto: mailto.into(),
+        }
+    }
 
     #[tokio::test]
     async fn search_200_parses_results_and_sends_polite_ua() {
@@ -612,13 +566,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        let out = search_at(
-            &server.uri(),
-            &["127.0.0.1"],
-            "deep learning",
+        let out = search(
+            at(&server, "me@x.io"),
+            "deep learning".into(),
             10,
-            "newest",
-            "me@x.io",
+            "newest".into(),
         )
         .await
         .expect("200 search parses");
@@ -635,7 +587,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = fetch_by_id_at(&server.uri(), &["127.0.0.1"], "openalex:W3123456789", "")
+        let err = fetch_by_id(at(&server, ""), "openalex:W3123456789".into())
             .await
             .expect_err("404 maps to NotFound");
         assert!(matches!(err, CoreError::NotFound(_)), "got {err}");
@@ -650,7 +602,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = search_at(&server.uri(), &["127.0.0.1"], "x", 5, "relevance", "")
+        let err = search(at(&server, ""), "x".into(), 5, "relevance".into())
             .await
             .expect_err("503 maps to Upstream");
         assert!(matches!(err, CoreError::Upstream(_)), "got {err}");
@@ -666,7 +618,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let m = fetch_by_doi_at(&server.uri(), &["127.0.0.1"], "10.1000/xyz", "")
+        let m = fetch_by_doi(at(&server, ""), "10.1000/xyz".into())
             .await
             .expect("filter hit parses");
         assert_eq!(m.source_id, "openalex:W3123456789");
@@ -681,7 +633,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = fetch_by_doi_at(&server.uri(), &["127.0.0.1"], "10.1000/none", "")
+        let err = fetch_by_doi(at(&server, ""), "10.1000/none".into())
             .await
             .expect_err("empty results is not-found");
         assert!(matches!(err, CoreError::NotFound(_)), "got {err}");

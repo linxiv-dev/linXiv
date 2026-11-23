@@ -18,10 +18,12 @@ use crate::service::project as svc_project;
 // Differs by design: a bare array (weblx reads it); an unknown paper is `[]`.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/notes", run = list, remote = Read)]
+#[op(GET "/api/notes", run = list, remote = Read, alias(mcp = list_notes),
+     alias(mcp = get_notes_for_paper), alias(mcp = get_notes_for_project))]
 pub struct NoteList {
     /// Paper source id; alone it spans the library and every project.
     #[arg(long = "paper-id")]
+    #[serde(alias = "paper_id")]
     pub source_id: Option<String>,
     /// Numeric project id.
     #[arg(long)]
@@ -43,7 +45,7 @@ pub fn list(conn: &Connection, p: &NoteList) -> Result<Vec<NoteDetails>> {
 
 /// Get one note by id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/notes/{note_id}", run = get, remote = Read)]
+#[op(GET "/api/notes/{note_id}", run = get, remote = Read, alias(mcp = get_note))]
 pub struct NoteGet {
     /// Numeric note id.
     pub note_id: i64,
@@ -56,9 +58,10 @@ pub fn get(conn: &Connection, p: &NoteGet) -> Result<NoteDetails> {
 /// Create a note on a paper in the library; returns the stored row.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/notes", run = create, remote = Write)]
+#[op(POST "/api/notes", run = create, remote = Write, alias(mcp = create_note))]
 pub struct NoteCreate {
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// Note body.
     #[arg(default_value = "")]
@@ -99,7 +102,7 @@ pub fn create(conn: &Connection, p: &NoteCreate) -> Result<NoteDetails> {
 /// Set a note's title and/or content; returns the updated row.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(PATCH "/api/notes/{note_id}", run = update, remote = Write)]
+#[op(PATCH "/api/notes/{note_id}", run = update, remote = Write, alias(mcp = update_note))]
 pub struct NoteUpdate {
     /// Numeric note id.
     pub note_id: i64,
@@ -126,7 +129,7 @@ pub fn update(conn: &Connection, p: &NoteUpdate) -> Result<NoteDetails> {
 
 /// Delete a note and its vault tree. Permanent: notes have no trash.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/notes/{note_id}", run = delete, remote = Write)]
+#[op(DELETE "/api/notes/{note_id}", run = delete, remote = Write, alias(mcp = delete_note))]
 pub struct NoteDelete {
     /// Numeric note id.
     pub note_id: i64,

@@ -13,7 +13,8 @@ use ts_rs::TS;
 
 /// Library counts and the 10 newest papers.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/stats", noun = library, verb = stats, run = stats, remote = Read, alias(stats))]
+#[op(GET "/api/stats", noun = library, verb = stats, run = stats, remote = Read, alias(stats),
+     alias(mcp = get_stats))]
 pub struct LibraryStats {}
 
 /// `GET /api/stats` wire shape. `recent_papers` is the 10 newest latest-version

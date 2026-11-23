@@ -34,7 +34,7 @@ pub struct TrashListing {
 
 /// List soft-deleted papers and projects.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/trash", run = list_trash, remote = Read)]
+#[op(GET "/api/trash", run = list_trash, remote = Read, alias(mcp = list_trash))]
 pub struct TrashList {}
 
 /// Everything currently in the trash, in the canonical listing shape.
@@ -68,9 +68,10 @@ pub struct RestoredPaper {
 /// Restore a soft-deleted paper; 404 unless it is in the trash.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/trash/{source_id..}/restore", verb = restore, run = restore, remote = Write,
-     alias(paper, restore))]
+     alias(paper, restore), alias(mcp = restore_paper))]
 pub struct TrashRestore {
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
 }
 
@@ -95,9 +96,11 @@ pub struct HardDeletedPaper {
 
 /// Permanently delete a trashed paper and its managed PDF.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/trash/{source_id..}", verb = hard_delete, run = hard_delete, remote = Write)]
+#[op(DELETE "/api/trash/{source_id..}", verb = hard_delete, run = hard_delete, remote = Write,
+     alias(mcp = trash_hard_delete_paper))]
 pub struct TrashHardDelete {
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// Skip the trash: delete even if the paper is active. Irreversible.
     #[arg(long)]
@@ -139,7 +142,7 @@ pub struct RestoredProject {
 /// Restore a soft-deleted project; 400 unless it is in the trash.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/trash/projects/{project_id}/restore", verb = restore_project,
-     run = restore_project, remote = Write)]
+     run = restore_project, remote = Write, alias(mcp = restore_project_from_trash))]
 pub struct TrashRestoreProject {
     /// Numeric project id.
     pub project_id: i64,
@@ -169,7 +172,7 @@ pub struct HardDeletedProject {
 /// Permanently delete a trashed project; its papers are kept.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/trash/projects/{project_id}", verb = hard_delete_project,
-     run = hard_delete_project, remote = Write)]
+     run = hard_delete_project, remote = Write, alias(mcp = hard_delete_project_from_trash))]
 pub struct TrashHardDeleteProject {
     /// Numeric project id.
     pub project_id: i64,

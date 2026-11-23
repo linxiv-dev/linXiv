@@ -20,18 +20,13 @@ use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
 use crate::op::BoxFuture;
 
-pub mod arxiv;
-pub mod arxiv_downloads;
-pub mod biorxiv;
-pub mod crossref;
-pub mod doi_resolve;
-pub mod download;
-pub mod feed;
-pub mod http;
-pub mod inspire;
-pub mod openalex;
-pub mod pdf_metadata;
-pub mod pubmed;
+// Every file here is a module, listed by build.rs.
+include!("../sources.mods.rs");
+
+// rustfmt can't see through `include!`.
+#[cfg(rustfmt)]
+#[path = "../sources.mods.rs"]
+mod listed;
 
 /// Every declared source, collected at link time.
 #[linkme::distributed_slice]
@@ -120,6 +115,53 @@ fn given_first(name: &str) -> String {
     match name.split_once(',') {
         Some((last, given)) => format!("{} {}", given.trim(), last.trim()),
         None => name.trim().to_string(),
+    }
+}
+
+/// `s` without its XML/HTML tags. Maths stays: `x < y`, and `<pT>`, which nothing closes.
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        rest = &rest[lt + 1..];
+        match after_tag(rest) {
+            Some(after) => rest = after,
+            None => out.push('<'),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What follows the tag whose `<` comes just before `s`; `None` if it isn't a tag.
+fn after_tag(s: &str) -> Option<&str> {
+    let name_end = |s: &str| s.find(|c: char| !c.is_ascii_alphanumeric() && !":._-".contains(c));
+    let body = s.strip_prefix('/').unwrap_or(s);
+    let (name, mut rest) = body.split_at(name_end(body)?);
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    // Only a lone opening tag could be maths.
+    let mut sure = body.len() < s.len();
+    loop {
+        let next = rest.trim_start();
+        if let Some(after) = next.strip_prefix("/>") {
+            return Some(after);
+        }
+        if let Some(after) = next.strip_prefix('>') {
+            sure = sure || after.contains(&format!("</{name}>"));
+            return sure.then_some(after);
+        }
+        // ` key="value"`
+        let (key, value) = next.split_at(name_end(next)?);
+        if key.is_empty() || next.len() == rest.len() {
+            return None;
+        }
+        let value = value.trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| "\"'".contains(*c))?;
+        rest = value[1..].split_once(quote)?.1;
+        sure = true;
     }
 }
 
@@ -541,6 +583,30 @@ impl ValueParserFactory for SourceName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_tags_drops_markup_and_keeps_maths() {
+        for (from, to) in [
+            (
+                "<jats:p>Clean <b>text</b> here<br/></jats:p>",
+                "Clean text here",
+            ),
+            ("<math a=\"x>y\" b='z'><mn>3</mn></math>", "3"),
+        ] {
+            assert_eq!(strip_tags(from), to);
+        }
+        for maths in [
+            "a<>b",
+            "<unclosed",
+            "$x < y$ and $a > b$",
+            "$x<y$ and $a>b$",
+            "0<x<y and z>1",
+            "mean <pT> of <P_{T}> for m=1",
+            "a<b c=1>d",
+        ] {
+            assert_eq!(strip_tags(maths), maths);
+        }
+    }
 
     #[test]
     fn source_names_parse_and_unknown_is_422() {

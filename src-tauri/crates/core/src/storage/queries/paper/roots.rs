@@ -2,6 +2,7 @@
 //! between SOURCE_FK and SOURCE_ID.
 
 use chrono::NaiveDateTime;
+use junc_opt::FromRow;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 
@@ -17,7 +18,7 @@ pub(super) fn ensure_paper_root_row(tx: &Transaction, source_id: &str) -> Result
         .execute([source_id])?;
     let (fk, status): (i64, String) = tx
         .prepare_cached("SELECT SOURCE_FK, STATUS FROM PAPER_ROOTS WHERE SOURCE_ID = ?")?
-        .query_row([source_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        .query_row([source_id], |r| r.try_into())?;
     if status == "deleted" {
         tx.execute(
             "UPDATE PAPER_ROOTS SET STATUS = 'active', DELETED_AT = NULL, \
@@ -66,13 +67,8 @@ pub fn source_ids_by_fk(
             "SELECT SOURCE_FK, SOURCE_ID FROM PAPER_ROOTS WHERE SOURCE_FK IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (fk, sid) = row?;
-            by_fk.insert(fk, sid);
-        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
+        by_fk.extend(rows.collect::<rusqlite::Result<Vec<(i64, String)>>>()?);
     }
     Ok(by_fk)
 }
@@ -92,31 +88,27 @@ pub fn source_fks_by_id(
             "SELECT SOURCE_ID, SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (sid, fk) = row?;
-            by_id.insert(sid, fk);
-        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
+        by_id.extend(rows.collect::<rusqlite::Result<Vec<(String, i64)>>>()?);
     }
     Ok(by_id)
 }
 
 /// PAPER_ROOTS row. No model exists (PAPER_ROOTS is storage-internal) and
 /// models.rs is out of scope this phase, so this local struct carries the row.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, FromRow)]
+#[schema("sql/tables")]
+#[table("PAPER_ROOTS")]
 pub struct PaperRoot {
     pub source_fk: i64,
     pub source_id: String,
     pub status: String,
+    #[from_sql(timestamp_from_sql)]
     pub deleted_at: Option<NaiveDateTime>,
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
-}
-
-pub(super) fn opt_ts(s: Option<String>) -> Result<Option<NaiveDateTime>> {
-    s.as_deref().map(timestamp_from_sql).transpose()
 }
 
 /// SOURCE_ID -> SOURCE_FK for many ids in one batched
@@ -132,46 +124,24 @@ pub fn active_source_fks(
             "SELECT SOURCE_ID, SOURCE_FK FROM PAPER_ROOTS \
              WHERE DELETED_AT IS NULL AND SOURCE_ID IN ({placeholders})"
         ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (sid, fk) = row?;
-            out.insert(sid, fk);
-        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
+        out.extend(rows.collect::<rusqlite::Result<Vec<(String, i64)>>>()?);
     }
     Ok(out)
 }
 
 /// The PAPER_ROOTS row for a source_id, or None.
 pub fn get_paper_root(conn: &Connection, source_id: &str) -> Result<Option<PaperRoot>> {
-    conn.query_row(
-        "SELECT SOURCE_FK, SOURCE_ID, STATUS, DELETED_AT, CREATED_AT, UPDATED_AT \
-         FROM PAPER_ROOTS WHERE SOURCE_ID = ?",
-        [source_id],
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-            ))
-        },
-    )
-    .optional()?
-    .map(|(source_fk, source_id, status, del, cre, upd)| {
-        Ok(PaperRoot {
-            source_fk,
-            source_id,
-            status,
-            deleted_at: opt_ts(del)?,
-            created_at: opt_ts(cre)?,
-            updated_at: opt_ts(upd)?,
-        })
-    })
-    .transpose()
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {} FROM PAPER_ROOTS WHERE SOURCE_ID = ?",
+                PaperRoot::COLUMNS
+            ),
+            [source_id],
+            |r| r.try_into(),
+        )
+        .optional()?)
 }
 
 #[cfg(test)]

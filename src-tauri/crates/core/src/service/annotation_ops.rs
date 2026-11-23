@@ -21,10 +21,11 @@ fn not_found(annotation_id: i64) -> CoreError {
 // Differs by design: a bare array (weblx reads it); an unknown paper is `[]`.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/annotations", run = list, remote = Read)]
+#[op(GET "/api/annotations", run = list, remote = Read, alias(mcp = list_annotations))]
 pub struct AnnotationList {
     /// Paper source id; alone it spans the library and every project.
     #[arg(long = "paper-id")]
+    #[serde(alias = "paper_id")]
     pub source_id: Option<String>,
     /// Numeric project id.
     #[arg(long)]
@@ -46,7 +47,7 @@ pub fn list(conn: &Connection, p: &AnnotationList) -> Result<Vec<AnnotationDetai
 
 /// Get one annotation by id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/annotations/{annotation_id}", run = get, remote = Read)]
+#[op(GET "/api/annotations/{annotation_id}", run = get, remote = Read, alias(mcp = get_annotation))]
 pub struct AnnotationGet {
     /// Numeric annotation id.
     pub annotation_id: i64,
@@ -59,9 +60,10 @@ pub fn get(conn: &Connection, p: &AnnotationGet) -> Result<AnnotationDetails> {
 /// Create a PDF highlight on a paper in the library; returns the stored row.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/annotations", run = create, remote = Write)]
+#[op(POST "/api/annotations", run = create, remote = Write, alias(mcp = create_annotation))]
 pub struct AnnotationCreate {
     /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// Opaque highlight anchor JSON ({v,version,page,color,quote,rects}).
     pub anchor: String,
@@ -104,7 +106,8 @@ pub struct UpdatedAnnotation {
 /// Set an annotation's comment, and its anchor when given (to recolor).
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(PATCH "/api/annotations/{annotation_id}", run = update, remote = Write)]
+#[op(PATCH "/api/annotations/{annotation_id}", run = update, remote = Write,
+     alias(mcp = update_annotation))]
 pub struct AnnotationUpdate {
     /// Numeric annotation id.
     pub annotation_id: i64,
@@ -143,11 +146,15 @@ pub fn update(conn: &Connection, p: &AnnotationUpdate) -> Result<UpdatedAnnotati
 #[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct DeletedAnnotation {
     pub deleted_annotation_id: i64,
+    /// Old name of `deleted_annotation_id`, kept for one release.
+    #[ts(skip)]
+    pub deleted: i64,
 }
 
 /// Delete an annotation by id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/annotations/{annotation_id}", run = delete, remote = Write)]
+#[op(DELETE "/api/annotations/{annotation_id}", run = delete, remote = Write,
+     alias(mcp = delete_annotation))]
 pub struct AnnotationDelete {
     /// Numeric annotation id.
     pub annotation_id: i64,
@@ -159,5 +166,6 @@ pub fn delete(conn: &Connection, p: &AnnotationDelete) -> Result<DeletedAnnotati
     }
     Ok(DeletedAnnotation {
         deleted_annotation_id: p.annotation_id,
+        deleted: p.annotation_id,
     })
 }

@@ -2,56 +2,14 @@
 //! queries over the `papers` / `latest_papers` views.
 
 use chrono::NaiveDate;
+use junc_opt::FromRow;
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, Row};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::error::Result;
 use crate::models::{PaperDetails, NO_PUBLISHED_DATE};
-use crate::storage::db::{bool_from_sql, date_from_sql, list_from_sql};
-
-// Every `PaperDetails` read selects `PAPER_COLUMNS_NO_TEXT` from the `papers` /
-// `latest_papers` views (same column set), so one mapper serves all. LIST/DATE/
-// BOOL columns go through the storage::db decltype converters — no re-parsing.
-pub(in crate::storage::queries) fn row_to_paper(row: &Row) -> Result<PaperDetails> {
-    // LIST column (JSON TEXT) -> Vec<String>; NULL -> empty (model default).
-    let list = |name: &str| -> Result<Vec<String>> {
-        row.get::<_, Option<String>>(name)?
-            .map_or(Ok(Vec::new()), |s| list_from_sql(&s))
-    };
-    // DATE column (ISO TEXT) -> NaiveDate; NULL -> None.
-    let date = |name: &str| -> Result<Option<NaiveDate>> {
-        row.get::<_, Option<String>>(name)?
-            .as_deref()
-            .map(date_from_sql)
-            .transpose()
-    };
-    Ok(PaperDetails {
-        paper_id: row.get("paper_id")?,
-        source_id: row.get("source_id")?,
-        version: row.get("version")?,
-        title: row.get("title")?,
-        summary: row.get("summary")?,
-        published: date("published")?,
-        updated: date("updated")?,
-        url: row.get("url")?,
-        doi: row.get("doi")?,
-        category: row.get("category")?,
-        categories: list("categories")?,
-        journal_ref: row.get("journal_ref")?,
-        comment: row.get("comment")?,
-        authors: list("authors")?,
-        tags: list("tags")?,
-        has_pdf: bool_from_sql(row.get::<_, i64>("has_pdf")?),
-        pdf_path: row.get("pdf_path")?,
-        source: row.get("source")?,
-        full_text: row.get("full_text")?,
-        downloaded_source: bool_from_sql(
-            row.get::<_, Option<i64>>("downloaded_source")?.unwrap_or(0),
-        ),
-        source_fk: row.get("source_fk")?,
-    })
-}
+use crate::storage::db::date_from_sql;
 
 /// A specific version, or the latest if `None`. No FULL_TEXT —
 /// `has_full_text` answers the one stored-body question.
@@ -74,11 +32,9 @@ pub fn get_paper(
         ),
     };
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(&params))?;
-    match rows.next()? {
-        Some(row) => Ok(Some(row_to_paper(row)?)),
-        None => Ok(None),
-    }
+    Ok(stmt
+        .query_row(params_from_iter(&params), |r| r.try_into())
+        .optional()?)
 }
 
 /// One exact PAPER version by PK. No FULL_TEXT, so the lookup never hauls a
@@ -87,19 +43,13 @@ pub fn get_paper_by_id(conn: &Connection, paper_id: i64) -> Result<Option<PaperD
     let mut stmt = conn.prepare(&format!(
         "SELECT {PAPER_COLUMNS_NO_TEXT} FROM papers WHERE paper_id = ?"
     ))?;
-    let mut rows = stmt.query([paper_id])?;
-    match rows.next()? {
-        Some(row) => Ok(Some(row_to_paper(row)?)),
-        None => Ok(None),
-    }
+    Ok(stmt.query_row([paper_id], |r| r.try_into()).optional()?)
 }
 
-/// The `papers`/`latest_papers` column list in view order, FULL_TEXT blanked.
+/// The columns of `PaperDetails`, so never FULL_TEXT.
 /// Every `PaperDetails` read uses this instead of `SELECT *`: nothing reads the
 /// body through the struct, and `SELECT *` would haul a multi-MB TeX body.
-pub const PAPER_COLUMNS_NO_TEXT: &str = "paper_id, source_id, source_fk, version, title, url, \
-     published, updated, category, categories, doi, journal_ref, comment, summary, authors, tags, \
-     has_pdf, source, pdf_path, NULL AS full_text, downloaded_source, created_at, updated_at";
+const PAPER_COLUMNS_NO_TEXT: &str = PaperDetails::COLUMNS;
 
 /// What the library list is ordered by. Each arm's column is indexed (migration
 /// 18), so the ORDER BY drives its scan off the index instead of sorting the
@@ -224,12 +174,8 @@ pub fn list_papers_sorted(
 ) -> Result<Vec<PaperDetails>> {
     let (sql, params) = list_papers_sql(latest_only, limit, offset, category, project, sort, desc);
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(&params))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(row_to_paper(row)?);
-    }
-    Ok(out)
+    let rows = stmt.query_map(params_from_iter(&params), |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Latest-version papers whose PDF flag is set — the source rows for every
@@ -238,12 +184,8 @@ pub fn list_pdf_papers(conn: &Connection) -> Result<Vec<PaperDetails>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {PAPER_COLUMNS_NO_TEXT} FROM latest_papers WHERE has_pdf = 1"
     ))?;
-    let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(row_to_paper(row)?);
-    }
-    Ok(out)
+    let rows = stmt.query_map([], |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Latest-version rows for the given roots, filtered in SQL so export/share
@@ -254,7 +196,7 @@ pub fn get_papers_by_source_fks(
     conn: &Connection,
     source_fks: &[i64],
 ) -> Result<Vec<PaperDetails>> {
-    let mut out = Vec::new();
+    let mut out: Vec<PaperDetails> = Vec::new();
     for chunk in source_fks.chunks(900) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let sql = format!(
@@ -262,9 +204,8 @@ pub fn get_papers_by_source_fks(
              WHERE source_fk IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
-        while let Some(row) = rows.next()? {
-            out.push(row_to_paper(row)?);
+        for paper in stmt.query_map(params_from_iter(chunk.iter()), |r| r.try_into())? {
+            out.push(paper?);
         }
     }
     // Reversed cmp = SQL DESC: NULLs and the undated sentinel both sink.
@@ -298,12 +239,8 @@ pub fn get_papers_by_json_tag(conn: &Connection, label: &str) -> Result<Vec<Pape
                      WHERE json_each.value = ? COLLATE NOCASE) \
          ORDER BY published DESC, paper_id DESC"
     ))?;
-    let mut rows = stmt.query([label])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(row_to_paper(row)?);
-    }
-    Ok(out)
+    let rows = stmt.query_map([label], |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Which of `source_ids` are stored and active. Ids are namespaced
@@ -334,19 +271,17 @@ pub fn get_all_versions(conn: &Connection, source_id: &str) -> Result<Vec<PaperD
     let mut stmt = conn.prepare(&format!(
         "SELECT {PAPER_COLUMNS_NO_TEXT} FROM papers WHERE source_id = ? ORDER BY version ASC"
     ))?;
-    let mut rows = stmt.query([source_id])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(row_to_paper(row)?);
-    }
-    Ok(out)
+    let rows = stmt.query_map([source_id], |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// One `version_meta` row: the four scalars the versions listing needs.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 pub struct PaperVersionMeta {
     pub version: i64,
+    #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
+    #[from_sql(date_from_sql)]
     pub updated: Option<NaiveDate>,
     pub has_pdf: bool,
 }
@@ -358,35 +293,19 @@ pub fn version_meta(conn: &Connection, source_id: &str) -> Result<Vec<PaperVersi
         "SELECT version, published, updated, has_pdf FROM papers \
          WHERE source_id = ? ORDER BY version ASC",
     )?;
-    let rows = stmt.query_map([source_id], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, i64>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (version, published, updated, has_pdf) = row?;
-        out.push(PaperVersionMeta {
-            version,
-            published: published.as_deref().map(date_from_sql).transpose()?,
-            updated: updated.as_deref().map(date_from_sql).transpose()?,
-            has_pdf: bool_from_sql(has_pdf),
-        });
-    }
-    Ok(out)
+    let rows = stmt.query_map([source_id], |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Another paper root sharing this root's DOI — same underlying work resolved
 /// independently by a different source (e.g. arXiv vs OpenAlex/Crossref).
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 pub struct DoiVersionCandidate {
     pub source_fk: i64,
     pub source_id: String,
     pub title: String,
     pub source: Option<String>,
+    #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
     pub doi: String,
 }
@@ -408,30 +327,8 @@ pub fn find_doi_version_candidates(
          WHERE a.source_fk = ? AND b.source_fk != a.source_fk \
            AND a.doi IS NOT NULL AND a.doi != '' AND b.doi = a.doi COLLATE NOCASE",
     )?;
-    let rows = stmt.query_map(params![source_fk], |r| {
-        let published: Option<String> = r.get("published")?;
-        Ok((
-            r.get::<_, i64>("source_fk")?,
-            r.get::<_, String>("source_id")?,
-            r.get::<_, String>("title")?,
-            r.get::<_, Option<String>>("source")?,
-            published,
-            r.get::<_, String>("doi")?,
-        ))
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|(source_fk, source_id, title, source, published, doi)| {
-            Ok(DoiVersionCandidate {
-                source_fk,
-                source_id,
-                title,
-                source,
-                published: published.as_deref().map(date_from_sql).transpose()?,
-                doi,
-            })
-        })
-        .collect()
+    let rows = stmt.query_map(params![source_fk], |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

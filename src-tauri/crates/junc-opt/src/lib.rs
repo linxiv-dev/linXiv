@@ -243,9 +243,11 @@ impl Endpoint {
 // decides what an operation becomes, so this crate names none of it.
 //
 // Keys: `run = path` (required), `remote = Ident` (default `Closed`),
-// `noun = ident`, `verb = ident`, and two repeatable back-compat aliases:
-// `alias(word, ...)`, a CLI path of one or more words, and `alias("/path")`,
-// a route with the op's own method and path params.
+// `noun = ident`, `verb = ident`, and three repeatable back-compat aliases:
+// `alias(word, ...)`, a CLI path of one or more words, `alias("/path")`,
+// a route with the op's own method and path params, and `alias(mcp = name)`,
+// an MCP tool name. `alias(mcp = name, without(field, ...))` is one that lacks
+// those fields; their JSON keys are handed on with it.
 // Fields: `{name}` / `{name..}` (one or more segments) bind path params;
 // the rest come from the query string on GET, the body otherwise. The types
 // of `#[serde(flatten)]` fields are handed on too, as `flattened`.
@@ -255,6 +257,10 @@ enum OpArg {
     Key(syn::Ident, syn::Expr),
     Alias(Vec<syn::Ident>),
     RouteAlias(Endpoint),
+    McpAlias {
+        name: syn::Ident,
+        without: Vec<syn::Ident>,
+    },
 }
 
 impl syn::parse::Parse for OpArg {
@@ -266,12 +272,33 @@ impl syn::parse::Parse for OpArg {
             if inner.peek(LitStr) {
                 return Ok(OpArg::RouteAlias(inner.parse()?));
             }
+            let usage = "an alias is `alias(word, ...)`, `alias(\"/path\")`, `alias(mcp = name)` \
+                         or `alias(mcp = name, without(field, ...))`";
+            if inner.peek2(Token![=]) {
+                let surface: syn::Ident = inner.parse()?;
+                inner.parse::<Token![=]>()?;
+                let name = inner.parse()?;
+                let mut without = Vec::new();
+                if inner.parse::<Option<Token![,]>>()?.is_some() {
+                    let list: syn::MetaList = inner.parse()?;
+                    if list.path.is_ident("without") {
+                        without = list
+                            .parse_args_with(Punctuated::<syn::Ident, Token![,]>::parse_terminated)?
+                            .into_iter()
+                            .collect();
+                    }
+                    if without.is_empty() {
+                        return Err(syn::Error::new_spanned(list, usage));
+                    }
+                }
+                if surface != "mcp" || !inner.is_empty() {
+                    return Err(syn::Error::new_spanned(surface, usage));
+                }
+                return Ok(OpArg::McpAlias { name, without });
+            }
             let words = inner.parse_terminated(syn::Ident::parse, Token![,])?;
             if words.is_empty() {
-                return Err(syn::Error::new_spanned(
-                    key,
-                    "an alias is `alias(word, ...)` or `alias(\"/path\")`",
-                ));
+                return Err(syn::Error::new_spanned(key, usage));
             }
             return Ok(OpArg::Alias(words.into_iter().collect()));
         }
@@ -313,6 +340,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let (mut noun, mut verb, mut run, mut remote) = (None, None, None, None);
     let mut aliases = Vec::new();
     let mut route_aliases = Vec::new();
+    let mut mcp_aliases = Vec::new();
     for arg in &endpoint.args {
         match arg {
             OpArg::Alias(words) => aliases.push(words.iter().map(cli_word).collect::<Vec<_>>()),
@@ -324,6 +352,14 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                     ));
                 }
                 route_aliases.push(&alias.path);
+            }
+            OpArg::McpAlias { name, without } => {
+                let name = name.to_string();
+                let mut keys = Vec::new();
+                for field in without {
+                    keys.extend(json_keys(input, field)?);
+                }
+                mcp_aliases.push(quote! { #name without [#(#keys),*] });
             }
             OpArg::Key(key, value) => {
                 let slot = match key.to_string().as_str() {
@@ -409,6 +445,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 remote: #remote,
                 aliases: [#(#aliases),*],
                 route_aliases: [#(#route_aliases),*],
+                mcp_aliases: [#(#mcp_aliases),*],
                 run: #run,
                 path_fields: [#(#path_idents),*],
                 fields: #from Fields { #(#body_idents),* },
@@ -424,6 +461,59 @@ fn serde_flatten(field: &Field) -> bool {
             && a.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
                 .is_ok_and(|metas| metas.iter().any(|m| m.path().is_ident("flatten")))
     })
+}
+
+// Every JSON key serde reads `field` from. What could hide one is an error.
+fn json_keys(input: &DeriveInput, field: &syn::Ident) -> Result<Vec<String>> {
+    let serde = |attrs: &[syn::Attribute]| -> Result<Vec<syn::Meta>> {
+        let mut metas = Vec::new();
+        for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+            metas.extend(
+                attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)?,
+            );
+        }
+        Ok(metas)
+    };
+    let hidden = |meta: &syn::Meta| {
+        syn::Error::new_spanned(meta, "`without` can't follow the JSON keys through this")
+    };
+    for meta in serde(&input.attrs)? {
+        if !["default", "deny_unknown_fields"]
+            .iter()
+            .any(|ok| meta.path().is_ident(ok))
+        {
+            return Err(hidden(&meta));
+        }
+    }
+    let found = named_fields(input)?
+        .into_iter()
+        .find(|f| f.ident.as_ref() == Some(field))
+        .ok_or_else(|| syn::Error::new_spanned(field, format!("no field `{field}`")))?;
+
+    let mut name = syn::ext::IdentExt::unraw(field).to_string();
+    let mut aliases = Vec::new();
+    for meta in serde(&found.attrs)? {
+        let literal = || match &meta {
+            syn::Meta::NameValue(syn::MetaNameValue {
+                value:
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }),
+                ..
+            }) => Ok(s.value()),
+            _ => Err(hidden(&meta)),
+        };
+        if meta.path().is_ident("rename") {
+            name = literal()?;
+        } else if meta.path().is_ident("alias") {
+            aliases.push(literal()?);
+        } else if meta.path().is_ident("flatten") {
+            return Err(hidden(&meta));
+        }
+    }
+    aliases.insert(0, name);
+    Ok(aliases)
 }
 
 // The struct's doc comment, lines joined by spaces.
@@ -1706,8 +1796,14 @@ mod op_tests {
             /// Add tags.
             #[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add,
                  run = f, alias(paper_tag, list_all), alias(tags), alias(a, b_c, d),
-                 alias("/api/{source_id}/tags"), alias("/tags/{source_id..}"))]
-            struct AddTags { source_id: String, tags: Vec<String> }
+                 alias("/api/{source_id}/tags"), alias("/tags/{source_id..}"),
+                 alias(mcp = add_tags_to_paper), alias(mcp = no_tags, without(tags, r#in)))]
+            struct AddTags {
+                source_id: String,
+                #[serde(default, rename = "labels", alias = "tag", alias = "words")]
+                tags: Vec<String>,
+                r#in: Option<String>,
+            }
         })
         .unwrap();
         let get = op(parse_quote! {
@@ -1722,9 +1818,11 @@ mod op_tests {
             r#"mcp : "tag_add""#,
             r#"aliases : [["paper-tag" , "list-all"] , ["tags"] , ["a" , "b-c" , "d"]]"#,
             r#"route_aliases : ["/api/{source_id}/tags" , "/tags/{source_id..}"]"#,
+            r#""add_tags_to_paper" without []"#,
+            r#""no_tags" without ["labels" , "tag" , "words" , "in"]"#,
             "remote : Closed",
             "path_fields : [source_id]",
-            "fields : body Fields { tags }",
+            "fields : body Fields { tags , r#in }",
         ] {
             assert!(out.contains(part), "{part} missing from {out}");
         }
@@ -1761,6 +1859,38 @@ mod op_tests {
                 parse_quote! { /// x
                 #[op(GET "/a", run = f, alias())] struct X {} },
                 "alias(word, ...)",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, alias(cli = b))] struct X {} },
+                "alias(mcp = name)",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, alias(mcp = b, without()))] struct X { x: String } },
+                "without(field, ...)",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, alias(mcp = b, with(x)))] struct X { x: String } },
+                "without(field, ...)",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, alias(mcp = b, without(y)))] struct X { x: String } },
+                "no field `y`",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, alias(mcp = b, without(x)))]
+                struct X { #[serde(flatten)] x: Y } },
+                "can't follow",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, alias(mcp = b, without(x)))]
+                #[serde(rename_all = "camelCase")] struct X { x: String } },
+                "can't follow",
             ),
             (
                 parse_quote! { /// x

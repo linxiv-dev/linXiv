@@ -4,37 +4,13 @@
 //! SOURCE_FK → PAPER_ROOTS ON DELETE CASCADE needs their foreign_keys PRAGMA.
 
 use chrono::Utc;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 use crate::error::Result;
 use crate::models::AnnotationDetails;
-use crate::storage::db::{timestamp_from_sql, timestamp_to_sql};
+use crate::storage::db::timestamp_to_sql;
 
-const COLS: &str =
-    "ANNOTATION_SK, ANNOTATION_UUID, SOURCE_FK, PROJECT_FK, ANCHOR, COMMENT, CREATED_AT, UPDATED_AT";
-
-fn annotation_from_row(row: &Row) -> rusqlite::Result<AnnotationDetails> {
-    let created: String = row.get("CREATED_AT")?;
-    let updated: String = row.get("UPDATED_AT")?;
-    Ok(AnnotationDetails {
-        annotation_id: row.get::<_, i64>("ANNOTATION_SK")?,
-        uuid: row
-            .get::<_, Option<String>>("ANNOTATION_UUID")?
-            .unwrap_or_default(),
-        source_fk: row.get("SOURCE_FK")?,
-        project_id: row.get::<_, Option<i64>>("PROJECT_FK")?,
-        anchor: row.get::<_, String>("ANCHOR")?,
-        comment: row.get::<_, String>("COMMENT")?,
-        created_at: Some(
-            timestamp_from_sql(&created)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-        ),
-        updated_at: Some(
-            timestamp_from_sql(&updated)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-        ),
-    })
-}
+const COLS: &str = AnnotationDetails::COLUMNS;
 
 /// Annotations for a paper, 3-way scoped exactly like `note::get_notes`:
 ///   * `all_projects` true   → SOURCE_FK only (library + every project)
@@ -71,7 +47,7 @@ pub fn get_annotation(conn: &Connection, annotation_id: i64) -> Result<Option<An
         "SELECT {COLS} FROM ANNOTATION WHERE ANNOTATION_SK = ?1"
     ))?;
     Ok(stmt
-        .query_row([annotation_id], annotation_from_row)
+        .query_row([annotation_id], |r| r.try_into())
         .optional()?)
 }
 
@@ -140,7 +116,7 @@ fn query_annotations(
 ) -> Result<Vec<AnnotationDetails>> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt
-        .query_map(params_from_iter(params), annotation_from_row)?
+        .query_map(params_from_iter(params), |r| r.try_into())?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }

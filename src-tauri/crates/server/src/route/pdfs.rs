@@ -92,7 +92,7 @@ async fn list_then_delete_a_managed_pdf() {
     };
     assert_eq!(
         del("1").await.unwrap(),
-        json!({"source_id": "arxiv:1", "deleted": true})
+        json!({"source_id": "arxiv:1", "deleted": true, "paper_id": "arxiv:1"})
     );
     assert!(!path.exists());
     assert_eq!(get(&st, "/api/pdfs").await.unwrap(), json!({"pdfs": []}));

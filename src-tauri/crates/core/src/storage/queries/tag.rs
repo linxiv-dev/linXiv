@@ -1,5 +1,5 @@
 use junc_opt::{Insert, Select};
-use rusqlite::{Connection, Row};
+use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::{TagDetails, TagWithCount};
@@ -27,7 +27,7 @@ struct NewTag<'a> {
 #[derive(Select)]
 #[schema("sql/tables")]
 #[table("TAG")]
-#[columns("TAG_FK", "TAG")]
+#[row(TagDetails)]
 struct TagById {
     tag_fk: i64,
 }
@@ -44,7 +44,7 @@ struct LabelById {
 #[derive(Select)]
 #[schema("sql/tables")]
 #[table("TAG")]
-#[columns("TAG_FK", "TAG")]
+#[row(TagDetails)]
 #[order_by("TAG")]
 struct TagsExcept<'a> {
     #[column("TAG")]
@@ -56,7 +56,7 @@ struct TagsExcept<'a> {
 #[derive(Select)]
 #[schema("sql/tables")]
 #[table("TAG")]
-#[columns("TAG_FK", "TAG")]
+#[row(TagDetails)]
 #[order_by("TAG")]
 struct TagsOfPaper {
     #[column("PAPER_TO_TAG.PAPER_ID")]
@@ -99,13 +99,6 @@ struct MetaOfTag {
     tag_fk: i64,
 }
 
-fn tag_details(row: &Row) -> rusqlite::Result<TagDetails> {
-    Ok(TagDetails {
-        tag_id: row.get(0)?,
-        label: row.get(1)?,
-    })
-}
-
 /// Internal marker tag on projects that are reading lists (frontend
 /// `src/lib/readingStatus.ts::READING_LIST_TAG`). Hidden from index listings.
 pub const READING_LIST_TAG: &str = "reading-list";
@@ -117,7 +110,7 @@ pub fn list_tags(conn: &Connection) -> Result<Vec<TagDetails>> {
     TagsExcept {
         hidden: READING_LIST_TAG,
     }
-    .rows(conn, tag_details)
+    .rows(conn, |r| r.try_into())
 }
 
 /// Every named tag with its distinct *active*-paper count (trashed/deleted roots
@@ -135,24 +128,19 @@ pub fn list_tags_with_count(conn: &Connection) -> Result<Vec<TagWithCount>> {
          GROUP BY t.TAG_FK \
          ORDER BY t.TAG",
     )?;
-    let rows = stmt.query_map([READING_LIST_TAG], |row| {
-        Ok(TagWithCount {
-            label: row.get("label")?,
-            paper_count: row.get("paper_count")?,
-        })
-    })?;
+    let rows = stmt.query_map([READING_LIST_TAG], |r| r.try_into())?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
 }
 
 /// DISTINCT tags linked to a paper via PAPER_TO_TAG (on PAPER_ID), ordered by label.
 pub fn list_tags_by_paper(conn: &Connection, paper_id: i64) -> Result<Vec<TagDetails>> {
-    TagsOfPaper { paper_id }.rows(conn, tag_details)
+    TagsOfPaper { paper_id }.rows(conn, |r| r.try_into())
 }
 
 /// Single tag by id, or `None` if absent.
 pub fn get_tag(conn: &Connection, tag_id: i64) -> Result<Option<TagDetails>> {
-    TagById { tag_fk: tag_id }.row(conn, tag_details)
+    TagById { tag_fk: tag_id }.row(conn, |r| r.try_into())
 }
 
 /// Stored-case label for a COLLATE NOCASE match, or `None`. Excludes the
@@ -201,17 +189,17 @@ pub fn delete_tag(conn: &mut Connection, tag_id: i64) -> Result<()> {
             // Strip the label from PAPER_META.TAGS directly rather than via
             // `remove_paper_tags`, whose `latest_papers` read skips trashed papers —
             // a tag on a soft-deleted paper would otherwise be undeletable.
-            let rows: Vec<(i64, Option<String>)> =
-                MetaOfTag { tag_fk: tag_id }.rows(tx, |r| Ok((r.get(0)?, r.get(1)?)))?;
-            for (paper_id, tags_json) in rows {
-                let Some(json) = tags_json else { continue };
-                let kept: Vec<String> = db::list_from_sql(&json)?
-                    .into_iter()
-                    .filter(|t| !t.eq_ignore_ascii_case(&label))
-                    .collect();
+            let rows: Vec<(i64, Vec<String>)> = MetaOfTag { tag_fk: tag_id }
+                .rows(tx, |r| Ok((r.get(0)?, db::list_from_sql(r.get_ref(1)?)?)))?;
+            for (paper_id, mut tags) in rows {
+                // NULL tags stay NULL.
+                if tags.is_empty() {
+                    continue;
+                }
+                tags.retain(|t| !t.eq_ignore_ascii_case(&label));
                 tx.execute(
                     "UPDATE PAPER_META SET TAGS = ? WHERE PAPER_ID = ?",
-                    rusqlite::params![db::list_to_sql(&kept), paper_id],
+                    rusqlite::params![db::list_to_sql(&tags), paper_id],
                 )?;
             }
         }
@@ -243,14 +231,12 @@ pub fn project_tags_by_project(
         // Per-project label ordering survives chunking: a project's rows never
         // span chunks.
         let sql = format!(
-            "SELECT DISTINCT ptt.PROJECT_FK, t.TAG_FK, t.TAG FROM TAG t \
+            "SELECT DISTINCT ptt.PROJECT_FK, t.TAG, t.TAG_FK FROM TAG t \
              JOIN PROJECT_TO_TAG ptt ON ptt.TAG_FK = t.TAG_FK \
              WHERE ptt.PROJECT_FK IN ({placeholders}) ORDER BY t.TAG"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(2)?))
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
         for row in rows {
             let (pfk, label) = row?;
             // TAG is nullable, but linked tags always carry a label in

@@ -4,15 +4,17 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::NaiveDate;
-use serde_json::Value;
+use junc_opt::GET;
+use serde::Deserialize;
 
-use super::{given_first, http, Ctx, HostPolicy, Search, Sort, Source, SOURCES};
+use super::http::{self, ApiCommand};
+use super::reply::{Each, Lenient};
+use super::{given_first, strip_tags, Ctx, HostPolicy, Search, Sort, Source, SOURCES};
 use crate::error::{CoreError, Result};
 use crate::models::{date_min, normalize_orcid, strip_provider_prefix, PaperMetadata};
 use crate::op::BoxFuture;
 
 const ID_PREFIX: &str = "inspire:";
-const API: &str = "https://inspirehep.net/api/literature";
 
 /// The metadata `parse` reads; a whole record can run to megabytes.
 const FIELDS: &str = "control_number,titles.title,authors.full_name,authors.ids,abstracts.value,\
@@ -103,79 +105,137 @@ const SORTS: &[Sort] = &[
     Sort::new("citations", "Most cited", "mostcited", ""),
 ];
 
+#[derive(GET)]
+#[endpoint(GET "/api/literature", host = "https://inspirehep.net", reply = Found)]
+struct Literature<'a> {
+    q: &'a str,
+    size: u32,
+    fields: &'static str,
+    sort: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    hits: Hits,
+}
+
+#[derive(Deserialize)]
+struct Hits {
+    hits: Vec<Lenient<Hit>>,
+}
+
+#[derive(Deserialize)]
+struct Hit {
+    metadata: Record,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Record {
+    control_number: Lenient<i64>,
+    titles: Each<Text>,
+    authors: Each<Author>,
+    abstracts: Each<Text>,
+    dois: Each<Text>,
+    primary_arxiv_category: Each<String>,
+    inspire_categories: Each<Text>,
+    earliest_date: Lenient<String>,
+    publication_info: Each<Publication>,
+}
+
+#[derive(Deserialize)]
+struct Text {
+    #[serde(alias = "title", alias = "term")]
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    full_name: String,
+    #[serde(default)]
+    ids: Each<Id>,
+}
+
+#[derive(Deserialize)]
+struct Id {
+    schema: String,
+    #[serde(default)]
+    value: Lenient<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Publication {
+    journal_title: Lenient<String>,
+    journal_volume: Lenient<String>,
+    year: Lenient<i64>,
+    page_start: Lenient<String>,
+    artid: Lenient<String>,
+}
+
 async fn query(q: &str, size: u32, sort: &str, data_dir: &Path) -> Result<Vec<PaperMetadata>> {
-    let mut url = reqwest::Url::parse(API).expect("static URL");
-    url.query_pairs_mut()
-        .append_pair("q", q)
-        .append_pair("size", &size.to_string())
-        .append_pair("fields", FIELDS);
-    if !sort.is_empty() {
-        url.query_pairs_mut().append_pair("sort", sort);
+    let request = Literature {
+        q,
+        size,
+        fields: FIELDS,
+        sort: Some(sort).filter(|s| !s.is_empty()),
+    };
+    Ok(http::fetch(&request, data_dir, "INSPIRE").await?.papers())
+}
+
+impl Found {
+    /// A record without an id or a title is left out.
+    fn papers(&self) -> Vec<PaperMetadata> {
+        let hits = self.hits.hits.iter().filter_map(|h| h.as_ref());
+        hits.filter_map(|h| h.metadata.paper()).collect()
     }
-    let resp = http::source_get(&Inspire, url.as_str(), data_dir).await?;
-    if resp.status() != reqwest::StatusCode::OK {
-        let status = resp.status().as_u16();
-        return Err(CoreError::Upstream(format!(
-            "INSPIRE failed: HTTP {status}"
-        )));
+}
+
+impl Record {
+    /// `None` without an id or a title.
+    fn paper(&self) -> Option<PaperMetadata> {
+        let id = (*self.control_number)?;
+        let title = strip_tags(&self.titles.first()?.value);
+        let summary = strip_tags(self.abstracts.first().map_or("", |a| &a.value));
+        let (authors, orcids) = self
+            .authors
+            .each()
+            .map(|a| (given_first(&a.full_name), a.orcid()))
+            .unzip();
+        let term = || self.inspire_categories.first().map(|c| c.value.clone());
+        Some(PaperMetadata {
+            source_id: format!("{ID_PREFIX}{id}"),
+            version: 1,
+            title: title.split_whitespace().collect::<Vec<_>>().join(" "),
+            authors,
+            published: self
+                .earliest_date
+                .as_deref()
+                .and_then(partial_date)
+                .unwrap_or_else(date_min),
+            updated: None,
+            summary: summary.trim().to_string(),
+            category: self.primary_arxiv_category.first().cloned().or_else(term),
+            categories: None,
+            doi: self.dois.first().map(|d| d.value.clone()),
+            journal_ref: self
+                .publication_info
+                .first()
+                .and_then(Publication::journal_ref),
+            comment: None,
+            url: Some(format!("https://inspirehep.net/literature/{id}")),
+            tags: None,
+            source: Some("inspire".into()),
+            author_orcids: Some(orcids),
+        })
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("INSPIRE read body: {e}")))?;
-    parse(&body)
 }
 
-fn parse(body: &[u8]) -> Result<Vec<PaperMetadata>> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|e| CoreError::Upstream(format!("INSPIRE bad reply: {e}")))?;
-    let hits = v["hits"]["hits"]
-        .as_array()
-        .ok_or_else(|| CoreError::Upstream("INSPIRE bad reply: no hits".into()))?;
-    Ok(hits.iter().filter_map(|h| record(&h["metadata"])).collect())
-}
-
-/// One record; `None` without an id or a title.
-fn record(m: &Value) -> Option<PaperMetadata> {
-    let id = m["control_number"].as_i64()?;
-    let title = m["titles"][0]["title"].as_str()?;
-    let (authors, orcids) = m["authors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| Some((given_first(a["full_name"].as_str()?), orcid(a))))
-        .unzip();
-    let text = |v: &Value| v.as_str().map(str::to_string);
-    Some(PaperMetadata {
-        source_id: format!("{ID_PREFIX}{id}"),
-        version: 1,
-        title: title.split_whitespace().collect::<Vec<_>>().join(" "),
-        authors,
-        published: m["earliest_date"]
-            .as_str()
-            .and_then(partial_date)
-            .unwrap_or_else(date_min),
-        updated: None,
-        summary: text(&m["abstracts"][0]["value"]).unwrap_or_default(),
-        category: text(&m["primary_arxiv_category"][0])
-            .or_else(|| text(&m["inspire_categories"][0]["term"])),
-        categories: None,
-        doi: text(&m["dois"][0]["value"]),
-        journal_ref: journal_ref(&m["publication_info"][0]),
-        comment: None,
-        url: Some(format!("https://inspirehep.net/literature/{id}")),
-        tags: None,
-        source: Some("inspire".into()),
-        author_orcids: Some(orcids),
-    })
-}
-
-fn orcid(author: &Value) -> Option<String> {
-    author["ids"]
-        .as_array()?
-        .iter()
-        .find(|i| i["schema"] == "ORCID")
-        .and_then(|i| normalize_orcid(i["value"].as_str()?))
+impl Author {
+    fn orcid(&self) -> Option<String> {
+        let id = self.ids.each().find(|i| i.schema == "ORCID")?;
+        normalize_orcid(id.value.as_deref()?)
+    }
 }
 
 /// `YYYY[-MM[-DD]]`; missing parts are 1.
@@ -186,19 +246,21 @@ fn partial_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(year, part()?, part()?)
 }
 
-/// `J.Test 7 (2013) 12`, as far as it is known.
-fn journal_ref(p: &Value) -> Option<String> {
-    let mut out = p["journal_title"].as_str()?.to_string();
-    if let Some(volume) = p["journal_volume"].as_str() {
-        out += &format!(" {volume}");
+impl Publication {
+    /// `J.Test 7 (2013) 12`, as far as it is known.
+    fn journal_ref(&self) -> Option<String> {
+        let mut out = self.journal_title.clone()?;
+        if let Some(volume) = &*self.journal_volume {
+            out += &format!(" {volume}");
+        }
+        if let Some(year) = &*self.year {
+            out += &format!(" ({year})");
+        }
+        if let Some(page) = self.page_start.as_ref().or(self.artid.as_ref()) {
+            out += &format!(" {page}");
+        }
+        Some(out)
     }
-    if let Some(year) = p["year"].as_i64() {
-        out += &format!(" ({year})");
-    }
-    if let Some(page) = p["page_start"].as_str().or(p["artid"].as_str()) {
-        out += &format!(" {page}");
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -207,11 +269,16 @@ mod tests {
 
     #[test]
     fn parses_a_search_reply_and_skips_untitled_records() {
-        let found = parse(include_bytes!("testdata/inspire/search.json")).unwrap();
+        let reply = include_bytes!("testdata/inspire/search.json");
+        let found = serde_json::from_slice::<Found>(reply).unwrap().papers();
         assert_eq!(found.len(), 1);
         let m = &found[0];
         assert_eq!(m.source_id, "inspire:1000001");
         assert_eq!(m.title, "A test of things");
+        assert_eq!(
+            m.summary,
+            "We test $x < y$ in (3+1) dimensions at mean <pT> and $a > b$."
+        );
         assert_eq!(m.authors, ["Jane Doe", "Collider"]);
         let orcids = m.author_orcids.as_ref().unwrap();
         assert_eq!(orcids[0].as_deref(), Some("0000-0002-1825-0097"));

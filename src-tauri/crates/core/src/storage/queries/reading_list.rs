@@ -6,39 +6,21 @@
 //! depend on its `foreign_keys` PRAGMA).
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::storage::db::{enum_from_sql, EnumSql};
 use crate::storage::queries::tag::READING_LIST_TAG;
 
 /// A paper's reading status within a reading list. The default `Unread` is never
 /// stored — it is the absence of a PAPER_TO_READING row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ReadingStatus {
+    #[serde(skip)]
     Unread,
     Reading,
     Read,
-}
-
-impl ReadingStatus {
-    /// SQL/wire token for the non-default variants; `None` for `Unread` (no row,
-    /// and never emitted on the wire — the statuses map is sparse).
-    pub fn as_str(self) -> Option<&'static str> {
-        match self {
-            ReadingStatus::Unread => None,
-            ReadingStatus::Reading => Some("reading"),
-            ReadingStatus::Read => Some("read"),
-        }
-    }
-
-    fn from_sql(s: &str) -> Result<Self> {
-        match s {
-            "reading" => Ok(ReadingStatus::Reading),
-            "read" => Ok(ReadingStatus::Read),
-            other => Err(CoreError::Internal(format!(
-                "unknown reading status {other:?}"
-            ))),
-        }
-    }
 }
 
 impl std::str::FromStr for ReadingStatus {
@@ -49,11 +31,11 @@ impl std::str::FromStr for ReadingStatus {
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "unread" => Ok(ReadingStatus::Unread),
-            "reading" => Ok(ReadingStatus::Reading),
-            "read" => Ok(ReadingStatus::Read),
-            other => Err(CoreError::Validation(format!(
-                "Invalid reading status {other:?}. Use 'unread', 'reading', or 'read'."
-            ))),
+            other => enum_from_sql(other.into()).map_err(|_| {
+                CoreError::Validation(format!(
+                    "Invalid reading status {other:?}. Use 'unread', 'reading', or 'read'."
+                ))
+            }),
         }
     }
 }
@@ -64,14 +46,14 @@ pub fn get_reading_status(
     project_fk: i64,
     source_fk: i64,
 ) -> Result<ReadingStatus> {
-    let status: Option<String> = conn
+    Ok(conn
         .query_row(
             "SELECT STATUS FROM PAPER_TO_READING WHERE PROJECT_FK = ?1 AND SOURCE_FK = ?2",
             params![project_fk, source_fk],
-            |r| r.get(0),
+            |r| Ok(enum_from_sql(r.get_ref(0)?)?),
         )
-        .optional()?;
-    status.map_or(Ok(ReadingStatus::Unread), |s| ReadingStatus::from_sql(&s))
+        .optional()?
+        .unwrap_or(ReadingStatus::Unread))
 }
 
 /// Whether the project is a reading list, or `None` if the project row doesn't
@@ -123,13 +105,8 @@ pub fn statuses_by_source_id(conn: &Connection) -> Result<Vec<(String, ReadingSt
          JOIN PROJECT p ON p.PROJECT_FK = ptr.PROJECT_FK AND p.STATUS != 'deleted'
          GROUP BY ptr.SOURCE_FK",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (sid, status) = row?;
-        out.push((sid, ReadingStatus::from_sql(&status)?));
-    }
-    Ok(out)
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, enum_from_sql(r.get_ref(1)?)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Set this paper's reading status. `Unread` deletes the row (back to default);
@@ -140,20 +117,20 @@ pub fn set_reading_status(
     source_fk: i64,
     status: ReadingStatus,
 ) -> Result<()> {
-    match status.as_str() {
-        None => {
+    match status {
+        ReadingStatus::Unread => {
             conn.execute(
                 "DELETE FROM PAPER_TO_READING WHERE PROJECT_FK = ?1 AND SOURCE_FK = ?2",
                 params![project_fk, source_fk],
             )?;
         }
-        Some(sql) => {
+        _ => {
             conn.execute(
                 "INSERT INTO PAPER_TO_READING (PROJECT_FK, SOURCE_FK, STATUS, UPDATED_AT) \
                  VALUES (?1, ?2, ?3, datetime('now')) \
                  ON CONFLICT (PROJECT_FK, SOURCE_FK) \
                  DO UPDATE SET STATUS = ?3, UPDATED_AT = datetime('now')",
-                params![project_fk, source_fk, sql],
+                params![project_fk, source_fk, EnumSql(status)],
             )?;
         }
     }

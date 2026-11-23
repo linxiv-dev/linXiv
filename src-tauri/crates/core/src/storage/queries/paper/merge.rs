@@ -70,7 +70,7 @@ fn require_root(conn: &Connection, source_fk: i64) -> Result<(String, String)> {
     conn.query_row(
         "SELECT SOURCE_ID, STATUS FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
         [source_fk],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.try_into(),
     )
     .optional()?
     .ok_or_else(|| CoreError::PaperNotFound(source_fk.to_string()))
@@ -111,7 +111,7 @@ fn version_snapshot(conn: &Connection, source_fk: i64) -> Result<Vec<(i64, Optio
          LEFT JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
          WHERE p.SOURCE_FK = ? ORDER BY p.VERSION ASC",
     )?;
-    let rows = stmt.query_map([source_fk], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows = stmt.query_map([source_fk], |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -246,7 +246,7 @@ pub fn merge_paper_roots(
                      WHERE lp.SOURCE_FK = ?1 AND wp.SOURCE_FK = ?2 \
                        AND lp.VERSION = ?3 AND wp.VERSION = ?3",
                     params![l, w, version],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.try_into(),
                 )
                 .optional()?;
             if let Some((loser_pid, winner_pid)) = ids {
@@ -292,18 +292,15 @@ pub fn merge_paper_roots(
 
         // Tag lists must be read BEFORE the loser loses its rows.
         let read_tags = |fk: i64| -> Result<Vec<String>> {
-            let json: Option<Option<String>> = tx
+            Ok(tx
                 .query_row(
                     "SELECT m.TAGS FROM PAPER p JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
                      WHERE p.SOURCE_FK = ? ORDER BY p.VERSION DESC LIMIT 1",
                     [fk],
-                    |r| r.get(0),
+                    |r| Ok(list_from_sql(r.get_ref(0)?)?),
                 )
-                .optional()?;
-            match json.flatten() {
-                Some(s) => list_from_sql(&s),
-                None => Ok(Vec::new()),
-            }
+                .optional()?
+                .unwrap_or_default())
         };
         // Case-insensitive dedup: idx_tag_label_unique is NOCASE, so "ML"
         // and "ml" are one TAG_FK — treating them as distinct would write
@@ -396,7 +393,7 @@ pub fn merge_paper_roots(
         )?;
         let winner_rows: Vec<(i64, i64)> = {
             let mut stmt = tx.prepare("SELECT PAPER_ID, VERSION FROM PAPER WHERE SOURCE_FK = ?")?;
-            let rows = stmt.query_map([w], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt.query_map([w], |r| r.try_into())?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         sync_paper_tags_for_versions(tx, &winner_rows, &plan.winner_id, Some(&merged_tags))?;

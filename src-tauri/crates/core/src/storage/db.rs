@@ -1,12 +1,16 @@
-//! Connection + column-type converters. Plan §5.3 + D4/D5. The LIST/DATE/
-//! TIMESTAMP helpers below are called explicitly at each row-mapping site.
+//! Connection + column-type converters. Plan §5.3 + D4/D5. The `*_from_sql`
+//! functions are the `#[from_sql]` hooks of the `FromRow` structs.
 
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Transaction};
+use serde::de::value::Error as NameError;
+use serde::de::{DeserializeOwned, IntoDeserializer};
+use serde::Serialize;
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 
 /// Open a connection with `PRAGMA foreign_keys = ON`.
 /// NON-NEGOTIABLE: the PRAGMA is per-connection, and only our bundled SQLite
@@ -51,8 +55,11 @@ pub fn list_to_sql(v: &[String]) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string())
 }
 
-pub fn list_from_sql(s: &str) -> Result<Vec<String>> {
-    serde_json::from_str(s).map_err(|e| CoreError::Internal(e.to_string()))
+/// NULL reads as empty.
+pub fn list_from_sql(v: ValueRef<'_>) -> FromSqlResult<Vec<String>> {
+    v.as_str_or_null()?
+        .map_or(Ok(Vec::new()), serde_json::from_str)
+        .map_err(FromSqlError::other)
 }
 
 /// DATE column ⇄ NaiveDate as ISO-8601 `YYYY-MM-DD`.
@@ -60,9 +67,13 @@ pub fn date_to_sql(d: NaiveDate) -> String {
     d.format("%Y-%m-%d").to_string()
 }
 
-pub fn date_from_sql(s: &str) -> Result<NaiveDate> {
-    NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-        .map_err(|e| CoreError::Internal(format!("bad DATE {s:?}: {e}")))
+pub fn date_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDate>> {
+    v.as_str_or_null()?
+        .map(|s| {
+            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                .map_err(|e| FromSqlError::Other(format!("bad DATE {s:?}: {e}").into()))
+        })
+        .transpose()
 }
 
 /// TIMESTAMP ⇄ NaiveDateTime. Write keeps the sub-second fraction (`%.f`, omitted
@@ -72,18 +83,46 @@ pub fn timestamp_to_sql(dt: NaiveDateTime) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
 }
 
-pub fn timestamp_from_sql(s: &str) -> Result<NaiveDateTime> {
-    let t = s.trim();
-    let norm = t.replacen('T', " ", 1);
-    NaiveDateTime::parse_from_str(&norm, "%Y-%m-%d %H:%M:%S%.f")
-        // Legacy rows are RFC3339 with an offset ("…T03:10:47.041006+00:00"),
-        // which the naive parse rejects as trailing input; re-parse to UTC.
-        .or_else(|_| DateTime::parse_from_rfc3339(t).map(|dt| dt.naive_utc()))
-        .map_err(|e| CoreError::Internal(format!("bad TIMESTAMP {s:?}: {e}")))
+pub fn timestamp_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDateTime>> {
+    v.as_str_or_null()?
+        .map(|s| {
+            let t = s.trim();
+            let norm = t.replacen('T', " ", 1);
+            NaiveDateTime::parse_from_str(&norm, "%Y-%m-%d %H:%M:%S%.f")
+                // Legacy rows are RFC3339 with an offset ("…T03:10:47.041006+00:00"),
+                // which the naive parse rejects as trailing input; re-parse to UTC.
+                .or_else(|_| DateTime::parse_from_rfc3339(t).map(|dt| dt.naive_utc()))
+                .map_err(|e| FromSqlError::Other(format!("bad TIMESTAMP {s:?}: {e}").into()))
+        })
+        .transpose()
 }
 
-pub fn bool_from_sql(i: i64) -> bool {
-    i != 0
+/// PROJECT.COLOR; a value wider than 32 bits wraps.
+pub fn color_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<i32>> {
+    Ok(Option::<i64>::column_result(v)?.map(|c| c as i32))
+}
+
+/// An enum column: the variant with that serde name.
+pub fn enum_from_sql<T: DeserializeOwned>(v: ValueRef<'_>) -> FromSqlResult<T> {
+    let name: serde::de::value::StrDeserializer<NameError> = v.as_str()?.into_deserializer();
+    T::deserialize(name).map_err(FromSqlError::other)
+}
+
+/// Binds an enum by its serde name.
+pub struct EnumSql<T>(pub T);
+
+impl<T: Serialize> ToSql for EnumSql<T> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        serde_json::to_value(&self.0)
+            .and_then(serde_json::from_value::<String>)
+            .map(ToSqlOutput::from)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+    }
+}
+
+/// NULL reads as the type's default.
+pub fn or_default<T: FromSql + Default>(v: ValueRef<'_>) -> FromSqlResult<T> {
+    Ok(Option::column_result(v)?.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -99,17 +138,24 @@ mod tests {
         assert_eq!(fk, 1, "foreign_keys must be ON on every connection");
 
         assert_eq!(
-            list_from_sql(&list_to_sql(&["a".into(), "b".into()])).unwrap(),
+            list_from_sql(list_to_sql(&["a".into(), "b".into()]).as_str().into()).unwrap(),
             vec!["a".to_string(), "b".to_string()]
         );
         let d = NaiveDate::from_ymd_opt(2024, 3, 5).unwrap();
-        assert_eq!(date_from_sql(&date_to_sql(d)).unwrap(), d);
+        assert_eq!(
+            date_from_sql(date_to_sql(d).as_str().into()).unwrap(),
+            Some(d)
+        );
         // read tolerates both separators
         let dt = NaiveDateTime::parse_from_str("2024-03-05 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
-        assert_eq!(timestamp_from_sql("2024-03-05T12:00:00").unwrap(), dt);
-        assert_eq!(timestamp_from_sql("2024-03-05 12:00:00").unwrap(), dt);
-        assert!(bool_from_sql(1));
-        assert!(!bool_from_sql(0));
+        assert_eq!(
+            timestamp_from_sql("2024-03-05T12:00:00".into()).unwrap(),
+            Some(dt)
+        );
+        assert_eq!(
+            timestamp_from_sql("2024-03-05 12:00:00".into()).unwrap(),
+            Some(dt)
+        );
     }
 
     #[test]
@@ -132,16 +178,15 @@ mod tests {
             .and_hms_micro_opt(3, 10, 47, 41006)
             .unwrap();
         assert_eq!(
-            timestamp_from_sql("2026-06-04T03:10:47.041006+00:00").unwrap(),
-            utc
+            timestamp_from_sql("2026-06-04T03:10:47.041006+00:00".into()).unwrap(),
+            Some(utc)
         );
         // A non-zero offset is normalized to naive UTC (03:10 -02:00 -> 05:10Z).
         assert_eq!(
-            timestamp_from_sql("2026-06-04T03:10:47-02:00").unwrap(),
+            timestamp_from_sql("2026-06-04T03:10:47-02:00".into()).unwrap(),
             NaiveDate::from_ymd_opt(2026, 6, 4)
                 .unwrap()
                 .and_hms_opt(5, 10, 47)
-                .unwrap()
         );
     }
 }

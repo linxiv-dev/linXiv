@@ -93,7 +93,7 @@ async fn create_get_update_delete_roundtrip() {
     let deleted = req(&st, "DELETE", "/api/annotations/1", None)
         .await
         .unwrap();
-    assert_eq!(deleted, json!({ "deleted_annotation_id": 1 }));
+    assert_eq!(deleted, json!({ "deleted_annotation_id": 1, "deleted": 1 }));
     assert!(list(&st).await.as_array().unwrap().is_empty());
 }
 

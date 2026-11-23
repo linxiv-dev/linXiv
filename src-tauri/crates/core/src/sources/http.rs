@@ -10,6 +10,7 @@ use reqwest::header::LOCATION;
 use reqwest::Url;
 
 use crate::error::{CoreError, Result};
+use crate::sources::reply::Decode;
 use crate::sources::{self, HostPolicy};
 
 /// Retries on a failed [`source_get`].
@@ -224,6 +225,20 @@ async fn paced_ratelimit(
     CoreError::SourceRateLimited(policy.rate_limited(&String::from_utf8_lossy(&buf)))
 }
 
+/// Decode `%XX` escapes (and nothing else: `encodeURIComponent` never emits `+` for
+/// space).
+pub fn pct_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(&b) = s.as_bytes().get(i) {
+        let escape = s.get(i + 1..i + 3).filter(|_| b == b'%');
+        let byte = escape.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(byte.unwrap_or(b));
+        i += if byte.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Replace a URL's host, preserving scheme/path/query.
 fn substitute_domain(url: &str, domain: &str) -> Result<String> {
     let mut parsed =
@@ -304,12 +319,79 @@ fn claim_slot(
     slot
 }
 
+/// A request `#[derive(GET)]` declares, and what its reply reads into.
+pub trait ApiCommand {
+    type Reply: Decode;
+    fn method(&self) -> &'static str;
+    fn url(&self) -> String;
+    fn headers(&self) -> Vec<(&'static str, String)>;
+    fn body(&self) -> Option<String>;
+}
+
+#[cfg(test)]
+thread_local! {
+    static MOCK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's declared requests go to `base` instead of their own host.
+#[cfg(test)]
+pub(crate) fn mock(base: &str) {
+    MOCK.with(|m| *m.borrow_mut() = Some(base.to_string()));
+}
+
+/// Send a declared request: to its own host only, paced if a source's policy covers it.
+pub(crate) async fn send(cmd: &impl ApiCommand, data_dir: &Path) -> Result<reqwest::Response> {
+    debug_assert_eq!(cmd.method(), "GET");
+    let url = cmd.url();
+    let parsed =
+        Url::parse(&url).map_err(|e| CoreError::BadRequest(format!("invalid url {url:?}: {e}")))?;
+    #[cfg(test)]
+    let (url, parsed) = match MOCK.with(|m| m.borrow().clone()) {
+        Some(base) => {
+            let url = url.replacen(&parsed.origin().ascii_serialization(), &base, 1);
+            (url.clone(), Url::parse(&url).unwrap())
+        }
+        None => (url, parsed),
+    };
+    let headers = cmd.headers();
+    let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    match sources::host_policy(&url) {
+        Some(policy) => source_get(policy, &url, &headers, data_dir).await,
+        None => {
+            let host = parsed.host_str().unwrap_or_default();
+            get_guarded_with(&url, &[host], &headers).await
+        }
+    }
+}
+
+/// `send`, then its reply; `what` names the call in an error.
+pub(crate) async fn fetch<C: ApiCommand>(cmd: &C, data_dir: &Path, what: &str) -> Result<C::Reply> {
+    reply(send(cmd, data_dir).await?, what).await
+}
+
+/// The reply a response holds; any status but a success is an error.
+pub(crate) async fn reply<T: Decode>(resp: reqwest::Response, what: &str) -> Result<T> {
+    T::decode(&body(resp, what).await?)
+        .map_err(|e| CoreError::Upstream(format!("{what} failed: {e}")))
+}
+
+/// The body of a response; any status but a success is an error.
+pub(crate) async fn body(resp: reqwest::Response, what: &str) -> Result<Vec<u8>> {
+    let failed = |e: String| CoreError::Upstream(format!("{what} failed: {e}"));
+    if !resp.status().is_success() {
+        return Err(failed(format!("HTTP {}", resp.status().as_u16())));
+    }
+    let body = resp.bytes().await.map_err(|e| failed(e.to_string()))?;
+    Ok(body.into())
+}
+
 /// GET at a source's own hosts, through its mirror if it has one, then the paced
 /// `get_checked` (redirect hops pace too). Transport errors are retried; the
 /// typed 429/403 outcomes are not.
 pub async fn source_get(
     policy: &dyn HostPolicy,
     url: &str,
+    headers: &[(&str, &str)],
     data_dir: &Path,
 ) -> Result<reqwest::Response> {
     let target = match policy.mirror() {
@@ -328,7 +410,7 @@ pub async fn source_get(
     for _ in 0..=NUM_RETRIES {
         match get_checked(
             &target,
-            &[],
+            headers,
             |u| async move { assert_host_allowed(&u, hosts) },
             Some(data_dir),
         )
@@ -516,7 +598,7 @@ mod tests {
     async fn source_get_fails_fast_while_blocked() {
         let dir = tempfile::tempdir().unwrap();
         record(&stamp(dir.path(), "arxiv", UA_BLOCK));
-        let err = source_get(arxiv(), "https://arxiv.org/abs/1234.5678", dir.path())
+        let err = source_get(arxiv(), "https://arxiv.org/abs/1234.5678", &[], dir.path())
             .await
             .expect_err("fresh UA block must fail fast");
         assert!(err.to_string().contains("User-Agent"), "got {err}");

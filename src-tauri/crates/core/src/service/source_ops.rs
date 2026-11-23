@@ -3,6 +3,7 @@
 //! Every run awaits the network with no DB lock held. Any 5xx-class source failure
 //! is a 502 ([`CoreError::Upstream`]); 4xx errors (not found, bad input) keep theirs.
 
+use chrono::NaiveDate;
 use clap::{ArgAction, Args};
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -11,7 +12,7 @@ use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::models::{strip_namespace, DoiSaveResponse, PaperMetadata, SearchResultOut};
+use crate::models::{DoiSaveResponse, PaperMetadata, SearchResultOut};
 use crate::op::{register_op, Host, Op};
 use crate::service::{files, paper, source};
 use crate::sources::{self, QuerySyntax, Sort, SourceName};
@@ -83,8 +84,73 @@ pub fn list(_: &Connection) -> Result<Vec<SourceInfo>> {
 pub struct FetchedPaper {
     pub paper: SearchResultOut,
     pub saved: bool,
-    /// Stripped id: the stored id when saved, else the fetched one.
+    /// Namespaced id, e.g. "arxiv:2204.12985": the stored one when saved, else the fetched one.
     pub source_id: String,
+    /// Old top-level metadata, kept for one release.
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub old: OldFetchKeys,
+}
+
+/// [`PaperMetadata`] without the `source_id` that [`FetchedPaper`] has its own of.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct OldFetchKeys {
+    pub version: i64,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub published: NaiveDate,
+    pub updated: Option<NaiveDate>,
+    pub summary: String,
+    pub category: Option<String>,
+    pub categories: Option<Vec<String>>,
+    pub doi: Option<String>,
+    pub journal_ref: Option<String>,
+    pub comment: Option<String>,
+    pub url: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub source: Option<String>,
+    pub author_orcids: Option<Vec<Option<String>>>,
+}
+
+impl From<PaperMetadata> for OldFetchKeys {
+    fn from(m: PaperMetadata) -> Self {
+        // No `..`: a metadata field added before this goes must be decided here.
+        let PaperMetadata {
+            source_id: _,
+            version,
+            title,
+            authors,
+            published,
+            updated,
+            summary,
+            category,
+            categories,
+            doi,
+            journal_ref,
+            comment,
+            url,
+            tags,
+            source,
+            author_orcids,
+        } = m;
+        Self {
+            version,
+            title,
+            authors,
+            published,
+            updated,
+            summary,
+            category,
+            categories,
+            doi,
+            journal_ref,
+            comment,
+            url,
+            tags,
+            source,
+            author_orcids,
+        }
+    }
 }
 
 /// Keep a source's 4xx errors; anything else is an upstream failure (502).
@@ -118,7 +184,7 @@ fn default_true() -> bool {
 /// Search a source by keyword; read-only (`paper saved` reports library hits).
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/sources/{source}/search", verb = search, run = search, remote = Provider,
-     alias(search), alias("/api/{source}/search"))]
+     alias(search), alias("/api/{source}/search"), alias(mcp = search_papers))]
 pub struct SourceSearch {
     /// Which source.
     #[arg(long, default_value_t)]
@@ -156,7 +222,7 @@ pub async fn search(_: Host, p: SourceSearch) -> Result<Vec<SearchResultOut>> {
 /// Fetch one paper's metadata by id from a source, saving it unless told not to.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/sources/{source}/fetch", verb = fetch, run = fetch, remote = Provider,
-     alias(fetch), alias("/api/{source}/fetch"))]
+     alias(fetch), alias("/api/{source}/fetch"), alias(mcp = fetch_paper))]
 pub struct SourceFetch {
     /// Which source.
     #[arg(long, default_value_t)]
@@ -164,6 +230,7 @@ pub struct SourceFetch {
     #[ts(skip)]
     pub source: SourceName,
     /// Paper id at the source, e.g. 2204.12985 or W3123456789.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// Save to the library (`--no-save` skips it).
     #[arg(long = "no-save", action = ArgAction::SetFalse)]
@@ -175,22 +242,27 @@ pub struct SourceFetch {
 pub async fn fetch(host: Host, p: SourceFetch) -> Result<FetchedPaper> {
     let id = required("source_id", &p.source_id)?;
     let meta = source::fetch(p.source, id).await.map_err(upstream)?;
-    let mut source_id = strip_namespace(&meta.source_id);
-    if p.save {
+    let stored = match p.save {
         // Idempotent (INSERT OR IGNORE): re-fetching a stored paper can't conflict.
-        let (stored, _) = host.db.with(|c| p.source.save(c, &meta))?;
-        source_id = strip_namespace(&stored);
+        true => Some(host.db.with(|c| p.source.save(c, &meta))?.0),
+        false => None,
+    };
+    Ok(fetched(meta, stored))
+}
+
+fn fetched(meta: PaperMetadata, stored: Option<String>) -> FetchedPaper {
+    FetchedPaper {
+        paper: SearchResultOut::from(meta.clone()),
+        saved: stored.is_some(),
+        source_id: stored.unwrap_or_else(|| meta.source_id.clone()),
+        old: meta.into(),
     }
-    Ok(FetchedPaper {
-        paper: SearchResultOut::from(meta),
-        saved: p.save,
-        source_id,
-    })
 }
 
 /// Resolve a DOI to paper metadata without saving it.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/doi/resolve", verb = resolve, run = resolve, remote = Provider)]
+#[op(GET "/api/doi/resolve", verb = resolve, run = resolve, remote = Provider,
+     alias(mcp = resolve_doi))]
 pub struct DoiResolve {
     /// The DOI, e.g. 10.1000/xyz.
     pub doi: String,
@@ -202,7 +274,8 @@ pub async fn resolve(_: Host, p: DoiResolve) -> Result<PaperMetadata> {
 
 /// Resolve a DOI and save the paper; with `pdf_url`, also try that PDF (a miss never fails).
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/doi/save", verb = save, run = save, remote = Provider)]
+#[op(POST "/api/doi/save", verb = save, run = save, remote = Provider,
+     alias(mcp = save_doi, without(pdf_url)))]
 #[ts(optional_fields = nullable)]
 pub struct DoiSave {
     /// The DOI, e.g. 10.1000/xyz.
@@ -244,6 +317,28 @@ pub async fn save(host: Host, p: DoiSave) -> Result<DoiSaveResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetched_paper_keeps_the_old_top_level_keys() {
+        let meta = crate::test_support::meta("arxiv:2204.12985", 1);
+        let mut want = serde_json::to_value(&meta).unwrap();
+        let text = serde_json::to_string(&fetched(meta, None)).unwrap();
+        let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+        want["saved"] = false.into();
+        want["paper"] = got["paper"].clone();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn fetched_paper_source_id_is_namespaced() {
+        let reply = |stored: Option<&str>| {
+            let meta = crate::test_support::meta("pubmed:42", 1);
+            let f = fetched(meta, stored.map(String::from));
+            (f.saved, f.source_id)
+        };
+        assert_eq!(reply(None), (false, "pubmed:42".into()));
+        assert_eq!(reply(Some("doi:10.1/x")), (true, "doi:10.1/x".into()));
+    }
 
     #[test]
     fn upstream_keeps_4xx_and_turns_the_rest_into_502() {

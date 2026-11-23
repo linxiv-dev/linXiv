@@ -184,6 +184,9 @@ pub struct SavedPdfListing {
 pub struct DeletedPdf {
     pub source_id: String,
     pub deleted: bool,
+    /// Old name of `source_id`, kept for one release.
+    #[ts(skip)]
+    pub paper_id: String,
 }
 
 /// One row of the saved-PDF list — paper identity plus on-disk file size.

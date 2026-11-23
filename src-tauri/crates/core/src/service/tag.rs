@@ -37,6 +37,9 @@ pub struct CreatedTag {
 #[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct DeletedTag {
     pub deleted_tag_id: i64,
+    /// Old name of `deleted_tag_id`, kept for one release.
+    #[ts(skip)]
+    pub deleted: i64,
 }
 
 /// A paper's tags, after any change.
@@ -44,6 +47,19 @@ pub struct DeletedTag {
 pub struct PaperTags {
     pub source_id: String,
     pub tags: Vec<String>,
+    /// Old name of `source_id`, kept for one release.
+    #[ts(skip)]
+    pub paper_id: String,
+}
+
+impl PaperTags {
+    fn new(source_id: String, tags: Vec<String>) -> Self {
+        Self {
+            paper_id: source_id.clone(),
+            source_id,
+            tags,
+        }
+    }
 }
 
 /// Every tag with its active-paper count.
@@ -59,12 +75,13 @@ pub fn counts(conn: &Connection) -> Result<TagsResponse> {
 
 /// Every tag label, ordered.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/tag-labels", run = list_all_tags, remote = Read, alias(tag, list_all))]
+#[op(GET "/api/tag-labels", run = list_all_tags, remote = Read, alias(tag, list_all),
+     alias(mcp = list_all_tags))]
 pub struct TagLabels {}
 
 /// Create a tag; an existing label (any case) returns its id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/tags", run = create, remote = Write)]
+#[op(POST "/api/tags", run = create, remote = Write, alias(mcp = create_tag))]
 pub struct TagCreate {
     /// Tag label.
     pub label: String,
@@ -92,7 +109,7 @@ pub struct TagGet {
 
 /// Delete a tag by id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/tags/{tag_id}", run = delete, remote = Write)]
+#[op(DELETE "/api/tags/{tag_id}", run = delete, remote = Write, alias(mcp = delete_tag))]
 pub struct TagDelete {
     /// Numeric tag id.
     pub tag_id: i64,
@@ -105,14 +122,17 @@ pub fn delete(conn: &mut Connection, p: &TagDelete) -> Result<DeletedTag> {
     q::delete_tag(conn, p.tag_id)?;
     Ok(DeletedTag {
         deleted_tag_id: p.tag_id,
+        deleted: p.tag_id,
     })
 }
 
 /// A paper's tags; an unknown paper has none.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/{source_id}/tags", noun = tag, run = paper_tags, remote = Read)]
+#[op(GET "/api/papers/{source_id}/tags", noun = tag, run = paper_tags, remote = Read,
+     alias(mcp = get_paper_tags))]
 pub struct PaperTagList {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
 }
 
@@ -121,15 +141,16 @@ pub fn paper_tags(conn: &Connection, p: &PaperTagList) -> Result<PaperTags> {
     let tags = paper::get(conn, &PaperRef::source(source_id.clone()))?
         .map(|d| d.tags)
         .unwrap_or_default();
-    Ok(PaperTags { source_id, tags })
+    Ok(PaperTags::new(source_id, tags))
 }
 
 /// Add tags to a paper.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add, run = add_to_paper,
-     remote = Write)]
+     remote = Write, alias(mcp = add_tags_to_paper))]
 pub struct PaperTagAdd {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// Tag labels.
     #[arg(required = true, num_args = 1..)]
@@ -140,15 +161,16 @@ pub fn add_to_paper(conn: &mut Connection, p: &PaperTagAdd) -> Result<PaperTags>
     let tags = clean_tags(&p.tags)?;
     let source_id = paper::canonical_source_id(conn, &p.source_id);
     let tags = paper::add_paper_tags(conn, &source_id, &tags)?;
-    Ok(PaperTags { source_id, tags })
+    Ok(PaperTags::new(source_id, tags))
 }
 
 /// Remove tags from a paper.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/papers/{source_id}/tags", noun = tag, verb = remove,
-     run = remove_from_paper, remote = Write)]
+     run = remove_from_paper, remote = Write, alias(mcp = remove_tags_from_paper))]
 pub struct PaperTagRemove {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+    #[serde(alias = "paper_id")]
     pub source_id: String,
     /// Tag labels.
     #[arg(required = true, num_args = 1..)]
@@ -159,7 +181,7 @@ pub fn remove_from_paper(conn: &mut Connection, p: &PaperTagRemove) -> Result<Pa
     let tags = clean_tags(&p.tags)?;
     let source_id = paper::canonical_source_id(conn, &p.source_id);
     let tags = paper::remove_paper_tags(conn, &source_id, &tags)?;
-    Ok(PaperTags { source_id, tags })
+    Ok(PaperTags::new(source_id, tags))
 }
 
 /// Trimmed, blanks dropped, case-deduped; nothing left is a validation error.

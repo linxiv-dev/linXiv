@@ -1,4 +1,5 @@
-//! One MCP tool per declared op (`linxiv_core::op::OPS`), named `<noun>_<verb>`.
+//! One MCP tool per declared op (`linxiv_core::op::OPS`), named `<noun>_<verb>`,
+//! and one per old name it keeps.
 
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use rmcp::schemars::generate::SchemaSettings;
 use serde_json::Value;
 
-use linxiv_core::op::{Job, OpEntry, OPS};
+use linxiv_core::op::{Job, OpTool, OPS};
 
 use crate::util::{blocking, guard_err, json_ok};
 use crate::Server;
@@ -15,34 +16,36 @@ use crate::Server;
 pub(crate) fn tools_ops() -> ToolRouter<Server> {
     let mut router = ToolRouter::new();
     for op in OPS.iter() {
-        let tool = Tool::new(op.mcp, op.doc, input_schema(op));
-        router.add_route(ToolRoute::<Server>::new_dyn(tool, move |ctx| {
-            let args = Value::Object(ctx.arguments.unwrap_or_default());
-            let host = ctx.service.host.clone();
-            let wrote = ctx.service.wrote;
-            Box::pin(async move {
-                let out = match (op.call)(args).map_err(guard_err)? {
-                    Job::Db(f) => blocking(move || host.db.try_with(f).and_then(|r| r)).await?,
-                    job => job.exec(host).await,
-                }
-                .map_err(guard_err)?;
-                if op.mutates() {
-                    wrote();
-                }
-                Ok(CallToolResult::success(vec![ContentBlock::text(json_ok(
-                    &out,
-                )?)]))
-            })
-        }));
+        for op_tool in op.tools() {
+            let tool = Tool::new(op_tool.name, op_tool.doc(), input_schema(op_tool));
+            router.add_route(ToolRoute::<Server>::new_dyn(tool, move |ctx| {
+                let args = Value::Object(ctx.arguments.unwrap_or_default());
+                let host = ctx.service.host.clone();
+                let wrote = ctx.service.wrote;
+                Box::pin(async move {
+                    let out = match op_tool.call(args).map_err(guard_err)? {
+                        Job::Db(f) => blocking(move || host.db.try_with(f).and_then(|r| r)).await?,
+                        job => job.exec(host).await,
+                    }
+                    .map_err(guard_err)?;
+                    if op.mutates() {
+                        wrote();
+                    }
+                    Ok(CallToolResult::success(vec![ContentBlock::text(json_ok(
+                        &out,
+                    )?)]))
+                })
+            }));
+        }
     }
     router
 }
 
 /// The params struct's schema, as rmcp's `#[tool]` builds it (2020-12, root title and
 /// description dropped).
-fn input_schema(op: &OpEntry) -> Arc<JsonObject> {
+fn input_schema(tool: OpTool) -> Arc<JsonObject> {
     let mut g = SchemaSettings::draft2020_12().into_generator();
-    let Ok(Value::Object(mut schema)) = serde_json::to_value((op.input)(&mut g)) else {
+    let Ok(Value::Object(mut schema)) = serde_json::to_value(tool.input(&mut g)) else {
         unreachable!("an op's params struct is a JSON object");
     };
     schema.remove("title");
@@ -55,7 +58,7 @@ mod tests {
     use std::any::TypeId;
     use std::path::PathBuf;
 
-    use linxiv_core::op::Host;
+    use linxiv_core::op::{Host, OpEntry};
     use linxiv_core::service::db_admin::Db;
 
     use super::*;
@@ -64,10 +67,39 @@ mod tests {
     fn every_op_is_a_tool_with_an_object_schema() {
         let router = tools_ops();
         for op in OPS.iter() {
-            assert!(router.has_route(op.mcp), "{}", op.mcp);
-            assert_eq!(input_schema(op)["type"], "object", "{}", op.mcp);
+            for tool in op.tools() {
+                assert!(router.has_route(tool.name), "{}", tool.name);
+                assert_eq!(input_schema(tool)["type"], "object", "{}", tool.name);
+            }
         }
         assert!(router.has_route("tag_add"));
+    }
+
+    /// The old tool never took a URL to fetch; its alias must not either.
+    #[test]
+    fn save_doi_takes_no_pdf_url() {
+        let tool = |name| {
+            OPS.iter()
+                .flat_map(|op| op.tools())
+                .find(|tool| tool.name == name)
+                .unwrap()
+        };
+        let properties = |name| input_schema(tool(name))["properties"].clone();
+        assert!(properties("doi_save").get("pdf_url").is_some());
+        assert!(properties("save_doi").get("pdf_url").is_none());
+        assert!(properties("save_doi").get("doi").is_some());
+
+        let with_url = serde_json::json!({"doi": "10.1/x", "pdf_url": "https://example.org"});
+        assert!(tool("doi_save").call(with_url.clone()).is_ok());
+        let refused = tool("save_doi")
+            .call(with_url)
+            .err()
+            .map(guard_err)
+            .unwrap();
+        assert_eq!(refused.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(tool("save_doi")
+            .call(serde_json::json!({"doi": "10.1/x"}))
+            .is_ok());
     }
 
     /// By the CLI's own arguments, not the type walk behind `takes_path`.
@@ -96,7 +128,9 @@ mod tests {
             let mut ops = OPS.iter().filter(|op| blocked(op)).peekable();
             assert!(ops.peek().is_some());
             for op in ops {
-                assert!(!server.tool_router.has_route(op.mcp), "{}", op.mcp);
+                for tool in op.tools() {
+                    assert!(!server.tool_router.has_route(tool.name), "{}", tool.name);
+                }
             }
         }
         assert!(server.tool_router.has_route("project_list"));

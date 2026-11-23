@@ -1443,7 +1443,10 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         for op in linxiv_core::op::OPS.iter() {
-            assert_eq!(names.contains(&op.mcp), !op.local_only(), "{}", op.mcp);
+            for tool in op.tools() {
+                let name = tool.name;
+                assert_eq!(names.contains(&name), !op.local_only(), "{name}");
+            }
         }
 
         let made = call(

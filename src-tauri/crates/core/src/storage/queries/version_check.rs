@@ -2,6 +2,7 @@
 //! PAPER_ROOTS root: LAST_CHECKED_AT + un-acknowledged NEW_VERSION flag). The
 //! poll pass itself lives in `service::version_monitor`; this module owns the SQL.
 
+use junc_opt::FromRow;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
@@ -10,7 +11,7 @@ use crate::error::Result;
 pub const MAX_VERSION_CHECK_BATCH: i64 = 100;
 
 /// One saved paper due for a check: its root + the newest stored version.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, FromRow)]
 pub struct Candidate {
     pub source_fk: i64,
     pub source_id: String,
@@ -18,11 +19,12 @@ pub struct Candidate {
 }
 
 /// A newly discovered (and now captured) version, for the poll report / badge list.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 pub struct NewVersion {
     pub source_fk: i64,
     pub source_id: String,
     pub title: String,
+    #[column("NEW_VERSION")]
     pub version: i64,
 }
 
@@ -44,7 +46,7 @@ pub fn stale_candidates(
     }
     let in_namespace = in_namespace.join(" OR ");
     let mut stmt = conn.prepare(&format!(
-        "SELECT r.SOURCE_FK, r.SOURCE_ID, MAX(p.VERSION)
+        "SELECT r.SOURCE_FK, r.SOURCE_ID, MAX(p.VERSION) AS known_version
          FROM PAPER_ROOTS r
          JOIN PAPER p ON p.SOURCE_FK = r.SOURCE_FK
          LEFT JOIN VERSION_CHECK v ON v.SOURCE_FK = r.SOURCE_FK
@@ -53,13 +55,7 @@ pub fn stale_candidates(
          ORDER BY (v.LAST_CHECKED_AT IS NOT NULL), v.LAST_CHECKED_AT ASC, r.SOURCE_FK ASC
          LIMIT ?1"
     ))?;
-    let rows = stmt.query_map([limit], |r| {
-        Ok(Candidate {
-            source_fk: r.get(0)?,
-            source_id: r.get(1)?,
-            known_version: r.get(2)?,
-        })
-    })?;
+    let rows = stmt.query_map([limit], |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -88,14 +84,7 @@ pub fn list_new_versions(conn: &Connection) -> Result<Vec<NewVersion>> {
          ORDER BY v.LAST_CHECKED_AT DESC
          LIMIT 100",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(NewVersion {
-            source_fk: r.get(0)?,
-            source_id: r.get(1)?,
-            title: r.get(2)?,
-            version: r.get(3)?,
-        })
-    })?;
+    let rows = stmt.query_map([], |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

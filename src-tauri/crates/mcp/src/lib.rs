@@ -46,7 +46,9 @@ impl Server {
     pub fn remote(host: Host, wrote: fn()) -> Self {
         let mut tool_router = ops::tools_ops();
         for op in OPS.iter().filter(|op| op.local_only()) {
-            tool_router.remove_route(op.mcp);
+            for tool in op.tools() {
+                tool_router.remove_route(tool.name);
+            }
         }
         Self {
             host: Host {
