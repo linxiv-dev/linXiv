@@ -1,18 +1,16 @@
-//! recognize — classify a pasted string (arXiv link/id, DOI, direct PDF URL)
+//! recognize — classify a pasted string (source link/id, DOI, direct PDF URL)
 //! into the typed import target the GUI/routes dispatch on. Pure, no network.
 
 use reqwest::Url;
 
-use crate::formats::is_arxiv_id;
 use crate::sources::doi_resolve::strip_doi_url;
-use crate::sources::http::{assert_host_allowed, ARXIV_HOSTS};
+use crate::sources::http::assert_host_allowed;
+use crate::sources::{self, FoundId};
 
 /// `GET /api/papers/import/recognize` response: what a pasted string is.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecognizedInput {
-    /// Bare arXiv id, extracted from an id or any arXiv-host URL.
-    ArxivId(String),
     /// Bare DOI, from a DOI or a doi.org/dx.doi.org URL.
     Doi(String),
     /// Known publisher URL: its DOI plus the publisher's PDF link for it.
@@ -23,6 +21,9 @@ pub enum RecognizedInput {
     /// http(s) URL whose path ends in `.pdf`, normalized (scheme added if pasted bare).
     DirectPdfUrl(String),
     Unrecognized,
+    /// Bare id of a source's paper, from an id or any link of that source.
+    #[serde(untagged)]
+    SourceId(FoundId),
 }
 
 /// Classify a pasted string. Scheme-less URL pastes ("arxiv.org/abs/…") are
@@ -33,8 +34,9 @@ pub fn recognize(input: &str) -> RecognizedInput {
     if t.is_empty() {
         return Unrecognized;
     }
-    if is_arxiv_id(t) {
-        return ArxivId(t.to_string());
+    if let Some((source, _)) = sources::of_bare_id(t) {
+        let id = t.to_string();
+        return SourceId(FoundId { source, id });
     }
     // Bare DOI: `10.<registrant>/<suffix>`.
     if t.starts_with("10.") && t.contains('/') {
@@ -62,9 +64,12 @@ pub fn recognize(input: &str) -> RecognizedInput {
     if url.scheme() != "http" && url.scheme() != "https" {
         return Unrecognized;
     }
-    if assert_host_allowed(&url_str, ARXIV_HOSTS).is_ok() {
-        return match arxiv_url_id(url.path()) {
-            Some(id) => ArxivId(id),
+    // A source's own link is never handed to the generic PDF downloader.
+    if let Some((source, ids)) =
+        sources::ids().find(|(_, ids)| assert_host_allowed(&url_str, ids.hosts()).is_ok())
+    {
+        return match ids.in_path(url.path()) {
+            Some(id) => SourceId(FoundId { source, id }),
             None => Unrecognized,
         };
     }
@@ -149,24 +154,15 @@ fn publisher_doi(url: &Url) -> Option<(String, String)> {
         })
 }
 
-/// arXiv id from an `/abs/…`, `/pdf/…(.pdf)`, or `/html/…` URL path.
-fn arxiv_url_id(path: &str) -> Option<String> {
-    let (section, id) = path.trim_start_matches('/').split_once('/')?;
-    if !matches!(section, "abs" | "pdf" | "html") {
-        return None;
-    }
-    let id = id.trim_end_matches('/');
-    let id = id.strip_suffix(".pdf").unwrap_or(id);
-    is_arxiv_id(id).then(|| id.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::RecognizedInput::*;
     use super::*;
 
     fn arxiv(s: &str) -> RecognizedInput {
-        ArxivId(s.to_string())
+        let source = "arxiv".parse().unwrap();
+        let id = s.to_string();
+        SourceId(FoundId { source, id })
     }
     fn doi(s: &str) -> RecognizedInput {
         Doi(s.to_string())

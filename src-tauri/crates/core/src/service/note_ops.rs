@@ -16,7 +16,8 @@ use crate::service::project as svc_project;
 
 /// List notes, by paper and/or project; neither lists every note.
 // Differs by design: a bare array (weblx reads it); an unknown paper is `[]`.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/notes", run = list, remote = Read)]
 pub struct NoteList {
     /// Paper source id; alone it spans the library and every project.
@@ -41,7 +42,7 @@ pub fn list(conn: &Connection, p: &NoteList) -> Result<Vec<NoteDetails>> {
 }
 
 /// Get one note by id.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/notes/{note_id}", run = get, remote = Read)]
 pub struct NoteGet {
     /// Numeric note id.
@@ -124,7 +125,7 @@ pub fn update(conn: &Connection, p: &NoteUpdate) -> Result<NoteDetails> {
 }
 
 /// Delete a note and its vault tree. Permanent: notes have no trash.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/notes/{note_id}", run = delete, remote = Write)]
 pub struct NoteDelete {
     /// Numeric note id.

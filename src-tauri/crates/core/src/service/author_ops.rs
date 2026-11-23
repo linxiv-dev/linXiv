@@ -34,12 +34,13 @@ fn require(conn: &Connection, author_id: i64) -> Result<()> {
 /// Authors with their active-paper counts.
 // By design the floor differs: the CLI lists paperless authors (weblx deletes them),
 // the route and MCP hide them (trash-linked or orphaned rows, ADR-0009).
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/authors", run = list, remote = Read)]
 pub struct AuthorList {
     /// Fewest active papers an author needs to be listed.
     #[arg(long, default_value_t = 0)]
     #[serde(default = "one")]
+    #[ts(as = "Option<i64>", optional)]
     pub min_papers: i64,
 }
 
@@ -52,7 +53,7 @@ pub fn list(conn: &Connection, p: &AuthorList) -> Result<Vec<AuthorWithCount>> {
 }
 
 /// An author's details with a preview of their papers.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/authors/{author_id}", run = get, remote = Read)]
 pub struct AuthorGet {
     /// Numeric author id.
@@ -68,7 +69,7 @@ fn detail(conn: &Connection, author_id: i64) -> Result<AuthorWithPapers> {
 }
 
 /// Likely duplicates of an author: same ORCID, then same full name (case-insensitive).
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/authors/{author_id}/merge-candidates", verb = merge_candidates,
      run = merge_candidates, remote = Read)]
 pub struct AuthorMergeCandidates {
@@ -148,7 +149,7 @@ pub fn update(conn: &mut Connection, p: &AuthorUpdate) -> Result<AuthorUpdated> 
 }
 
 /// Delete an author; blocked while it is linked to papers.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/authors/{author_id}", run = delete, remote = Write)]
 pub struct AuthorDelete {
     /// Numeric author id.
@@ -193,7 +194,7 @@ pub fn merge(conn: &mut Connection, p: &AuthorMerge) -> Result<AuthorMergeRespon
 }
 
 /// Attach one paper to an author without merging authors; relinking is a no-op.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/authors/{author_id}/papers/{paper_id}", verb = link_paper,
      run = link_paper, remote = Write)]
 pub struct AuthorLinkPaper {
@@ -216,7 +217,7 @@ pub fn link_paper(conn: &mut Connection, p: &AuthorLinkPaper) -> Result<OkReceip
 }
 
 /// Detach a paper (every stored version) from an author; an absent link is a no-op.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/authors/{author_id}/papers/{paper_id}", verb = unlink_paper,
      run = unlink_paper, remote = Write)]
 pub struct AuthorUnlinkPaper {

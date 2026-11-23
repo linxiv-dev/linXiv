@@ -1,39 +1,15 @@
-//! linxiv-share — quarantined CRDT store for shared projects: one automerge doc
-//! per share (`<share_id>.automerge`) under an injected share dir. Publishing's
-//! one canonical write is `project::ensure_share_id`. Plain shares carry no
-//! per-share secret; e2ee shares (`sync-beelay`) live in its `e2ee/` subdir with
-//! keyhive membership. Import is additive+update only; the destructive sibling
-//! is `apply_removals` (deletion propagation + restore). `save` stamps every
-//! change with the pinned device actor, so `doc_history` answers who/what/when.
+//! linxiv-share: the p2p transport over core's share documents
+//! ([`linxiv_core::share_doc`], re-exported here).
 
-mod model;
 mod transport;
 
-use std::path::{Path, PathBuf};
-
-// `save` hands back a doc, so callers need to be able to name `AutoCommit`.
-pub use automerge::AutoCommit;
-use automerge::ReadDoc;
-use rusqlite::Connection;
-
-use linxiv_core::error::CoreError;
-use linxiv_core::models::{
-    validate_anchor, AnnotationIn, AnnotationUpdateIn, NoteIn, NoteUpdateIn, PaperMetadata,
-    ProjectIn, ProjectUpdateIn,
-};
-use linxiv_core::service::{
-    annotation as annotation_svc, author as author_svc, note as note_svc, paper as paper_svc,
-    project as project_svc,
-};
-
+pub use linxiv_core::service::export_import::valid_share_id;
+pub use linxiv_core::share_doc::*;
 pub use linxiv_p2p::CustomRelay;
-pub use model::{
-    MemberMeta, PresenceMeta, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
-    SharedSummary,
-};
 #[cfg(feature = "sync-beelay")]
 pub use transport::{
-    doc_admin_marker, doc_member_meta, doc_presence, E2eeSyncOutcome, MemberId, ProjectInvite, Role,
+    doc_admin_marker, doc_member_meta, doc_presence, member_id_from_hex, member_id_hex,
+    E2eeSyncOutcome, MemberId, ProjectInvite, Role,
 };
 #[cfg(feature = "sync-beelay")]
 pub use transport::{e2ee_dir, e2ee_received_dir, member_id_from_hex, member_id_hex};

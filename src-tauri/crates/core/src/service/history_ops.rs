@@ -1,8 +1,7 @@
 //! History ops (`/api/history/...`): git-style change log, per-change diff and
 //! restore over the journal docs (projects + library) and share docs (log/diff
 //! only; restoring a shared project goes through its journal doc, and the next
-//! hoster sync pushes the restored state outward). Declared here, not in core:
-//! they read share docs, so CLI and MCP, which don't link share, lack them.
+//! hoster sync pushes the restored state outward).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,38 +10,42 @@ use clap::Args;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
-use linxiv_core::error::{CoreError, Result};
-use linxiv_core::op::{register_op, Host, Op};
-use linxiv_share::{
-    device_actor_hex, doc_history, e2ee_dir, e2ee_received_dir, received_dir, snapshot_at,
-    valid_share_id, RemovalOutcome, SharedProject,
+use crate::config;
+use crate::error::{CoreError, Result};
+use crate::op::{register_op, Host, Op};
+use crate::service::export_import::valid_share_id;
+use crate::service::history::{self, journal_dir, project_doc_id, LIBRARY_DOC};
+use crate::service::members::{self, Member};
+use crate::service::{note as note_svc, paper as paper_svc};
+use crate::share_doc::{
+    device_actor_hex, doc_history, doc_path, e2ee_dir, e2ee_received_dir, received_dir,
+    snapshot_at, RemovalOutcome, ShareError, SharedProject,
 };
 
-use crate::journal;
-
 /// This device's journal actor; the GUI asks its own node, never a remote one.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/actor", verb = actor, remote = Read, run = actor)]
 pub struct HistoryActor {}
 
 async fn actor(_: Host, _: HistoryActor) -> Result<DeviceActor> {
     Ok(DeviceActor {
-        actor: device_actor_hex(),
+        actor: device_actor_hex(&config::data_dir()),
     })
 }
 
 /// Change log of the library journal.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/library", verb = library, remote = Read, run = library)]
 pub struct HistoryLibrary {}
 
 async fn library(_: Host, _: HistoryLibrary) -> Result<Timeline> {
-    timeline(&journal::journal_dir(), journal::LIBRARY_DOC)
+    timeline(&journal_dir(), LIBRARY_DOC)
 }
 
 /// What one library change did.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/library/diff", verb = library_diff, remote = Read, run = library_diff)]
 pub struct HistoryLibraryDiff {
     /// Change hash.
@@ -51,13 +54,13 @@ pub struct HistoryLibraryDiff {
 }
 
 async fn library_diff(host: Host, p: HistoryLibraryDiff) -> Result<HistoryDiff> {
-    let dir = journal::journal_dir();
-    host.blocking(move |c| diff_at(c, &dir, journal::LIBRARY_DOC, &p.at))
+    let dir = journal_dir();
+    host.blocking(move |c| diff_at(c, &dir, LIBRARY_DOC, &p.at))
         .await
 }
 
 /// Restore the library to its state as of one change.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/history/library/restore", verb = library_restore, remote = Write,
      run = library_restore)]
 pub struct HistoryLibraryRestore {
@@ -67,28 +70,25 @@ pub struct HistoryLibraryRestore {
 }
 
 async fn library_restore(host: Host, p: HistoryLibraryRestore) -> Result<RestoredToChange> {
-    let dir = journal::journal_dir();
-    host.blocking(move |c| journal::restore_library(c, &dir, &p.to))
+    let dir = journal_dir();
+    host.blocking(move |c| history::restore_library(c, &dir, &p.to))
         .await
         .map(Into::into)
 }
 
 /// Change log of one project's journal.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/project/{project_id}", verb = project, remote = Read, run = project)]
 pub struct HistoryProject {
     pub project_id: i64,
 }
 
 async fn project(_: Host, p: HistoryProject) -> Result<Timeline> {
-    timeline(
-        &journal::journal_dir(),
-        &journal::project_doc_id(p.project_id),
-    )
+    timeline(&journal_dir(), &project_doc_id(p.project_id))
 }
 
 /// What one project change did.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/project/{project_id}/diff", verb = project_diff, remote = Read,
      run = project_diff)]
 pub struct HistoryProjectDiff {
@@ -99,14 +99,14 @@ pub struct HistoryProjectDiff {
 }
 
 async fn project_diff(host: Host, p: HistoryProjectDiff) -> Result<HistoryDiff> {
-    let dir = journal::journal_dir();
-    let doc_id = journal::project_doc_id(p.project_id);
+    let dir = journal_dir();
+    let doc_id = project_doc_id(p.project_id);
     host.blocking(move |c| diff_at(c, &dir, &doc_id, &p.at))
         .await
 }
 
 /// Restore a project to its state as of one change.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/history/project/{project_id}/restore", verb = project_restore,
      remote = Write, run = project_restore)]
 pub struct HistoryProjectRestore {
@@ -117,14 +117,14 @@ pub struct HistoryProjectRestore {
 }
 
 async fn project_restore(host: Host, p: HistoryProjectRestore) -> Result<RestoredToChange> {
-    let dir = journal::journal_dir();
-    host.blocking(move |c| journal::restore_project(c, &dir, p.project_id, &p.to))
+    let dir = journal_dir();
+    host.blocking(move |c| history::restore_project(c, &dir, p.project_id, &p.to))
         .await
         .map(Into::into)
 }
 
 /// Change log of one share's doc.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/share/{share_id}", verb = share, remote = Read, run = share)]
 pub struct HistoryShare {
     pub share_id: String,
@@ -135,7 +135,7 @@ async fn share(_: Host, p: HistoryShare) -> Result<Timeline> {
 }
 
 /// What one change to a share's doc did.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/share/{share_id}/diff", verb = share_diff, remote = Read,
      run = share_diff)]
 pub struct HistoryShareDiff {
@@ -180,7 +180,7 @@ pub struct Timeline {
 
 /// actor hex -> Member List name. A member's endpoint id resolves too:
 /// remote-query writes journal under it.
-fn name_map(members: Vec<crate::remote_query::Member>) -> HashMap<String, String> {
+fn name_map(members: Vec<Member>) -> HashMap<String, String> {
     let mut names = HashMap::new();
     for m in members {
         if let Some(name) = m.name.filter(|n| !n.is_empty()) {
@@ -196,17 +196,17 @@ fn name_map(members: Vec<crate::remote_query::Member>) -> HashMap<String, String
 fn timeline(dir: &Path, doc_id: &str) -> Result<Timeline> {
     // Missing/empty member file (the desktop case) yields an empty map —
     // every row's display_name stays None.
-    let names = name_map(crate::remote_query::load_members().unwrap_or_default());
+    let names = name_map(members::load_members().unwrap_or_default());
     timeline_with(dir, doc_id, &names)
 }
 
 fn timeline_with(dir: &Path, doc_id: &str, names: &HashMap<String, String>) -> Result<Timeline> {
-    let device = device_actor_hex();
+    let device = device_actor_hex(&config::data_dir());
     let log = match doc_history(dir, doc_id) {
         Ok(log) => log,
         // No doc yet (journal pass pending, or a pre-first-sync e2ee
         // placeholder): an empty log, so the UI shows "No history yet".
-        Err(linxiv_share::ShareError::NotFound(_)) => Vec::new(),
+        Err(ShareError::NotFound(_)) => Vec::new(),
         Err(e) => return Err(e.into()),
     };
     let changes: Vec<ChangeRow> = log
@@ -305,7 +305,7 @@ fn link_targets(conn: &Connection, d: &mut HistoryDiff) {
         .collect();
     sids.sort();
     sids.dedup();
-    let fks = linxiv_core::service::paper::active_source_fks(conn, &sids).unwrap_or_default();
+    let fks = paper_svc::active_source_fks(conn, &sids).unwrap_or_default();
     for p in d.papers_added.iter_mut().chain(d.papers_removed.iter_mut()) {
         p.source_fk = fks.get(&p.source_id).copied();
     }
@@ -316,7 +316,7 @@ fn link_targets(conn: &Connection, d: &mut HistoryDiff) {
         .chain(d.notes_removed.iter())
         .map(|n| n.uuid.clone())
         .collect();
-    let note_ids = linxiv_core::service::note::ids_by_uuid(conn, &uuids).unwrap_or_default();
+    let note_ids = note_svc::ids_by_uuid(conn, &uuids).unwrap_or_default();
     for n in d
         .notes_added
         .iter_mut()
@@ -546,7 +546,7 @@ fn share_doc_dir(share_id: &str) -> Result<PathBuf> {
     if !valid_share_id(share_id) {
         return Err(missing());
     }
-    let share_dir = linxiv_core::config::data_dir().join("share");
+    let share_dir = config::data_dir().join("share");
     let candidates = [
         share_dir.clone(),
         received_dir(&share_dir),
@@ -555,27 +555,26 @@ fn share_doc_dir(share_id: &str) -> Result<PathBuf> {
     ];
     candidates
         .into_iter()
-        .find(|d| linxiv_share::doc_path(d, share_id).is_file())
+        .find(|d| doc_path(d, share_id).is_file())
         .ok_or_else(missing)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{diff_at, name_map, timeline_with};
-    use crate::journal;
-    use crate::remote_query::{Member, Role};
-    use crate::state::AppState;
+    use super::*;
+    use crate::models::{AnnotationIn, NoteIn, PaperIn};
+    use crate::service::annotation as ann_svc;
+    use crate::service::members::Role;
+    use crate::share_doc::save;
+    use crate::storage;
     use chrono::NaiveDate;
-    use linxiv_core::models::{AnnotationIn, NoteIn, PaperIn};
-    use linxiv_core::service::{annotation as ann_svc, note as note_svc, paper as paper_svc};
-    use linxiv_core::storage;
     use tempfile::TempDir;
 
     /// Timeline rows resolve display_name via the member name map; diff rows
     /// carry local link targets (paper source_fk, note note_id). Exercised
     /// through the env-free cores — tests must not redirect the data dir.
-    #[tokio::test]
-    async fn timeline_names_and_diff_link_targets() {
+    #[test]
+    fn timeline_names_and_diff_link_targets() {
         let tmpdir = TempDir::new().unwrap();
         let dir = tmpdir.path();
 
@@ -625,12 +624,11 @@ mod tests {
             },
         )
         .unwrap();
-        let state = AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir());
-        journal::write_all(&state, dir);
+        save(dir, &history::build_library_snapshot(&conn).unwrap()).unwrap();
 
         // Empty name map: every display_name is None.
         let empty = name_map(Vec::new());
-        let tl = timeline_with(dir, journal::LIBRARY_DOC, &empty).unwrap();
+        let tl = timeline_with(dir, LIBRARY_DOC, &empty).unwrap();
         let row = &tl.changes[0];
         assert!(row.display_name.is_none());
         let (actor, hash) = (row.actor.clone(), row.hash.clone());
@@ -646,41 +644,17 @@ mod tests {
         }]);
         assert_eq!(names.get(&actor).map(String::as_str), Some("Ada"));
         assert_eq!(names.get(&endpoint).map(String::as_str), Some("Ada"));
-        let tl = timeline_with(dir, journal::LIBRARY_DOC, &names).unwrap();
+        let tl = timeline_with(dir, LIBRARY_DOC, &names).unwrap();
         assert_eq!(tl.changes[0].display_name.as_deref(), Some("Ada"));
 
         // The first change adds the paper and the note; both rows link.
-        let diff = state
-            .with_conn(|c| diff_at(c, dir, journal::LIBRARY_DOC, &hash))
-            .unwrap();
+        let diff = diff_at(&conn, dir, LIBRARY_DOC, &hash).unwrap();
         assert_eq!(diff.papers_added[0].source_fk, Some(fk));
-        let note_id = state
-            .with_conn(|c| note_svc::list_all(c))
-            .unwrap()
-            .pop()
-            .unwrap()
-            .note_id;
+        let note_id = note_svc::list_all(&conn).unwrap().pop().unwrap().note_id;
         assert_eq!(diff.notes_added[0].note_id, Some(note_id));
         // The annotation row carries its paper's title, not the raw source
         // id, and still links to the paper.
         assert_eq!(diff.annotations_added[0].title, "First");
         assert_eq!(diff.annotations_added[0].paper_sfk, Some(fk));
-    }
-
-    /// The ops answer through `route()`: bad share ids 404, a diff needs `at`.
-    #[tokio::test]
-    async fn ops_route_with_core_statuses() {
-        use crate::route::testutil::{req, state};
-        let st = state();
-        let err = req(&st, "GET", "/api/history/share/not%20an%20id", None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, 404);
-        let err = req(&st, "GET", "/api/history/library/diff", None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, 422);
-        let actor = req(&st, "GET", "/api/history/actor", None).await.unwrap();
-        assert!(actor.as_object().unwrap().contains_key("actor"));
     }
 }

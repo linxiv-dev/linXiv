@@ -211,6 +211,10 @@ impl Endpoint {
             .parse_args()
     }
 
+    fn param_names(&self) -> std::collections::BTreeSet<&str> {
+        self.params.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
     // The field behind each path param, in path order.
     fn bind<'a>(&self, fields: &[&'a Field]) -> Result<Vec<&'a Field>> {
         self.params
@@ -239,15 +243,18 @@ impl Endpoint {
 // decides what an operation becomes, so this crate names none of it.
 //
 // Keys: `run = path` (required), `remote = Ident` (default `Closed`),
-// `noun = ident`, `verb = ident`, `alias(word, ...)`: a back-compat CLI path,
-// one or more words (repeatable).
+// `noun = ident`, `verb = ident`, and two repeatable back-compat aliases:
+// `alias(word, ...)`, a CLI path of one or more words, and `alias("/path")`,
+// a route with the op's own method and path params.
 // Fields: `{name}` / `{name..}` (one or more segments) bind path params;
-// the rest come from the query string on GET, the body otherwise.
+// the rest come from the query string on GET, the body otherwise. The types
+// of `#[serde(flatten)]` fields are handed on too, as `flattened`.
 // ---------------------------------------------------------------------------
 
 enum OpArg {
     Key(syn::Ident, syn::Expr),
     Alias(Vec<syn::Ident>),
+    RouteAlias(Endpoint),
 }
 
 impl syn::parse::Parse for OpArg {
@@ -256,11 +263,14 @@ impl syn::parse::Parse for OpArg {
         if key == "alias" {
             let inner;
             syn::parenthesized!(inner in input);
+            if inner.peek(LitStr) {
+                return Ok(OpArg::RouteAlias(inner.parse()?));
+            }
             let words = inner.parse_terminated(syn::Ident::parse, Token![,])?;
             if words.is_empty() {
                 return Err(syn::Error::new_spanned(
                     key,
-                    "an alias is a CLI path: `alias(word, ...)`",
+                    "an alias is `alias(word, ...)` or `alias(\"/path\")`",
                 ));
             }
             return Ok(OpArg::Alias(words.into_iter().collect()));
@@ -302,9 +312,19 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
 
     let (mut noun, mut verb, mut run, mut remote) = (None, None, None, None);
     let mut aliases = Vec::new();
+    let mut route_aliases = Vec::new();
     for arg in &endpoint.args {
         match arg {
             OpArg::Alias(words) => aliases.push(words.iter().map(cli_word).collect::<Vec<_>>()),
+            OpArg::RouteAlias(alias) => {
+                if !alias.args.is_empty() || alias.param_names() != endpoint.param_names() {
+                    return Err(syn::Error::new_spanned(
+                        &alias.path,
+                        "a route alias is one path with the op's own path params",
+                    ));
+                }
+                route_aliases.push(&alias.path);
+            }
             OpArg::Key(key, value) => {
                 let slot = match key.to_string().as_str() {
                     "noun" => &mut noun,
@@ -369,6 +389,8 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         quote! { #(#serde)* #ident: #ty }
     });
 
+    let flattened = fields.iter().filter(|f| serde_flatten(f)).map(|f| &f.ty);
+
     let container_serde = input.attrs.iter().filter(|a| a.path().is_ident("serde"));
     Ok(quote! {
         const _: () = {
@@ -386,11 +408,21 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 doc: #doc,
                 remote: #remote,
                 aliases: [#(#aliases),*],
+                route_aliases: [#(#route_aliases),*],
                 run: #run,
                 path_fields: [#(#path_idents),*],
                 fields: #from Fields { #(#body_idents),* },
+                flattened: [#(#flattened),*],
             }
         };
+    })
+}
+
+fn serde_flatten(field: &Field) -> bool {
+    field.attrs.iter().any(|a| {
+        a.path().is_ident("serde")
+            && a.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+                .is_ok_and(|metas| metas.iter().any(|m| m.path().is_ident("flatten")))
     })
 }
 
@@ -1673,7 +1705,8 @@ mod op_tests {
         let out = op(parse_quote! {
             /// Add tags.
             #[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add,
-                 run = f, alias(paper_tag, list_all), alias(tags), alias(a, b_c, d))]
+                 run = f, alias(paper_tag, list_all), alias(tags), alias(a, b_c, d),
+                 alias("/api/{source_id}/tags"), alias("/tags/{source_id..}"))]
             struct AddTags { source_id: String, tags: Vec<String> }
         })
         .unwrap();
@@ -1688,6 +1721,7 @@ mod op_tests {
             r#"noun : "tag""#,
             r#"mcp : "tag_add""#,
             r#"aliases : [["paper-tag" , "list-all"] , ["tags"] , ["a" , "b-c" , "d"]]"#,
+            r#"route_aliases : ["/api/{source_id}/tags" , "/tags/{source_id..}"]"#,
             "remote : Closed",
             "path_fields : [source_id]",
             "fields : body Fields { tags }",
@@ -1727,6 +1761,16 @@ mod op_tests {
                 parse_quote! { /// x
                 #[op(GET "/a", run = f, alias())] struct X {} },
                 "alias(word, ...)",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a/{x}", run = f, alias("/b"))] struct X { x: String } },
+                "own path params",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, alias("/b", noun = c))] struct X {} },
+                "one path",
             ),
         ];
         for (input, expected) in refused {

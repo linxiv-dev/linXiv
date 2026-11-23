@@ -9,10 +9,9 @@
 
 use crate::error::{CoreError, Result};
 use crate::formats::pyrepr;
-use crate::models::{
-    is_arxiv_source_id, PaperDetails, PaperDetailsAll, PaperIn, PaperMetadata, ARXIV_PDF_MARKER,
-};
+use crate::models::{PaperDetails, PaperDetailsAll, PaperIn, PaperMetadata};
 use crate::service::files;
+use crate::sources::{self, Ctx, FullText, SourceName};
 pub use crate::storage::queries::paper::PaperSort;
 use crate::storage::queries::{
     note as note_store, paper as store, project as proj_store, search as search_store,
@@ -565,14 +564,14 @@ pub fn ensure_paper_root(conn: &mut Connection, source_id: &str) -> Result<i64> 
     store::ensure_paper_root(conn, source_id)
 }
 
-/// Provider namespaces a user-typed bare id could belong to, tried in order;
-/// arXiv first as the overwhelmingly common case.
-const ID_PREFIXES: [&str; 4] = [
-    crate::models::ARXIV_ID_PREFIX,
-    crate::models::DOI_ID_PREFIX,
-    crate::models::OPENALEX_ID_PREFIX,
-    crate::models::LOCAL_ID_PREFIX,
-];
+/// Namespaces a user-typed bare id could belong to, tried in order: each source's
+/// by rank, then local.
+fn id_prefixes() -> impl Iterator<Item = &'static str> {
+    sources::all()
+        .iter()
+        .map(|s| s.id_prefix())
+        .chain([crate::models::LOCAL_ID_PREFIX])
+}
 
 /// Map a user-supplied paper id onto the `source_id` actually stored: a verbatim
 /// match wins, then each provider namespace; unresolvable ids come back unchanged.
@@ -580,7 +579,7 @@ pub fn canonical_source_id(conn: &Connection, raw: &str) -> String {
     let raw = raw.trim();
     let mut candidates = vec![raw.to_string()];
     if !raw.contains(':') {
-        candidates.extend(ID_PREFIXES.iter().map(|p| format!("{p}{raw}")));
+        candidates.extend(id_prefixes().map(|p| format!("{p}{raw}")));
     }
     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
     // A query error degrades to unresolved rather than propagating.
@@ -727,25 +726,44 @@ pub fn get_full_text(conn: &Connection, source_id: &str, version: i64) -> Result
     store::get_full_text(conn, source_id, version)
 }
 
-/// The arXiv PDF URL a TeX-source fetch derives from (`/pdf/` -> `/src/`), or an
-/// error naming why there is no fetchable source. Pure. Only arXiv publishes
-/// source tarballs, and arxiv-ness is judged by the `source_id` namespace, not
+/// The URL a full-text fetch starts from, or an error naming why there is none.
+/// Pure. The source is judged by the `source_id` namespace, not
 /// `PAPER_META.PROVIDER` (blank on some import paths).
 pub fn source_fetch_url(paper: &PaperDetails) -> Result<&str> {
-    if !is_arxiv_source_id(&paper.source_id) {
+    full_text_source(paper).map(|(_, _, url)| url)
+}
+
+fn full_text_source(paper: &PaperDetails) -> Result<(SourceName, &'static dyn FullText, &str)> {
+    let id = &paper.source_id;
+    let own = sources::of_id(id);
+    let Some((source, text)) = full_text_sources().find(|(s, _)| own == Some(*s)) else {
+        let labels: Vec<&str> = full_text_sources().map(|(s, _)| s.label()).collect();
         return Err(CoreError::BadRequest(format!(
-            "TeX source is only published by arXiv; {} is not an arXiv paper",
-            paper.source_id
+            "Full text is only published by {}; {id} is not from there",
+            labels.join(", ")
         )));
-    }
+    };
     let url = paper.url.as_deref().unwrap_or_default();
-    if !url.contains(ARXIV_PDF_MARKER) {
+    if !url.contains(text.url_marker()) {
         return Err(CoreError::BadRequest(format!(
-            "{} has no arXiv PDF URL to derive a source tarball from",
-            paper.source_id
+            "{id} has no {} PDF URL to fetch full text from",
+            source.label()
         )));
     }
-    Ok(url)
+    Ok((source, text, url))
+}
+
+fn full_text_sources() -> impl Iterator<Item = (SourceName, &'static dyn FullText)> {
+    sources::all()
+        .iter()
+        .filter_map(|s| Some((*s, s.full_text()?)))
+}
+
+/// Id prefix and URL marker of every source with full text.
+fn full_text_served() -> Vec<(&'static str, &'static str)> {
+    full_text_sources()
+        .map(|(s, t)| (s.id_prefix(), t.url_marker()))
+        .collect()
 }
 
 /// Receipt for one full-text ingest attempt — the wire shape route, CLI and MCP
@@ -783,8 +801,12 @@ pub async fn fetch_full_text(
     paper: &PaperDetails,
     data_dir: &std::path::Path,
 ) -> Result<FetchedFullText> {
-    let url = source_fetch_url(paper)?.to_string();
-    let text = crate::sources::arxiv_downloads::fetch_source_text(&url, data_dir).await?;
+    let (source, text, url) = full_text_source(paper)?;
+    let cx = Ctx {
+        data_dir: data_dir.to_path_buf(),
+        ..crate::service::source::ctx(source)
+    };
+    let text = text.fetch(cx, url.to_string()).await?;
     Ok(FetchedFullText {
         source_id: paper.source_id.clone(),
         version: paper.version,
@@ -825,13 +847,7 @@ impl FetchedFullText {
     }
 }
 
-/// Set-full-text request body; the paper id rides in the path. `file` is on the server's disk.
-#[derive(Debug, Deserialize, ts_rs::TS)]
-pub struct SetFullTextBody {
-    pub file: String,
-}
-
-/// Store caller-supplied text on the paper's latest version (non-arXiv papers).
+/// Store caller-supplied text on the paper's latest version.
 /// Blank text is refused so it can't wipe an indexed body.
 pub fn set_supplied_full_text(
     conn: &mut Connection,
@@ -854,15 +870,15 @@ pub fn set_supplied_full_text(
     })
 }
 
-/// Backfill work list: SOURCE_IDs of arXiv papers with no TeX source yet,
-/// oldest-published first. Same `arxiv:` / `/pdf/` rules `source_fetch_url` uses.
+/// Backfill work list: SOURCE_IDs of papers whose source's full text isn't indexed,
+/// oldest-published first. Same rules `source_fetch_url` uses.
 pub fn full_text_backfill_candidates(conn: &Connection) -> Result<Vec<String>> {
-    store::full_text_backfill_candidates(conn)
+    store::full_text_backfill_candidates(conn, &full_text_served())
 }
 
 /// Length of `full_text_backfill_candidates` without building the ids.
 pub fn full_text_backfill_count(conn: &Connection) -> Result<i64> {
-    store::full_text_backfill_count(conn)
+    store::full_text_backfill_count(conn, &full_text_served())
 }
 
 // ── route envelopes ──────────────────────────────────────────────────────────

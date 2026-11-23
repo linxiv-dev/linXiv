@@ -9,14 +9,13 @@ use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use ts_rs::TS;
 
-use linxiv_core::error::Result;
-use linxiv_core::op::{register_op, Host, Op, OpEntry, Remote, OPS};
-
-use crate::http::Detail;
+use crate::error::{Detail, Result};
+use crate::op::{register_op, Host, Op, OpEntry, Remote, OPS};
 
 /// This API as an OpenAPI 3.1 document.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/openapi.json", noun = openapi, verb = get, run = openapi)]
 pub struct OpenApiGet {}
 
@@ -29,7 +28,8 @@ const DEFS: &str = "#/components/schemas/";
 const JSON: &str = "application/json";
 
 /// An OpenAPI 3.1 document.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, JsonSchema, TS)]
+#[ts(type = "Record<string, unknown>")]
 pub struct OpenApi {
     openapi: &'static str,
     info: Info,
@@ -69,7 +69,12 @@ struct SecurityScheme {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Operation {
-    operation_id: &'static str,
+    /// None on an alias: ids are unique, and the declared path has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<&'static str>,
+    /// A back-compat alias of the op's declared path.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    deprecated: bool,
     summary: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'static str>,
@@ -130,12 +135,15 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
     let error = inputs.subschema_for::<Detail>().to_value();
 
     // sorted: link order varies, and schema names are handed out in visit order
-    let mut ops: Vec<&OpEntry> = ops.collect();
-    ops.sort_by_key(|o| (o.path, o.method));
+    let mut ops: Vec<(&str, &OpEntry)> = ops
+        .flat_map(|o| o.paths().map(move |path| (path, o)))
+        .collect();
+    ops.sort_by_key(|(path, o)| (*path, o.method));
     let mut paths: BTreeMap<String, BTreeMap<String, Operation>> = BTreeMap::new();
     let mut shapes: HashMap<String, (String, Vec<String>)> = HashMap::new();
-    for op in ops {
-        let (template, mut parameters, request_body) = split_input(op, &mut inputs);
+    for (path, op) in ops {
+        let alias = path != op.path;
+        let (template, mut parameters, request_body) = split_input(op, path, &mut inputs);
         // OpenAPI allows one template per shape: a later op takes the first one's param names
         let names = parameters
             .iter()
@@ -173,7 +181,8 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
             ),
         ]);
         let operation = Operation {
-            operation_id: op.mcp,
+            operation_id: (!alias).then_some(op.mcp),
+            deprecated: alias,
             summary,
             description,
             tags: vec![op.noun],
@@ -219,10 +228,11 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
     }
 }
 
-/// `op`'s path template, and its params struct split into path and query
+/// The template of `path` (one of `op`'s), and its params struct split into path and query
 /// parameters (GET) or path parameters and a JSON body.
 fn split_input(
     op: &OpEntry,
+    path: &str,
     g: &mut SchemaGenerator,
 ) -> (String, Vec<Parameter>, Option<RequestBody>) {
     let Value::Object(mut body) = (op.input)(g).to_value() else {
@@ -243,7 +253,7 @@ fn split_input(
 
     let mut template = String::new();
     let mut params = Vec::new();
-    for seg in op.path.split('/').filter(|s| !s.is_empty()) {
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
         let name = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}'));
         // a `{name..}` param is one percent-encoded value here
         let seg = match name.map(|n| n.trim_end_matches("..")) {

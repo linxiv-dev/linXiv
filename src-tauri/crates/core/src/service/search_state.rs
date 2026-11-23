@@ -9,25 +9,29 @@ use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use ts_rs::TS;
 
 use crate::config::UserSettings;
 use crate::error::{CoreError, Result};
 use crate::models::OkReceipt;
 use crate::op::{json_arg, register_op, Op};
+use crate::sources::SourceName;
 use crate::storage::queries::{search_history, search_state as q};
 
 /// Past search terms starting with a prefix, newest first
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 // Noun `search_state`: bare `search` is the source-search alias.
 #[op(GET "/api/search/history", noun = search_state, verb = history, run = history, remote = Read)]
 pub struct SearchHistory {
     /// Term prefix; empty matches every term.
     #[arg(long, default_value = "")]
     #[serde(default)]
+    #[ts(as = "Option<String>", optional)]
     pub prefix: String,
     /// Suggestions to return (1 to 50)
     #[arg(long, default_value_t = default_history_limit())]
     #[serde(default = "default_history_limit")]
+    #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
 }
 
@@ -47,7 +51,7 @@ pub fn history(conn: &Connection, p: &SearchHistory) -> Result<SearchHistoryResp
 }
 
 /// The saved Search page state, or null
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/search/state", noun = search_state, verb = get, run = get_state, remote = Read)]
 pub struct SearchGetState {}
 
@@ -56,26 +60,32 @@ pub fn get_state(conn: &Connection) -> Result<SearchStateResponse> {
 }
 
 /// Save the Search page working set (one row, overwritten) and record its terms
-#[derive(Op, Args, Deserialize, JsonSchema, Debug, Default, Clone)]
+#[derive(Op, Args, Deserialize, JsonSchema, Debug, Default, Clone, TS)]
+#[ts(optional_fields = nullable)]
 #[op(POST "/api/search/state", noun = search_state, verb = save, run = save_state,
      remote = Write)]
 pub struct SearchSaveState {
     /// Search clauses, each a JSON object.
     #[arg(long, value_parser = json_arg::<Map<String, Value>>)]
     #[serde(default)]
+    #[ts(as = "Option<Vec<Map<String, Value>>>", optional)]
     pub clauses: Vec<Map<String, Value>>,
-    #[arg(long, default_value = "arxiv")]
+    #[arg(long, default_value_t = default_source())]
     #[serde(default = "default_source")]
+    #[ts(as = "Option<String>", optional)]
     pub source: String,
     #[arg(long, default_value_t = 25)]
     #[serde(default = "default_max_results")]
+    #[ts(as = "Option<i64>", optional)]
     pub max_results: i64,
     /// Result rows, each a JSON value.
     #[arg(long, value_parser = json_arg::<Value>)]
     #[serde(default)]
+    #[ts(as = "Option<Vec<Value>>", optional)]
     pub results: Vec<Value>,
     #[arg(long)]
     #[serde(default)]
+    #[ts(as = "Option<Vec<String>>", optional)]
     pub saved_ids: Vec<String>,
     /// Sort preferences as a JSON object.
     #[arg(long, value_parser = json_arg::<Map<String, Value>>)]
@@ -84,7 +94,7 @@ pub struct SearchSaveState {
 }
 
 fn default_source() -> String {
-    "arxiv".into()
+    SourceName::default().to_string()
 }
 
 fn default_max_results() -> i64 {
@@ -102,7 +112,7 @@ pub struct SearchHistoryResponse {
 }
 
 /// `search-state get` envelope: the saved blob (untyped JSON) or `null`.
-#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
+#[derive(Debug, Clone, serde::Serialize, JsonSchema, TS)]
 pub struct SearchStateResponse {
     pub state: Option<Value>,
 }

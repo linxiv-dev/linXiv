@@ -11,52 +11,6 @@ fn is_word(b: u8) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// arXiv id:  arXiv:(\d{4}\.\d{4,5}(?:v\d+)?)   (case-insensitive)
-// ---------------------------------------------------------------------------
-
-/// Length (bytes) of an arXiv id at the start of `b`, or None.
-fn match_arxiv(b: &[u8]) -> Option<usize> {
-    if b.len() < 5 || !b[..4].iter().all(u8::is_ascii_digit) || b[4] != b'.' {
-        return None;
-    }
-    let ds = 5;
-    let mut j = ds;
-    while j < b.len() && b[j].is_ascii_digit() && j - ds < 5 {
-        j += 1;
-    }
-    if j - ds < 4 {
-        return None; // \d{4,5}
-    }
-    if j < b.len() && (b[j] == b'v' || b[j] == b'V') {
-        let mut m = j + 1;
-        while m < b.len() && b[m].is_ascii_digit() {
-            m += 1;
-        }
-        if m > j + 1 {
-            j = m; // only consume `v` if followed by \d+
-        }
-    }
-    Some(j)
-}
-
-pub(crate) fn extract_arxiv_id(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let lb = lower.as_bytes();
-    let tb = text.as_bytes();
-    let mut i = 0;
-    while i + 6 <= lb.len() {
-        if &lb[i..i + 6] == b"arxiv:" {
-            let s = i + 6;
-            if let Some(len) = match_arxiv(&tb[s..]) {
-                return Some(text[s..s + len].to_string());
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
 // DOI:  \b10\.\d{4,}/\S+   then rstrip ".,)"
 // ---------------------------------------------------------------------------
 
@@ -230,31 +184,6 @@ mod tests {
         );
         assert_eq!(extract_doi("No DOI in this text."), None);
         assert_eq!(extract_doi("10.123/short"), None); // <4-digit registrant
-    }
-
-    #[test]
-    fn arxiv_scanner() {
-        assert_eq!(
-            extract_arxiv_id("arXiv:2411.10406v2").as_deref(),
-            Some("2411.10406v2")
-        );
-        assert_eq!(
-            extract_arxiv_id("arXiv:2204.12985").as_deref(),
-            Some("2204.12985")
-        );
-        assert_eq!(
-            extract_arxiv_id("arxiv:2204.12985v1").as_deref(),
-            Some("2204.12985v1")
-        );
-        assert_eq!(
-            extract_arxiv_id("Submitted to arXiv:2411.10406v2 for review").as_deref(),
-            Some("2411.10406v2")
-        );
-        assert_eq!(extract_arxiv_id("No arXiv ID here."), None);
-        assert_eq!(
-            extract_arxiv_id("arXiv:2204.12345v1").as_deref(),
-            Some("2204.12345v1")
-        );
     }
 
     #[test]

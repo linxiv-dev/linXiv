@@ -58,24 +58,9 @@ pub fn vault_dir() -> PathBuf {
     data_dir().join("vaults")
 }
 
-/// OpenAlex polite-pool address (`OPENALEX_MAILTO`).
-pub fn openalex_mailto() -> String {
-    mailto_setting("OPENALEX_MAILTO")
-}
-
-/// CrossRef polite-pool address (`CROSSREF_MAILTO`).
-pub fn crossref_mailto() -> String {
-    mailto_setting("CROSSREF_MAILTO")
-}
-
-/// arXiv contact address (`ARXIV_MAILTO`), sent in the User-Agent.
-pub fn arxiv_mailto() -> String {
-    mailto_setting("ARXIV_MAILTO")
-}
-
-/// Env var wins, user settings the fallback — the CLI and MCP server are separate
+/// A contact address by its settings key. Env var wins, user settings the fallback — the CLI and MCP server are separate
 /// processes, never seeing `PATCH /api/env`. `polite_user_agent` keeps printable ASCII.
-fn mailto_setting(key: &str) -> String {
+pub(crate) fn mailto_setting(key: &str) -> String {
     match std::env::var(key) {
         Ok(v) if !v.is_empty() => v,
         _ => UserSettings::load()
@@ -335,18 +320,18 @@ mod tests {
         // Untouched default still resolves through the merge.
         assert!(s.all()["tex_rendering_enabled"].as_bool().unwrap());
 
-        // openalex_mailto precedence: unset env -> settings override; a set env wins.
+        // mailto_setting precedence: unset env -> settings override; a set env wins.
         env::remove_var("OPENALEX_MAILTO");
-        assert_eq!(openalex_mailto(), "");
+        assert_eq!(mailto_setting("OPENALEX_MAILTO"), "");
         let mut s = s;
         s.set("OPENALEX_MAILTO", Value::from("settings@example.org"))
             .unwrap();
-        assert_eq!(openalex_mailto(), "settings@example.org");
+        assert_eq!(mailto_setting("OPENALEX_MAILTO"), "settings@example.org");
         env::set_var("OPENALEX_MAILTO", "env@example.org");
-        assert_eq!(openalex_mailto(), "env@example.org");
+        assert_eq!(mailto_setting("OPENALEX_MAILTO"), "env@example.org");
         // Empty env var is treated as unset, not as an override of the settings value.
         env::set_var("OPENALEX_MAILTO", "");
-        assert_eq!(openalex_mailto(), "settings@example.org");
+        assert_eq!(mailto_setting("OPENALEX_MAILTO"), "settings@example.org");
         env::remove_var("OPENALEX_MAILTO");
 
         // redacted(): stored secrets never leave; flags can't be stored.

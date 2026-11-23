@@ -18,7 +18,7 @@ use tauri::{AppHandle, Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
 use linxiv_core::error::CoreError;
 use linxiv_core::service::paper as svc_paper;
-use linxiv_core::sources::http as core_http;
+use linxiv_core::service::source;
 
 use crate::route::{pct_decode, split_segments};
 use crate::state::AppState;
@@ -109,9 +109,7 @@ async fn serve_proxy(query: &str) -> Response<Cow<'static, [u8]>> {
 }
 
 async fn fetch_proxy(url: &str) -> Response<Cow<'static, [u8]>> {
-    // `get_arxiv_pdf` prefers the free GCS mirror (no arXiv rate limit) and falls
-    // back to the arXiv host on any miss.
-    match core_http::get_arxiv_pdf(url).await {
+    match source::pdf(url).await {
         Ok(resp) if resp.status().is_success() => {
             if resp.content_length().is_some_and(|n| n > MAX_PDF_BYTES) {
                 return empty(StatusCode::PAYLOAD_TOO_LARGE);

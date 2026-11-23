@@ -3,7 +3,7 @@
 //! Only bibliographic fields cross: title, authors, date, DOI, URL, abstract,
 //! container-title. Tags, collections, child notes and attachments stay on
 //! their side; `--project-id` on import is the collection stand-in.
-//! Duplicates: identity is arXiv id (from the URL or an arXiv-issued DOI) >
+//! Duplicates: identity is a source's id (from the URL or a DOI it issued) >
 //! a namespaced `id` from our own export > DOI > `local:<sha256(csl id)>` via
 //! the pdf_metadata identity hash (title when there is no id, the whole item
 //! when there is neither), so a re-imported library upserts the same roots
@@ -12,10 +12,10 @@
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{arxiv_source_id, doi_source_id, PaperDetails, PaperMetadata};
+use crate::models::{doi_source_id, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX};
 use crate::recognize::{recognize, RecognizedInput};
-use crate::sources::doi_resolve::arxiv_doi_id;
 use crate::sources::pdf_metadata::pdf_source_id;
+use crate::sources::{self, FoundId};
 
 /// One CSL JSON item; unknown fields are ignored on read and never written.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -128,20 +128,22 @@ fn parse_issued(issued: Option<&CslDate>) -> NaiveDate {
         .unwrap_or_else(|| NaiveDate::from_ymd_opt(1900, 1, 1).unwrap())
 }
 
-/// `(source_id, version)` for one item: arXiv (URL or arXiv DOI) > our own
+/// `(source_id, version)` for one item: a source (URL or its own DOI) > our own
 /// namespaced `id` > DOI > local.
 fn identity(item: &CslItem) -> (String, i64) {
-    let arxiv = item
+    let found = item
         .url
         .as_deref()
         .and_then(|u| match recognize(u) {
-            RecognizedInput::ArxivId(id) => Some(id),
+            RecognizedInput::SourceId(id) => Some(id),
             _ => None,
         })
-        .or_else(|| item.doi.as_deref().and_then(arxiv_doi_id));
-    if let Some(id) = arxiv {
-        let (root, version) = crate::formats::split_arxiv_version(&id);
-        return (arxiv_source_id(&root), version);
+        .or_else(|| {
+            let (source, id) = sources::of_doi(item.doi.as_deref()?)?;
+            Some(FoundId { source, id })
+        });
+    if let Some(found) = found {
+        return found.stored();
     }
     // Zotero's `id` is the item URI (stable across re-exports of one library),
     // so it is the acquisition key; a `local:` id from our own export passes
@@ -150,10 +152,7 @@ fn identity(item: &CslItem) -> (String, i64) {
     // `csl_export` writes `id: source_id`, so a round trip must recognise every
     // prefix we emit, and must do so BEFORE the DOI arm: an `openalex:` paper
     // that also carries a DOI would otherwise re-import as a second `doi:` root.
-    if ["local:", "arxiv:", "doi:", "openalex:"]
-        .iter()
-        .any(|p| id.starts_with(p))
-    {
+    if id.starts_with(LOCAL_ID_PREFIX) || sources::of_id(id).is_some() {
         return (id.to_string(), 1);
     }
     if let Some(doi) = item.doi.as_deref().map(str::trim).filter(|d| !d.is_empty()) {

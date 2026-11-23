@@ -12,6 +12,7 @@
 use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
 use crate::service::paper::pdf_on_disk_name;
+use crate::sources::Env;
 use crate::storage::queries::{paper as store, project as proj_store};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -147,7 +148,7 @@ pub fn precheck_import_pdf(conn: &Connection, project_id: Option<i64>) -> Result
 
 /// Phase 1, with NO DB lock held: quota precheck plus the network metadata
 /// resolve; hand the result to [`commit_import_pdf`] under the caller's lock.
-/// CrossRef mailto and `pdf_import_verify_identity_enabled` are read here so
+/// Mailtos and `pdf_import_verify_identity_enabled` are read here so
 /// `sources::` stays pure DI; a settings-load failure defaults to `true`.
 pub async fn resolve_import_pdf(
     pdf_dir: &Path,
@@ -161,8 +162,10 @@ pub async fn resolve_import_pdf(
         .unwrap_or(true);
     crate::sources::pdf_metadata::resolve_pdf_metadata(
         content,
-        data_dir,
-        &crate::config::crossref_mailto(),
+        &Env {
+            data_dir: data_dir.into(),
+            ..crate::service::source::env()
+        },
         verify_identity,
     )
     .await

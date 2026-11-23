@@ -1,17 +1,94 @@
 //! crossref — CrossRef REST API source. Plan §5.4. `api.crossref.org` only, no
 //! auth; every request carries `http`'s polite-pool UA, built from the caller's
-//! `mailto`. `doi_resolve` calls `fetch_by_doi`.
+//! `mailto`.
 
 use chrono::NaiveDate;
 use serde_json::Value;
 
-use super::http;
+use super::{http, ByDoi, Ctx, Search, Sort, Source, SOURCES};
 use crate::error::{CoreError, Result};
-use crate::models::{doi_source_id, normalize_orcid, PaperMetadata};
+use crate::models::{
+    doi_source_id, normalize_orcid, strip_provider_prefix, PaperMetadata, DOI_ID_PREFIX,
+};
+use crate::op::BoxFuture;
 
 const CROSSREF_BASE: &str = "https://api.crossref.org/works";
 /// CrossRef is reached over exactly one host; the http guard enforces it.
 const ALLOW: &[&str] = &["api.crossref.org"];
+
+#[linkme::distributed_slice(SOURCES)]
+static CROSSREF: &'static dyn Source = &Crossref;
+
+struct Crossref;
+
+impl Source for Crossref {
+    fn name(&self) -> &'static str {
+        "crossref"
+    }
+    fn label(&self) -> &'static str {
+        "CrossRef"
+    }
+    fn rank(&self) -> u32 {
+        30
+    }
+    fn id_prefix(&self) -> &'static str {
+        DOI_ID_PREFIX
+    }
+    fn mailto_key(&self) -> Option<&'static str> {
+        Some("CROSSREF_MAILTO")
+    }
+    fn canonical_id(&self, id: &str) -> Result<String> {
+        Ok(strip_provider_prefix(id, DOI_ID_PREFIX).to_string())
+    }
+    fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>> {
+        Box::pin(async move {
+            fetch_by_doi_checked(&id, &cx.mailto).await?.ok_or_else(|| {
+                CoreError::Validation(format!("CrossRef: no record found for DOI '{id}'"))
+            })
+        })
+    }
+    fn search(&self) -> Option<&dyn Search> {
+        Some(self)
+    }
+    /// A DOI always has a `.`, which the key lost.
+    fn id_of_bib_key(&self, _key: &str) -> Option<String> {
+        None
+    }
+    fn by_doi(&self) -> Option<&dyn ByDoi> {
+        Some(self)
+    }
+}
+
+impl ByDoi for Crossref {
+    fn order(&self) -> u32 {
+        10
+    }
+    fn lookup(&self, cx: Ctx, doi: String) -> BoxFuture<Result<Option<PaperMetadata>>> {
+        Box::pin(async move { fetch_by_doi_checked(&doi, &cx.mailto).await })
+    }
+}
+
+impl Search for Crossref {
+    fn sorts(&self) -> &'static [Sort] {
+        SORTS
+    }
+    fn run(
+        &self,
+        cx: Ctx,
+        query: String,
+        max: u32,
+        sort: String,
+    ) -> BoxFuture<Result<Vec<PaperMetadata>>> {
+        Box::pin(async move { search_by_title_checked(&query, max, &sort, &cx.mailto).await })
+    }
+}
+
+const SORTS: &[Sort] = &[
+    Sort::new("relevance", "Relevance", "score", "desc"),
+    Sort::new("newest", "Newest", "published", "desc"),
+    Sort::new("oldest", "Oldest", "published", "asc"),
+    Sort::new("citations", "Most cited", "is-referenced-by-count", "desc"),
+];
 
 // ---------------------------------------------------------------------------
 // Pure parsers (sync, fixture-tested), reused below.
@@ -183,14 +260,8 @@ pub fn parse_search_body(body: &[u8]) -> Vec<PaperMetadata> {
 // Async fetch wrappers (against the sources::http seam).
 // ---------------------------------------------------------------------------
 
-/// Fetch CrossRef metadata for a DOI. `None` on any non-200 / network / parse
-/// error. `mailto` selects CrossRef's polite pool (caller-injected).
-pub async fn fetch_by_doi(doi: &str, mailto: &str) -> Option<PaperMetadata> {
-    fetch_by_doi_checked(doi, mailto).await.ok().flatten()
-}
-
-/// Like `fetch_by_doi`, but distinguishes "no work found" (`Ok(None)`) from a
-/// transport/HTTP/malformed-body failure (`Err`).
+/// CrossRef metadata for a DOI: "no work found" is `Ok(None)`, a
+/// transport/HTTP/malformed-body failure `Err`.
 pub async fn fetch_by_doi_checked(doi: &str, mailto: &str) -> Result<Option<PaperMetadata>> {
     fetch_by_doi_checked_at(CROSSREF_BASE, ALLOW, doi, mailto).await
 }
@@ -232,35 +303,9 @@ async fn fetch_by_doi_checked_at(
 /// `(sort, order)` for the public sort keys (`score` = relevance). Unknown keys
 /// are refused rather than silently dropped (the Provider contract).
 fn sort_params(sort: &str) -> Result<(&'static str, &'static str)> {
-    Ok(match sort {
-        "relevance" => ("score", "desc"),
-        "newest" => ("published", "desc"),
-        "oldest" => ("published", "asc"),
-        "citations" => ("is-referenced-by-count", "desc"),
-        other => {
-            return Err(CoreError::Validation(format!(
-                "CrossRef: unknown sort '{other}'"
-            )))
-        }
-    })
-}
-
-/// Search CrossRef by title, relevance-ordered. Empty vec on any error.
-pub async fn search_by_title(title: &str, limit: u32, mailto: &str) -> Vec<PaperMetadata> {
-    let Ok(url) = search_url(title, limit, "relevance") else {
-        return Vec::new();
-    };
-    let ua = http::polite_user_agent(mailto);
-    let Ok(resp) = http::get_guarded_with(url.as_str(), ALLOW, &[("User-Agent", &ua)]).await else {
-        return Vec::new();
-    };
-    if resp.status() != reqwest::StatusCode::OK {
-        return Vec::new();
-    }
-    let Ok(body) = resp.bytes().await else {
-        return Vec::new();
-    };
-    parse_search_body(&body)
+    Sort::find(SORTS, sort)
+        .map(|s| (s.by, s.order))
+        .ok_or_else(|| CoreError::Validation(format!("CrossRef: unknown sort '{sort}'")))
 }
 
 /// The `/works` title-search URL for one `(title, limit, sort)`.
@@ -278,8 +323,8 @@ fn search_url(title: &str, limit: u32, sort: &str) -> Result<reqwest::Url> {
     .map_err(|e| CoreError::Upstream(format!("CrossRef search failed: {e}")))
 }
 
-/// `search_by_title` that reports transport/HTTP failures instead of folding them
-/// into an empty result, so a caller can tell "CrossRef is down" from "no matches".
+/// Search CrossRef by title; a transport/HTTP failure is an `Err`, so a caller
+/// can tell "CrossRef is down" from "no matches".
 pub async fn search_by_title_checked(
     title: &str,
     limit: u32,

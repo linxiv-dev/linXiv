@@ -1,6 +1,6 @@
 //! feed — generic RSS 2.0 / Atom parser for the user-configurable home feed; one
-//! quick-xml pass handles both dialects. arxiv.org links carry an extracted
-//! `arxiv_id` for the save-flow deep link. The fetch takes an arbitrary user URL,
+//! quick-xml pass handles both dialects. A source's links carry its extracted
+//! `source_id` for the save-flow deep link. The fetch takes an arbitrary user URL,
 //! so it is guarded: http(s) only, hosts must resolve to public addresses
 //! (re-checked per redirect hop), a total timeout, and a streamed body cap.
 
@@ -15,8 +15,8 @@ use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{CoreError, Result};
-use crate::sources::arxiv::{attr, local};
-use crate::sources::http;
+use crate::recognize::{recognize, RecognizedInput};
+use crate::sources::{self, http};
 
 /// Body ceiling — arXiv daily feeds run ~1 MB; anything bigger is not a feed.
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
@@ -30,10 +30,17 @@ pub struct FeedEntry {
     pub authors: Vec<String>,
     pub summary: String,
     pub published: String,
+    /// Stored id of the paper the link is, if a source knows the link.
+    pub source_id: Option<String>,
+    /// Alias for one release: see [`arxiv_alias`].
     pub arxiv_id: Option<String>,
-    /// arXiv version parsed from the link's trailing `v<N>` (absent -> `1`).
-    /// `None` when `arxiv_id` is `None`.
+    /// Version in the link (absent -> `1`). `None` when `source_id` is `None`.
     pub version: Option<i64>,
+}
+
+/// Alias for one release: value of the old arXiv-only keys, the bare arXiv id.
+pub(crate) fn arxiv_alias(source_id: &str) -> Option<String> {
+    source_id.strip_prefix("arxiv:").map(String::from)
 }
 
 #[derive(Debug, Serialize)]
@@ -42,70 +49,19 @@ pub struct Feed {
     pub entries: Vec<FeedEntry>,
 }
 
-/// Extract a bare arXiv id + version from an abs/pdf link on an arxiv.org host:
-/// `.../abs/2401.12345v2` → `("2401.12345", 2)`; no `vN` suffix means version 1.
-fn parse_arxiv_link(link: &str) -> Option<(String, i64)> {
-    let url = Url::parse(link).ok()?;
-    let host = url.host_str()?;
-    if host != "arxiv.org" && !host.ends_with(".arxiv.org") {
-        return None;
+/// Local part of a (possibly prefixed) qualified name.
+pub(crate) fn local(name: &[u8]) -> &[u8] {
+    match name.iter().position(|&b| b == b':') {
+        Some(i) => &name[i + 1..],
+        None => name,
     }
-    let path = url.path();
-    let id = path
-        .strip_prefix("/abs/")
-        .or_else(|| path.strip_prefix("/pdf/"))?;
-    let id = id.strip_suffix(".pdf").unwrap_or(id).trim_end_matches('/');
-    // Strip a trailing `v<digits>` version; the digit check keeps archive names
-    // containing 'v' (e.g. solv-int/9509007) intact.
-    let (base, version) = match id.rfind('v') {
-        Some(i) if i + 1 < id.len() && id[i + 1..].bytes().all(|b| b.is_ascii_digit()) => {
-            (&id[..i], id[i + 1..].parse().unwrap_or(1))
-        }
-        _ => (id, 1),
-    };
-    if base.is_empty() {
-        return None;
-    }
-    // Validate the two real arXiv id shapes: new (YYMM.NNNNN) or old (archive/NNNNNNN).
-    if let Some((archive, digits)) = base.split_once('/') {
-        // Old-style: archive/7digits
-        if digits.len() != 7 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if archive.is_empty() || !archive.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
-            return None;
-        }
-    } else {
-        // New-style: 4digits.4-5digits
-        let (year, number) = base.split_once('.')?;
-        if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if !(4..=5).contains(&number.len()) || !number.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-    }
-    Some((base.to_string(), version))
 }
 
-/// Extract a bare arXiv id from an abs/pdf link on an arxiv.org host (version dropped).
-pub fn arxiv_id_from_link(link: &str) -> Option<String> {
-    parse_arxiv_link(link).map(|(id, _)| id)
-}
-
-/// Strip arXiv RSS's announce-type boilerplate prefix
-/// (`arXiv:...v1 Announce Type: new\nAbstract: ...`), keeping just the abstract.
-fn strip_announce_prefix(summary: &str) -> &str {
-    let Some(rest) = summary.strip_prefix("arXiv:") else {
-        return summary;
-    };
-    let Some(idx) = rest.find("Abstract:") else {
-        return summary;
-    };
-    if !rest[..idx].contains("Announce Type:") {
-        return summary;
-    }
-    rest[idx + "Abstract:".len()..].trim_start()
+pub(crate) fn attr(e: &BytesStart, key: &[u8]) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == key)
+        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
 }
 
 /// The base letter following a LaTeX accent command at `at`: `{X}` or, when
@@ -215,7 +171,10 @@ fn decode_latex_accents(s: &str) -> String {
 
 fn finalize(mut e: FeedEntry) -> FeedEntry {
     e.title = e.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    e.summary = strip_announce_prefix(e.summary.trim()).to_string();
+    e.summary = sources::all()
+        .iter()
+        .fold(e.summary.trim(), |text, s| s.feed_summary(text))
+        .to_string();
     e.authors = e.authors.iter().map(|a| decode_latex_accents(a)).collect();
     // Reject non-http(s) links (guard against javascript:/data: URIs).
     if !e.link.is_empty() {
@@ -224,16 +183,12 @@ fn finalize(mut e: FeedEntry) -> FeedEntry {
             e.link = String::new();
         }
     }
-    match parse_arxiv_link(&e.link) {
-        Some((id, version)) => {
-            e.arxiv_id = Some(id);
-            e.version = Some(version);
-        }
-        None => {
-            e.arxiv_id = None;
-            e.version = None;
-        }
-    }
+    let found = match recognize(&e.link) {
+        RecognizedInput::SourceId(found) => Some(found.stored()),
+        _ => None,
+    };
+    (e.source_id, e.version) = found.unzip();
+    e.arxiv_id = e.source_id.as_deref().and_then(arxiv_alias);
     e
 }
 
@@ -303,7 +258,7 @@ impl ParseState {
 
 /// quick-xml emits entities as their own events: resolve a numeric char ref
 /// directly; a named entity checks XML predefined, then common HTML entities.
-fn handle_general_ref_event(e: &BytesRef<'_>, text: &mut String) {
+pub(crate) fn handle_general_ref_event(e: &BytesRef<'_>, text: &mut String) {
     match e.resolve_char_ref() {
         Ok(Some(c)) => text.push(c),
         Ok(None) => {
@@ -511,8 +466,8 @@ fn reject_non_public(addrs: &[IpAddr]) -> Result<()> {
     Ok(())
 }
 
-/// Fetch and parse a feed URL under `FETCH_TIMEOUT`. `data_dir` carries the shared
-/// `.arxiv_ratelimit` file so arXiv-hosted feeds coordinate with every other arXiv call.
+/// Fetch and parse a feed URL under `FETCH_TIMEOUT`. `data_dir` carries the pacing
+/// stamps, so a feed on a source's host coordinates with every other call there.
 pub async fn fetch_feed(url: &str, data_dir: &Path) -> Result<Feed> {
     let body = tokio::time::timeout(FETCH_TIMEOUT, fetch_body(url, data_dir))
         .await
@@ -522,10 +477,9 @@ pub async fn fetch_feed(url: &str, data_dir: &Path) -> Result<Feed> {
     parse_feed(&body)
 }
 
-/// GET via the shared redirect-follow helper (guards re-checked per hop; arXiv hops
-/// honour cool-down + spacing, and an arXiv 429 surfaces as the typed rate-limit
-/// error — outage vs. per-client — never as a status here), then stream the body
-/// under a cap (Content-Length may lie).
+/// GET via the shared redirect-follow helper (guards re-checked per hop; hops to a
+/// source's host follow its policy, so a 429 there is the typed rate-limit error,
+/// never a status here), then stream the body under a cap (Content-Length may lie).
 async fn fetch_body(url: &str, data_dir: &Path) -> Result<Vec<u8>> {
     let mut resp = http::get_checked(
         url,
@@ -591,6 +545,7 @@ mod tests {
         // "arXiv:2401.12345v1 Announce Type: new" boilerplate prefix is stripped.
         assert_eq!(e.summary, "We study attention.");
         assert_eq!(e.published, "Mon, 15 Jan 2024 00:00:00 -0500");
+        assert_eq!(e.source_id.as_deref(), Some("arxiv:2401.12345"));
         assert_eq!(e.arxiv_id.as_deref(), Some("2401.12345"));
         // Link has no explicit vN suffix -> first appearance, version 1.
         assert_eq!(e.version, Some(1));
@@ -598,7 +553,7 @@ mod tests {
         let e = &feed.entries[1];
         assert_eq!(e.summary, "Abstract: CDATA body.");
         // Old-style id: version stripped, category prefix kept.
-        assert_eq!(e.arxiv_id.as_deref(), Some("math-ph/0309136"));
+        assert_eq!(e.source_id.as_deref(), Some("arxiv:math-ph/0309136"));
         assert_eq!(e.version, Some(2));
     }
 
@@ -619,37 +574,47 @@ mod tests {
         assert_eq!(e.authors, vec!["Grace Hopper"]);
         assert_eq!(e.summary, "A blog post.");
         assert_eq!(e.published, "2024-02-01T00:00:00Z");
+        assert_eq!(e.source_id, None);
         assert_eq!(e.arxiv_id, None);
     }
 
     #[test]
-    fn arxiv_id_extraction_covers_edge_shapes() {
-        assert_eq!(
-            arxiv_id_from_link("https://arxiv.org/abs/2401.12345v2").as_deref(),
-            Some("2401.12345")
-        );
-        assert_eq!(
-            arxiv_id_from_link("https://arxiv.org/pdf/2401.12345v2.pdf").as_deref(),
-            Some("2401.12345")
-        );
-        // Archive name containing 'v' must not be truncated.
-        assert_eq!(
-            arxiv_id_from_link("https://arxiv.org/abs/solv-int/9509007").as_deref(),
-            Some("solv-int/9509007")
-        );
-        assert_eq!(
-            arxiv_id_from_link("https://export.arxiv.org/abs/2401.12345").as_deref(),
-            Some("2401.12345")
-        );
-        assert_eq!(
-            arxiv_id_from_link("https://example.com/abs/2401.12345"),
-            None
-        );
-        assert_eq!(
-            arxiv_id_from_link("https://arxiv.org/list/cs.LG/recent"),
-            None
-        );
-        assert_eq!(arxiv_id_from_link("not a url"), None);
+    fn links_give_the_stored_id_and_version() {
+        let found = |link: &str| {
+            let e = finalize(FeedEntry {
+                link: link.into(),
+                ..Default::default()
+            });
+            e.source_id.zip(e.version)
+        };
+        for (link, id, version) in [
+            ("https://arxiv.org/abs/2401.12345v2", "arxiv:2401.12345", 2),
+            (
+                "https://arxiv.org/pdf/2401.12345v2.pdf",
+                "arxiv:2401.12345",
+                2,
+            ),
+            // Archive name containing 'v' must not be truncated.
+            (
+                "https://arxiv.org/abs/solv-int/9509007",
+                "arxiv:solv-int/9509007",
+                1,
+            ),
+            (
+                "https://export.arxiv.org/abs/2401.12345",
+                "arxiv:2401.12345",
+                1,
+            ),
+        ] {
+            assert_eq!(found(link), Some((id.into(), version)), "{link}");
+        }
+        for link in [
+            "https://example.com/abs/2401.12345",
+            "https://arxiv.org/list/cs.LG/recent",
+            "not a url",
+        ] {
+            assert_eq!(found(link), None, "{link}");
+        }
     }
 
     #[test]
@@ -682,28 +647,6 @@ mod tests {
         assert_eq!(decode_latex_accents("$\\kappa$"), "$\\kappa$");
         assert_eq!(decode_latex_accents("$\\check{x}$"), "$\\check{x}$");
         assert_eq!(decode_latex_accents("$\\underline{x}$"), "$\\underline{x}$");
-    }
-
-    #[test]
-    fn strip_announce_prefix_only_matches_real_boilerplate() {
-        assert_eq!(
-            strip_announce_prefix("arXiv:2401.12345v1 Announce Type: new\nAbstract: Body text."),
-            "Body text."
-        );
-        assert_eq!(
-            strip_announce_prefix("arXiv:2401.12345v1 Announce Type: replace-cross\nAbstract: X."),
-            "X."
-        );
-        // No "Announce Type:" -> not our boilerplate, left untouched.
-        assert_eq!(
-            strip_announce_prefix("arXiv preprint, Abstract: foo"),
-            "arXiv preprint, Abstract: foo"
-        );
-        // Doesn't start with "arXiv:" -> untouched.
-        assert_eq!(
-            strip_announce_prefix("Abstract: CDATA body."),
-            "Abstract: CDATA body."
-        );
     }
 
     #[test]

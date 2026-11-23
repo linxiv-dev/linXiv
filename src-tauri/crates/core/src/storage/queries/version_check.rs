@@ -1,4 +1,4 @@
-//! VERSION_CHECK queries — per-root arXiv version-poll bookkeeping (one row per
+//! VERSION_CHECK queries — per-root version-poll bookkeeping (one row per
 //! PAPER_ROOTS root: LAST_CHECKED_AT + un-acknowledged NEW_VERSION flag). The
 //! poll pass itself lives in `service::version_monitor`; this module owns the SQL.
 
@@ -6,11 +6,10 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::models::ARXIV_ID_PREFIX;
 
 pub const MAX_VERSION_CHECK_BATCH: i64 = 100;
 
-/// One saved arXiv paper due for a check: its root + the newest stored version.
+/// One saved paper due for a check: its root + the newest stored version.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub source_fk: i64,
@@ -27,18 +26,29 @@ pub struct NewVersion {
     pub version: i64,
 }
 
-/// The stalest `limit` active arXiv roots: never-checked first, then oldest
-/// LAST_CHECKED_AT; version-less, non-arXiv and deleted roots excluded. The
-/// pattern is built from `models::ARXIV_ID_PREFIX`; GLOB, not LIKE (LIKE is
-/// ASCII-case-insensitive).
-pub fn stale_candidates(conn: &Connection, limit: i64) -> Result<Vec<Candidate>> {
+/// The stalest `limit` active roots in the `prefixes` namespaces: never-checked
+/// first, then oldest LAST_CHECKED_AT; version-less and deleted roots excluded.
+/// GLOB, not LIKE (LIKE is ASCII-case-insensitive).
+pub fn stale_candidates(
+    conn: &Connection,
+    limit: i64,
+    prefixes: &[&str],
+) -> Result<Vec<Candidate>> {
     let limit = limit.clamp(1, MAX_VERSION_CHECK_BATCH);
+    let in_namespace: Vec<String> = prefixes
+        .iter()
+        .map(|p| format!("r.SOURCE_ID GLOB '{p}*'"))
+        .collect();
+    if in_namespace.is_empty() {
+        return Ok(Vec::new());
+    }
+    let in_namespace = in_namespace.join(" OR ");
     let mut stmt = conn.prepare(&format!(
         "SELECT r.SOURCE_FK, r.SOURCE_ID, MAX(p.VERSION)
          FROM PAPER_ROOTS r
          JOIN PAPER p ON p.SOURCE_FK = r.SOURCE_FK
          LEFT JOIN VERSION_CHECK v ON v.SOURCE_FK = r.SOURCE_FK
-         WHERE r.STATUS = 'active' AND r.SOURCE_ID GLOB '{ARXIV_ID_PREFIX}*'
+         WHERE r.STATUS = 'active' AND ({in_namespace})
          GROUP BY r.SOURCE_FK
          ORDER BY (v.LAST_CHECKED_AT IS NOT NULL), v.LAST_CHECKED_AT ASC, r.SOURCE_FK ASC
          LIMIT ?1"
@@ -125,7 +135,7 @@ mod tests {
     }
 
     fn candidate_ids(conn: &Connection) -> Vec<String> {
-        stale_candidates(conn, MAX_VERSION_CHECK_BATCH)
+        stale_candidates(conn, MAX_VERSION_CHECK_BATCH, &["arxiv:"])
             .unwrap()
             .into_iter()
             .map(|c| c.source_id)
@@ -190,7 +200,7 @@ mod tests {
         )
         .unwrap();
 
-        let got = stale_candidates(&conn, MAX_VERSION_CHECK_BATCH).unwrap();
+        let got = stale_candidates(&conn, MAX_VERSION_CHECK_BATCH, &["arxiv:"]).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].source_id, "arxiv:kept");
         assert_eq!(
@@ -226,7 +236,7 @@ mod tests {
             .unwrap();
         }
 
-        let got: Vec<i64> = stale_candidates(&conn, MAX_VERSION_CHECK_BATCH)
+        let got: Vec<i64> = stale_candidates(&conn, MAX_VERSION_CHECK_BATCH, &["arxiv:"])
             .unwrap()
             .into_iter()
             .map(|c| c.source_fk)
@@ -245,10 +255,15 @@ mod tests {
             seed_root(&conn, &format!("arxiv:{i}"), &[1]);
         }
 
-        assert_eq!(stale_candidates(&conn, 0).unwrap().len(), 1);
-        assert_eq!(stale_candidates(&conn, -7).unwrap().len(), 1);
-        assert_eq!(stale_candidates(&conn, 2).unwrap().len(), 2);
-        assert_eq!(stale_candidates(&conn, i64::MAX).unwrap().len(), 3);
+        assert_eq!(stale_candidates(&conn, 0, &["arxiv:"]).unwrap().len(), 1);
+        assert_eq!(stale_candidates(&conn, -7, &["arxiv:"]).unwrap().len(), 1);
+        assert_eq!(stale_candidates(&conn, 2, &["arxiv:"]).unwrap().len(), 2);
+        assert_eq!(
+            stale_candidates(&conn, i64::MAX, &["arxiv:"])
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     /// A repeat check bumps LAST_CHECKED_AT but must not silently drop a flag the

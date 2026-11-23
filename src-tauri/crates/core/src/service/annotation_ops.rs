@@ -19,7 +19,8 @@ fn not_found(annotation_id: i64) -> CoreError {
 
 /// List annotations, by paper and/or project; neither lists every annotation.
 // Differs by design: a bare array (weblx reads it); an unknown paper is `[]`.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/annotations", run = list, remote = Read)]
 pub struct AnnotationList {
     /// Paper source id; alone it spans the library and every project.
@@ -44,7 +45,7 @@ pub fn list(conn: &Connection, p: &AnnotationList) -> Result<Vec<AnnotationDetai
 }
 
 /// Get one annotation by id.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/annotations/{annotation_id}", run = get, remote = Read)]
 pub struct AnnotationGet {
     /// Numeric annotation id.
@@ -145,7 +146,7 @@ pub struct DeletedAnnotation {
 }
 
 /// Delete an annotation by id.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/annotations/{annotation_id}", run = delete, remote = Write)]
 pub struct AnnotationDelete {
     /// Numeric annotation id.

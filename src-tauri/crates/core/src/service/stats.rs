@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// Library counts and the 10 newest papers.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/stats", noun = library, verb = stats, run = stats, remote = Read, alias(stats))]
 pub struct LibraryStats {}
 

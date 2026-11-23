@@ -142,7 +142,7 @@ fn to_summary(note: &NoteDetails, meta: &HashMap<String, String>) -> EditorProje
 
 /// Body of `GET /api/editor/projects/{id}/doc`. `files` is empty: the guest
 /// pulls each file over the vault FS RPC instead.
-#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DocOpenPayload {
     pub main_file: String,
@@ -179,7 +179,7 @@ pub fn list_projects(
 }
 
 /// Result of `create_project` — the 3-key wire shape, not a full summary.
-#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedProject {
     pub note_id: i64,
@@ -329,7 +329,8 @@ pub fn delete_note(conn: &rusqlite::Connection, vault_dir: &Path, note_id: i64) 
 // ── ops ─────────────────────────────────────────────────────────────────────────
 
 /// List editor projects, newest first, optionally scoped to a linXiv project.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/editor/projects", remote = Read, run = list)]
 pub struct EditorList {
     /// Only projects in this linXiv project.
@@ -389,7 +390,7 @@ async fn create(host: Host, p: EditorCreate) -> Result<CreatedProject> {
 }
 
 /// The doc the editor opens: main file and project name.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/editor/projects/{note_id}/doc", verb = doc, remote = Read, run = doc)]
 pub struct EditorDoc {
     pub note_id: i64,
@@ -403,7 +404,7 @@ async fn doc(host: Host, p: EditorDoc) -> Result<DocOpenPayload> {
 }
 
 /// Run one filesystem op inside an editor project's vault.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/editor/vault/{note_id}/fs", verb = fs, remote = Write, run = fs)]
 pub struct EditorFs {
     pub note_id: i64,

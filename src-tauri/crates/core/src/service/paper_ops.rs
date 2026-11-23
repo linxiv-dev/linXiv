@@ -1,6 +1,7 @@
 //! Paper operations: each op struct sits beside its run fn.
 
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::Args;
@@ -64,7 +65,8 @@ impl PaperKey {
 
 /// The library's papers (latest versions), sorted and paged.
 // By design a bare array on every surface: weblx reads `list` that way.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/papers", run = list, remote = Read, alias(list))]
 pub struct PaperList {
     /// Most papers to return; all when absent.
@@ -73,6 +75,7 @@ pub struct PaperList {
     /// Papers to skip, for paging.
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
+    #[ts(as = "Option<i64>", optional)]
     pub offset: i64,
     /// Only papers with this primary category.
     #[arg(long)]
@@ -83,6 +86,7 @@ pub struct PaperList {
     /// Sort metric.
     #[arg(long, value_enum, default_value_t = SortBy::Published)]
     #[serde(default)]
+    #[ts(as = "Option<SortBy>", optional)]
     pub sort: SortBy,
     /// Sort direction; newest first for dates, A to Z for titles when absent.
     #[arg(long, value_enum)]
@@ -90,7 +94,7 @@ pub struct PaperList {
 }
 
 /// [`PaperList`] sort metric.
-#[derive(Clone, Copy, Default, clap::ValueEnum, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, clap::ValueEnum, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum SortBy {
     #[default]
@@ -100,7 +104,7 @@ pub enum SortBy {
 }
 
 /// [`PaperList`] sort direction.
-#[derive(Clone, Copy, clap::ValueEnum, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, clap::ValueEnum, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum SortDir {
     Asc,
@@ -122,17 +126,18 @@ pub fn list(conn: &Connection, p: &PaperList) -> Result<Vec<PaperDetails>> {
 }
 
 /// Sorted distinct primary categories across the library.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/categories", run = paper::get_categories, remote = Read, alias(categories))]
 pub struct CategoryList {}
 
 /// Which of the given stored ids the library holds active, echoed verbatim.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/saved", verb = saved, run = saved, remote = Read)]
 pub struct PaperSaved {
     /// Stored ids, e.g. "arxiv:2204.12985"; comma-separated in a query string.
     #[arg(required = true, num_args = 1..)]
     #[serde(default, deserialize_with = "crate::op::comma_list")]
+    #[ts(as = "Option<Vec<String>>", optional)]
     pub source_ids: Vec<String>,
 }
 
@@ -143,7 +148,7 @@ pub fn saved(conn: &Connection, p: &PaperSaved) -> Result<SavedSourceIds> {
 }
 
 /// Every stored version of a paper, with full details.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/{source_id}/versions", verb = versions, run = versions, remote = Read)]
 pub struct PaperVersions {
     /// Paper source id; a bare id resolves.
@@ -157,7 +162,7 @@ pub fn versions(conn: &Connection, p: &PaperVersions) -> Result<PaperDetailsAll>
 }
 
 /// A paper's stored versions as scalars, oldest first.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/sfk/{paper}/versions", verb = version_list, run = version_list,
      remote = Read)]
 pub struct PaperVersionList {
@@ -172,7 +177,7 @@ pub fn version_list(conn: &Connection, p: &PaperVersionList) -> Result<PaperVers
 }
 
 /// A paper's details, latest version.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/{source_id}", run = get, remote = Read)]
 pub struct PaperGet {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
@@ -184,7 +189,8 @@ pub fn get(conn: &Connection, p: &PaperGet) -> Result<PaperDetails> {
 }
 
 /// A paper by key, at `version` or its latest.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/papers/sfk/{paper}", verb = get_version, run = get_version, remote = Read)]
 pub struct PaperGetVersion {
     /// Source id or numeric source_fk.
@@ -217,7 +223,7 @@ pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetail
 
 /// Full-text search over the library: metadata, indexed TeX and notes.
 // By design a bare array: weblx reads `paper search` that way.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/search", verb = search, run = search, remote = Read)]
 pub struct PaperSearch {
     /// Query, at least 3 non-whitespace characters.
@@ -225,6 +231,7 @@ pub struct PaperSearch {
     /// Most results, 1 to 500.
     #[arg(long, default_value_t = 50)]
     #[serde(default = "search_limit")]
+    #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
 }
 
@@ -243,7 +250,7 @@ pub fn search(conn: &Connection, p: &PaperSearch) -> Result<Vec<PaperDetails>> {
 }
 
 /// Soft-delete a paper into the trash.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/papers/{source_id}", run = delete, remote = Write)]
 pub struct PaperDelete {
     /// Paper source id; a bare id resolves.
@@ -258,7 +265,7 @@ pub fn delete(conn: &mut Connection, p: &PaperDelete) -> Result<DeletedPaperRece
 }
 
 /// Overwrite a paper's metadata in place; its identity stays.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(PUT "/api/papers/sfk/{paper}", verb = repair, run = repair, remote = Write)]
 pub struct PaperRepair {
     /// Source id or numeric source_fk.
@@ -303,7 +310,7 @@ pub async fn merge(host: Host, p: PaperMerge) -> Result<MergeReceipt> {
 
 /// Remove a paper from every project it is in.
 // By design one key: the GUI passes a source_fk, the CLI a source id.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/papers/sfk/{paper}/projects", verb = remove_from_all_projects,
      run = remove_from_all_projects, remote = Write)]
 pub struct PaperRemoveFromAllProjects {
@@ -323,7 +330,7 @@ pub fn remove_from_all_projects(
 }
 
 /// Other papers sharing this paper's DOI: merge candidates.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/sfk/{paper}/doi-candidates", verb = doi_candidates,
      run = doi_candidates, remote = Read)]
 pub struct PaperDoiCandidates {
@@ -338,8 +345,8 @@ pub fn doi_candidates(conn: &Connection, p: &PaperDoiCandidates) -> Result<DoiCa
     })
 }
 
-/// Fetch a paper's arXiv TeX source and index it for full-text search.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+/// Fetch a paper's full text from its source and index it for full-text search.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/papers/{source_id}/full-text", verb = fetch_source, run = fetch_source,
      remote = Provider)]
 pub struct PaperFetchSource {
@@ -348,6 +355,7 @@ pub struct PaperFetchSource {
     /// Re-fetch even when the source was already indexed.
     #[arg(long)]
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub force: bool,
 }
 
@@ -369,34 +377,35 @@ pub async fn ingest_full_text(db: &Db, found: &PaperDetails) -> Result<FullTextR
 
 /// Set a paper's full text from a file and index it for full-text search.
 // Closed: it reads a path on the serving machine.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(PUT "/api/papers/{source_id}/full-text", verb = set_text, run = set_text)]
 pub struct PaperSetText {
     /// Paper source id; a bare id resolves.
     pub source_id: String,
     /// Text file to store (`-` reads stdin).
-    pub file: String,
+    pub file: PathBuf,
 }
 
 pub fn set_text(conn: &mut Connection, p: &PaperSetText) -> Result<FullTextReceipt> {
     let found = paper::get_required(conn, &paper::canonical_source_id(conn, &p.source_id))?;
-    let text = if p.file == "-" {
+    let text = if p.file.as_os_str() == "-" {
         std::io::read_to_string(std::io::stdin())
     } else {
         std::fs::read_to_string(&p.file)
     }
-    .map_err(|e| CoreError::Validation(format!("{}: {e}", p.file)))?;
+    .map_err(|e| CoreError::Validation(format!("{}: {e}", p.file.display())))?;
     paper::set_supplied_full_text(conn, &found, &text)
 }
 
-/// Backfill full-text search over stored arXiv papers with no TeX source yet.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+/// Backfill full-text search over stored papers whose source serves full text.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/papers/index-sources", verb = index_sources, run = index_sources,
      remote = Provider)]
 pub struct PaperIndexSources {
     /// Stop after this many papers; arXiv pacing puts each fetch ~7s apart.
     #[arg(long, default_value_t = 25)]
     #[serde(default = "index_limit")]
+    #[ts(as = "Option<usize>", optional)]
     pub limit: usize,
 }
 
@@ -464,8 +473,9 @@ pub async fn index_sources(host: Host, p: PaperIndexSources) -> Result<IndexSour
     Ok(report)
 }
 
-/// The stored arXiv papers whose TeX source is not indexed yet.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+/// The stored papers whose source serves full text that is not indexed yet.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/papers/full-text-pending", verb = full_text_pending, run = full_text_pending,
      remote = Read)]
 pub struct PaperFullTextPending {
@@ -486,7 +496,7 @@ pub fn full_text_pending(conn: &Connection, p: &PaperFullTextPending) -> Result<
 }
 
 /// Splice hunks turning one stored version's TeX into another's.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/{source_id}/full-text-diff", verb = full_text_diff,
      run = full_text_diff, remote = Read)]
 pub struct PaperFullTextDiff {

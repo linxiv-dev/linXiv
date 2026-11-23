@@ -79,7 +79,7 @@ pub struct ReadingStatusReceipt {
 }
 
 /// Every paper's reading status; unread papers are absent.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/reading-status", noun = reading_status, verb = list, run = statuses_response,
      remote = Read)]
 pub struct ReadingStatusList {}

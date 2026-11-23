@@ -115,12 +115,12 @@ function FeedRow({
     navigate("/pdf-preview", { state: { result, isSaved: alreadySaved ?? false } });
   }
 
-  async function handleDismiss(arxivId: string, version: number, permanent = false) {
+  async function handleDismiss(sourceId: string, version: number, permanent = false) {
     setDismissing(true);
     setDismissError(false);
     try {
-      await dismissFeedEntry(arxivId, version, permanent);
-      onDismissed({ arxiv_id: arxivId, version, permanent });
+      await dismissFeedEntry(sourceId, version, permanent);
+      onDismissed({ source_id: sourceId, version, permanent });
     } catch (err) {
       console.error(err);
       setDismissing(false);
@@ -186,10 +186,10 @@ function FeedRow({
               </Button>
             )}
           </div>
-          {entry.arxiv_id !== null && entry.version !== null && (
+          {entry.source_id !== null && entry.version !== null && (
             <DismissControls
               dismissing={dismissing}
-              onDismiss={() => handleDismiss(entry.arxiv_id as string, entry.version as number)}
+              onDismiss={() => handleDismiss(entry.source_id as string, entry.version as number)}
               onRequestPermanentDismiss={() => setConfirmPermanent(true)}
             />
           )}
@@ -222,8 +222,8 @@ function FeedRow({
             size="sm"
             onClick={() => {
               setConfirmPermanent(false);
-              if (entry.arxiv_id !== null && entry.version !== null) {
-                void handleDismiss(entry.arxiv_id, entry.version, true);
+              if (entry.source_id !== null && entry.version !== null) {
+                void handleDismiss(entry.source_id, entry.version, true);
               }
             }}
           >
@@ -245,7 +245,7 @@ function FeedSection({ url }: { url: string }) {
 
   const entries = data?.entries ?? [];
   const shown = entries.slice(0, FEED_ENTRY_LIMIT);
-  const savedArxivIds = new Set(data?.saved_arxiv_ids ?? []);
+  const savedIds = new Set(data?.saved_source_ids ?? []);
 
   // Ctrl/Cmd-Z (lib/shortcuts.ts) pops the newest dismissal; a failed undo goes back on.
   const undoStack = useRef<FeedDismiss[]>([]);
@@ -296,7 +296,7 @@ function FeedSection({ url }: { url: string }) {
                 <FeedRow
                   key={`${entry.link}-${i}`}
                   entry={entry}
-                  alreadySaved={entry.arxiv_id != null && savedArxivIds.has(entry.arxiv_id)}
+                  alreadySaved={entry.source_id != null && savedIds.has(entry.source_id)}
                   onDismissed={(d) => {
                     undoStack.current.push(d);
                     void queryClient.invalidateQueries({ queryKey: ["home-feed", url] });

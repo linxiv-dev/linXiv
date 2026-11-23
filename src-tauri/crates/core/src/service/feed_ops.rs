@@ -15,7 +15,7 @@ use crate::service::feed::{
 };
 
 /// Fetch a feed URL (at most once per 5 minutes per URL), merge it into the cached window, return the filtered page.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/feed", verb = get, run = get, remote = Provider)]
 pub struct FeedGet {
     /// Feed URL, http(s) only, e.g. https://rss.arxiv.org/rss/cs.LG.
@@ -35,7 +35,7 @@ pub async fn get(host: Host, p: FeedGet) -> Result<FeedResponse> {
         if let Err(e) = host.db.with(|c| feed::prune_dismissed(c, days)) {
             eprintln!("[linxiv] feed: prune_dismissed failed: {e}");
         }
-        // data_dir carries the shared .arxiv_ratelimit file. No throttle entry on
+        // data_dir carries the shared rate-limit stamps. No throttle entry on
         // failure, so the next call retries instead of waiting out the TTL.
         match feed::fetch(url, &config::data_dir()).await {
             Ok(f) => {
@@ -58,9 +58,11 @@ pub async fn get(host: Host, p: FeedGet) -> Result<FeedResponse> {
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/feed/dismiss", verb = dismiss, run = dismiss, remote = Write)]
 pub struct FeedDismiss {
-    /// Bare arXiv id of the entry, e.g. 2204.12985.
-    pub arxiv_id: String,
-    /// arXiv version of the entry.
+    /// The entry's `source_id`, e.g. arxiv:2204.12985; a bare id resolves.
+    // `arxiv_id` is an alias for one release.
+    #[serde(alias = "arxiv_id")]
+    pub source_id: String,
+    /// The entry's version.
     #[arg(long)]
     pub version: i64,
     /// Block every version of the paper, not just this one.
@@ -71,12 +73,12 @@ pub struct FeedDismiss {
 }
 
 pub fn dismiss(conn: &Connection, p: &FeedDismiss) -> Result<OkReceipt> {
-    feed::dismiss(conn, &p.arxiv_id, p.version, p.permanent)?;
+    feed::dismiss(conn, &p.source_id, p.version, p.permanent)?;
     Ok(OkReceipt { ok: true })
 }
 
 /// Undo a dismiss; takes the fields the dismiss sent.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/feed/undismiss", verb = undismiss, run = undismiss, remote = Write)]
 pub struct FeedUndismiss {
     #[command(flatten)]
@@ -86,12 +88,12 @@ pub struct FeedUndismiss {
 
 pub fn undismiss(conn: &Connection, p: &FeedUndismiss) -> Result<OkReceipt> {
     let e = &p.entry;
-    feed::undismiss(conn, &e.arxiv_id, e.version, e.permanent)?;
+    feed::undismiss(conn, &e.source_id, e.version, e.permanent)?;
     Ok(OkReceipt { ok: true })
 }
 
 /// List the feed auto-filter rules.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/feed/rules", noun = feed_rule, run = list_rules, remote = Read,
      alias(feed, rules, list))]
 pub struct FeedRuleList {}
@@ -126,7 +128,7 @@ pub fn create_rule(conn: &Connection, p: &FeedRuleCreate) -> Result<CreatedFeedR
 }
 
 /// Delete a feed auto-filter rule by id.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/feed/rules/{rule_id}", noun = feed_rule, run = delete_rule,
      remote = Write, alias(feed, rules, delete))]
 pub struct FeedRuleDelete {

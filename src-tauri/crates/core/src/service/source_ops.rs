@@ -1,51 +1,81 @@
-//! Source ops: search and fetch from arXiv, OpenAlex and Crossref; DOI resolve and save.
+//! Source ops: list, search and fetch over any registered source; DOI resolve and save.
 //!
 //! Every run awaits the network with no DB lock held. Any 5xx-class source failure
 //! is a 502 ([`CoreError::Upstream`]); 4xx errors (not found, bad input) keep theirs.
 
-use std::str::FromStr;
-
-use clap::{ArgAction, Args, ValueEnum};
+use clap::{ArgAction, Args};
+use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::formats::is_arxiv_id;
 use crate::models::{strip_namespace, DoiSaveResponse, PaperMetadata, SearchResultOut};
 use crate::op::{register_op, Host, Op};
 use crate::service::{files, paper, source};
+use crate::sources::{self, QuerySyntax, Sort, SourceName};
 
-/// A paper source backend.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum SourceName {
-    #[default]
-    Arxiv,
-    Openalex,
-    Crossref,
+/// What one source is and can do.
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+pub struct SourceInfo {
+    /// The `source` value every other op takes.
+    pub name: &'static str,
+    pub label: &'static str,
+    /// Used when no source is named.
+    pub default: bool,
+    /// Namespace of its stored ids.
+    pub id_prefix: &'static str,
+    /// Settings key of its contact address, if it takes one.
+    pub mailto_key: Option<&'static str>,
+    /// Null when it has no keyword search.
+    pub search: Option<SearchInfo>,
+    /// `version check` polls its papers.
+    pub versions: bool,
+    /// `paper full-text` can fetch its papers' text.
+    pub full_text: bool,
+    /// Its PDF links stream through the app.
+    pub pdfs: bool,
+    /// The `kind` that `paper recognize` gives its ids; null when it can't tell them.
+    pub id_kind: Option<String>,
+    /// It looks papers up by DOI.
+    pub by_doi: bool,
+    /// What the DOIs it issues start with, if it issues any.
+    pub doi_prefix: Option<&'static str>,
 }
 
-impl SourceName {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SourceName::Arxiv => "arxiv",
-            SourceName::Openalex => "openalex",
-            SourceName::Crossref => "crossref",
-        }
-    }
+/// How one source's keyword search works.
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+pub struct SearchInfo {
+    pub sorts: &'static [Sort],
+    /// Null when it takes plain keywords only.
+    pub syntax: Option<QuerySyntax>,
 }
 
-impl FromStr for SourceName {
-    type Err = CoreError;
-    fn from_str(s: &str) -> Result<Self> {
-        <Self as ValueEnum>::from_str(s, false).map_err(|_| {
-            CoreError::Validation(format!(
-                "Unknown source '{s}'. Use 'arxiv', 'crossref', or 'openalex'."
-            ))
-        })
-    }
+/// Every paper source and what it can do.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/sources", run = list, remote = Read)]
+pub struct SourceList {}
+
+pub fn list(_: &Connection) -> Result<Vec<SourceInfo>> {
+    let info = |s: &SourceName| SourceInfo {
+        name: s.name(),
+        label: s.label(),
+        default: *s == SourceName::default(),
+        id_prefix: s.id_prefix(),
+        mailto_key: s.mailto_key(),
+        search: s.search().map(|s| SearchInfo {
+            sorts: s.sorts(),
+            syntax: s.syntax(),
+        }),
+        versions: s.versions().is_some(),
+        full_text: s.full_text().is_some(),
+        pdfs: s.pdfs().is_some(),
+        id_kind: s.ids().map(|_| s.id_kind()),
+        by_doi: s.by_doi().is_some(),
+        doi_prefix: s.doi_issuer().map(|d| d.prefix()),
+    };
+    Ok(sources::all().iter().map(info).collect())
 }
 
 /// [`SourceFetch`] reply.
@@ -86,23 +116,26 @@ fn default_true() -> bool {
 }
 
 /// Search a source by keyword; read-only (`paper saved` reports library hits).
-#[derive(Op, Args, Deserialize, JsonSchema)]
-#[op(GET "/api/{source}/search", noun = source, verb = search, run = search,
-     remote = Provider, alias(search))]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/sources/{source}/search", verb = search, run = search, remote = Provider,
+     alias(search), alias("/api/{source}/search"))]
 pub struct SourceSearch {
-    /// arxiv, openalex or crossref.
-    #[arg(long, value_enum, default_value_t)]
+    /// Which source.
+    #[arg(long, default_value_t)]
     #[serde(default)]
+    #[ts(as = "String")]
     pub source: SourceName,
     /// Search query.
     pub query: String,
     /// Most results, 1 to 100.
     #[arg(long = "max", default_value_t = default_max_results())]
     #[serde(default = "default_max_results")]
+    #[ts(as = "Option<i64>", optional)]
     pub max_results: i64,
-    /// relevance, newest or oldest; plus lastUpdated (arxiv) or citations (others).
+    /// One of the sorts `source list` gives for the source.
     #[arg(long, default_value_t = default_sort())]
     #[serde(default = "default_sort")]
+    #[ts(as = "Option<String>", optional)]
     pub sort: String,
 }
 
@@ -114,18 +147,7 @@ pub async fn search(_: Host, p: SourceSearch) -> Result<Vec<SearchResultOut>> {
             "max_results must be between 1 and 100".into(),
         ));
     }
-    let allowed: &[&str] = match p.source {
-        SourceName::Arxiv => &["relevance", "newest", "oldest", "lastUpdated"],
-        SourceName::Openalex => &["relevance", "newest", "oldest", "citations"],
-        SourceName::Crossref => &["relevance", "newest", "oldest", "citations"],
-    };
-    if !allowed.contains(&p.sort.as_str()) {
-        return Err(CoreError::Validation(format!(
-            "Invalid sort value: {:?}",
-            p.sort
-        )));
-    }
-    let results = source::search(p.source.as_str(), query, p.max_results as u32, &p.sort)
+    let results = source::search(p.source, query, p.max_results as u32, &p.sort)
         .await
         .map_err(upstream)?;
     Ok(results.into_iter().map(SearchResultOut::from).collect())
@@ -133,11 +155,11 @@ pub async fn search(_: Host, p: SourceSearch) -> Result<Vec<SearchResultOut>> {
 
 /// Fetch one paper's metadata by id from a source, saving it unless told not to.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/{source}/fetch", noun = source, verb = fetch, run = fetch,
-     remote = Provider, alias(fetch))]
+#[op(POST "/api/sources/{source}/fetch", verb = fetch, run = fetch, remote = Provider,
+     alias(fetch), alias("/api/{source}/fetch"))]
 pub struct SourceFetch {
-    /// arxiv, openalex or crossref.
-    #[arg(long, value_enum, default_value_t)]
+    /// Which source.
+    #[arg(long, default_value_t)]
     #[serde(default)]
     #[ts(skip)]
     pub source: SourceName,
@@ -152,20 +174,11 @@ pub struct SourceFetch {
 
 pub async fn fetch(host: Host, p: SourceFetch) -> Result<FetchedPaper> {
     let id = required("source_id", &p.source_id)?;
-    if p.source == SourceName::Arxiv && !is_arxiv_id(id.strip_prefix("arxiv:").unwrap_or(id)) {
-        return Err(CoreError::Validation(format!(
-            "Invalid arXiv ID format: '{id}'"
-        )));
-    }
-    let meta = source::fetch_by_id(p.source.as_str(), id)
-        .await
-        .map_err(upstream)?;
+    let meta = source::fetch(p.source, id).await.map_err(upstream)?;
     let mut source_id = strip_namespace(&meta.source_id);
     if p.save {
         // Idempotent (INSERT OR IGNORE): re-fetching a stored paper can't conflict.
-        let (stored, _) = host
-            .db
-            .with(|c| paper::save_paper_metadata(c, &meta, None))?;
+        let (stored, _) = host.db.with(|c| p.source.save(c, &meta))?;
         source_id = strip_namespace(&stored);
     }
     Ok(FetchedPaper {
@@ -176,7 +189,7 @@ pub async fn fetch(host: Host, p: SourceFetch) -> Result<FetchedPaper> {
 }
 
 /// Resolve a DOI to paper metadata without saving it.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/doi/resolve", verb = resolve, run = resolve, remote = Provider)]
 pub struct DoiResolve {
     /// The DOI, e.g. 10.1000/xyz.
@@ -233,21 +246,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_names_parse_and_unknown_is_422() {
-        assert_eq!(
-            "openalex".parse::<SourceName>().unwrap(),
-            SourceName::Openalex
-        );
-        let e = "pubmed".parse::<SourceName>().unwrap_err();
-        assert_eq!(e.http_status(), 422);
-    }
-
-    #[test]
     fn upstream_keeps_4xx_and_turns_the_rest_into_502() {
-        assert_eq!(
-            upstream(CoreError::ArxivNotFound("x".into())).http_status(),
-            404
-        );
+        assert_eq!(upstream(CoreError::NotFound("x".into())).http_status(), 404);
         assert_eq!(upstream(CoreError::Internal("x".into())).http_status(), 502);
     }
 }
