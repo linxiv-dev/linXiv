@@ -8,9 +8,22 @@ use crate::models::{PaperDetails, PaperMetadata};
 pub(super) const FORMAT_VERSION: i64 = 1;
 
 /// Merge vs. overwrite behaviour for papers whose source_id already exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    Deserialize,
+    schemars::JsonSchema,
+    ts_rs::TS,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum OnConflict {
     /// Keep the stored paper metadata; just (re)link it to the imported project.
+    #[default]
     Merge,
     /// Re-write stored paper metadata from the archive (unvalidated).
     Overwrite,
@@ -222,7 +235,7 @@ pub struct ArchivePdf {
 }
 
 /// What `commit_import` would do, read without touching the DB.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportPreview {
     pub project_name: String,
     pub description: String,
@@ -233,32 +246,8 @@ pub struct ImportPreview {
     pub format_version: i64,
 }
 
-/// `POST /api/projects/import/preview` envelope (route/uploads.rs) — [`ImportPreview`] minus `annotation_count`.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
-pub struct ImportPreviewResponse {
-    pub project_name: String,
-    pub description: String,
-    pub paper_count: usize,
-    pub note_count: usize,
-    pub has_pdfs: bool,
-    pub format_version: i64,
-}
-
-impl From<ImportPreview> for ImportPreviewResponse {
-    fn from(p: ImportPreview) -> Self {
-        ImportPreviewResponse {
-            project_name: p.project_name,
-            description: p.description,
-            paper_count: p.paper_count,
-            note_count: p.note_count,
-            has_pdfs: p.has_pdfs,
-            format_version: p.format_version,
-        }
-    }
-}
-
-/// `POST /api/projects/import/commit` and MCP `import_project` envelope — the created/merged project id.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+/// `project import` reply: the created or merged project.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportedProject {
     pub project_id: i64,
     /// Bundled PDF basenames that could not be attached; the import still succeeds.

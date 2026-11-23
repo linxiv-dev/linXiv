@@ -280,16 +280,16 @@ fn import_annotations(
     Ok(())
 }
 
-/// Parse a `.lxproj` archive (manifest + every `pdfs/*.pdf` entry) and import it.
+/// Parse `.lxproj` bytes (manifest + every `pdfs/*.pdf` entry) and import them.
 /// Returns the import receipt.
 pub fn commit_import(
     conn: &mut Connection,
-    zip_path: &Path,
+    bytes: &[u8],
     on_conflict: OnConflict,
     pdf_dir: &Path,
 ) -> Result<ImportedProject> {
-    let mut archive = open_archive(zip_path)?;
-    let manifest = read_manifest(&mut archive, &zip_path.display().to_string())?;
+    let mut archive = open_archive(bytes)?;
+    let manifest = read_manifest(&mut archive, "archive")?;
 
     // Collect every bundled PDF entry (basename parsing happens in import_pdfs).
     let mut pdfs = Vec::new();

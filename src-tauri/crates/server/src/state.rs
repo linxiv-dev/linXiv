@@ -60,6 +60,8 @@ impl AppState {
         Host {
             db: self.db.clone(),
             pdf_dir: self.pdf_dir.clone(),
+            vault_dir: self.vault_root.clone(),
+            remote: false,
         }
     }
 }

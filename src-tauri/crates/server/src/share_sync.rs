@@ -1,8 +1,9 @@
 //! Two-way share sync glue: per-share settings sidecars, received→canonical
 //! import, and the role-aware `sync_share` shared by the route arm and the interval task.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -13,9 +14,9 @@ use linxiv_core::config::UserSettings;
 use linxiv_core::service::paper as paper_svc;
 use linxiv_core::service::project as project_svc;
 use linxiv_share::{
-    apply_removals, build_shared_project, doc_path, e2ee_dir, e2ee_received_dir,
-    import_shared_project, load, received_dir, save, valid_share_id, ShareNode, ShareTicket,
-    SharedProject,
+    apply_removals, build_project_snapshot, build_shared_project, doc_path, e2ee_dir,
+    e2ee_received_dir, import_shared_project, load, received_dir, save, valid_share_id, ShareNode,
+    ShareTicket, SharedProject,
 };
 
 use crate::route::share::ShareState;
@@ -166,6 +167,22 @@ pub fn import_received(
     Ok(state.with_conn(|conn| import_shared_project(conn, &sp))?)
 }
 
+/// The local PDF of a shared paper, if there is one.
+fn local_pdf(state: &AppState, p: &linxiv_share::SharedPaper) -> Option<PathBuf> {
+    let custom = state
+        .with_conn(|c| paper_svc::pdf_custom_path(c, &p.source_id, Some(p.version)))
+        .unwrap_or_else(|e| {
+            eprintln!("share: paper lookup for {}: {e}", p.source_id);
+            None
+        });
+    linxiv_core::service::files::pdf_path(
+        &state.pdf_dir,
+        &p.source_id,
+        p.version,
+        custom.as_deref(),
+    )
+}
+
 /// Fill `pdf_blob` tickets before an e2ee publish: tickets already in the
 /// published doc carry forward by source_id; a paper with a local PDF but no
 /// ticket gets one stored. `rekey` skips the carry-forward and re-encrypts
@@ -204,24 +221,7 @@ pub(crate) async fn populate_pdf_blobs(
                 continue;
             }
         }
-        let custom = match state
-            .with_conn(|c| paper_svc::pdf_custom_path(c, &p.source_id, Some(p.version)))
-        {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!(
-                    "share {}: paper lookup for {}: {e}",
-                    sp.share_id, p.source_id
-                );
-                None
-            }
-        };
-        let Some(path) = linxiv_core::service::files::pdf_path(
-            &state.pdf_dir,
-            &p.source_id,
-            p.version,
-            custom.as_deref(),
-        ) else {
+        let Some(path) = local_pdf(state, p) else {
             // Rekey with no local PDF: re-encrypt from the prior blob under the
             // new epoch; on failure keep the old ticket.
             if rekey {
@@ -716,16 +716,23 @@ pub fn doc_ids(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Every share id with a doc in any role, once (sync_share errors on a same-id doc in both dirs).
+fn share_ids(dir: &Path) -> BTreeSet<String> {
+    [
+        dir.to_path_buf(),
+        received_dir(dir),
+        e2ee_dir(dir),
+        e2ee_received_dir(dir),
+    ]
+    .iter()
+    .flat_map(|d| doc_ids(d))
+    .collect()
+}
+
 /// One best-effort sync pass over every share, sequential, log-and-continue.
 /// Loop body of the interval sync; the headless bin runs its own loop over this.
 pub async fn sync_all(state: &AppState, share: &ShareState) {
-    let dir = share.share_dir().to_path_buf();
-    // Dedupe ids; sync_share errors on a same-id doc in both dirs.
-    let mut ids: std::collections::BTreeSet<String> = doc_ids(&dir).into_iter().collect();
-    ids.extend(doc_ids(&received_dir(&dir)));
-    ids.extend(doc_ids(&e2ee_dir(&dir)));
-    ids.extend(doc_ids(&e2ee_received_dir(&dir)));
-    for id in ids {
+    for id in share_ids(share.share_dir()) {
         if let Err(e) = sync_share(state, share, &id).await {
             eprintln!("share interval sync {id}: {} {}", e.status, e.detail);
         }
@@ -741,20 +748,69 @@ pub const INTERVAL_SYNC_PERIOD: Duration = Duration::from_secs(300);
 pub const NUDGE_DEBOUNCE: Duration = Duration::from_secs(3);
 
 static NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Set by [`nudge`]: the next pass runs whether or not mirrored data changed.
+static FORCED: AtomicBool = AtomicBool::new(false);
 
-/// Poke the background sync loop after a write that may have touched shared
-/// content. Cheap and non-blocking; `route()` calls it on mirroring writes.
+/// Poke the background sync loop after a share change (join, unpause, ...).
 pub fn nudge() {
+    FORCED.store(true, Ordering::SeqCst);
+    nudge_write();
+}
+
+/// Poke the loops after a library write; the sync pass runs if mirrored data changed.
+pub fn nudge_write() {
     NUDGE.notify_one();
     // The journal loop waits on its own Notify (notify_one wakes ONE waiter,
     // so two loops can't share this one).
     crate::journal::nudge();
 }
 
-/// Sleep until the next sync pass is due: the fixed interval, or sooner when a
-/// mutation [`nudge`] arrives (plus [`NUDGE_DEBOUNCE`] so bursts coalesce).
-pub async fn next_sync_due() {
-    next_sync_due_on(&NUDGE, INTERVAL_SYNC_PERIOD, NUDGE_DEBOUNCE).await
+/// What a pass would send: the linked projects, their local PDFs, the presence opt-in.
+type Mirrored = (Vec<(SharedProject, Vec<bool>)>, bool);
+
+fn mirrored(state: &AppState, dir: &Path) -> Result<Mirrored, linxiv_share::ShareError> {
+    let mut projects = Vec::new();
+    for id in share_ids(dir) {
+        let snapshot = state.with_conn(|c| {
+            project_svc::find_by_share_id(c, &id)?
+                .map(|fk| build_project_snapshot(c, fk, id.clone()))
+                .transpose()
+        })?;
+        if let Some(sp) = snapshot {
+            let pdfs = sp.papers.iter().map(|p| local_pdf(state, p).is_some());
+            let pdfs = pdfs.collect();
+            projects.push((sp, pdfs));
+        }
+    }
+    Ok((projects, reading_opt_in()))
+}
+
+/// Whether mirrored data differs from the last call's; unreadable data counts as changed.
+fn mirrored_changed(state: &AppState, dir: &Path) -> bool {
+    static LAST: Mutex<Option<Mirrored>> = Mutex::new(None);
+    let now = mirrored(state, dir)
+        .map_err(|e| eprintln!("share sync: mirrored data unreadable: {e}"))
+        .ok();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = now.is_none() || *last != now;
+    *last = now;
+    changed
+}
+
+/// Sleep until the next sync pass is due: the fixed interval, or sooner after a
+/// [`nudge`] or a [`nudge_write`] that changed mirrored data (both debounced).
+pub async fn next_sync_due(state: &AppState, share: &ShareState) {
+    let deadline = tokio::time::Instant::now() + INTERVAL_SYNC_PERIOD;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        next_sync_due_on(&NUDGE, left, NUDGE_DEBOUNCE).await;
+        let forced = FORCED.swap(false, Ordering::SeqCst);
+        // Compared on every wake, so a pass always follows the state it recorded.
+        let changed = mirrored_changed(state, share.share_dir());
+        if forced || changed || tokio::time::Instant::now() >= deadline {
+            return;
+        }
+    }
 }
 
 pub(crate) async fn next_sync_due_on(
@@ -871,6 +927,53 @@ mod tests {
 
         let v = sync_share(&state, &share, SID).await.unwrap();
         assert_eq!(v, json!({ "synced": false, "reason": "no ticket" }));
+    }
+
+    #[tokio::test]
+    async fn only_writes_to_mirrored_data_count_as_changes() {
+        let (tmp, pdf_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let mut conn = storage::open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        let mut sp = e2ee_sample();
+        sp.papers.push(linxiv_share::SharedPaper {
+            source_id: "arxiv:9".into(),
+            version: 1,
+            published: None,
+            title: "P".into(),
+            summary: "s".into(),
+            authors: vec![],
+            tags: vec![],
+            pdf_blob: None,
+            author_orcids: vec![],
+        });
+        let fk = import_shared_project(&mut conn, &sp).unwrap();
+        save(tmp.path(), &sp).unwrap();
+        let state = AppState::from_parts(conn, pdf_dir.path().into(), std::env::temp_dir());
+        let now = || mirrored(&state, tmp.path()).unwrap().0;
+        let start = now();
+        assert_eq!(start.len(), 1);
+
+        let req = |method: &str, path: String, body| crate::route::ApiRequest {
+            method: method.into(),
+            path,
+            body: Some(body),
+        };
+        let status = req(
+            "PUT",
+            "/api/reading-status/arxiv:9".into(),
+            json!({"status": "reading"}),
+        );
+        crate::route::route(&state, status).await.unwrap();
+        assert!(now() == start, "reading status is not mirrored");
+
+        let rename = req("PATCH", format!("/api/projects/{fk}"), json!({"name": "N"}));
+        crate::route::route(&state, rename).await.unwrap();
+        let renamed = now();
+        assert!(renamed != start);
+
+        let name = linxiv_core::service::paper::pdf_on_disk_name("arxiv:9", 1);
+        fs::write(pdf_dir.path().join(name), b"%PDF-1.7 x").unwrap();
+        assert!(now() != renamed, "a new PDF is uploaded by the pass");
     }
 
     // Virtual time (start_paused): a nudge wakes the loop after the debounce

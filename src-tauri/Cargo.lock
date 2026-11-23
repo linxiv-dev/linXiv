@@ -4116,7 +4116,6 @@ dependencies = [
 name = "linxiv-cli"
 version = "0.8.0"
 dependencies = [
- "anyhow",
  "clap",
  "linxiv-core",
  "rusqlite",
@@ -4164,15 +4163,11 @@ name = "linxiv-mcp"
 version = "0.8.0"
 dependencies = [
  "anyhow",
- "chrono",
  "linxiv-core",
  "rmcp",
- "rusqlite",
- "schemars 1.2.1",
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -4222,6 +4217,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "clap",
  "futures-util",
  "getrandom 0.3.4",
  "http-body-util",
@@ -4231,6 +4227,7 @@ dependencies = [
  "linxiv-p2p",
  "linxiv-share",
  "rusqlite",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
  "tempfile",

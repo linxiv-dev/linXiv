@@ -1,559 +1,330 @@
-//! Binary upload routes (attach/import PDF, bibtex, project preview/commit).
-//! WIRE: Tauri `invoke` cannot carry multipart, so file bytes ride as base64 in
-//! `file_b64`; a malformed `file_b64` is a 400 before core runs.
-
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+//! The import, export, upload and ref ops (`linxiv_core::service::{import_ops, refs}`)
+//! through `route()`.
 
 use base64::Engine;
-use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use linxiv_core::config;
-use linxiv_core::error::CoreError;
-use linxiv_core::service::export_import::{self, OnConflict};
-use linxiv_core::service::paper::{self as svc_paper, pdf_on_disk_name};
-use linxiv_core::service::paper_import;
-
-use crate::route::{ApiError, ReqCtx};
+use crate::route::testutil::{req, state};
+use crate::route::{route_remote, ApiError, ApiRequest};
 use crate::state::AppState;
+use linxiv_core::models::PaperMetadata;
+use linxiv_core::service::paper::{self as svc_paper, pdf_on_disk_name};
+use linxiv_core::storage;
 
-const MAX_PDF_BYTES: usize = 100 * 1024 * 1024;
-
-/// Returns `Some(result)` if this group owns `(method, path)`, else `None`.
-pub(crate) async fn handle(state: &AppState, ctx: &ReqCtx<'_>) -> Option<Result<Value, ApiError>> {
-    match (ctx.method, ctx.segs) {
-        ("PUT", ["api", "papers", id, "pdf"]) => Some(attach_pdf(state, id, ctx)),
-        ("POST", ["api", "papers", "import", "pdf"]) => Some(import_pdf(state, ctx).await),
-        ("POST", ["api", "papers", "import", "recognize"]) => Some(recognize_input(ctx)),
-        ("POST", ["api", "papers", "import", "pdf-url"]) => Some(import_pdf_url(state, ctx).await),
-        ("POST", ["api", "papers", "import", "bibtex"]) => Some(import_bibtex(state, ctx)),
-        ("POST", ["api", "projects", "import", "preview"]) => Some(import_preview(ctx)),
-        ("POST", ["api", "projects", "import", "commit"]) => Some(import_commit(state, ctx)),
-        _ => None,
-    }
+async fn post(st: &AppState, path: &str, body: Value) -> Result<Value, ApiError> {
+    req(st, "POST", path, Some(body)).await
 }
 
-/// Decode the `file_b64` field's bytes; a bad base64 string is a 400.
-fn decode_b64(s: &str) -> Result<Vec<u8>, ApiError> {
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .map_err(|e| ApiError::new(400, format!("Invalid base64: {e}")))
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Reject an over-limit upload from the base64 length BEFORE decoding, so a
-/// malicious IPC caller can't force hundreds of MB to be decoded into memory just
-/// to fail the post-decode size check. `len/4*3` is the decoded-size upper bound.
-fn reject_oversized_b64(file_b64: &str, msg: &str) -> Result<(), ApiError> {
-    if file_b64.len() / 4 * 3 > MAX_PDF_BYTES {
-        return Err(ApiError::new(413, msg.to_string()));
-    }
-    Ok(())
+/// Synthetic PaperMetadata via serde (the app crate has no chrono dep).
+fn meta(source_id: &str) -> PaperMetadata {
+    serde_json::from_value(json!({
+        "source_id": source_id,
+        "version": 1,
+        "title": "T",
+        "authors": ["A"],
+        "published": "2024-01-01",
+        "summary": "S",
+    }))
+    .unwrap()
 }
 
-#[derive(Deserialize, ts_rs::TS)]
-pub struct UploadPdfBody {
-    pub file_b64: String,
-}
-
-/// `PUT /api/papers/{id}/pdf` — store PDF bytes the client already fetched for a
-/// saved paper. Check order: 413 size → 404 paper → 400 magic.
-fn attach_pdf(state: &AppState, source_id: &str, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    let b: UploadPdfBody = ctx.parse_body()?;
-    reject_oversized_b64(&b.file_b64, "PDF exceeds size limit")?;
-    let content = decode_b64(&b.file_b64)?;
-    let pdf_dir = state.pdf_dir.clone();
-    state.with_conn(|conn| -> Result<Value, ApiError> {
-        let paper = svc_paper::get(conn, &svc_paper::PaperRef::source(source_id.to_string()))?
-            .ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
-        if !content.starts_with(b"%PDF") {
-            return Err(ApiError::new(400, "Not a valid PDF"));
-        }
-        let ver = paper.version;
-        let dest = pdf_dir.join(pdf_on_disk_name(source_id, ver));
-        // Containment guard: the on-disk name is sanitized so the join stays a
-        // direct child of pdf_dir; a separator slipping through would change
-        // the parent → 400.
-        if dest.parent() != Some(pdf_dir.as_path()) {
-            return Err(ApiError::new(400, "Invalid source_id"));
-        }
-        std::fs::create_dir_all(&pdf_dir)
-            .map_err(|e| ApiError::new(500, format!("{}: {e}", pdf_dir.display())))?;
-        std::fs::write(&dest, &content)
-            .map_err(|e| ApiError::new(500, format!("{}: {e}", dest.display())))?;
-        linxiv_core::service::files::note_pdf_written(&dest, content.len() as u64);
-        let dest_str = dest.to_string_lossy().into_owned();
-        if let Err(e) = svc_paper::mark_pdf_saved(conn, source_id, &dest_str, ver) {
-            linxiv_core::service::files::remove_pdf_counted(&dest);
-            return Err(ApiError::new(500, e.to_string()));
-        }
-        crate::route::to_value(&linxiv_core::models::OkReceipt { ok: true })
-    })
-}
-
-#[derive(Deserialize, ts_rs::TS)]
-#[ts(optional_fields = nullable)]
-pub struct ImportPdfBody {
-    pub file_b64: String,
-    pub filename: Option<String>,
-}
-
-/// `POST /api/papers/import/pdf` — resolve metadata (network) OUTSIDE the DB
-/// lock, then run the sync DB+FS import under it.
-async fn import_pdf(state: &AppState, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    let b: ImportPdfBody = ctx.parse_body()?;
-    // project_id query param links the imported paper to a project (core runs
-    // the membership guard + link).
-    let project_id = ctx.q_i64("project_id");
-    let filename = b.filename.unwrap_or_default();
-    if !filename.to_lowercase().ends_with(".pdf") {
-        return Err(ApiError::new(400, "File must be a PDF"));
-    }
-    reject_oversized_b64(
-        &b.file_b64,
-        "Upload rejected: file size exceeds 100 MB limit",
-    )?;
-    let content = decode_b64(&b.file_b64)?;
-    if !content.starts_with(b"%PDF") {
-        return Err(ApiError::new(400, "File does not appear to be a valid PDF"));
-    }
-    let pdf_dir = state.pdf_dir.clone();
-    // `pdf_save_limit_mb` — a user-configurable TOTAL-storage cap, layered under
-    // the fixed 100 MB per-upload ceiling above (DI'd here; core never reads config).
-    let max_pdf_bytes = config::UserSettings::load()?.pdf_save_limit_bytes();
-    // ProjectNotFound → 404, ProjectDeleted/PaperLink → 400 flow through `?`.
-    // A %PDF-but-corrupt file pdfium can't open → PdfImport → 422; one that opens
-    // but has no extractable metadata still imports as a minimal paper.
-    // Fail-fast: a bad project_id is rejected before the network resolve; the
-    // commit lock re-checks (project can vanish in between).
-    state.with_conn(|conn| paper_import::precheck_import_pdf(conn, project_id))?;
-    let resolved =
-        paper_import::resolve_import_pdf(&pdf_dir, &content, max_pdf_bytes, &config::data_dir())
-            .await?;
-    let result = state.with_conn(|conn| {
-        paper_import::commit_import_pdf(
-            conn,
-            &pdf_dir,
-            &content,
-            project_id,
-            max_pdf_bytes,
-            resolved,
-        )
-    })?;
-    crate::route::to_value(&result)
-}
-
-#[derive(Deserialize, ts_rs::TS)]
-pub struct RecognizeBody {
-    pub input: String,
-}
-
-/// `POST /api/papers/import/recognize` — pure classify of a pasted string, no network.
-fn recognize_input(ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    let b: RecognizeBody = ctx.parse_body()?;
-    crate::route::to_value(&linxiv_core::recognize::recognize(&b.input))
-}
-
-#[derive(Deserialize, ts_rs::TS)]
-#[ts(optional_fields = nullable)]
-pub struct ImportPdfUrlBody {
-    pub url: String,
-    pub project_id: Option<i64>,
-}
-
-/// `POST /api/papers/import/pdf-url` — SSRF/size-guarded fetch of a direct PDF
-/// URL, then the same two-phase import as `/import/pdf`.
-async fn import_pdf_url(state: &AppState, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    let b: ImportPdfUrlBody = ctx.parse_body()?;
-    let url = b.url.trim();
-    if url.is_empty() {
-        return Err(ApiError::new(422, "url must not be empty"));
-    }
-    let pdf_dir = state.pdf_dir.clone();
-    let max_pdf_bytes = config::UserSettings::load()?.pdf_save_limit_bytes();
-    // Fail-fast: a bad project_id is rejected before any network fetch; the
-    // commit lock re-checks (project can vanish in between).
-    state.with_conn(|conn| paper_import::precheck_import_pdf(conn, b.project_id))?;
-
-    // Guarded download to a temp file; the bytes then ride the standard import
-    // path. The downloader's cap is whatever the storage quota has left.
-    let remaining =
-        max_pdf_bytes.saturating_sub(linxiv_core::service::files::pdf_storage_bytes(&pdf_dir));
-    let tmp = std::env::temp_dir().join(format!(
-        "linxiv_urlpdf_{}_{}.pdf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    linxiv_core::sources::download::download_pdf(&tmp, url, remaining).await?;
-    let content = std::fs::read(&tmp).map_err(|e| ApiError::new(500, e.to_string()));
-    let _ = std::fs::remove_file(&tmp);
-    let content = content?;
-    if !content.starts_with(b"%PDF") {
-        return Err(ApiError::new(400, "URL did not return a PDF"));
-    }
-    let resolved =
-        paper_import::resolve_import_pdf(&pdf_dir, &content, max_pdf_bytes, &config::data_dir())
-            .await?;
-    let result = state.with_conn(|conn| {
-        paper_import::commit_import_pdf(
-            conn,
-            &pdf_dir,
-            &content,
-            b.project_id,
-            max_pdf_bytes,
-            resolved,
-        )
-    })?;
-    crate::route::to_value(&result)
-}
-
-#[derive(Deserialize, ts_rs::TS)]
-#[ts(optional_fields = nullable)]
-pub struct ImportBibtexBody {
-    pub file_b64: String,
-    pub project_id: Option<i64>,
-}
-
-/// `POST /api/papers/import/bibtex` — `service::paper_import` owns guard order,
-/// parse and link; `?` maps ProjectNotFound → 404, the other refusals → 400.
-fn import_bibtex(state: &AppState, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    let b: ImportBibtexBody = ctx.parse_body()?;
-    let content = decode_b64(&b.file_b64)?;
-    let text = String::from_utf8_lossy(&content).into_owned();
-    let receipt = state.with_conn(|conn| paper_import::import_bibtex(conn, &text, b.project_id))?;
-    crate::route::to_value(&receipt)
-}
-
-#[derive(Deserialize, ts_rs::TS)]
-pub struct ImportPreviewBody {
-    pub file_b64: String,
-}
-
-/// `POST /api/projects/import/preview` — spill the decoded bytes to a temp
-/// `.lxproj` (preview takes a path); any error is a 400. Temp removed on every path.
-fn import_preview(ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    let b: ImportPreviewBody = ctx.parse_body()?;
-    let content = decode_b64(&b.file_b64)?;
-    let tmp = write_temp_lxproj(&content)?;
-    let res = export_import::preview_import(&tmp);
-    std::fs::remove_file(&tmp).ok();
-    let p = res.map_err(|e| ApiError::new(400, e.to_string()))?;
-    crate::route::to_value(&export_import::ImportPreviewResponse::from(p))
-}
-
-#[derive(Deserialize, ts_rs::TS)]
-#[ts(optional_fields = nullable)]
-pub struct ImportCommitBody {
-    pub file_b64: String,
-    pub on_conflict: Option<String>,
-}
-
-/// `POST /api/projects/import/commit` — `on_conflict` defaults to "merge";
-/// a `ProjectImport` is a 422, any other failure a 400.
-fn import_commit(state: &AppState, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    let b: ImportCommitBody = ctx.parse_body()?;
-    let on_conflict = match b.on_conflict.as_deref() {
-        None | Some("merge") => OnConflict::Merge,
-        Some("overwrite") => OnConflict::Overwrite,
-        Some(_) => {
-            return Err(ApiError::new(
-                422,
-                "on_conflict must be 'merge' or 'overwrite'",
-            ))
-        }
-    };
-    let content = decode_b64(&b.file_b64)?;
-    let pdf_dir = state.pdf_dir.clone();
-    let tmp = write_temp_lxproj(&content)?;
-    let res =
-        state.with_conn(|conn| export_import::commit_import(conn, &tmp, on_conflict, &pdf_dir));
-    std::fs::remove_file(&tmp).ok();
-    let imported = res.map_err(|e| match e {
-        CoreError::ProjectImport(m) => ApiError::new(422, m),
-        other => ApiError::new(400, other.to_string()),
-    })?;
-    crate::route::to_value(&imported)
-}
-
-/// Spill upload bytes to a temp `.lxproj`. Created O_EXCL (`create_new`) so a
-/// pre-planted symlink at the path can't be followed and clobbered (the `api`
-/// command is IPC-reachable) — on collision, retry with a fresh name. Callers
-/// remove it on every path.
-fn write_temp_lxproj(content: &[u8]) -> Result<PathBuf, ApiError> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir();
-    for _ in 0..16 {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let uniq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(
-            "linxiv_import_{}_{}_{}.lxproj",
-            std::process::id(),
-            nanos,
-            uniq
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut f) => {
-                f.write_all(content)
-                    .map_err(|e| ApiError::new(500, e.to_string()))?;
-                return Ok(path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(ApiError::new(500, e.to_string())),
-        }
-    }
-    Err(ApiError::new(500, "could not create a unique temp file"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::route::{route, ApiRequest};
-    use linxiv_core::models::PaperMetadata;
-    use linxiv_core::storage;
-    use serde_json::json;
-
-    fn state() -> AppState {
-        let conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
-    }
-
-    async fn post(st: &AppState, path: &str, body: Value) -> Result<Value, ApiError> {
-        route(
-            st,
-            ApiRequest {
-                method: "POST".into(),
-                path: path.into(),
-                body: Some(body),
-            },
-        )
-        .await
-    }
-
-    fn b64(bytes: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    }
-
-    /// Synthetic PaperMetadata via serde (the app crate has no chrono dep).
-    fn meta(source_id: &str) -> PaperMetadata {
-        serde_json::from_value(json!({
-            "source_id": source_id,
-            "version": 1,
-            "title": "T",
-            "authors": ["A"],
-            "published": "2024-01-01",
-            "summary": "S",
-        }))
+fn save(st: &AppState, source_id: &str) -> String {
+    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta(source_id), None))
         .unwrap()
-    }
+        .0
+}
 
-    #[tokio::test]
-    async fn attach_non_pdf_is_400() {
-        let st = state();
-        // A paper must exist (the 404 check precedes the magic-byte check).
-        let sid = st
-            .with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.99999"), None))
-            .unwrap()
-            .0;
-        let path = format!("/api/papers/{}/pdf", sid);
-        let err = route(
-            &st,
-            ApiRequest {
-                method: "PUT".into(),
-                path,
-                body: Some(json!({ "file_b64": b64(b"not a pdf") })),
-            },
-        )
+#[tokio::test]
+async fn attach_non_pdf_is_400() {
+    let st = state();
+    // A paper must exist (the 404 check precedes the magic-byte check).
+    let sid = save(&st, "arxiv:2204.99999");
+    let body = json!({ "file_b64": b64(b"not a pdf") });
+    let err = req(&st, "PUT", &format!("/api/papers/{sid}/pdf"), Some(body))
         .await
         .unwrap_err();
-        assert_eq!(err.status, 400);
-        assert_eq!(err.detail, "Not a valid PDF");
-    }
+    assert_eq!(err.status, 400);
+    assert_eq!(err.detail, "Not a valid PDF");
+}
 
-    /// Regression: pdf_dir may not exist yet on a fresh install (nothing creates
-    /// it at startup) — attach must create it, not 500 with os error 2.
-    #[tokio::test]
-    async fn attach_creates_missing_pdf_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let pdf_dir = dir.path().join("pdfs");
-        let conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        let st = AppState::from_parts(conn, pdf_dir.clone(), std::env::temp_dir());
-        let sid = st
-            .with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.99998"), None))
-            .unwrap()
-            .0;
-        let path = format!("/api/papers/{}/pdf", sid);
-        let ok = route(
-            &st,
-            ApiRequest {
-                method: "PUT".into(),
-                path,
-                body: Some(json!({ "file_b64": b64(b"%PDF-1.4 test") })),
-            },
-        )
+/// Regression: pdf_dir may not exist yet on a fresh install (nothing creates
+/// it at startup); attach must create it, not 500 with os error 2.
+#[tokio::test]
+async fn attach_creates_missing_pdf_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf_dir = dir.path().join("pdfs");
+    let conn = storage::open_in_memory().unwrap();
+    storage::init_db(&conn).unwrap();
+    let st = AppState::from_parts(conn, pdf_dir.clone(), std::env::temp_dir());
+    let sid = save(&st, "arxiv:2204.99998");
+    let body = json!({ "file_b64": b64(b"%PDF-1.4 test") });
+    let ok = req(&st, "PUT", &format!("/api/papers/{sid}/pdf"), Some(body))
         .await
         .unwrap();
-        assert_eq!(ok, json!({ "ok": true }));
-        assert!(pdf_dir
-            .join(pdf_on_disk_name("arxiv:2204.99998", 1))
-            .is_file());
-    }
+    assert_eq!(ok, json!({ "ok": true }));
+    assert!(pdf_dir
+        .join(pdf_on_disk_name("arxiv:2204.99998", 1))
+        .is_file());
+}
 
-    #[tokio::test]
-    async fn attach_missing_paper_is_404() {
-        let st = state();
-        let err = route(
-            &st,
-            ApiRequest {
-                method: "PUT".into(),
-                path: "/api/papers/arxiv:ghost/pdf".into(),
-                body: Some(json!({ "file_b64": b64(b"%PDF-1.4\n") })),
-            },
-        )
+#[tokio::test]
+async fn attach_missing_paper_is_404() {
+    let body = json!({ "file_b64": b64(b"%PDF-1.4\n") });
+    let err = req(&state(), "PUT", "/api/papers/arxiv:ghost/pdf", Some(body))
         .await
         .unwrap_err();
-        assert_eq!(err.status, 404);
-        assert_eq!(err.detail, "Paper arxiv:ghost not found");
-    }
+    assert_eq!(err.status, 404);
+    assert_eq!(err.detail, "Paper arxiv:ghost not found");
+}
 
-    #[tokio::test]
-    async fn import_bibtex_one_entry_saves_one() {
-        let bib = b"@article{k, title={A Title}, author={Ada Lovelace}, year={1843}}";
+#[tokio::test]
+async fn import_pdf_non_pdf_is_400() {
+    let err = post(
+        &state(),
+        "/api/papers/import/pdf",
+        json!({ "file_b64": b64(b"hello") }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.detail, "File does not appear to be a valid PDF");
+}
+
+#[tokio::test]
+async fn import_bibtex_one_entry_saves_one() {
+    let bib = b"@article{k, title={A Title}, author={Ada Lovelace}, year={1843}}";
+    let out = post(
+        &state(),
+        "/api/papers/import/bibtex",
+        json!({ "file_b64": b64(bib) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["saved_count"], json!(1));
+    assert_eq!(out["source_ids"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn import_bibtex_unknown_project_is_404() {
+    let bib = b"@article{k, title={T}, author={A}, year={2020}}";
+    let err = post(
+        &state(),
+        "/api/papers/import/bibtex",
+        json!({ "file_b64": b64(bib), "project_id": 9999 }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 404);
+    assert_eq!(err.detail, "Project 9999 not found");
+}
+
+#[tokio::test]
+async fn bad_base64_is_400() {
+    let err = post(
+        &state(),
+        "/api/papers/import/bibtex",
+        json!({ "file_b64": "!!! not valid base64 !!!" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+}
+
+/// A remote peer may upload bytes but never name a file on the server.
+#[tokio::test]
+async fn remote_callers_cannot_send_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let bib = dir.path().join("x.bib");
+    std::fs::write(&bib, "@article{k, title={T}, author={A}, year={2020}}").unwrap();
+    let st = state();
+    let call = |body| ApiRequest {
+        method: "POST".into(),
+        path: "/api/papers/import/bibtex".into(),
+        body: Some(body),
+    };
+    let err = route_remote(&st, call(json!({ "path": bib })))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(err.detail.contains("file_b64"), "{}", err.detail);
+    // The local door reads the same path.
+    let out = post(&st, "/api/papers/import/bibtex", json!({ "path": bib }))
+        .await
+        .unwrap();
+    assert_eq!(out["saved_count"], json!(1));
+}
+
+#[tokio::test]
+async fn recognize_classifies_without_network() {
+    let st = state();
+    for (input, want) in [
+        (
+            "https://arxiv.org/pdf/2204.12985v4.pdf",
+            json!({ "kind": "arxiv_id", "value": "2204.12985v4" }),
+        ),
+        (
+            "https://doi.org/10.1000/xyz",
+            json!({ "kind": "doi", "value": "10.1000/xyz" }),
+        ),
+        (
+            "https://example.com/foo.pdf",
+            json!({ "kind": "direct_pdf_url", "value": "https://example.com/foo.pdf" }),
+        ),
+        ("gibberish", json!({ "kind": "unrecognized" })),
+    ] {
+        let path = format!("/api/papers/import/recognize?input={input}");
+        assert_eq!(req(&st, "GET", &path, None).await.unwrap(), want, "{input}");
+    }
+}
+
+#[tokio::test]
+async fn import_pdf_url_rejects_empty_and_private_urls_offline() {
+    let st = state();
+    let err = post(&st, "/api/papers/import/pdf-url", json!({ "url": "  " }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 422);
+    // The SSRF guard vetoes an IP-literal private host before any request.
+    let err = post(
+        &st,
+        "/api/papers/import/pdf-url",
+        json!({ "url": "http://169.254.169.254/x.pdf" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 422, "{}", err.detail);
+    assert!(err.detail.contains("disallowed"), "{}", err.detail);
+}
+
+#[tokio::test]
+async fn import_pdf_url_unknown_project_fails_before_fetch() {
+    // A bad project_id must 404 without touching the network (private-host
+    // URL would otherwise be vetoed with a different error).
+    let err = post(
+        &state(),
+        "/api/papers/import/pdf-url",
+        json!({ "url": "http://127.0.0.1/x.pdf", "project_id": 9999 }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 404);
+    assert_eq!(err.detail, "Project 9999 not found");
+}
+
+#[tokio::test]
+async fn import_preview_bad_archive_is_400() {
+    // Valid base64, but the bytes are not a .lxproj zip.
+    let err = post(
+        &state(),
+        "/api/projects/import",
+        json!({ "file_b64": b64(b"not a zip"), "preview": true }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+}
+
+#[tokio::test]
+async fn import_bad_on_conflict_is_422() {
+    let err = post(
+        &state(),
+        "/api/projects/import",
+        json!({ "file_b64": b64(b"x"), "on_conflict": "replace" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 422);
+}
+
+/// Export writes the archive, then preview and import read it back.
+#[tokio::test]
+async fn export_then_import_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state();
+    let p = post(&st, "/api/projects", json!({ "name": "Round" }))
+        .await
+        .unwrap();
+    let pid = p["id"].as_i64().unwrap();
+    let dest = dir.path().join("out");
+    let out = post(
+        &st,
+        &format!("/api/projects/{pid}/export"),
+        json!({ "dest_path": dest }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["project_id"], json!(pid));
+    let written = std::path::PathBuf::from(out["path"].as_str().unwrap());
+    assert_eq!(written, dest.with_extension("lxproj"));
+    let file_b64 = b64(&std::fs::read(&written).unwrap());
+    let prev = post(
+        &st,
+        "/api/projects/import",
+        json!({ "file_b64": file_b64, "preview": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prev["project_name"], json!("Round"));
+    let imported = post(&st, "/api/projects/import", json!({ "path": written }))
+        .await
+        .unwrap();
+    assert!(imported["project_id"].is_i64(), "{imported}");
+}
+
+#[tokio::test]
+async fn text_exports_add_the_default_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state();
+    let p = post(&st, "/api/projects", json!({ "name": "P" }))
+        .await
+        .unwrap();
+    let pid = p["id"].as_i64().unwrap();
+    for (fmt, ext) in [("bibtex", "bib"), ("obsidian", "md"), ("zotero", "json")] {
+        let dest = dir.path().join(fmt);
         let out = post(
-            &state(),
-            "/api/papers/import/bibtex",
-            json!({ "file_b64": b64(bib) }),
+            &st,
+            &format!("/api/projects/{pid}/export/{fmt}"),
+            json!({ "dest_path": dest }),
         )
         .await
         .unwrap();
-        assert_eq!(out["saved_count"], json!(1));
-        assert_eq!(out["source_ids"].as_array().unwrap().len(), 1);
+        assert_eq!(out["path"], json!(dest.with_extension(ext)), "{fmt}");
+        assert!(dest.with_extension(ext).is_file(), "{fmt}");
     }
+    let err = post(
+        &st,
+        "/api/projects/999/export/bibtex",
+        json!({ "dest_path": dir.path().join("x") }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, 404);
+}
 
-    #[tokio::test]
-    async fn import_bibtex_unknown_project_is_404() {
-        let bib = b"@article{k, title={T}, author={A}, year={2020}}";
-        let err = post(
-            &state(),
-            "/api/papers/import/bibtex",
-            json!({ "file_b64": b64(bib), "project_id": 9999 }),
-        )
+/// `paper ref` mints a handle; `ref resolve` reports each input in order.
+#[tokio::test]
+async fn refs_resolve_each_input_in_order() {
+    let st = state();
+    save(&st, "arxiv:A");
+    let handle = req(&st, "GET", "/api/papers/arxiv:A/ref", None)
         .await
-        .unwrap_err();
-        assert_eq!(err.status, 404);
-        assert_eq!(err.detail, "Project 9999 not found");
-    }
-
-    #[tokio::test]
-    async fn bad_base64_is_400() {
-        let err = post(
-            &state(),
-            "/api/papers/import/bibtex",
-            json!({ "file_b64": "!!! not valid base64 !!!" }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status, 400);
-    }
-
-    #[tokio::test]
-    async fn recognize_classifies_without_network() {
-        let st = state();
-        for (input, want) in [
-            (
-                "https://arxiv.org/pdf/2204.12985v4.pdf",
-                json!({ "kind": "arxiv_id", "value": "2204.12985v4" }),
-            ),
-            (
-                "https://doi.org/10.1000/xyz",
-                json!({ "kind": "doi", "value": "10.1000/xyz" }),
-            ),
-            (
-                "https://example.com/foo.pdf",
-                json!({ "kind": "direct_pdf_url", "value": "https://example.com/foo.pdf" }),
-            ),
-            ("gibberish", json!({ "kind": "unrecognized" })),
-        ] {
-            let out = post(
-                &st,
-                "/api/papers/import/recognize",
-                json!({ "input": input }),
-            )
-            .await
-            .unwrap();
-            assert_eq!(out, want, "{input}");
-        }
-    }
-
-    #[tokio::test]
-    async fn import_pdf_url_rejects_empty_and_private_urls_offline() {
-        let st = state();
-        let err = post(&st, "/api/papers/import/pdf-url", json!({ "url": "  " }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, 422);
-        // The SSRF guard vetoes an IP-literal private host before any request.
-        let err = post(
-            &st,
-            "/api/papers/import/pdf-url",
-            json!({ "url": "http://169.254.169.254/x.pdf" }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status, 422);
-        assert!(err.detail.contains("disallowed"), "{}", err.detail);
-    }
-
-    #[tokio::test]
-    async fn import_pdf_url_unknown_project_fails_before_fetch() {
-        // A bad project_id must 404 without touching the network (private-host
-        // URL would otherwise be vetoed with a different error).
-        let err = post(
-            &state(),
-            "/api/papers/import/pdf-url",
-            json!({ "url": "http://127.0.0.1/x.pdf", "project_id": 9999 }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status, 404);
-        assert_eq!(err.detail, "Project 9999 not found");
-    }
-
-    #[tokio::test]
-    async fn import_preview_bad_archive_is_400() {
-        // Valid base64, but the bytes are not a .lxproj zip → preview_import errors → 400.
-        let err = post(
-            &state(),
-            "/api/projects/import/preview",
-            json!({ "file_b64": b64(b"not a zip") }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status, 400);
-    }
-
-    #[tokio::test]
-    async fn import_commit_bad_on_conflict_is_422() {
-        let err = post(
-            &state(),
-            "/api/projects/import/commit",
-            json!({ "file_b64": b64(b"x"), "on_conflict": "replace" }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status, 422);
-    }
+        .unwrap();
+    let r = handle["ref"].as_str().unwrap();
+    assert!(
+        r.starts_with("linxiv://paper/") && r.ends_with("?v=1"),
+        "{r}"
+    );
+    let path = format!(
+        "/api/refs/resolve?refs={},junk",
+        r.replace('?', "%3F").replace('=', "%3D")
+    );
+    let out = req(&st, "GET", &path, None).await.unwrap();
+    assert_eq!(out[0]["status"], "current");
+    assert_eq!(out[0]["source_id"], "arxiv:A");
+    assert_eq!(out[1]["status"], "malformed");
+    assert_eq!(out[1]["ref"], "junk");
 }

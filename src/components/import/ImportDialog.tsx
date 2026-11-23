@@ -7,7 +7,7 @@ import {
   importPdf,
   commitImport,
   previewImport,
-  type ImportPreviewResponse,
+  type ImportPreview,
 } from "../../api/exportImport";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
@@ -34,7 +34,7 @@ interface QueueEntry {
   uid: number;
   file: File;
   kind: KnownFileKind;
-  preview?: ImportPreviewResponse;
+  preview?: ImportPreview;
   onConflict: "merge" | "overwrite";
 }
 

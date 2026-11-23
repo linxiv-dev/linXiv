@@ -4,31 +4,105 @@
 //! records each non-empty clause term, gated on `search_history_enabled` and capped
 //! by `search_history_max` (ADR 0010: shared by every surface, not the route).
 
+use clap::Args;
 use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::config::UserSettings;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
+use crate::models::OkReceipt;
+use crate::op::{json_arg, register_op, Op};
 use crate::storage::queries::{search_history, search_state as q};
 
-/// The Search page's working set — one saved row, overwritten on each save.
-#[derive(Debug, Default, Clone)]
-pub struct SavedSearch {
+/// Past search terms starting with a prefix, newest first
+#[derive(Op, Args, Deserialize, JsonSchema)]
+// Noun `search_state`: bare `search` is the source-search alias.
+#[op(GET "/api/search/history", noun = search_state, verb = history, run = history, remote = Read)]
+pub struct SearchHistory {
+    /// Term prefix; empty matches every term.
+    #[arg(long, default_value = "")]
+    #[serde(default)]
+    pub prefix: String,
+    /// Suggestions to return (1 to 50)
+    #[arg(long, default_value_t = default_history_limit())]
+    #[serde(default = "default_history_limit")]
+    pub limit: i64,
+}
+
+fn default_history_limit() -> i64 {
+    10
+}
+
+pub fn history(conn: &Connection, p: &SearchHistory) -> Result<SearchHistoryResponse> {
+    if !(1..=50).contains(&p.limit) {
+        return Err(CoreError::Validation(
+            "limit must be an integer between 1 and 50".into(),
+        ));
+    }
+    Ok(SearchHistoryResponse {
+        suggestions: suggestions(conn, &p.prefix, p.limit)?,
+    })
+}
+
+/// The saved Search page state, or null
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/search/state", noun = search_state, verb = get, run = get_state, remote = Read)]
+pub struct SearchGetState {}
+
+pub fn get_state(conn: &Connection) -> Result<SearchStateResponse> {
+    Ok(SearchStateResponse { state: load(conn)? })
+}
+
+/// Save the Search page working set (one row, overwritten) and record its terms
+#[derive(Op, Args, Deserialize, JsonSchema, Debug, Default, Clone)]
+#[op(POST "/api/search/state", noun = search_state, verb = save, run = save_state,
+     remote = Write)]
+pub struct SearchSaveState {
+    /// Search clauses, each a JSON object.
+    #[arg(long, value_parser = json_arg::<Map<String, Value>>)]
+    #[serde(default)]
     pub clauses: Vec<Map<String, Value>>,
+    #[arg(long, default_value = "arxiv")]
+    #[serde(default = "default_source")]
     pub source: String,
+    #[arg(long, default_value_t = 25)]
+    #[serde(default = "default_max_results")]
     pub max_results: i64,
+    /// Result rows, each a JSON value.
+    #[arg(long, value_parser = json_arg::<Value>)]
+    #[serde(default)]
     pub results: Vec<Value>,
+    #[arg(long)]
+    #[serde(default)]
     pub saved_ids: Vec<String>,
+    /// Sort preferences as a JSON object.
+    #[arg(long, value_parser = json_arg::<Map<String, Value>>)]
+    #[serde(default)]
     pub sort_prefs: Option<Map<String, Value>>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+fn default_source() -> String {
+    "arxiv".into()
+}
+
+fn default_max_results() -> i64 {
+    25
+}
+
+pub fn save_state(conn: &Connection, p: &SearchSaveState) -> Result<OkReceipt> {
+    save(conn, p)?;
+    Ok(OkReceipt { ok: true })
+}
+
+#[derive(Debug, Clone, serde::Serialize, JsonSchema, ts_rs::TS)]
 pub struct SearchHistoryResponse {
     pub suggestions: Vec<String>,
 }
 
-/// `GET /api/search/state` envelope — the saved blob (untyped JSON) or `null`.
-#[derive(Debug, Clone, serde::Serialize)]
+/// `search-state get` envelope: the saved blob (untyped JSON) or `null`.
+#[derive(Debug, Clone, serde::Serialize, JsonSchema)]
 pub struct SearchStateResponse {
     pub state: Option<Value>,
 }
@@ -46,7 +120,7 @@ pub fn load(conn: &Connection) -> Result<Option<Value>> {
 /// Record each non-empty clause term to history (when enabled), then overwrite the
 /// saved state. History failures are not swallowed — a full history table is a real
 /// fault, not a cosmetic one.
-pub fn save(conn: &Connection, s: &SavedSearch) -> Result<()> {
+pub fn save(conn: &Connection, s: &SearchSaveState) -> Result<()> {
     let settings = UserSettings::load()?;
     let enabled = settings
         .get("search_history_enabled")
@@ -98,7 +172,7 @@ mod tests {
 
         save(
             &conn,
-            &SavedSearch {
+            &SearchSaveState {
                 clauses: vec![clause("manifold"), clause("   ")],
                 source: "arxiv".into(),
                 max_results: 25,

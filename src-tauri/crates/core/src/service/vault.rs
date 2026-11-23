@@ -34,7 +34,7 @@ fn io(e: std::io::Error) -> CoreError {
 // contract keeps them required, so they are NOT ts(optional).
 
 /// One vault FS RPC op — the request body of `POST /api/editor/vault/{note_id}/fs`.
-#[derive(Debug, Clone, Deserialize, ts_rs::TS)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum FsOp {
     List {
@@ -67,7 +67,7 @@ pub enum FsOp {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DirEntry {
     pub name: String,
     /// The guest re-joins each basename to the parent.
@@ -76,7 +76,7 @@ pub struct DirEntry {
 }
 
 /// `POST /api/editor/vault/{note_id}/fs` response; the write ops all answer `ok`.
-#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum FsResult {
     List { entries: Vec<DirEntry> },

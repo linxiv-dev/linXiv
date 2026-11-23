@@ -150,16 +150,13 @@ pub(crate) fn render() -> String {
     out.push_str(&decl::<linxiv_core::service::project::RemovedFromProjects>());
     out.push_str(&decl::<OkReceipt>());
     out.push_str(&decl::<linxiv_core::service::paper_import::PaperImportResult>());
-    out.push_str(&decl::<
-        linxiv_core::service::export_import::ImportPreviewResponse,
-    >());
     out.push_str(&decl::<linxiv_core::service::export_import::ImportedProject>());
+    out.push_str(&decl::<linxiv_core::service::export_import::OnConflict>());
+    out.push_str(&decl::<linxiv_core::service::import_ops::ProjectImportReply>());
+    out.push_str(&decl::<linxiv_core::service::import_ops::ExportedFile>());
     out.push_str(&decl::<linxiv_core::service::files::SavedPdfListing>());
     out.push_str(&decl::<linxiv_core::service::files::DeletedPdf>());
     // Library-organization route group (route/{projects,tags,authors}.rs).
-    out.push_str(&decl::<ProjectsResponse>());
-    out.push_str(&decl::<CreatedProject>());
-    out.push_str(&decl::<linxiv_core::service::project::BulkAddReceipt>());
     out.push_str(&decl::<linxiv_core::service::tag::TagsResponse>());
     out.push_str(&decl::<linxiv_core::service::tag::TagDetail>());
     out.push_str(&decl::<AuthorMergeResponse>());
@@ -168,13 +165,13 @@ pub(crate) fn render() -> String {
     // sources/notes/reading-status/annotations route envelopes
     out.push_str(&decl::<PaperMetadata>());
     out.push_str(&decl::<DoiSaveResponse>());
-    out.push_str(&decl::<linxiv_core::service::note::NoteListResponse>());
-    out.push_str(&decl::<linxiv_core::service::note::NoteGetResponse>());
     out.push_str(&decl::<linxiv_core::service::note::DeletedNote>());
     out.push_str(&decl::<
-        linxiv_core::service::annotation::AnnotationListResponse,
+        linxiv_core::service::annotation_ops::UpdatedAnnotation,
     >());
-    out.push_str(&decl::<linxiv_core::service::annotation::CreatedAnnotation>());
+    out.push_str(&decl::<
+        linxiv_core::service::annotation_ops::DeletedAnnotation,
+    >());
     out.push_str(&decl::<
         linxiv_core::service::reading_list::ReadingStatusesResponse,
     >());
@@ -201,44 +198,21 @@ pub(crate) fn render() -> String {
     >());
     out.push_str(&decl::<linxiv_core::service::trash::HardDeletedPaper>());
     out.push_str(&decl::<linxiv_core::service::trash::RestoredProject>());
+    out.push_str(&decl::<linxiv_core::service::project_ops::AddedPapers>());
     out.push_str(&decl::<linxiv_core::service::trash::HardDeletedProject>());
     // Request bodies — the shapes the frontend SENDS, from the route files'
     // `parse_body` structs. Share's bodies stay hand-parsed (bespoke per-field
-    // 422 contract); SearchStateBody and the free-form settings patch carry
-    // untyped JSON and stay hand-written in src/types/api.ts.
+    // 422 contract); the search-state save body carries untyped JSON and stays
+    // hand-written in src/types/api.ts.
     out.push_str(&decl::<linxiv_core::service::paper::RepairFields>());
-    out.push_str(&decl::<crate::route::versions::VersionsCheckBody>());
-    out.push_str(&decl::<crate::route::versions::VersionsAckBody>());
-    out.push_str(&decl::<crate::route::uploads::UploadPdfBody>());
-    out.push_str(&decl::<crate::route::uploads::ImportPdfBody>());
-    out.push_str(&decl::<crate::route::uploads::RecognizeBody>());
-    out.push_str(&decl::<crate::route::uploads::ImportPdfUrlBody>());
     out.push_str(&decl::<linxiv_core::recognize::RecognizedInput>());
-    out.push_str(&decl::<crate::route::uploads::ImportBibtexBody>());
-    out.push_str(&decl::<crate::route::uploads::ImportPreviewBody>());
-    out.push_str(&decl::<crate::route::uploads::ImportCommitBody>());
-    out.push_str(&decl::<crate::route::orcid::OrcidBackfillBody>());
-    out.push_str(&decl::<crate::route::feed::FeedDismissBody>());
-    out.push_str(&decl::<crate::route::feed::FeedRuleCreateBody>());
-    out.push_str(&decl::<crate::route::editor::CreateEditorProjectBody>());
-    out.push_str(&decl::<crate::route::settings::EnvPatchBody>());
-    out.push_str(&decl::<crate::route::notes::NoteCreateBody>());
-    out.push_str(&decl::<crate::route::notes::NoteUpdateBody>());
-    out.push_str(&decl::<crate::route::annotations::AnnotationCreateBody>());
-    out.push_str(&decl::<crate::route::annotations::AnnotationUpdateBody>());
-    out.push_str(&decl::<crate::route::reading_status::ReadingStatusPutBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectCreateBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectUpdateBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectAddPaperBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectAddPapersBulkBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectExportBody>());
     // Op params structs that derive `TS`, in path order.
     let mut ops: Vec<_> = linxiv_core::op::OPS.iter().collect();
     ops.sort_by_key(|o| (o.path, o.method));
     for d in ops.iter().filter_map(|o| (o.ts)(&cfg())) {
         out.push_str(&export(d));
     }
-    // Editor vault filesystem RPC (route/editor.rs) — request op + response.
+    // Editor vault filesystem RPC (the `editor fs` op): request op + response.
     out.push_str(&decl::<linxiv_core::service::vault::FsOp>());
     out.push_str(&decl::<linxiv_core::service::vault::DirEntry>());
     out.push_str(&decl::<linxiv_core::service::vault::FsResult>());
@@ -284,15 +258,14 @@ pub(crate) fn render() -> String {
     out.push_str(&decl::<crate::route::share::SharedPdfSaved>());
     out.push_str(&decl::<crate::share_sync::SyncDirection>());
     out.push_str(&decl::<crate::share_sync::ShareSettings>());
-    out.push_str(&decl::<crate::route::history::DeviceActor>());
-    out.push_str(&decl::<crate::route::history::ChangeRow>());
-    out.push_str(&decl::<crate::route::history::Timeline>());
-    out.push_str(&decl::<crate::route::history::PaperChange>());
-    out.push_str(&decl::<crate::route::history::EntryChange>());
-    out.push_str(&decl::<crate::route::history::FieldChange>());
-    out.push_str(&decl::<crate::route::history::HistoryDiff>());
-    out.push_str(&decl::<crate::route::history::RestoredToChange>());
-    out.push_str(&decl::<crate::route::history::RestoreBody>());
+    out.push_str(&decl::<crate::history::DeviceActor>());
+    out.push_str(&decl::<crate::history::ChangeRow>());
+    out.push_str(&decl::<crate::history::Timeline>());
+    out.push_str(&decl::<crate::history::PaperChange>());
+    out.push_str(&decl::<crate::history::EntryChange>());
+    out.push_str(&decl::<crate::history::FieldChange>());
+    out.push_str(&decl::<crate::history::HistoryDiff>());
+    out.push_str(&decl::<crate::history::RestoredToChange>());
     out.push_str(&decl::<crate::share_sync::SyncRole>());
     out.push_str(&decl::<crate::share_sync::SyncReason>());
     out.push_str(&decl::<crate::share_sync::SyncSkipped>());

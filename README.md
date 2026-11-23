@@ -103,8 +103,8 @@ git submodule update --init --recursive
 - **Notes & PDF annotations** — Attach freeform notes and PDF highlight annotations to papers, optionally scoped to a project.
 - **Tags** — Tag papers and projects; list and manage the full tag set.
 - **PDF management** — Download PDFs, import local PDFs (with first-page text and metadata extraction via native PDFium), and track total storage usage.
-- **Full-text search** — Pull an arXiv paper's TeX source into a local SQLite FTS5 index, from the paper page, the CLI (`linxiv paper fetch-source` / `index-sources`), or the `fetch_full_text` MCP tool; non-arXiv papers take their text from a file via `linxiv paper set-text` or the `set_full_text` MCP tool. Library search then matches the paper's body, not just its metadata.
-- **Import / export** — Import and export projects as `.lxproj` archives, import BibTeX (`.bib`), and export projects to BibTeX, Obsidian-flavored Markdown, or Zotero CSL JSON. Zotero CSL JSON import is CLI- and MCP-only (`linxiv zotero import` / the `import_zotero` MCP tool).
+- **Full-text search** — Pull an arXiv paper's TeX source into a local SQLite FTS5 index, from the paper page, the CLI (`linxiv paper fetch-source` / `index-sources`), or the `paper_fetch_source` MCP tool; non-arXiv papers take their text from a file via `linxiv paper set-text` or the `paper_set_text` MCP tool. Library search then matches the paper's body, not just its metadata.
+- **Import / export** — Import and export projects as `.lxproj` archives, import BibTeX (`.bib`), and export projects to BibTeX, Obsidian-flavored Markdown, or Zotero CSL JSON. Zotero CSL JSON import has no GUI button yet (`linxiv zotero import` / the `zotero_import` MCP tool).
 - **Interactive graph** — Force-directed network of papers, authors and tags (Cytoscape rendering a d3-force layout), with real-time force controls and filter panels.
 - **TeX rendering** — MathJax renders LaTeX math in titles and abstracts, bundled locally for full offline use.
 - **CLI & MCP server** — A headless `linxiv` CLI and an `linxiv-mcp` MCP server expose the same library over the terminal and to LLM clients such as Claude.
@@ -204,7 +204,7 @@ Covers papers, tags, projects, notes, PDF annotations, PDFs, DOI resolution, the
 
 ## MCP server
 
-`linxiv-mcp` is a stdio MCP server exposing ~75 tools (search, fetch, papers, projects, tags, notes, annotations, PDFs, trash, authors, import/export, settings, stats) so an MCP client like Claude can drive your library directly. `paper_ref` returns a citation handle `linxiv://paper/{source_fk}?v={version}` pinned to a stored version; paste it into notes and pass handles to `resolve_refs` to check each one is still current, stale, or unknown.
+`linxiv-mcp` is a stdio MCP server exposing one tool per API operation (search, fetch, papers, projects, tags, notes, annotations, PDFs, trash, authors, import/export, settings, stats) so an MCP client like Claude can drive your library directly. `paper_ref` returns a citation handle `linxiv://paper/{source_fk}?v={version}` pinned to a stored version; paste it into notes and pass handles to `ref_resolve` to check each one is still current, stale, or unknown.
 
 The simplest path is to install the desktop app and use **Settings → Integrations**, which registers the bundled server with a detected client.
 
@@ -240,7 +240,7 @@ build the repo's `Dockerfile`; a bearer token gates the API when it
 binds beyond loopback, and `GET /admin` serves a small management page.
 Setup steps, a ready-made compose file, the environment reference, and
 relay configuration: [docs/headless](docs/headless/README.md). Every
-route is listed in [docs/api.md](docs/api.md), generated from the router.
+operation is described at `GET /api/openapi.json`.
 
 ## Unofficial server implementation with extra feautres
 An great community project is [ToledoEM's linXiv-web](https://github.com/ToledoEM/linXiv-web)

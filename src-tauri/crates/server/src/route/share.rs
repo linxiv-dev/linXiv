@@ -27,7 +27,7 @@ use linxiv_share::{
 };
 
 use crate::p2p_config::{self, RelaySetting};
-use crate::route::{parse_query, path_i64, split_segments, to_value, ApiError, ApiRequest, ReqCtx};
+use crate::route::{path_i64, split_segments, to_value, ApiError, ApiRequest, ReqCtx};
 use crate::share_sync;
 use crate::state::AppState;
 
@@ -205,15 +205,7 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
 
 impl From<ShareError> for ApiError {
     fn from(e: ShareError) -> Self {
-        let status = match &e {
-            ShareError::NotFound(_) => 404,
-            ShareError::Core(c) => c.http_status(),
-            ShareError::Transport(_) => 502,
-            ShareError::TooLarge(_) => 413,
-            ShareError::RoleConflict | ShareError::LastReader => 409,
-            ShareError::Io(_) | ShareError::Crdt(_) => 500,
-        };
-        ApiError::new(status, e.to_string())
+        linxiv_core::error::CoreError::from(e).into()
     }
 }
 
@@ -487,14 +479,12 @@ async fn dispatch_inner(
     spawn_sync: &(dyn Fn() + Sync),
     req: ApiRequest,
 ) -> Result<Value, ApiError> {
-    let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    let raw_path = req.path.split('?').next().unwrap_or("");
     let segs = split_segments(raw_path);
-    let query = parse_query(raw_query);
     let s: Vec<&str> = segs.iter().map(String::as_str).collect();
     let ctx = ReqCtx {
         method: req.method.as_str(),
         segs: &s,
-        query: &query,
         body: req.body.as_ref(),
     };
 
@@ -2580,7 +2570,6 @@ async fn shared_pdf(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::collections::HashMap;
 
     use chrono::NaiveDate;
     use linxiv_core::models::{PaperIn, ProjectIn};
@@ -2672,12 +2661,10 @@ mod tests {
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
         let segs = split_segments(path);
-        let query: HashMap<String, String> = HashMap::new();
         let s: Vec<&str> = segs.iter().map(String::as_str).collect();
         let ctx = ReqCtx {
             method,
             segs: &s,
-            query: &query,
             body,
         };
         handle(state, share, &ctx).expect("share arm matched")

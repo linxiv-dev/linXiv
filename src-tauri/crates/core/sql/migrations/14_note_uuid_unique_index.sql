@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX IF NOT EXISTS idx_note_uuid_unique ON NOTE (NOTE_UUID)

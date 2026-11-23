@@ -15,7 +15,7 @@ use crate::route::{ApiError, ApiRequest};
 pub const MAX_BODY: usize = 200 * 1024 * 1024;
 
 /// Every non-2xx JSON body: `{"detail": …}`, the router's error envelope.
-#[derive(Serialize)]
+#[derive(Serialize, schemars::JsonSchema)]
 pub struct Detail {
     pub detail: String,
 }

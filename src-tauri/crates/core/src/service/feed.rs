@@ -93,19 +93,19 @@ impl FeedPage {
 }
 
 /// `GET /api/feed` envelope; `entries` are untyped cached blobs, so the TS type stays hand-written.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub struct FeedResponse {
     pub title: String,
     pub entries: Vec<Value>,
     pub saved_arxiv_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct FeedRulesResponse {
     pub rules: Vec<FilterRule>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct CreatedFeedRule {
     pub rule_id: i64,
 }

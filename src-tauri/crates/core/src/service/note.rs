@@ -49,19 +49,9 @@ pub fn get_required(conn: &Connection, note_id: i64) -> Result<NoteDetails> {
 }
 
 /// Delete-note wire envelope, shared by all three surfaces.
-#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedNote {
     pub deleted_note_id: i64,
-}
-
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
-pub struct NoteListResponse {
-    pub notes: Vec<NoteDetails>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
-pub struct NoteGetResponse {
-    pub note: NoteDetails,
 }
 
 /// Every note, CREATED_AT ASC.

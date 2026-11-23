@@ -4,17 +4,22 @@
 //! newer than the max already stored via the EXISTING write path
 //! (`write_paper_version_in_tx`, what `save_paper_metadata` wraps).
 //!
-//! Each adapter (route, CLI, MCP) runs one pass as `try_begin_check` →
+//! The `version check` op runs one pass as `try_begin_check` →
 //! `stale_candidates` → one batched `fetch_latest` → `apply_results`.
 //! Everything but that one network hop is sync + unit-testable offline.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use clap::Args;
 use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
 use crate::models::{OkReceipt, PaperMetadata};
+use crate::op::{register_op, Host, Op};
 use crate::storage::db::transaction;
 use crate::storage::queries::paper as store;
 pub use crate::storage::queries::version_check::{
@@ -55,13 +60,13 @@ pub fn try_begin_check() -> Option<CheckGuard> {
     (!CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst)).then_some(CheckGuard(()))
 }
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct VersionCheckResponse {
     pub checked: usize,
     pub new_versions: Vec<NewVersion>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct NewVersionsResponse {
     pub new_versions: Vec<NewVersion>,
 }
@@ -142,6 +147,70 @@ pub fn apply_results(
         }
     }
     Ok(found)
+}
+
+fn default_limit() -> i64 {
+    DEFAULT_LIMIT
+}
+
+/// Poll arXiv for new versions of the stalest saved papers
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/versions/check", noun = version, verb = check, run = check, remote = Provider,
+     alias(versions, check))]
+pub struct VersionCheck {
+    /// Papers to poll in this pass (1 to 100)
+    #[arg(long, default_value_t = DEFAULT_LIMIT)]
+    #[serde(default = "default_limit")]
+    #[ts(as = "Option<i64>", optional)]
+    pub limit: i64,
+}
+
+/// One pass: candidates, one batched arXiv call with no DB lock held, then apply.
+pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> {
+    let limit = validate_limit(p.limit)?;
+    let Some(_guard) = try_begin_check() else {
+        return Err(CoreError::Conflict(CHECK_BUSY_MSG.into()));
+    };
+    let candidates = host
+        .blocking(move |conn| stale_candidates(conn, limit))
+        .await?;
+    let fetched = fetch_latest(&candidates).await?;
+    let checked = candidates.len();
+    let new_versions = host
+        .blocking(move |conn| apply_results(conn, &candidates, &fetched))
+        .await?;
+    Ok(VersionCheckResponse {
+        checked,
+        new_versions,
+    })
+}
+
+/// List papers with an unacknowledged new version
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/versions/new", noun = version, verb = new, run = list_new, remote = Read,
+     alias(versions, new))]
+pub struct VersionNew {}
+
+pub fn list_new(conn: &Connection) -> Result<NewVersionsResponse> {
+    Ok(NewVersionsResponse {
+        new_versions: list_new_versions(conn)?,
+    })
+}
+
+/// Clear the new-version flag on one paper
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/versions/ack", noun = version, verb = ack, run = ack_op, remote = Write,
+     alias(versions, ack))]
+pub struct VersionAck {
+    /// Paper source id (e.g. arxiv:2204.12985).
+    pub source_id: String,
+}
+
+pub fn ack_op(conn: &Connection, p: &VersionAck) -> Result<OkReceipt> {
+    ack_flagged(
+        conn,
+        crate::service::paper::resolve_source_fk(conn, &p.source_id)?,
+    )
 }
 
 #[cfg(test)]

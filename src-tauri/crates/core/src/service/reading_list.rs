@@ -6,9 +6,14 @@
 //! `reading-list` tag (see `is_reading_list_project`); an unknown one instead
 //! trips PAPER_TO_READING's composite FK, or no-ops if the status is `Unread`.
 
+use clap::Args;
 use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
+use crate::op::{register_op, Op};
 use crate::storage::queries::reading_list as q;
 pub use crate::storage::queries::reading_list::ReadingStatus;
 
@@ -48,7 +53,7 @@ pub fn statuses(conn: &Connection) -> Result<Vec<(String, ReadingStatus)>> {
 }
 
 /// `GET /api/reading-status` envelope — a sparse `SOURCE_ID → status` map (unread papers absent).
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, JsonSchema, ts_rs::TS)]
 pub struct ReadingStatusesResponse {
     #[ts(type = "Record<string, \"reading\" | \"read\">")]
     pub statuses: serde_json::Map<String, serde_json::Value>,
@@ -67,10 +72,33 @@ pub fn statuses_response(conn: &Connection) -> Result<ReadingStatusesResponse> {
 }
 
 /// `PUT /api/reading-status/{source_id}` envelope; `applied` = reading lists written (0 = no-op).
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, JsonSchema, ts_rs::TS)]
 pub struct ReadingStatusReceipt {
     pub ok: bool,
     pub applied: usize,
+}
+
+/// Every paper's reading status; unread papers are absent.
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/reading-status", noun = reading_status, verb = list, run = statuses_response,
+     remote = Read)]
+pub struct ReadingStatusList {}
+
+/// Set a paper's status in every reading list it is on; "unread" clears.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(PUT "/api/reading-status/{source_id}", noun = reading_status, verb = set, run = set_op,
+     remote = Write)]
+pub struct ReadingStatusSet {
+    /// Paper source id; a bare id resolves.
+    pub source_id: String,
+    /// unread, reading, or read
+    pub status: String,
+}
+
+pub fn set_op(conn: &mut Connection, p: &ReadingStatusSet) -> Result<ReadingStatusReceipt> {
+    let status = p.status.parse::<ReadingStatus>()?;
+    let applied = set_for_paper(conn, &p.source_id, status)?;
+    Ok(ReadingStatusReceipt { ok: true, applied })
 }
 
 /// Set `source_id`'s status in every non-trashed reading list it belongs to,

@@ -1,4 +1,4 @@
-//! `get_settings` over stdio against the built binary: stored secrets never
+//! `settings_get` over stdio against the built binary: stored secrets never
 //! appear in the tool result, only their `<KEY>_SET` flags.
 
 use std::io::{BufRead, BufReader, Write};
@@ -37,7 +37,7 @@ fn get_settings_redacts_every_stored_secret() {
     );
     send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
     send(
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_settings","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"settings_get","arguments":{}}}"#,
     );
     let reply: Value = loop {
         let msg: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();

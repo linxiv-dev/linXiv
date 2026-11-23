@@ -48,11 +48,11 @@ beforeEach(() => {
 
 const file = (text: string, name = "f.bin") => new File([text], name);
 
-test("recognizePaperInput posts the raw input", async () => {
+test("recognizePaperInput sends the raw input as a query", async () => {
   respond = () => Response.json({ kind: "doi", value: "10.1/x" });
   assert.deepEqual(await recognizePaperInput(" 10.1/x "), { kind: "doi", value: "10.1/x" });
   assert.deepEqual(calls, [
-    { url: "/api/papers/import/recognize", method: "POST", body: { input: " 10.1/x " } },
+    { url: "/api/papers/import/recognize?input=%2010.1%2Fx%20", method: "GET", body: null },
   ]);
 });
 
@@ -75,14 +75,14 @@ test("importBibtex base64-encodes the file and scopes to a project", async () =>
   });
 });
 
-test("importPdf puts the project in the query string, not the body", async () => {
+test("importPdf only sends project_id when given", async () => {
   await importPdf(file("%PDF", "paper.pdf"));
   await importPdf(file("%PDF", "paper.pdf"), 9);
+  assert.ok(calls.every((c) => c.url === "/api/papers/import/pdf"));
   assert.deepEqual(
-    calls.map((c) => c.url),
-    ["/api/papers/import/pdf", "/api/papers/import/pdf?project_id=9"]
+    calls.map((c) => c.body),
+    [{ file_b64: btoa("%PDF") }, { file_b64: btoa("%PDF"), project_id: 9 }]
   );
-  assert.deepEqual(calls[1].body, { file_b64: btoa("%PDF"), filename: "paper.pdf" });
 });
 
 test("previewImport and commitImport send the archive; commit defaults to merge", async () => {
@@ -92,9 +92,9 @@ test("previewImport and commitImport send the archive; commit defaults to merge"
   assert.deepEqual(
     calls.map((c) => [c.url, c.body]),
     [
-      ["/api/projects/import/preview", { file_b64: btoa("zip") }],
-      ["/api/projects/import/commit", { file_b64: btoa("zip"), on_conflict: "merge" }],
-      ["/api/projects/import/commit", { file_b64: btoa("zip"), on_conflict: "overwrite" }],
+      ["/api/projects/import", { file_b64: btoa("zip"), preview: true }],
+      ["/api/projects/import", { file_b64: btoa("zip"), preview: false, on_conflict: "merge" }],
+      ["/api/projects/import", { file_b64: btoa("zip"), preview: false, on_conflict: "overwrite" }],
     ]
   );
 });

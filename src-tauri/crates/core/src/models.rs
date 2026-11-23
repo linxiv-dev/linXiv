@@ -434,29 +434,11 @@ pub struct ProjectOut {
     pub share_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct ProjectsResponse {
-    pub projects: Vec<ProjectOut>,
-}
-
-/// `POST /api/projects` envelope (route/projects.rs) — a bare id/name stub, not a full `ProjectOut`.
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct CreatedProject {
-    #[ts(inline)]
-    pub project: CreatedProjectRef,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct CreatedProjectRef {
-    pub id: i64,
-    pub name: String,
-}
-
 // ---------------------------------------------------------------------------
 // Note — `note_id` serializes as "id"
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct NoteDetails {
     /// NOTE_SK is the primary key; a read row always has one.
     #[serde(rename = "id")]
@@ -483,7 +465,7 @@ pub struct NoteDetails {
 // frontend renderer reads its structure); COMMENT defaults "".
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct AnnotationDetails {
     #[serde(rename = "id")]
     pub annotation_id: i64,

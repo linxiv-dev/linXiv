@@ -239,14 +239,13 @@ pub fn file_member_check() -> MemberCheckFn<Member> {
 
 /// The remote-surface gate, checked BEFORE `route()` ever runs. `None` =
 /// allowed through to the router.
-/// - `settings` / `storage` / `env` / `admin` are operator-only: 403 for every
-///   role (`PATCH /api/env` writes secrets to UserSettings and the process env;
-///   `/api/admin/db/*` backs up and replaces the whole library).
+/// - Ops answer by their `remote` policy (settings, env and storage are `Closed`).
+/// - `admin` is operator-only: 403 for every role (`/api/admin/db/*` backs up and
+///   replaces the whole library).
 /// - `read` is GET-only.
-/// - External Provider fetches on the node's quota (the `remote = Provider` ops;
-///   the source groups below are a belt for unmatched paths) and `GET /api/feed`, whose
-///   `url=` makes the node fetch an arbitrary caller-supplied URL — need
-///   Provider Access, which `read` lacks.
+/// - External Provider fetches on the node's quota (the `remote = Provider` ops,
+///   `GET /api/feed` among them: its `url=` makes the node fetch an arbitrary
+///   URL) need Provider Access, which `read` lacks.
 ///
 /// Share dispatch needs no arm here: the handler only ever calls `route()`,
 /// which does not route it (plain 404). `/api/admin/*` is unrouted there too,
@@ -266,19 +265,8 @@ pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str>
             _ => return role_denial(role, method),
         }
     }
-    let group = segs.get(1).map(String::as_str);
-    if matches!(
-        group,
-        Some("settings") | Some("storage") | Some("env") | Some("admin")
-    ) {
+    if segs.get(1).map(String::as_str) == Some("admin") {
         return Some("operator-only route group");
-    }
-    let node_side_fetch = matches!(
-        group,
-        Some("arxiv") | Some("openalex") | Some("crossref") | Some("doi")
-    ) || (group == Some("feed") && segs.len() == 2);
-    if node_side_fetch && !role.provider_access() {
-        return Some("route requires Provider Access");
     }
     role_denial(role, method)
 }
@@ -442,14 +430,14 @@ async fn handle(
     // Mutating requests journal their delta under the member's endpoint id
     // (a valid actor), so remote writes need no manual actor pairing.
     let result = if req.method == "GET" {
-        route::route(state, req).await
+        route::route_remote(state, req).await
     } else {
         let actor = member.id.to_ascii_lowercase();
         crate::journal::attribute_remote_write(
             state,
             &crate::journal::journal_dir(),
             &actor,
-            || route::route(state, req),
+            || route::route_remote(state, req),
         )
         .await
     };
@@ -610,13 +598,14 @@ mod tests {
     fn enforcement_matrix() {
         let ok = |role, method, path| assert_eq!(deny_reason(role, method, path), None);
         let denied = |role, method, path| assert!(deny_reason(role, method, path).is_some());
-        // Excluded groups: operator-only for EVERY role. pdf-path leaks the
+        // Closed ops and the admin group: operator-only for EVERY role. pdf-path leaks the
         // node's filesystem layout — remote clients use the byte lane.
         for role in [Role::None, Role::Read, Role::ReadWrite, Role::Admin] {
             denied(role, "GET", "/api/settings");
             denied(role, "PATCH", "/api/settings");
             denied(role, "PATCH", "/api/env");
-            denied(role, "GET", "/api/storage/info");
+            denied(role, "PUT", "/api/settings/theme");
+            denied(role, "GET", "/api/storage/pre-migration-backups");
             denied(role, "GET", "/api/admin/db/backup");
             denied(role, "POST", "/api/admin/db/import");
             denied(role, "GET", "/api/papers/2204.12985/pdf-path");
@@ -634,9 +623,13 @@ mod tests {
         denied(Role::Read, "POST", "/api/projects");
         denied(Role::Read, "DELETE", "/api/papers/x");
         denied(Role::Read, "GET", "/api/feed?url=http%3A%2F%2F10.0.0.5%2F");
-        for group in ["arxiv", "openalex", "crossref", "doi"] {
-            let path = format!("/api/{group}/anything");
-            assert!(deny_reason(Role::Read, "GET", &path).is_some(), "{path}");
+        for path in [
+            "/api/arxiv/search",
+            "/api/openalex/search",
+            "/api/crossref/search",
+            "/api/doi/resolve",
+        ] {
+            assert!(deny_reason(Role::Read, "GET", path).is_some(), "{path}");
         }
         // read-write: data-plane writes + provider fetches, still no
         // operator groups.
@@ -762,7 +755,7 @@ mod proto_tests {
             ("POST", "/api/projects"),
             ("GET", "/api/settings"),
             ("PATCH", "/api/env"),
-            ("GET", "/api/storage/info"),
+            ("GET", "/api/storage/pre-migration-backups"),
             ("GET", "/api/arxiv/search"),
             ("GET", "/api/feed?url=http%3A%2F%2F10.0.0.5%2F"),
             ("GET", "/api/papers/2204.12985/pdf-path"),

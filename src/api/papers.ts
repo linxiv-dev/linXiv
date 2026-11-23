@@ -15,7 +15,7 @@ import type {
   SavedSourceIds,
   DeletedPaperReceipt,
   RemovedFromProjects,
-  UploadPdfBody,
+  PdfAttach,
 } from "../types/api";
 
 // The in-process app serves PDF bytes over the `linxiv://` custom scheme (the
@@ -118,7 +118,7 @@ export async function deletePaper(sourceId: string): Promise<DeletedPaperReceipt
 
 /** Store PDF bytes as the saved paper's managed PDF. */
 export async function uploadPdf(sourceId: string, bytes: Uint8Array): Promise<OkReceipt> {
-  const body: UploadPdfBody = { file_b64: bytesToBase64(bytes) };
+  const body: Omit<PdfAttach, "source_id"> = { file_b64: bytesToBase64(bytes) };
   return libraryFetch<OkReceipt>(`/api/papers/${encodeURIComponent(sourceId)}/pdf`, {
     method: "PUT",
     body: JSON.stringify(body),

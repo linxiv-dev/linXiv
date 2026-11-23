@@ -32,7 +32,8 @@ pub trait Op: Sized + Send + 'static {
 }
 
 /// Who may call an op over iroh Remote Query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum Remote {
     /// Not served remotely.
     Closed,
@@ -44,11 +45,14 @@ pub enum Remote {
     Provider,
 }
 
-/// What an async op gets: the shared database and the managed PDF directory.
+/// What an async op gets: the shared database and the managed PDF and vault directories.
 #[derive(Clone)]
 pub struct Host {
     pub db: Arc<Db>,
     pub pdf_dir: PathBuf,
+    pub vault_dir: PathBuf,
+    /// Called over iroh Remote Query: server paths are off limits.
+    pub remote: bool,
 }
 
 impl Host {
@@ -92,7 +96,7 @@ pub struct OpEntry {
     pub path: &'static str,
     pub noun: &'static str,
     pub verb: &'static str,
-    /// Back-compat CLI paths: `[noun, verb]`, or `[word]` for a top-level command.
+    /// Back-compat CLI paths, one or more words each.
     pub aliases: &'static [&'static [&'static str]],
     pub mcp: &'static str,
     /// The struct's doc comment.
@@ -345,6 +349,59 @@ where
     }
 }
 
+/// A file argument: a local path (CLI, MCP) or the bytes as base64 (the GUI, uploads).
+// One op per upload takes either, so the doors share it; remote callers may only send bytes.
+#[derive(Debug, clap::Args, serde::Deserialize, JsonSchema, ts_rs::TS)]
+#[ts(optional_fields = nullable)]
+pub struct FileIn {
+    /// Path to the file on this machine.
+    #[arg(required_unless_present = "file_b64")]
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// The file's bytes, base64-encoded.
+    #[arg(long, conflicts_with = "path")]
+    #[serde(default)]
+    pub file_b64: Option<String>,
+}
+
+impl FileIn {
+    /// Size in bytes, read before the content (base64 gives an upper bound).
+    pub fn size(&self) -> Result<u64> {
+        match (&self.path, &self.file_b64) {
+            (_, Some(b)) => Ok((b.len() / 4 * 3) as u64),
+            (Some(p), None) => std::fs::metadata(p)
+                .map(|m| m.len())
+                .map_err(|e| CoreError::BadRequest(format!("{}: {e}", p.display()))),
+            (None, None) => Err(CoreError::Validation("give path or file_b64".into())),
+        }
+    }
+
+    /// The file's bytes; `path` is refused for a remote caller.
+    pub fn read(&self, host: &Host) -> Result<Vec<u8>> {
+        use base64::Engine;
+        match (&self.path, &self.file_b64) {
+            (Some(_), Some(_)) => Err(CoreError::Validation(
+                "give path or file_b64, not both".into(),
+            )),
+            (None, Some(b)) => base64::engine::general_purpose::STANDARD
+                .decode(b)
+                .map_err(|e| CoreError::BadRequest(format!("Invalid base64: {e}"))),
+            (Some(_), None) if host.remote => Err(CoreError::BadRequest(
+                "a remote caller must send file_b64, not a path".into(),
+            )),
+            (Some(p), None) => {
+                std::fs::read(p).map_err(|e| CoreError::BadRequest(format!("{}: {e}", p.display())))
+            }
+            (None, None) => Err(CoreError::Validation("give path or file_b64".into())),
+        }
+    }
+}
+
+/// CLI value parser for a JSON-typed field (`--field '{"k": 1}'`).
+pub fn json_arg<T: DeserializeOwned>(s: &str) -> std::result::Result<T, String> {
+    serde_json::from_str(s).map_err(|e| e.to_string())
+}
+
 /// Path param `name` of `path`, read from `segs` (a `{name..}` param joins its segments).
 #[doc(hidden)]
 pub fn path_param<T: std::str::FromStr>(path: &str, segs: &[&str], name: &str) -> Result<T> {
@@ -445,5 +502,26 @@ mod tests {
         let want: Vec<&str> = pattern(path).collect();
         assert!(spans(&want, 3).is_none());
         assert_eq!(spans(&want, 4).unwrap()[2], (2, 3));
+    }
+
+    /// Two ops claiming one route, CLI leaf or MCP tool would silently hide one.
+    #[test]
+    fn ops_never_share_a_route_cli_leaf_or_tool() {
+        let mut seen = std::collections::HashSet::new();
+        for o in OPS.iter() {
+            let route: Vec<&str> = pattern(o.path)
+                .map(|s| if s.starts_with('{') { "{}" } else { s })
+                .collect();
+            let leaves = std::iter::once(vec![o.noun, o.verb])
+                .chain(o.aliases.iter().map(|a| a.to_vec()))
+                .map(|words| format!("cli {}", words.join(" ")));
+            let names = leaves.chain([
+                format!("{} {}", o.method, route.join("/")),
+                format!("mcp {}", o.mcp),
+            ]);
+            for name in names {
+                assert!(seen.insert(name.clone()), "{name} is claimed twice ({o:?})");
+            }
+        }
     }
 }

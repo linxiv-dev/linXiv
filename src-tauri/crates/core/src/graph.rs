@@ -7,12 +7,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use clap::Args;
 use rusqlite::Connection;
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::Result;
 use crate::models::{Status, NO_PUBLISHED_DATE};
+use crate::op::{register_op, Op};
 use crate::service::paper as svc_paper;
 use crate::service::project::{self, Projects};
 use crate::service::tag as svc_tag;
@@ -35,7 +38,7 @@ fn tag_node_id(key: &str) -> String {
 }
 
 /// One paper on the canvas: the latest version of an active root.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct GraphPaper {
     /// Node id — `PAPER_ROOTS.SOURCE_FK` as a string, so every id in the payload is
     /// one comparable type; [`Self::source_fk`] is the `/library/:sfk` route param.
@@ -68,7 +71,7 @@ pub struct GraphPaper {
 }
 
 /// One AUTHOR row linked to at least one paper on the canvas.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct GraphAuthor {
     /// `author::<AUTHOR_FK>`.
     pub id: String,
@@ -82,7 +85,7 @@ pub struct GraphAuthor {
 }
 
 /// One tag carried by at least one paper on the canvas.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct GraphTag {
     /// `tag::<key>`.
     pub id: String,
@@ -95,14 +98,14 @@ pub struct GraphTag {
 }
 
 /// Always paper → author or paper → tag; both ends are node ids.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct GraphEdge {
     pub source: String,
     pub target: String,
 }
 
 /// An active project, as the Projects / Project Tags filters see it.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct GraphProject {
     pub id: i64,
     pub name: String,
@@ -119,7 +122,7 @@ pub struct GraphProject {
 
 /// Everything the Knowledge Graph page needs, in one answer — one request on
 /// one connection cannot half-fail.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct GraphView {
     pub papers: Vec<GraphPaper>,
     pub authors: Vec<GraphAuthor>,
@@ -187,6 +190,20 @@ fn author_rows_sql(exclude_single_authors: bool) -> String {
            AND a.AUTHOR_FULL_NAME IS NOT NULL \
          ORDER BY r.SOURCE_FK, pta.AUTHOR_INDEX"
     )
+}
+
+/// The whole Knowledge Graph payload in one answer
+#[derive(Op, Args, Deserialize, JsonSchema)]
+#[op(GET "/api/graph", verb = get, run = get, remote = Read)]
+pub struct GraphGet {
+    /// Drop authors linked to only one paper.
+    #[arg(long)]
+    #[serde(default)]
+    pub exclude_single_authors: bool,
+}
+
+pub fn get(conn: &Connection, p: &GraphGet) -> Result<GraphView> {
+    graph_view(conn, p.exclude_single_authors)
 }
 
 /// Build the whole `GET /api/graph` answer.

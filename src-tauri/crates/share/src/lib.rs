@@ -130,6 +130,22 @@ pub enum ShareError {
 
 pub type Result<T> = std::result::Result<T, ShareError>;
 
+/// Same status classes as before; the share text is kept.
+impl From<ShareError> for CoreError {
+    fn from(e: ShareError) -> Self {
+        let msg = e.to_string();
+        match e {
+            ShareError::Core(c) => c,
+            ShareError::NotFound(_) => CoreError::NotFound(msg),
+            ShareError::Transport(_) => CoreError::Upstream(msg),
+            // The one 413 variant; its name is PDF-specific, the status is what matters.
+            ShareError::TooLarge(_) => CoreError::PdfTooLarge(msg),
+            ShareError::RoleConflict | ShareError::LastReader => CoreError::Conflict(msg),
+            ShareError::Io(_) | ShareError::Crdt(_) => CoreError::Internal(msg),
+        }
+    }
+}
+
 // ── canonical → CRDT projection ─────────────────────────────────────────────
 
 /// Gather a canonical project's subgraph onto the CRDT model; missing project →
