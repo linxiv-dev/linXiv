@@ -99,6 +99,10 @@ wedged node.
   drives both.
 - `GET /api/status` is the one-call health/config aggregate; the
   container healthcheck itself probes the lighter `GET /api/papers`.
+- `POST /mcp` serves the library's tools to MCP clients over streamable
+  HTTP, behind the same bearer token. Tools that take a path on the node or
+  touch its settings are left out, and a browser page may only call it from
+  localhost.
 - Relay settings are the same on-disk user settings as the app
   (`p2p_relay_url` / `p2p_relay_auth_token` / `p2p_relay_only`): set them
   via `PATCH /api/settings`, then `POST /api/share/relay/reconnect` to
