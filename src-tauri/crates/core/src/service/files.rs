@@ -15,7 +15,7 @@ fn pdf_file(pdf_dir: &Path, paper_id: &str, version: i64) -> PathBuf {
 }
 
 /// Where a paper's PDF is on disk: `pdf path` and `pdf download` reply.
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PdfLocation {
     pub source_id: String,
     pub version: i64,

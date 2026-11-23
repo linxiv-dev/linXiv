@@ -9,16 +9,12 @@ use axum::{
 use serde::Serialize;
 use serde_json::Value;
 
+use linxiv_core::error::Detail;
+
 use crate::route::{ApiError, ApiRequest};
 
 /// Base64 file uploads ride the JSON body, so allow a large request body.
 pub const MAX_BODY: usize = 200 * 1024 * 1024;
-
-/// Every non-2xx JSON body: `{"detail": …}`, the router's error envelope.
-#[derive(Serialize, schemars::JsonSchema)]
-pub struct Detail {
-    pub detail: String,
-}
 
 /// `value` as an `application/json` response.
 pub fn json(status: StatusCode, value: &impl Serialize) -> Response {

@@ -1,6 +1,6 @@
 //! Import, export and upload ops: PDFs, BibTeX, Zotero CSL JSON and `.lxproj` archives.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 use schemars::JsonSchema;
@@ -173,7 +173,7 @@ async fn import_pdf_bytes(
     .await
 }
 
-/// Classify a pasted string (arXiv id or link, DOI, direct PDF URL); no network.
+/// Classify a pasted string (a source's id or link, DOI, direct PDF URL); no network.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/import/recognize", noun = paper, verb = recognize, run = recognize_input,
      remote = Read)]
@@ -279,7 +279,7 @@ pub struct ProjectExport {
     /// Numeric project id.
     pub project_id: i64,
     /// Destination path (.lxproj is forced).
-    pub dest_path: String,
+    pub dest_path: PathBuf,
     /// Bundle the papers' PDFs.
     #[arg(long = "pdfs")]
     #[serde(default)]
@@ -309,7 +309,7 @@ pub struct ProjectExportBibtex {
     /// Numeric project id.
     pub project_id: i64,
     /// Output path (.bib added when it has no extension).
-    pub dest_path: String,
+    pub dest_path: PathBuf,
 }
 
 async fn export_bibtex(host: Host, p: ProjectExportBibtex) -> Result<ExportedFile> {
@@ -331,7 +331,7 @@ pub struct ProjectExportObsidian {
     /// Numeric project id.
     pub project_id: i64,
     /// Output path (.md added when it has no extension).
-    pub dest_path: String,
+    pub dest_path: PathBuf,
 }
 
 async fn export_obsidian(host: Host, p: ProjectExportObsidian) -> Result<ExportedFile> {
@@ -353,7 +353,7 @@ pub struct ProjectExportZotero {
     /// Numeric project id.
     pub project_id: i64,
     /// Output path (.json added when it has no extension).
-    pub dest_path: String,
+    pub dest_path: PathBuf,
 }
 
 async fn export_zotero(host: Host, p: ProjectExportZotero) -> Result<ExportedFile> {
@@ -367,8 +367,8 @@ async fn export_zotero(host: Host, p: ProjectExportZotero) -> Result<ExportedFil
     .await
 }
 
-fn required_dest(dest: &str) -> Result<PathBuf> {
-    if dest.is_empty() {
+fn required_dest(dest: &Path) -> Result<PathBuf> {
+    if dest.as_os_str().is_empty() {
         return Err(CoreError::BadRequest("dest_path is required".into()));
     }
     Ok(PathBuf::from(dest))
@@ -378,7 +378,7 @@ fn required_dest(dest: &str) -> Result<PathBuf> {
 async fn export_text(
     host: Host,
     project_id: i64,
-    dest: &str,
+    dest: &Path,
     ext: &str,
     fmt: fn(&[PaperDetails]) -> String,
 ) -> Result<ExportedFile> {

@@ -150,10 +150,10 @@ async fn route_inner(host: Host, req: &ApiRequest) -> Result<Value, ApiError> {
     let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     let segs = split_segments(raw_path);
     let s: Vec<&str> = segs.iter().map(String::as_str).collect();
-    let op = linxiv_core::op::find(&req.method, &s).ok_or_else(ApiError::not_routed)?;
-    let job = (op.route)(&s, raw_query, req.body.as_ref())?;
+    let found = linxiv_core::op::find(&req.method, &s).ok_or_else(ApiError::not_routed)?;
+    let job = found.job(&s, raw_query, req.body.as_ref())?;
     let out = job.exec(host).await?;
-    if op.mutates() {
+    if found.op.mutates() {
         crate::share_sync::nudge_write();
     }
     Ok(out)

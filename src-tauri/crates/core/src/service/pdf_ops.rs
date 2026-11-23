@@ -6,6 +6,7 @@ use clap::Args;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
@@ -14,7 +15,7 @@ use crate::service::files::{self, DeletedPdf, PdfLocation, SavedPdfListing};
 use crate::service::paper;
 
 /// [`PdfStorage`] reply.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct PdfStorageInfo {
     /// Total managed PDF size, 3 decimals.
     pub storage_mb: f64,
@@ -46,7 +47,8 @@ pub fn resolve_pdf(
 }
 
 /// A paper's local PDF path; 404 when no file is on disk.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/papers/{source_id}/pdf-path", noun = pdf, verb = path, run = path)]
 pub struct PdfPath {
     /// Paper source id; a bare id resolves.
@@ -69,7 +71,8 @@ pub async fn path(host: Host, p: PdfPath) -> Result<PdfLocation> {
 }
 
 /// Papers with a PDF saved on disk, largest first.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/pdfs", run = list, remote = Read)]
 pub struct PdfList {
     /// Most rows to return (all when absent).
@@ -89,7 +92,7 @@ pub async fn list(host: Host, p: PdfList) -> Result<SavedPdfListing> {
 }
 
 /// Delete every saved version's PDF for a paper, keeping the paper.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/pdfs/{source_id..}", run = delete, remote = Write)]
 pub struct PdfDelete {
     /// Paper source id; a bare id resolves.
@@ -110,7 +113,7 @@ pub async fn delete(host: Host, p: PdfDelete) -> Result<DeletedPdf> {
 }
 
 /// Total size of the managed PDF directory.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/pdfs/storage", verb = storage, run = storage)]
 pub struct PdfStorage {}
 
@@ -123,7 +126,8 @@ pub async fn storage(host: Host, _: PdfStorage) -> Result<PdfStorageInfo> {
 }
 
 /// Download a paper's PDF from a URL into the managed PDF directory.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(POST "/api/pdfs/{source_id..}", verb = download, run = download, remote = Provider)]
 pub struct PdfDownload {
     /// Paper source id; a bare id resolves.

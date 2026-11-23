@@ -26,8 +26,8 @@ path = "src/bin/headless.rs"
 
 [dependencies]
 linxiv-core = { path = "../core" }
-# Phase-0 quarantined CRDT "shared projects" store, reached via the share
-# dispatcher. Reads canonical via linxiv-core; its docs live under the share dir.
+# The share node (p2p transport) plus core's share documents, reached via the
+# share dispatcher; its docs live under the share dir.
 linxiv-share = { path = "../share", features = ["auth-keyhive", "sync-beelay"] }
 # Remote Query Mode node half (remote_query.rs): the linxiv-api/1 protocol
 # handler + NodeAddress, served on the share node's endpoint.
@@ -42,9 +42,6 @@ ts-rs = { version = "12", features = ["chrono-impl"] }
 # preserve_order: response envelopes are pinned key-for-key (see route/mod.rs).
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
-# The history ops (history.rs) derive Op here: clap and schemars as core pins them.
-clap = { version = "4.6", features = ["derive"] }
-schemars = { version = "1.2", features = ["chrono04"] }
 # Stderr logs for core's `tracing` events (import failures etc.); RUST_LOG filters.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # HTTP front doors: the dev-server shim and the headless bin.

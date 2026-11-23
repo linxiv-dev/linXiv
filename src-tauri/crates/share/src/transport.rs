@@ -13,35 +13,16 @@ use linxiv_p2p::DeviceIdentity;
 pub use linxiv_p2p::{MemberId, ProjectInvite, Role};
 pub use linxiv_p2p::{ShareTicket, ALPN};
 
-use crate::{load, save, ShareError, SharedProject};
-pub use linxiv_core::service::export_import::valid_share_id;
-
-const RECEIVED_SUBDIR: &str = "received";
-const DEVICE_KEY_FILE: &str = "device.key";
 #[cfg(feature = "sync-beelay")]
-const E2EE_SUBDIR: &str = "e2ee";
+use crate::{e2ee_dir, e2ee_received_dir};
+use crate::{load, received_dir, save, valid_share_id, ShareError, SharedProject};
+
+const DEVICE_KEY_FILE: &str = "device.key";
 
 type Result<T> = std::result::Result<T, ShareError>;
 
 fn net<E: std::fmt::Display>(e: E) -> ShareError {
     ShareError::Transport(format!("share transport: {e}"))
-}
-
-/// The directory received mirrors are materialized under.
-pub fn received_dir(share_dir: &Path) -> PathBuf {
-    share_dir.join(RECEIVED_SUBDIR)
-}
-
-/// Hoster-published e2ee docs: `share_dir/e2ee/<id>.automerge`.
-#[cfg(feature = "sync-beelay")]
-pub fn e2ee_dir(share_dir: &Path) -> PathBuf {
-    share_dir.join(E2EE_SUBDIR)
-}
-
-/// Reader mirrors of e2ee shares: `share_dir/e2ee/received/<id>.automerge`.
-#[cfg(feature = "sync-beelay")]
-pub fn e2ee_received_dir(share_dir: &Path) -> PathBuf {
-    e2ee_dir(share_dir).join(RECEIVED_SUBDIR)
 }
 
 /// What one [`ShareNode::accept_invite`] achieved.

@@ -209,7 +209,7 @@ async fn merge_maps_guards_to_404_409_and_returns_the_receipt() {
 
 /// The guards that run BEFORE any network call, so they are the testable part
 /// of the arm: unknown paper, and a paper with no arXiv source to fetch. The
-/// happy path needs a real arXiv fetch — `arxiv_get` rewrites any host to
+/// happy path needs a real arXiv fetch — `source_get` rewrites any host to
 /// `export.arxiv.org`, so no loopback mock can stand in for it.
 #[tokio::test]
 async fn fetch_full_text_rejects_before_reaching_the_network() {
@@ -248,7 +248,7 @@ async fn fetch_full_text_rejects_before_reaching_the_network() {
         .unwrap_err();
     assert_eq!(err.status, 400);
     assert!(
-        err.detail.contains("doi:10.1/z is not an arXiv paper"),
+        err.detail.contains("doi:10.1/z is not from there"),
         "unexpected detail: {}",
         err.detail
     );

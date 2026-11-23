@@ -9,7 +9,8 @@ use crate::models::{
     date_min, normalize_orcid, openalex_source_id, strip_provider_prefix, PaperMetadata,
     OPENALEX_ID_PREFIX,
 };
-use crate::sources::http;
+use crate::op::BoxFuture;
+use crate::sources::{http, ByDoi, Ctx, Search, Sort, Source, SOURCES};
 
 const BASE_URL: &str = "https://api.openalex.org";
 const ALLOW: &[&str] = &["api.openalex.org"];
@@ -33,14 +34,99 @@ fn is_work_id(s: &str) -> bool {
     s.len() > 1 && s.starts_with('W') && s[1..].chars().all(|c| c.is_ascii_digit())
 }
 
-/// Maps the UI sort key to the OpenAlex `sort` query value.
+const SORTS: &[Sort] = &[
+    Sort::new("relevance", "Relevance", "relevance_score:desc", ""),
+    Sort::new("newest", "Newest", "publication_date:desc", ""),
+    Sort::new("oldest", "Oldest", "publication_date:asc", ""),
+    Sort::new("citations", "Most cited", "cited_by_count:desc", ""),
+];
+
+/// The bare Work ID in `W123`, `openalex:W123` or a URL.
+fn work_id(source_id: &str) -> Result<String> {
+    let mut bare = strip_provider_prefix(source_id, OPENALEX_ID_PREFIX).to_string();
+    // Normalise any URL form (API or landing page) to a bare Work ID.
+    if bare.starts_with("http://") || bare.starts_with("https://") {
+        bare = bare.rsplit('/').next().unwrap_or("").to_string();
+    }
+    if bare.is_empty() {
+        return Err(CoreError::BadRequest(format!(
+            "source_id '{source_id}' resolves to an empty work ID."
+        )));
+    }
+    if !is_work_id(&bare) {
+        return Err(CoreError::BadRequest(format!(
+            "Invalid OpenAlex work ID '{bare}': expected 'W' followed by digits."
+        )));
+    }
+    Ok(bare)
+}
+
+/// Maps the public sort key to the OpenAlex `sort` query value.
 fn sort_param(sort: &str) -> Option<&'static str> {
-    match sort {
-        "relevance" => Some("relevance_score:desc"),
-        "newest" => Some("publication_date:desc"),
-        "oldest" => Some("publication_date:asc"),
-        "citations" => Some("cited_by_count:desc"),
-        _ => None,
+    Sort::find(SORTS, sort).map(|s| s.by)
+}
+
+#[linkme::distributed_slice(SOURCES)]
+static OPENALEX: &'static dyn Source = &OpenAlex;
+
+struct OpenAlex;
+
+impl Source for OpenAlex {
+    fn name(&self) -> &'static str {
+        "openalex"
+    }
+    fn label(&self) -> &'static str {
+        "OpenAlex"
+    }
+    fn rank(&self) -> u32 {
+        20
+    }
+    fn id_prefix(&self) -> &'static str {
+        OPENALEX_ID_PREFIX
+    }
+    fn mailto_key(&self) -> Option<&'static str> {
+        Some("OPENALEX_MAILTO")
+    }
+    fn canonical_id(&self, id: &str) -> Result<String> {
+        work_id(id)
+    }
+    fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>> {
+        Box::pin(async move { fetch_by_id(&id, &cx.mailto).await })
+    }
+    fn search(&self) -> Option<&dyn Search> {
+        Some(self)
+    }
+    fn by_doi(&self) -> Option<&dyn ByDoi> {
+        Some(self)
+    }
+}
+
+impl ByDoi for OpenAlex {
+    fn order(&self) -> u32 {
+        20
+    }
+    fn lookup(&self, cx: Ctx, doi: String) -> BoxFuture<Result<Option<PaperMetadata>>> {
+        Box::pin(async move {
+            match fetch_by_doi(&doi, &cx.mailto).await {
+                Err(CoreError::NotFound(_)) => Ok(None),
+                found => found.map(Some),
+            }
+        })
+    }
+}
+
+impl Search for OpenAlex {
+    fn sorts(&self) -> &'static [Sort] {
+        SORTS
+    }
+    fn run(
+        &self,
+        cx: Ctx,
+        query: String,
+        max: u32,
+        sort: String,
+    ) -> BoxFuture<Result<Vec<PaperMetadata>>> {
+        Box::pin(async move { search(&query, max, &sort, &cx.mailto).await })
     }
 }
 
@@ -78,7 +164,7 @@ fn work_to_metadata(work: &Value) -> Result<PaperMetadata> {
         .and_then(|s| s.rsplit('/').next())
         .unwrap_or("");
     if openalex_id.is_empty() {
-        return Err(CoreError::OpenAlexInput(format!(
+        return Err(CoreError::BadRequest(format!(
             "OpenAlex work has no valid ID: {work}"
         )));
     }
@@ -188,8 +274,8 @@ async fn search_at(
     sort: &str,
     mailto: &str,
 ) -> Result<Vec<PaperMetadata>> {
-    let sort_value = sort_param(sort)
-        .ok_or_else(|| CoreError::OpenAlexInput(format!("unknown sort '{sort}'")))?;
+    let sort_value =
+        sort_param(sort).ok_or_else(|| CoreError::BadRequest(format!("unknown sort '{sort}'")))?;
     let sanitized = sanitize_search_query(query);
     // An empty search returns OpenAlex's unfiltered list; skip the call.
     if sanitized.is_empty() {
@@ -207,12 +293,12 @@ async fn search_at(
             ("sort", sort_value),
         ],
     )
-    .map_err(|e| CoreError::OpenAlexInput(format!("bad OpenAlex search URL: {e}")))?;
+    .map_err(|e| CoreError::BadRequest(format!("bad OpenAlex search URL: {e}")))?;
 
     let resp = http::get_guarded_with(url.as_str(), allow, &[("User-Agent", &ua)]).await?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(CoreError::OpenAlexHttp(format!(
+        return Err(CoreError::Upstream(format!(
             "OpenAlex search failed: HTTP {}",
             status.as_u16()
         )));
@@ -220,7 +306,7 @@ async fn search_at(
     let body: Value = resp
         .json()
         .await
-        .map_err(|e| CoreError::OpenAlexHttp(format!("OpenAlex search failed: {e}")))?;
+        .map_err(|e| CoreError::Upstream(format!("OpenAlex search failed: {e}")))?;
     Ok(parse_search_results(&body))
 }
 
@@ -236,49 +322,35 @@ async fn fetch_by_id_at(
     source_id: &str,
     mailto: &str,
 ) -> Result<PaperMetadata> {
-    let mut bare = strip_provider_prefix(source_id, OPENALEX_ID_PREFIX).to_string();
-    // Normalise any URL form (API or landing page) to a bare Work ID.
-    if bare.starts_with("http://") || bare.starts_with("https://") {
-        bare = bare.rsplit('/').next().unwrap_or("").to_string();
-    }
-    if bare.is_empty() {
-        return Err(CoreError::OpenAlexInput(format!(
-            "source_id '{source_id}' resolves to an empty work ID."
-        )));
-    }
-    if !is_work_id(&bare) {
-        return Err(CoreError::OpenAlexInput(format!(
-            "Invalid OpenAlex work ID '{bare}': expected 'W' followed by digits."
-        )));
-    }
+    let bare = work_id(source_id)?;
     let ua = http::polite_user_agent(mailto);
     let url = reqwest::Url::parse_with_params(
         &format!("{base_url}/works/{bare}"),
         &[("select", WORK_FIELDS)],
     )
-    .map_err(|e| CoreError::OpenAlexInput(format!("bad OpenAlex work URL: {e}")))?;
+    .map_err(|e| CoreError::BadRequest(format!("bad OpenAlex work URL: {e}")))?;
 
     let resp = http::get_guarded_with(url.as_str(), allow, &[("User-Agent", &ua)]).await?;
     let status = resp.status();
     if status.as_u16() == 404 {
-        return Err(CoreError::OpenAlexNotFound(format!(
+        return Err(CoreError::NotFound(format!(
             "Paper '{source_id}' not found on OpenAlex."
         )));
     }
     if !status.is_success() {
-        return Err(CoreError::OpenAlexHttp(format!(
+        return Err(CoreError::Upstream(format!(
             "OpenAlex returned HTTP {} for '{source_id}'.",
             status.as_u16()
         )));
     }
     let work: Value = resp.json().await.map_err(|e| {
-        CoreError::OpenAlexHttp(format!("OpenAlex fetch failed for '{source_id}': {e}"))
+        CoreError::Upstream(format!("OpenAlex fetch failed for '{source_id}': {e}"))
     })?;
     work_to_metadata(&work)
 }
 
 /// Look up a Work by DOI via `filter=doi:`, the closest OpenAlex offers to a
-/// direct-by-DOI GET. Errors `OpenAlexNotFound` when the filter has no hits.
+/// direct-by-DOI GET. Errors `NotFound` when the filter has no hits.
 pub async fn fetch_by_doi(doi: &str, mailto: &str) -> Result<PaperMetadata> {
     fetch_by_doi_at(BASE_URL, ALLOW, doi, mailto).await
 }
@@ -300,11 +372,11 @@ async fn fetch_by_doi_at(
             ("per_page", "1"),
         ],
     )
-    .map_err(|e| CoreError::OpenAlexInput(format!("bad OpenAlex DOI filter URL: {e}")))?;
+    .map_err(|e| CoreError::BadRequest(format!("bad OpenAlex DOI filter URL: {e}")))?;
 
     let resp = http::get_guarded_with(url.as_str(), allow, &[("User-Agent", &ua)]).await?;
     if !resp.status().is_success() {
-        return Err(CoreError::OpenAlexHttp(format!(
+        return Err(CoreError::Upstream(format!(
             "OpenAlex DOI lookup failed: HTTP {}",
             resp.status().as_u16()
         )));
@@ -312,13 +384,11 @@ async fn fetch_by_doi_at(
     let body: Value = resp
         .json()
         .await
-        .map_err(|e| CoreError::OpenAlexHttp(format!("OpenAlex DOI lookup failed: {e}")))?;
+        .map_err(|e| CoreError::Upstream(format!("OpenAlex DOI lookup failed: {e}")))?;
     parse_search_results(&body)
         .into_iter()
         .next()
-        .ok_or_else(|| {
-            CoreError::OpenAlexNotFound(format!("No OpenAlex work found for DOI '{doi}'"))
-        })
+        .ok_or_else(|| CoreError::NotFound(format!("No OpenAlex work found for DOI '{doi}'")))
 }
 
 // ---------------------------------------------------------------------------
@@ -484,7 +554,7 @@ mod tests {
     #[test]
     fn missing_id_is_error() {
         let err = work_to_metadata(&work(json!({"id": ""}))).unwrap_err();
-        assert!(matches!(err, CoreError::OpenAlexInput(_)));
+        assert!(matches!(err, CoreError::BadRequest(_)));
         assert!(err.to_string().contains("no valid ID"));
     }
 
@@ -567,8 +637,8 @@ mod tests {
 
         let err = fetch_by_id_at(&server.uri(), &["127.0.0.1"], "openalex:W3123456789", "")
             .await
-            .expect_err("404 maps to OpenAlexNotFound");
-        assert!(matches!(err, CoreError::OpenAlexNotFound(_)), "got {err}");
+            .expect_err("404 maps to NotFound");
+        assert!(matches!(err, CoreError::NotFound(_)), "got {err}");
     }
 
     #[tokio::test]
@@ -582,8 +652,8 @@ mod tests {
 
         let err = search_at(&server.uri(), &["127.0.0.1"], "x", 5, "relevance", "")
             .await
-            .expect_err("503 maps to OpenAlexHttp");
-        assert!(matches!(err, CoreError::OpenAlexHttp(_)), "got {err}");
+            .expect_err("503 maps to Upstream");
+        assert!(matches!(err, CoreError::Upstream(_)), "got {err}");
     }
 
     #[tokio::test]
@@ -614,6 +684,6 @@ mod tests {
         let err = fetch_by_doi_at(&server.uri(), &["127.0.0.1"], "10.1000/none", "")
             .await
             .expect_err("empty results is not-found");
-        assert!(matches!(err, CoreError::OpenAlexNotFound(_)), "got {err}");
+        assert!(matches!(err, CoreError::NotFound(_)), "got {err}");
     }
 }

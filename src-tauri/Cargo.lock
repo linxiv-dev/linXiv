@@ -4129,6 +4129,7 @@ name = "linxiv-core"
 version = "0.7.3"
 dependencies = [
  "automerge",
+ "autosurgeon",
  "base64 0.22.1",
  "biblatex",
  "chrono",
@@ -4217,7 +4218,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
- "clap",
  "futures-util",
  "getrandom 0.3.4",
  "http-body-util",
@@ -4227,7 +4227,6 @@ dependencies = [
  "linxiv-p2p",
  "linxiv-share",
  "rusqlite",
- "schemars 1.2.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -4249,11 +4248,8 @@ dependencies = [
  "chrono",
  "linxiv-core",
  "linxiv-p2p",
- "rusqlite",
  "serde",
- "serde_json",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]
@@ -8294,6 +8290,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "756050066659291d47a554a9f558125db17428b073c5ffce1daf5dcb0f7231d8"
 dependencies = [
  "chrono",
+ "serde_json",
  "thiserror 2.0.18",
  "ts-rs-macros",
 ]

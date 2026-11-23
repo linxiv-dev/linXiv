@@ -18,17 +18,12 @@ linxiv-core = { path = "../core" }
 # version pins the submodule's crate version: a submodule bump that changes
 # the p2p version without updating this spec fails resolution loudly.
 linxiv-p2p = { path = "../p2p", version = "0.2.0" }
-# Pinned to core's version so the `Connection` type unifies to one crate instance.
-rusqlite = "0.40"
-# CRDT engine: autosurgeon 0.13 derives Reconcile/Hydrate and requires automerge ^0.11.
+# CRDT engine, as core pins it.
 automerge = "0.11.0"
 autosurgeon = "0.13.0"
 serde = { version = "1", features = ["derive"] }
-# SharedPaper::to_summary_value; preserve_order pins the projection's key order.
-serde_json = { version = "1", features = ["preserve_order"] }
-thiserror = "2"
 tracing = "0.1"
-# import_shared_project's missing-publish-date fallback (mirrors export_import).
+# Presence heartbeats are stamped with the wall clock.
 chrono = "0.4"
 # Async runtime: transport.rs's refresh() calls spawn_blocking in production code.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }

@@ -235,6 +235,8 @@ export interface FeedEntry {
   authors: string[];
   summary: string;
   published: string;
+  source_id: string | null;
+  /** Alias for one release: the bare id of an arXiv entry. */
   arxiv_id: string | null;
   version: number | null;
 }
@@ -242,6 +244,8 @@ export interface FeedEntry {
 export interface FeedResponse {
   title: string;
   entries: FeedEntry[];
+  saved_source_ids: string[];
+  /** Alias for one release. */
   saved_arxiv_ids: string[];
 }
 

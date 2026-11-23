@@ -8,6 +8,7 @@ use clap::Args;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::error::Result;
 use crate::models::ProjectOut;
@@ -25,14 +26,14 @@ pub struct TrashedProjectRow {
 }
 
 /// `{"papers": [...], "projects": [...]}`, newest-trashed first on both.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct TrashListing {
     pub papers: Vec<DeletedPaperDetails>,
     pub projects: Vec<TrashedProjectRow>,
 }
 
 /// List soft-deleted papers and projects.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/trash", run = list_trash, remote = Read)]
 pub struct TrashList {}
 
@@ -65,7 +66,7 @@ pub struct RestoredPaper {
 }
 
 /// Restore a soft-deleted paper; 404 unless it is in the trash.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/trash/{source_id..}/restore", verb = restore, run = restore, remote = Write,
      alias(paper, restore))]
 pub struct TrashRestore {
@@ -93,7 +94,7 @@ pub struct HardDeletedPaper {
 }
 
 /// Permanently delete a trashed paper and its managed PDF.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/trash/{source_id..}", verb = hard_delete, run = hard_delete, remote = Write)]
 pub struct TrashHardDelete {
     /// Paper source id; a bare id resolves.
@@ -101,6 +102,7 @@ pub struct TrashHardDelete {
     /// Skip the trash: delete even if the paper is active. Irreversible.
     #[arg(long)]
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub force: bool,
 }
 
@@ -135,7 +137,7 @@ pub struct RestoredProject {
 }
 
 /// Restore a soft-deleted project; 400 unless it is in the trash.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/trash/projects/{project_id}/restore", verb = restore_project,
      run = restore_project, remote = Write)]
 pub struct TrashRestoreProject {
@@ -165,7 +167,7 @@ pub struct HardDeletedProject {
 }
 
 /// Permanently delete a trashed project; its papers are kept.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/trash/projects/{project_id}", verb = hard_delete_project,
      run = hard_delete_project, remote = Write)]
 pub struct TrashHardDeleteProject {
@@ -174,6 +176,7 @@ pub struct TrashHardDeleteProject {
     /// Skip the trash: delete even if the project is active. Irreversible.
     #[arg(long)]
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub force: bool,
 }
 

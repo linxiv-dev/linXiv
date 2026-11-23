@@ -55,7 +55,7 @@ pub fn try_begin_backfill() -> Option<BackfillGuard> {
     (!BACKFILL_IN_PROGRESS.swap(true, Ordering::SeqCst)).then_some(BackfillGuard(()))
 }
 
-/// Fetch CrossRef then OpenAlex records per distinct DOI, paced by
+/// Fetch the DOI lookups' records per distinct DOI, paced by
 /// `INTER_DOI_DELAY`. Returns records keyed by DOI plus the errored-DOI count.
 pub async fn fetch_orcid_records(
     candidates: &[OrcidCandidate],
@@ -127,7 +127,7 @@ fn default_limit() -> i64 {
     DEFAULT_LIMIT
 }
 
-/// Fill missing ORCIDs onto DOI-linked authors via CrossRef then OpenAlex
+/// Fill missing ORCIDs onto DOI-linked authors from the sources that look up DOIs
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/orcid/backfill", verb = backfill, run = backfill, remote = Provider)]
 pub struct OrcidBackfill {

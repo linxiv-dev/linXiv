@@ -4,31 +4,37 @@
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::error::Result;
-use crate::models::{ARXIV_ID_PREFIX, ARXIV_PDF_MARKER};
 use crate::storage::db::transaction;
 
 // papers_fts is keyed by rowid == PAPER_ID, one row per version with text;
 // source_id/version are UNINDEXED (display/join only).
 // init_db always creates papers_fts, so a DELETE/INSERT against it cannot miss.
 
-/// Rows the backfill works on: latest-version active papers with no TeX source
-/// that `service::paper::source_fetch_url` would accept (an `arxiv:` id with a
-/// `/pdf/` link) — both patterns built from the constants that fn matches on.
+/// Rows the backfill works on: latest-version active papers with no full text
+/// whose id prefix and URL marker match one `served` pair.
 /// GLOB, not LIKE: LIKE is ASCII-case-insensitive.
-fn backfill_where() -> String {
+fn backfill_where(served: &[(&str, &str)]) -> String {
+    let mut any: Vec<String> = served
+        .iter()
+        .map(|(prefix, marker)| format!("(source_id GLOB '{prefix}*' AND url GLOB '*{marker}*')"))
+        .collect();
+    any.push("0".into());
     format!(
-        "FROM latest_papers WHERE COALESCE(downloaded_source, 0) = 0 \
-         AND source_id GLOB '{ARXIV_ID_PREFIX}*' AND url GLOB '*{ARXIV_PDF_MARKER}*'"
+        "FROM latest_papers WHERE COALESCE(downloaded_source, 0) = 0 AND ({})",
+        any.join(" OR ")
     )
 }
 
 /// SOURCE_IDs of those rows, oldest-published first. Ids ONLY: `list_papers`
 /// would build a `PaperDetails` per row, materialising the whole library just to
 /// filter it out.
-pub fn full_text_backfill_candidates(conn: &Connection) -> Result<Vec<String>> {
+pub fn full_text_backfill_candidates(
+    conn: &Connection,
+    served: &[(&str, &str)],
+) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT source_id {} ORDER BY published ASC, source_id ASC",
-        backfill_where()
+        backfill_where(served)
     ))?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -36,12 +42,12 @@ pub fn full_text_backfill_candidates(conn: &Connection) -> Result<Vec<String>> {
 
 /// How many papers `full_text_backfill_candidates` would return, without
 /// materialising an id per row — the backlog readout polls this.
-pub fn full_text_backfill_count(conn: &Connection) -> Result<i64> {
-    Ok(
-        conn.query_row(&format!("SELECT COUNT(*) {}", backfill_where()), [], |r| {
-            r.get(0)
-        })?,
-    )
+pub fn full_text_backfill_count(conn: &Connection, served: &[(&str, &str)]) -> Result<i64> {
+    Ok(conn.query_row(
+        &format!("SELECT COUNT(*) {}", backfill_where(served)),
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 /// Re-derive a lineage's FTS rows from `paper_index_text` (dropped when the

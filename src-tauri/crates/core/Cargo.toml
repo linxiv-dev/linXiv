@@ -21,7 +21,10 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
 # Op query fields (`core::op::input::query`); already in the tree via reqwest.
 serde_urlencoded = "0.7"
+# Share and journal documents (share_doc): autosurgeon 0.13 derives Reconcile/Hydrate
+# and requires automerge ^0.11.
 automerge = "0.11.0"
+autosurgeon = "0.13.0"
 thiserror = "2.0.18"
 chrono = { version = "0.4", features = ["serde"] }
 # bundled = statically compiles SQLite with FTS5 + JSON1 (no system libsqlite3 dep).
@@ -63,7 +66,7 @@ tempfile = "3"
 # TypeScript codegen for the wire types: `#[derive(TS)]` on the canonical
 # serializers, rendered into the checked-in src/types/generated.ts by the
 # ts_bindings test. Derive-only at runtime — nothing here runs in the app.
-ts-rs = { version = "12", features = ["chrono-impl"] }
+ts-rs = { version = "12", features = ["chrono-impl", "serde-json-impl", "no-serde-warnings"] }
 
 # Operations (`op`): one `#[derive(Op)]` declaration per op, collected by linkme;
 # schemars (rmcp's version) and clap derive its MCP schema and CLI subcommand.

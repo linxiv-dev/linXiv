@@ -1,5 +1,5 @@
-//! The tag ops (`linxiv_core::service::tag`) through `route()`: the HTTP surface
-//! of the registry.
+//! The tag and history ops (`linxiv_core::service`) through `route()`: the HTTP
+//! surface of the registry.
 
 use serde_json::{json, Value};
 
@@ -261,4 +261,20 @@ async fn paper_tag_list_and_labels_read_back_a_write() {
         get(&st, "/api/tag-labels").await.unwrap(),
         json!(["a", "b"])
     );
+}
+
+/// The history ops answer through `route()`: bad share ids 404, a diff needs `at`.
+#[tokio::test]
+async fn history_ops_answer_with_core_statuses() {
+    let st = state();
+    let err = send(&st, "GET", "/api/history/share/not%20an%20id", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 404);
+    let err = send(&st, "GET", "/api/history/library/diff", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 422);
+    let actor = send(&st, "GET", "/api/history/actor", None).await.unwrap();
+    assert!(actor.as_object().unwrap().contains_key("actor"));
 }

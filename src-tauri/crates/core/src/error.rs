@@ -1,6 +1,12 @@
 //! Core error model. `http_status` maps each variant to an HTTP-equivalent
 //! status; the shared `Display` text is what every surface emits. Plan §5 + D21.
 
+/// Every non-2xx JSON body: `{"detail": …}`, the router's error envelope.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Detail {
+    pub detail: String,
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum CoreError {
     // ── Typed failure modes (named so callers can branch + word them) ──────
@@ -24,24 +30,12 @@ pub enum CoreError {
     /// PDF storage quota exceeded. 413.
     #[error("{0}")]
     PdfTooLarge(String),
-    /// 404.
+    /// A source deliberately refuses this client (upstream 403). 502.
     #[error("{0}")]
-    ArxivNotFound(String),
-    /// arXiv deliberately blocked this client's User-Agent (upstream 403). 502.
+    SourceBlocked(String),
+    /// A source's 429, own throttling or a service-wide limit. 502.
     #[error("{0}")]
-    ArxivUaBlocked(String),
-    /// arXiv 429, own throttling or the service-wide limit. 502.
-    #[error("{0}")]
-    ArxivRatelimit(String),
-    /// 404.
-    #[error("{0}")]
-    OpenAlexNotFound(String),
-    /// Upstream HTTP failure. 502.
-    #[error("{0}")]
-    OpenAlexHttp(String),
-    /// Bad query/input. 400.
-    #[error("{0}")]
-    OpenAlexInput(String),
+    SourceRateLimited(String),
     /// Import bundle invalid. 422.
     #[error("{0}")]
     ProjectImport(String),
@@ -68,13 +62,12 @@ impl CoreError {
     pub fn http_status(&self) -> u16 {
         use CoreError::*;
         match self {
-            ProjectNotFound(_) | PaperNotFound(_) | ArxivNotFound(_) | OpenAlexNotFound(_)
-            | NotFound(_) => 404,
-            ProjectDeleted(_) | PaperLink(_) | OpenAlexInput(_) | BadRequest(_) => 400,
+            ProjectNotFound(_) | PaperNotFound(_) | NotFound(_) => 404,
+            ProjectDeleted(_) | PaperLink(_) | BadRequest(_) => 400,
             Conflict(_) => 409,
             PdfTooLarge(_) => 413,
             PdfImport(_) | ProjectImport(_) | Validation(_) => 422,
-            OpenAlexHttp(_) | ArxivUaBlocked(_) | ArxivRatelimit(_) | Upstream(_) => 502,
+            SourceBlocked(_) | SourceRateLimited(_) | Upstream(_) => 502,
             Internal(_) => 500,
         }
     }
@@ -114,9 +107,11 @@ mod tests {
         assert_eq!(CoreError::PdfImport("x".into()).http_status(), 422);
         assert_eq!(CoreError::PaperLink("x".into()).http_status(), 400);
         assert_eq!(CoreError::PdfTooLarge("big".into()).http_status(), 413);
-        assert_eq!(CoreError::OpenAlexHttp("502".into()).http_status(), 502);
-        assert_eq!(CoreError::ArxivUaBlocked("ua".into()).http_status(), 502);
-        assert_eq!(CoreError::ArxivRatelimit("429".into()).http_status(), 502);
+        assert_eq!(CoreError::SourceBlocked("ua".into()).http_status(), 502);
+        assert_eq!(
+            CoreError::SourceRateLimited("429".into()).http_status(),
+            502
+        );
         assert_eq!(CoreError::Conflict("dup".into()).http_status(), 409);
         assert_eq!(CoreError::Internal("boom".into()).http_status(), 500);
     }

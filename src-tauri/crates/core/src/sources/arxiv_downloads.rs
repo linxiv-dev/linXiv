@@ -1,5 +1,5 @@
 //! arxiv_downloads — stream the PDF / TeX-source tarball and extract `.tex` text.
-//! Plan §5.4. Fetches lean on `http::arxiv_get` for pacing + the host guard;
+//! Plan §5.4. Fetches lean on `arxiv::get` for pacing + the host guard;
 //! dest dirs are DI params. Three size ceilings bound upstream cost:
 //! `MAX_DOWNLOAD_BYTES` (streamed body), `MAX_DECOMPRESSED_BYTES` (gzip output),
 //! `MAX_TEX_BYTES` (TeX kept). Only the first is untested: the host guard
@@ -8,21 +8,46 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use tar::Archive;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{CoreError, Result};
-use crate::sources::http;
+use crate::sources::{arxiv, http};
 
 // ---------------------------------------------------------------------------
 // URL / filename helpers
 // ---------------------------------------------------------------------------
 
+/// Host of the free public arXiv mirror on Google Cloud Storage (`gs://arxiv-dataset`).
+const GCS_HOSTS: &[&str] = &["storage.googleapis.com"];
+/// Cap the GCS mirror attempt so a mirror that connects but hangs pre-headers
+/// (unbounded by the connect timeout) degrades to arXiv inside the proxy budget.
+const GCS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Fetch an arXiv PDF, preferring the free GCS mirror (doesn't count against arXiv's
+/// rate limit); on any miss fall back to the arXiv host. Both hops are host-guarded.
+pub async fn get_pdf(pdf_url: &str) -> Result<reqwest::Response> {
+    if let Some(gcs) = gcs_pdf_url(pdf_url) {
+        if let Ok(Ok(resp)) =
+            tokio::time::timeout(GCS_ATTEMPT_TIMEOUT, http::get_guarded(&gcs, GCS_HOSTS)).await
+        {
+            if resp.status().is_success() {
+                return Ok(resp);
+            }
+        }
+    }
+    http::get_guarded(pdf_url, arxiv::HOSTS).await
+}
+
+/// The path segment an arXiv PDF link carries.
+pub(crate) const PDF_MARKER: &str = "/pdf/";
+
 /// Rewrite an arXiv `/pdf/` URL to its `/src/` (TeX tarball) sibling.
 fn pdf_to_src(url: &str) -> String {
-    url.replace("/pdf/", "/src/")
+    url.replace(PDF_MARKER, "/src/")
 }
 
 /// Map an arXiv `…/pdf/<id>v<n>` URL to its object on the free public GCS
@@ -31,8 +56,8 @@ fn pdf_to_src(url: &str) -> String {
 pub(crate) fn gcs_pdf_url(pdf_url: &str) -> Option<String> {
     // Only an arXiv-hosted URL may be mapped onto the mirror; otherwise the proxy
     // would fetch an attacker-chosen storage.googleapis.com object.
-    http::assert_host_allowed(pdf_url, http::ARXIV_HOSTS).ok()?;
-    let after = pdf_url.split_once("/pdf/")?.1;
+    http::assert_host_allowed(pdf_url, arxiv::HOSTS).ok()?;
+    let after = pdf_url.split_once(PDF_MARKER)?.1;
     let after = after
         .split(['?', '#'])
         .next()
@@ -259,7 +284,7 @@ fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result
 /// Matches `sources::download::MAX_PDF_BYTES` (200 MiB).
 const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 
-/// Stream `arxiv_get(url)` to `dest_dir/<filename>` atomically (tmp -> rename),
+/// Stream `arxiv::get(url)` to `dest_dir/<filename>` atomically (tmp -> rename),
 /// refusing a body past `max_bytes`; the partial file is best-effort removed.
 async fn stream_to(
     url: &str,
@@ -290,7 +315,7 @@ async fn stream_to_tmp(
     data_dir: &Path,
     max_bytes: u64,
 ) -> Result<PathBuf> {
-    let mut resp = http::arxiv_get(url, data_dir).await?;
+    let mut resp = arxiv::get(url, data_dir).await?;
     if !resp.status().is_success() {
         return Err(CoreError::Upstream(format!(
             "GET {url:?} -> HTTP {}",
@@ -329,7 +354,7 @@ async fn stream_to_tmp(
 }
 
 /// Download a paper's PDF into `dest_dir`. `pdf_url` is the arXiv PDF URL
-/// (`arxiv_get` rewrites the host to `export.arxiv.org`). Returns the path.
+/// (`arxiv::get` rewrites the host to `export.arxiv.org`). Returns the path.
 pub async fn download_pdf(pdf_url: &str, dest_dir: &Path, data_dir: &Path) -> Result<PathBuf> {
     let filename = default_filename(pdf_url, "pdf");
     stream_to(pdf_url, dest_dir, &filename, data_dir, MAX_DOWNLOAD_BYTES).await

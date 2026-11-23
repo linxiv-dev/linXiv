@@ -193,12 +193,13 @@ fn author_rows_sql(exclude_single_authors: bool) -> String {
 }
 
 /// The whole Knowledge Graph payload in one answer
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/graph", verb = get, run = get, remote = Read)]
 pub struct GraphGet {
     /// Drop authors linked to only one paper.
     #[arg(long)]
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub exclude_single_authors: bool,
 }
 

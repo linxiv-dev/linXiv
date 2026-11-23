@@ -1,6 +1,8 @@
 //! Operations: one `#[derive(Op)]` declaration per params struct, collected in
 //! [`OPS`]. The router, CLI and MCP server build their surfaces from it.
 
+use std::any::TypeId;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -10,6 +12,7 @@ use rusqlite::Connection as Conn;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::service::db_admin::Db;
@@ -25,8 +28,8 @@ pub static OPS: [OpEntry];
 
 /// A declared operation: built from the request, then run by a door.
 pub trait Op: Sized + Send + 'static {
-    /// Path segments (the whole path, split on `/`), the raw query string, the JSON body.
-    fn from_route(segs: &[&str], query: &str, body: Option<&Value>) -> Result<Self>;
+    /// The declared path or alias that matched, the request's segments, raw query and JSON body.
+    fn from_route(path: &str, segs: &[&str], query: &str, body: Option<&Value>) -> Result<Self>;
     /// The work this op does.
     fn run(self) -> Job;
 }
@@ -51,7 +54,7 @@ pub struct Host {
     pub db: Arc<Db>,
     pub pdf_dir: PathBuf,
     pub vault_dir: PathBuf,
-    /// Called over iroh Remote Query: server paths are off limits.
+    /// Called from another machine (iroh Remote Query, `/mcp`): server paths are off limits.
     pub remote: bool,
 }
 
@@ -89,6 +92,9 @@ impl Job {
     }
 }
 
+/// The job for a matched path, its segments, raw query and JSON body.
+pub type RouteFn = fn(&str, &[&str], &str, Option<&Value>) -> Result<Job>;
+
 /// One operation, type-erased. Built by `#[derive(Op)]`.
 pub struct OpEntry {
     pub method: &'static str,
@@ -98,6 +104,8 @@ pub struct OpEntry {
     pub verb: &'static str,
     /// Back-compat CLI paths, one or more words each.
     pub aliases: &'static [&'static [&'static str]],
+    /// Back-compat route paths, with the same method and params.
+    pub route_aliases: &'static [&'static str],
     pub mcp: &'static str,
     /// The struct's doc comment.
     pub doc: &'static str,
@@ -106,13 +114,15 @@ pub struct OpEntry {
     pub input: fn(&mut SchemaGenerator) -> Schema,
     /// Schema of what `run` returns.
     pub output: fn(&mut SchemaGenerator) -> Schema,
-    pub route: fn(&[&str], &str, Option<&Value>) -> Result<Job>,
+    pub route: RouteFn,
     /// From the params struct as one JSON object (MCP arguments).
     pub call: fn(Value) -> Result<Job>,
     pub cli_args: fn(clap::Command) -> clap::Command,
     pub cli_call: fn(&clap::ArgMatches) -> Result<Job>,
-    /// The params struct's TypeScript declaration, when it derives `TS`.
-    pub ts: fn(&ts_rs::Config) -> Option<String>,
+    /// Whether the params carry a server path (a `PathBuf`, at any depth).
+    pub takes_path: fn() -> bool,
+    /// Adds the TypeScript declarations of the params and output types.
+    pub ts: fn(&mut TsDecls),
 }
 
 impl OpEntry {
@@ -121,23 +131,35 @@ impl OpEntry {
         self.method != "GET"
     }
 
-    fn literal_segments(&self) -> usize {
-        pattern(self.path).filter(|s| !s.starts_with('{')).count()
+    /// Never a tool on headless `/mcp`: not opened to remote callers, or takes a server path.
+    // `remote` is `Closed` when omitted, so a new op is blocked until it is declared open.
+    pub fn local_only(&self) -> bool {
+        self.remote == Remote::Closed || (self.takes_path)()
     }
 
-    fn matches(&self, segs: &[&str]) -> bool {
-        let want: Vec<&str> = pattern(self.path).collect();
-        let Some(spans) = spans(&want, segs.len()) else {
-            return false;
-        };
-        want.iter().zip(spans).all(|(w, (a, b))| {
-            if w.starts_with('{') {
-                segs[a..b].iter().all(|g| !g.is_empty())
-            } else {
-                segs[a..b] == [*w]
-            }
-        })
+    /// Every path this op is served under, the declared one first.
+    pub fn paths(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.path).chain(self.route_aliases.iter().copied())
     }
+}
+
+/// How many of `path`'s segments are literal.
+fn literal_segments(path: &str) -> usize {
+    pattern(path).filter(|s| !s.starts_with('{')).count()
+}
+
+fn matches(path: &str, segs: &[&str]) -> bool {
+    let want: Vec<&str> = pattern(path).collect();
+    let Some(spans) = spans(&want, segs.len()) else {
+        return false;
+    };
+    want.iter().zip(spans).all(|(w, (a, b))| {
+        if w.starts_with('{') {
+            segs[a..b].iter().all(|g| !g.is_empty())
+        } else {
+            segs[a..b] == [*w]
+        }
+    })
 }
 
 impl std::fmt::Debug for OpEntry {
@@ -146,11 +168,66 @@ impl std::fmt::Debug for OpEntry {
     }
 }
 
-/// The op serving `method` on these path segments; literal segments beat params.
-pub fn find(method: &str, segs: &[&str]) -> Option<&'static OpEntry> {
+/// TypeScript declarations by name, collected from types and all they reference.
+pub struct TsDecls {
+    cfg: ts_rs::Config,
+    seen: HashSet<TypeId>,
+    pub decls: BTreeMap<String, String>,
+}
+
+impl TsDecls {
+    pub fn new(cfg: ts_rs::Config) -> Self {
+        Self {
+            cfg,
+            seen: HashSet::new(),
+            decls: BTreeMap::new(),
+        }
+    }
+
+    /// Declare `T` and every type it references.
+    pub fn add<T: TS + 'static + ?Sized>(&mut self) {
+        if !self.seen.insert(TypeId::of::<T>()) {
+            return;
+        }
+        // only a derived type has a path; `decl` panics on the others
+        if T::output_path().is_some() {
+            let (name, decl) = (T::ident(&self.cfg), T::decl(&self.cfg));
+            if let Some(other) = self.decls.insert(name.clone(), decl.clone()) {
+                assert_eq!(other, decl, "two types export the name {name}");
+            }
+        }
+        T::visit_dependencies(self);
+        T::visit_generics(self);
+    }
+}
+
+impl ts_rs::TypeVisitor for TsDecls {
+    fn visit<T: TS + 'static + ?Sized>(&mut self) {
+        self.add::<T>();
+    }
+}
+
+/// An op and the one of its paths that matched a request.
+#[derive(Clone, Copy, Debug)]
+pub struct Matched {
+    pub op: &'static OpEntry,
+    path: &'static str,
+}
+
+impl Matched {
+    /// The job for the request whose segments matched.
+    pub fn job(&self, segs: &[&str], query: &str, body: Option<&Value>) -> Result<Job> {
+        (self.op.route)(self.path, segs, query, body)
+    }
+}
+
+/// The op serving `method` on these segments: literals beat params, then declared beats alias.
+pub fn find(method: &str, segs: &[&str]) -> Option<Matched> {
     OPS.iter()
-        .filter(|o| o.method == method && o.matches(segs))
-        .max_by_key(|o| o.literal_segments())
+        .filter(|o| o.method == method)
+        .flat_map(|op| op.paths().map(move |path| Matched { op, path }))
+        .filter(|m| matches(m.path, segs))
+        .max_by_key(|m| (literal_segments(m.path), m.path == m.op.path))
 }
 
 fn pattern(path: &str) -> impl Iterator<Item = &str> {
@@ -263,33 +340,29 @@ pub fn output_schema<P, O: JsonSchema, M>(_: impl Run<P, O, M>, g: &mut SchemaGe
     g.subschema_for::<O>()
 }
 
-/// Picks [`HasTs`] when `T: TS`, else falls back to [`NoTs`] (autoref).
+/// Add `P` and `O` with everything they reference; a missing `TS` derive is a compile error.
 #[doc(hidden)]
-pub struct TsProbe<T>(pub std::marker::PhantomData<T>);
-
-#[doc(hidden)]
-pub trait HasTs {
-    fn ts_decl(&self, cfg: &ts_rs::Config) -> Option<String>;
+pub fn op_types<P: TS + 'static, O: TS + 'static, M>(_: impl Run<P, O, M>, out: &mut TsDecls) {
+    out.add::<P>();
+    out.add::<O>();
 }
 
-impl<T: ts_rs::TS> HasTs for TsProbe<T> {
-    fn ts_decl(&self, cfg: &ts_rs::Config) -> Option<String> {
-        Some(T::decl(cfg))
-    }
+/// Whether `P` carries a `PathBuf`, read off the type graph its `TS` derive visits.
+#[doc(hidden)]
+pub fn takes_path<P: TS + 'static>() -> bool {
+    let mut types = TsDecls::new(ts_rs::Config::default());
+    types.add::<P>();
+    types.seen.contains(&TypeId::of::<PathBuf>())
 }
 
 #[doc(hidden)]
-pub trait NoTs {
-    fn ts_decl(&self, _: &ts_rs::Config) -> Option<String> {
-        None
-    }
-}
-
-impl<T> NoTs for &TsProbe<T> {}
-
-#[doc(hidden)]
-pub fn route_job<T: Op>(segs: &[&str], query: &str, body: Option<&Value>) -> Result<Job> {
-    T::from_route(segs, query, body).map(Op::run)
+pub fn route_job<T: Op>(
+    path: &str,
+    segs: &[&str],
+    query: &str,
+    body: Option<&Value>,
+) -> Result<Job> {
+    T::from_route(path, segs, query, body).map(Op::run)
 }
 
 #[doc(hidden)]
@@ -351,7 +424,7 @@ where
 
 /// A file argument: a local path (CLI, MCP) or the bytes as base64 (the GUI, uploads).
 // One op per upload takes either, so the doors share it; remote callers may only send bytes.
-#[derive(Debug, clap::Args, serde::Deserialize, JsonSchema, ts_rs::TS)]
+#[derive(Debug, clap::Args, serde::Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct FileIn {
     /// Path to the file on this machine.
@@ -428,18 +501,21 @@ macro_rules! register_op {
     (
         ty: $ty:ident, method: $method:ident, path: $path:literal,
         noun: $noun:literal, verb: $verb:literal, mcp: $mcp:literal, doc: $doc:literal,
-        remote: $remote:ident, aliases: [$([$($aw:literal),+]),*], run: $run:expr,
+        remote: $remote:ident, aliases: [$([$($aw:literal),+]),*],
+        route_aliases: [$($ap:literal),*], run: $run:expr,
         path_fields: [$($pf:ident),*], fields: $from:ident $fields:ident { $($ff:ident),* },
+        flattened: [$($flat:ty),*],
     ) => {
         impl $crate::op::Op for $ty {
             fn from_route(
+                _path: &str,
                 _segs: &[&str],
                 query: &str,
                 body: Option<&$crate::op::Value>,
             ) -> $crate::error::Result<Self> {
                 let _fields: $fields = $crate::op::input::$from(query, body)?;
                 Ok($ty {
-                    $($pf: $crate::op::path_param($path, _segs, stringify!($pf))?,)*
+                    $($pf: $crate::op::path_param(_path, _segs, stringify!($pf))?,)*
                     $($ff: _fields.$ff,)*
                 })
             }
@@ -456,6 +532,7 @@ macro_rules! register_op {
             noun: $noun,
             verb: $verb,
             aliases: &[$(&[$($aw),+]),*],
+            route_aliases: &[$($ap),*],
             mcp: $mcp,
             doc: $doc,
             remote: $crate::op::Remote::$remote,
@@ -465,10 +542,11 @@ macro_rules! register_op {
             call: $crate::op::args_job::<$ty>,
             cli_args: <$ty as $crate::op::clap::Args>::augment_args,
             cli_call: $crate::op::cli_job::<$ty>,
-            ts: |cfg| {
-                #[allow(unused_imports)] // only one of the two resolves per type
-                use $crate::op::{HasTs as _, NoTs as _};
-                (&$crate::op::TsProbe::<$ty>(::std::marker::PhantomData)).ts_decl(cfg)
+            takes_path: $crate::op::takes_path::<$ty>,
+            ts: |out| {
+                $crate::op::op_types::<$ty, _, _>($run, out);
+                // ts-rs inlines these instead of referencing them
+                $(out.add::<$flat>();)*
             },
         };
     };
@@ -507,18 +585,18 @@ mod tests {
     /// Two ops claiming one route, CLI leaf or MCP tool would silently hide one.
     #[test]
     fn ops_never_share_a_route_cli_leaf_or_tool() {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for o in OPS.iter() {
-            let route: Vec<&str> = pattern(o.path)
-                .map(|s| if s.starts_with('{') { "{}" } else { s })
-                .collect();
+            let routes = o.paths().map(|path| {
+                let segs: Vec<&str> = pattern(path)
+                    .map(|s| if s.starts_with('{') { "{}" } else { s })
+                    .collect();
+                format!("{} {}", o.method, segs.join("/"))
+            });
             let leaves = std::iter::once(vec![o.noun, o.verb])
                 .chain(o.aliases.iter().map(|a| a.to_vec()))
                 .map(|words| format!("cli {}", words.join(" ")));
-            let names = leaves.chain([
-                format!("{} {}", o.method, route.join("/")),
-                format!("mcp {}", o.mcp),
-            ]);
+            let names = leaves.chain(routes).chain([format!("mcp {}", o.mcp)]);
             for name in names {
                 assert!(seen.insert(name.clone()), "{name} is claimed twice ({o:?})");
             }

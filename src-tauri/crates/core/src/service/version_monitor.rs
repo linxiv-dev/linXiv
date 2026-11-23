@@ -1,11 +1,11 @@
-//! version_monitor — polling for new arXiv versions, separate from the
+//! version_monitor — polling sources for new versions, separate from the
 //! opportunistic capture that happens on refetch. Each pass checks the stalest N
-//! saved arXiv papers (tracked per-root in VERSION_CHECK) and records any version
+//! saved papers of sources that have versions (tracked per-root in VERSION_CHECK) and records any version
 //! newer than the max already stored via the EXISTING write path
 //! (`write_paper_version_in_tx`, what `save_paper_metadata` wraps).
 //!
 //! The `version check` op runs one pass as `try_begin_check` →
-//! `stale_candidates` → one batched `fetch_latest` → `apply_results`.
+//! `stale_candidates` → one `fetch_latest` → `apply_results`.
 //! Everything but that one network hop is sync + unit-testable offline.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,15 +16,16 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use ts_rs::TS;
 
-use crate::config;
 use crate::error::{CoreError, Result};
 use crate::models::{OkReceipt, PaperMetadata};
 use crate::op::{register_op, Host, Op};
+use crate::service::source::ctx;
+use crate::sources;
 use crate::storage::db::transaction;
 use crate::storage::queries::paper as store;
+use crate::storage::queries::version_check;
 pub use crate::storage::queries::version_check::{
-    ack, list_new_versions, record_check, stale_candidates, Candidate, NewVersion,
-    MAX_VERSION_CHECK_BATCH,
+    ack, list_new_versions, record_check, Candidate, NewVersion, MAX_VERSION_CHECK_BATCH,
 };
 
 /// Papers polled per pass when the caller gives no limit.
@@ -71,15 +72,35 @@ pub struct NewVersionsResponse {
     pub new_versions: Vec<NewVersion>,
 }
 
-/// Latest arXiv metadata for the candidates in ONE rate-limited request (none
-/// when there are no candidates). Batched and arXiv-only, so it stays outside the
-/// per-Provider dispatch (ADR-0010). Hold no DB lock across it.
+/// The stalest `limit` papers of the sources that have versions.
+pub fn stale_candidates(conn: &Connection, limit: i64) -> Result<Vec<Candidate>> {
+    let prefixes: Vec<&str> = sources::all()
+        .iter()
+        .filter(|s| s.versions().is_some())
+        .map(|s| s.id_prefix())
+        .collect();
+    version_check::stale_candidates(conn, limit, &prefixes)
+}
+
+/// Newest metadata for the candidates, one request per source batch. Hold no DB
+/// lock across it.
 pub async fn fetch_latest(candidates: &[Candidate]) -> Result<Vec<PaperMetadata>> {
-    if candidates.is_empty() {
-        return Ok(vec![]);
+    let mut fetched = Vec::new();
+    for source in sources::all() {
+        let Some(versions) = source.versions() else {
+            continue;
+        };
+        let ids: Vec<String> = candidates
+            .iter()
+            .map(|c| &c.source_id)
+            .filter(|id| sources::of_id(id) == Some(*source))
+            .cloned()
+            .collect();
+        for batch in ids.chunks(versions.max_batch()) {
+            fetched.extend(versions.latest(ctx(*source), batch.to_vec()).await?);
+        }
     }
-    let ids: Vec<String> = candidates.iter().map(|c| c.source_id.clone()).collect();
-    crate::sources::arxiv::fetch_by_ids(&ids, &config::data_dir()).await
+    Ok(fetched)
 }
 
 /// Clear one paper's new-version flag; `NotFound` (404) when nothing was flagged.
@@ -153,7 +174,7 @@ fn default_limit() -> i64 {
     DEFAULT_LIMIT
 }
 
-/// Poll arXiv for new versions of the stalest saved papers
+/// Poll sources for new versions of the stalest saved papers
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/versions/check", noun = version, verb = check, run = check, remote = Provider,
      alias(versions, check))]
@@ -165,7 +186,7 @@ pub struct VersionCheck {
     pub limit: i64,
 }
 
-/// One pass: candidates, one batched arXiv call with no DB lock held, then apply.
+/// One pass: candidates, the source calls with no DB lock held, then apply.
 pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> {
     let limit = validate_limit(p.limit)?;
     let Some(_guard) = try_begin_check() else {
@@ -186,7 +207,7 @@ pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> 
 }
 
 /// List papers with an unacknowledged new version
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/versions/new", noun = version, verb = new, run = list_new, remote = Read,
      alias(versions, new))]
 pub struct VersionNew {}

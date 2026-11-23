@@ -12,11 +12,11 @@ export async function getFeed(url: string): Promise<FeedResponse> {
 }
 
 export async function dismissFeedEntry(
-  arxivId: string,
+  sourceId: string,
   version: number,
   permanent = false,
 ): Promise<void> {
-  const body: FeedDismiss = { arxiv_id: arxivId, version, permanent };
+  const body: FeedDismiss = { source_id: sourceId, version, permanent };
   await libraryFetch("/api/feed/dismiss", {
     method: "POST",
     body: JSON.stringify(body),

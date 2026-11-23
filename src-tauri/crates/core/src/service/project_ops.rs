@@ -52,7 +52,8 @@ fn out(conn: &Connection, project_id: i64) -> Result<ProjectOut> {
 
 /// List projects; no status lists active and archived.
 // Differs by design: a bare array (weblx reads it).
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
 #[op(GET "/api/projects", run = list, remote = Read)]
 pub struct ProjectList {
     /// active, archived, or deleted
@@ -73,7 +74,7 @@ pub fn list(conn: &Connection, p: &ProjectList) -> Result<Vec<ProjectOut>> {
 }
 
 /// Get one project by id.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/projects/{project_id}", run = get, remote = Read)]
 pub struct ProjectGet {
     /// Numeric project id.
@@ -156,13 +157,13 @@ pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
 }
 
 /// [`ProjectDelete`] reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct DeletedProject {
     pub deleted_project_id: i64,
 }
 
 /// Soft-delete a project (moves it to the trash).
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}", run = delete, remote = Write)]
 pub struct ProjectDelete {
     /// Numeric project id.
@@ -178,13 +179,13 @@ pub fn delete(conn: &Connection, p: &ProjectDelete) -> Result<DeletedProject> {
 }
 
 /// [`ProjectArchive`] reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct ArchivedProject {
     pub archived_project_id: i64,
 }
 
 /// Archive a project (read-only, still listed).
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/archive", verb = archive, run = archive, remote = Write)]
 pub struct ProjectArchive {
     /// Numeric project id.
@@ -200,7 +201,7 @@ pub fn archive(conn: &Connection, p: &ProjectArchive) -> Result<ArchivedProject>
 }
 
 /// Restore an archived or deleted project to active.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/restore", verb = restore, run = restore, remote = Write)]
 pub struct ProjectRestore {
     /// Numeric project id.
@@ -217,7 +218,7 @@ pub fn restore(conn: &Connection, p: &ProjectRestore) -> Result<RestoredProject>
 }
 
 /// Add a paper to a project.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/papers", verb = add_paper, run = add_paper,
      remote = Write)]
 pub struct ProjectAddPaper {
@@ -273,7 +274,7 @@ pub fn add_papers(conn: &Connection, p: &ProjectAddPapers) -> Result<AddedPapers
 }
 
 /// Remove a paper from a project.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/papers/{source_id}", verb = remove_paper,
      run = remove_paper, remote = Write)]
 pub struct ProjectRemovePaper {
@@ -289,14 +290,14 @@ pub fn remove_paper(conn: &Connection, p: &ProjectRemovePaper) -> Result<PaperMe
 }
 
 /// A project's tags, after any change.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct ProjectTags {
     pub project_id: i64,
     pub tags: Vec<String>,
 }
 
 /// List a project's tags.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/projects/{project_id}/tags", noun = tag, verb = list_project,
      run = project_tags, remote = Read)]
 pub struct ProjectTagList {
@@ -312,7 +313,7 @@ pub fn project_tags(conn: &Connection, p: &ProjectTagList) -> Result<ProjectTags
 }
 
 /// Add tags to a project.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/tags", noun = tag, verb = add_project,
      run = add_project_tags, remote = Write)]
 pub struct ProjectTagAdd {
@@ -332,7 +333,7 @@ pub fn add_project_tags(conn: &mut Connection, p: &ProjectTagAdd) -> Result<Proj
 }
 
 /// Remove tags from a project.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/tags", noun = tag, verb = remove_project,
      run = remove_project_tags, remote = Write)]
 pub struct ProjectTagRemove {

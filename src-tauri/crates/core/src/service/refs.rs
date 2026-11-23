@@ -45,7 +45,7 @@ impl fmt::Display for PaperRef {
 }
 
 /// Resolution outcome for one ref.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum RefStatus {
     /// The cited version is the latest stored one.
@@ -59,7 +59,7 @@ pub enum RefStatus {
 }
 
 /// `resolve_refs` row: the input echoed with what the library knows about it.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
 pub struct RefResolution {
     pub r#ref: String,
     pub status: RefStatus,
@@ -69,7 +69,7 @@ pub struct RefResolution {
 }
 
 /// `paper_ref` envelope: the handle for one stored version of a paper.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
 pub struct PaperRefOut {
     pub r#ref: String,
     pub source_id: String,
@@ -156,7 +156,7 @@ fn get_ref(conn: &Connection, p: &PaperRefGet) -> Result<PaperRefOut> {
 }
 
 /// Verify citation refs: each is current, stale (newer version stored), unknown or malformed.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/refs/resolve", verb = resolve, run = resolve, remote = Read)]
 pub struct RefResolve {
     /// Handles `linxiv://paper/{source_fk}?v={version}`, comma-separated in a query.

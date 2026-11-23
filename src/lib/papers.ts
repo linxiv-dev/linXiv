@@ -14,7 +14,7 @@ export function labelForSource(paper: Paper): string | null {
 }
 
 // Modern arXiv IDs (YYMM.NNNNN) and legacy ones (cs/0612047, cond-mat.mes-hall/0309136);
-// a dotted class must be lowercase here, unlike core formats.rs `is_arxiv_id`.
+// a dotted class must be lowercase here, unlike core sources/arxiv.rs `is_arxiv_id`.
 const _ARXIV_ID_RE = /^\d{4}\.\d{4,5}(v\d+)?$|^[a-z][a-z-]+(\.[a-z][a-z-]*)?\/\d{7}(v\d+)?$/;
 
 export function isArxivId(sourceId: string): boolean {

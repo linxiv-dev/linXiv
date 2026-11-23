@@ -15,7 +15,7 @@ use crate::storage::backup::{BackupInfo, PreMigrationBackup};
 use crate::storage::ImportReport;
 
 /// [`StorageRestore`] reply: the database file that was replaced.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct Restored {
     pub ok: bool,
     pub restored: PathBuf,
@@ -70,7 +70,7 @@ pub async fn import(host: Host, p: StorageImport) -> Result<ImportReport> {
 }
 
 /// The copies taken before a schema upgrade, newest first.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/storage/pre-migration-backups", verb = pre_migration_backups,
      run = pre_migration_backups)]
 pub struct StoragePreMigrationBackups {}

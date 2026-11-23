@@ -1,4 +1,4 @@
-//! Quarantined CRDT document model: autosurgeon `Reconcile`/`Hydrate` over automerge,
+//! CRDT document model: autosurgeon `Reconcile`/`Hydrate` over automerge,
 //! projected from core's read views. `color` widens i32→i64, timestamps are
 //! `NaiveDateTime` strings — automerge has no i32/date scalar.
 

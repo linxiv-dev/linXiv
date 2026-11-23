@@ -14,7 +14,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::{CoreError, Result};
-use crate::sources::feed as src_feed;
+use crate::sources::{feed as src_feed, stored_id};
 use crate::storage::queries::paper;
 use crate::storage::queries::rss;
 
@@ -69,7 +69,7 @@ pub struct FetchedFeed {
 /// reports the pre-filter DB window: "nothing cached" vs "everything filtered out".
 pub struct FeedPage {
     pub entries: Vec<Value>,
-    pub saved_arxiv_ids: Vec<String>,
+    pub saved_source_ids: Vec<String>,
     pub window_was_empty: bool,
 }
 
@@ -86,17 +86,25 @@ impl FeedPage {
             _ => Ok(FeedResponse {
                 title,
                 entries: self.entries,
-                saved_arxiv_ids: self.saved_arxiv_ids,
+                saved_arxiv_ids: self
+                    .saved_source_ids
+                    .iter()
+                    .filter_map(|id| src_feed::arxiv_alias(id))
+                    .collect(),
+                saved_source_ids: self.saved_source_ids,
             }),
         }
     }
 }
 
-/// `GET /api/feed` envelope; `entries` are untyped cached blobs, so the TS type stays hand-written.
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+/// `GET /api/feed` envelope; `entries` are untyped cached blobs, typed by hand in api.ts.
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct FeedResponse {
     pub title: String,
     pub entries: Vec<Value>,
+    /// Stored ids of the entries already in the library.
+    pub saved_source_ids: Vec<String>,
+    /// Alias for one release: the arXiv ones, bare.
     pub saved_arxiv_ids: Vec<String>,
 }
 
@@ -119,12 +127,12 @@ fn parse_published(s: &str) -> Option<NaiveDateTime> {
         .ok()
 }
 
-/// Build the DB row for a freshly-fetched entry. Dedup key is arxiv
-/// `id+version` when present (so v2 doesn't overwrite v1), else link, else
+/// Build the DB row for a freshly-fetched entry. Dedup key is the
+/// stored `id+version` when present (so v2 doesn't overwrite v1), else link, else
 /// title. `None` if the entry has none of those to key by.
 fn to_cache_entry(entry: &src_feed::FeedEntry) -> Option<rss::CacheEntry> {
     let entry_json = serde_json::to_string(entry).ok()?;
-    let source_id = entry.arxiv_id.as_deref().map(|id| format!("arxiv:{id}"));
+    let source_id = entry.source_id.clone();
     let dedup_key = match (&source_id, entry.version) {
         (Some(sid), Some(v)) => format!("{sid}v{v}"),
         _ if !entry.link.is_empty() => entry.link.clone(),
@@ -139,15 +147,29 @@ fn to_cache_entry(entry: &src_feed::FeedEntry) -> Option<rss::CacheEntry> {
     })
 }
 
-/// `arxiv:{id}` source_id + parsed version for a cached entry, when it has an
-/// arXiv id.
+/// Alias for one release: an entry cached before `source_id` has the old key alone.
+fn read_old_key(entry: &mut Value) {
+    let Some(entry) = entry.as_object_mut() else {
+        return;
+    };
+    if entry.contains_key("source_id") {
+        return;
+    }
+    let source_id = match entry.get("arxiv_id") {
+        Some(Value::String(id)) => Value::String(format!("arxiv:{id}")),
+        _ => Value::Null,
+    };
+    entry.insert("source_id".into(), source_id);
+}
+
+fn source_id(entry: &Value) -> Option<&str> {
+    entry.get("source_id").and_then(|id| id.as_str())
+}
+
+/// Stored id + version of a cached entry, when its link was a source's.
 fn entry_identity(entry: &Value) -> (Option<String>, Option<i64>) {
-    let source_id = entry
-        .get("arxiv_id")
-        .and_then(|v| v.as_str())
-        .map(|id| format!("arxiv:{id}"));
     let version = entry.get("version").and_then(|v| v.as_i64());
-    (source_id, version)
+    (source_id(entry).map(String::from), version)
 }
 
 /// Async phase: fetch the feed over the network and reduce it to cache rows.
@@ -188,11 +210,12 @@ pub fn prune_dismissed(conn: &Connection, retention_days: i64) -> Result<()> {
 /// rules applied, survivors recorded as seen, saved-to-library ids annotated.
 pub fn read_page(conn: &mut Connection, url: &str, retention_days: i64) -> Result<FeedPage> {
     let mut entries = rss::load_cache_entries(conn, url, retention_days)?;
+    entries.iter_mut().for_each(read_old_key);
     let window_was_empty = entries.is_empty();
-    let saved_arxiv_ids = annotate_and_filter(conn, &mut entries);
+    let saved_source_ids = annotate_and_filter(conn, &mut entries);
     Ok(FeedPage {
         entries,
-        saved_arxiv_ids,
+        saved_source_ids,
         window_was_empty,
     })
 }
@@ -255,8 +278,8 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
 
     let source_ids: Vec<String> = entries
         .iter()
-        .filter_map(|entry| entry.get("arxiv_id").and_then(|id| id.as_str()))
-        .map(|arxiv_id| format!("arxiv:{arxiv_id}"))
+        .filter_map(source_id)
+        .map(String::from)
         .collect();
     let stored: std::collections::HashSet<String> =
         match paper::existing_source_ids(&tx, &source_ids) {
@@ -266,31 +289,29 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
                 Default::default()
             }
         };
-    let saved_arxiv_ids = entries
-        .iter()
-        .filter_map(|entry| entry.get("arxiv_id").and_then(|id| id.as_str()))
-        .filter(|arxiv_id| stored.contains(&format!("arxiv:{arxiv_id}")))
-        .map(str::to_string)
+    let saved = source_ids
+        .into_iter()
+        .filter(|id| stored.contains(id))
         .collect();
 
     if let Err(e) = tx.commit() {
         eprintln!("[linxiv] feed annotate_and_filter: commit failed: {e}");
     }
-    saved_arxiv_ids
+    saved
 }
 
 /// Hide an entry. `permanent` blocks the whole paper; otherwise dismisses
 /// just this `version`.
-pub fn dismiss(conn: &Connection, arxiv_id: &str, version: i64, permanent: bool) -> Result<()> {
-    if arxiv_id.trim().is_empty() {
-        return Err(CoreError::Validation("arxiv_id is required".into()));
+pub fn dismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Result<()> {
+    if id.trim().is_empty() {
+        return Err(CoreError::Validation("source_id is required".into()));
     }
-    rss::dismiss(conn, &format!("arxiv:{arxiv_id}"), version, permanent)
+    rss::dismiss(conn, &stored_id(id), version, permanent)
 }
 
 /// Undo a `dismiss` made with the same arguments.
-pub fn undismiss(conn: &Connection, arxiv_id: &str, version: i64, permanent: bool) -> Result<()> {
-    rss::undismiss(conn, &format!("arxiv:{arxiv_id}"), version, permanent)
+pub fn undismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Result<()> {
+    rss::undismiss(conn, &stored_id(id), version, permanent)
 }
 
 pub fn list_rules(conn: &Connection) -> Result<Vec<FilterRule>> {
@@ -391,7 +412,7 @@ mod tests {
 
     /// Saved-check pin: only entries whose paper is stored *and active* are
     /// annotated — trashed and never-saved papers are not, and duplicate
-    /// arxiv_ids in the window are annotated per entry.
+    /// ids in the window are annotated per entry.
     #[test]
     fn read_page_annotates_saved_active_papers_only() {
         use crate::models::PaperMetadata;
@@ -447,7 +468,12 @@ mod tests {
 
         let page = read_page(&mut c, url, 30).unwrap();
         assert_eq!(page.entries.len(), 4);
-        assert_eq!(page.saved_arxiv_ids, ["1111.00001", "1111.00001"]);
+        assert_eq!(
+            page.saved_source_ids,
+            ["arxiv:1111.00001", "arxiv:1111.00001"]
+        );
+        let out = page.into_response(String::new(), None::<()>).unwrap();
+        assert_eq!(out.saved_arxiv_ids, ["1111.00001", "1111.00001"]);
     }
 
     /// A never-seen URL is due; recording a fetch makes it not due and keeps the title.
@@ -464,7 +490,7 @@ mod tests {
     fn into_response_surfaces_fetch_error_only_on_empty_window() {
         let page = |empty: bool| FeedPage {
             entries: vec![],
-            saved_arxiv_ids: vec![],
+            saved_source_ids: vec![],
             window_was_empty: empty,
         };
         assert!(page(true).into_response("t".into(), Some("boom")).is_err());

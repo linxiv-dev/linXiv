@@ -1,0 +1,4 @@
+{"hits": {"total": 2, "hits": [
+ {"id": "1000001", "metadata": {"control_number": 1000001, "titles": [{"title": "A test  of\nthings"}], "authors": [{"full_name": "Doe, Jane", "ids": [{"schema": "INSPIRE BAI", "value": "J.Doe.1"}, {"schema": "ORCID", "value": "0000-0002-1825-0097"}]}, {"full_name": "Collider"}], "abstracts": [{"value": "We test."}], "dois": [{"value": "10.1000/three"}], "primary_arxiv_category": ["hep-th"], "earliest_date": "2012-07", "publication_info": [{"journal_title": "J.Test", "journal_volume": "7", "year": 2013, "page_start": "12"}]}},
+ {"id": "1000002", "metadata": {"control_number": 1000002, "titles": []}}
+]}}

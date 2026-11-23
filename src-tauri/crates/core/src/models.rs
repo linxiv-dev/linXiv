@@ -26,31 +26,12 @@ pub fn strip_namespace(source_id: &str) -> String {
         .to_string()
 }
 
-/// The namespace every arXiv `source_id` carries. Identity, not provenance:
-/// `PAPER_META.PROVIDER` is blank on some import paths and defaults to `'arxiv'`
-/// for rows predating the column, so it cannot answer "is this an arXiv paper".
-pub const ARXIV_ID_PREFIX: &str = "arxiv:";
-
-/// The path segment an arXiv PDF link carries; the TeX tarball URL is derived
-/// by swapping it for `/src/`.
-pub const ARXIV_PDF_MARKER: &str = "/pdf/";
-
-/// Whether `source_id` names a paper arXiv hosts. The one home for the test —
-/// SQL callers build their pattern from [`ARXIV_ID_PREFIX`].
-pub fn is_arxiv_source_id(source_id: &str) -> bool {
-    source_id.starts_with(ARXIV_ID_PREFIX)
-}
-
 pub const OPENALEX_ID_PREFIX: &str = "openalex:";
 pub const DOI_ID_PREFIX: &str = "doi:";
 pub const LOCAL_ID_PREFIX: &str = "local:";
 
 /// Namespaced `source_id` construction (CONTEXT.md § source_id, ADR 0002) —
 /// the inverse of [`strip_namespace`].
-pub fn arxiv_source_id(bare_id: &str) -> String {
-    format!("{ARXIV_ID_PREFIX}{bare_id}")
-}
-
 pub fn openalex_source_id(work_id: &str) -> String {
     format!("{OPENALEX_ID_PREFIX}{work_id}")
 }
@@ -257,7 +238,7 @@ pub struct PaperDetails {
 
 /// Aggregate of all stored versions. Latest version's display fields, except
 /// `published` (oldest); `versions` is oldest-first.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
 pub struct PaperDetailsAll {
     pub source_id: String,
     pub latest_version: i64,
@@ -665,20 +646,13 @@ mod tests {
 
     #[test]
     fn source_id_constructors_round_trip() {
-        assert_eq!(
-            strip_namespace(&arxiv_source_id("2204.12985")),
-            "2204.12985"
-        );
+        assert_eq!(strip_namespace("arxiv:2204.12985"), "2204.12985");
         assert_eq!(strip_namespace(&openalex_source_id("W123")), "W123");
         assert_eq!(
             strip_namespace(&doi_source_id("10.1000/xyz")),
             "10.1000/xyz"
         );
         assert_eq!(strip_namespace(&local_source_id("deadbeef")), "deadbeef");
-        assert!(is_arxiv_source_id(&arxiv_source_id("2204.12985")));
-        assert!(!is_arxiv_source_id(&openalex_source_id("W123")));
-        assert!(!is_arxiv_source_id(&doi_source_id("10.1000/xyz")));
-        assert!(!is_arxiv_source_id(&local_source_id("deadbeef")));
         // At most one leading prefix comes off.
         assert_eq!(strip_provider_prefix("doi:doi:1", DOI_ID_PREFIX), "doi:1");
         assert_eq!(

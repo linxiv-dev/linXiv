@@ -6,22 +6,16 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use ts_rs::TS;
 
-use crate::config::{is_redaction_flag, UserSettings};
+use crate::config::{is_redaction_flag, UserSettings, ENV_SECRET_KEYS};
 use crate::error::{CoreError, Result};
 use crate::models::OkReceipt;
 use crate::op::{json_arg, register_op, Host, Op};
+use crate::sources;
 
-/// Env values overlaid onto `settings get`.
-const SETTINGS_ENV_KEYS: [&str; 3] = ["CROSSREF_MAILTO", "OPENALEX_MAILTO", "ARXIV_MAILTO"];
-
-/// The only keys `env update` may set.
-const ALLOWED_ENV_KEYS: [&str; 5] = [
-    "CROSSREF_MAILTO",
-    "OPENALEX_MAILTO",
-    "ARXIV_MAILTO",
-    "GEMINI_API_KEY",
-    "OPENAI_API_KEY",
-];
+/// The only keys `env update` may set: each source's contact address, and the secrets.
+fn allowed_env_key(key: &str) -> bool {
+    sources::mailto_keys().any(|k| k == key) || ENV_SECRET_KEYS.contains(&key)
+}
 
 fn yes() -> bool {
     true
@@ -30,7 +24,7 @@ fn yes() -> bool {
 /// Show all current settings, with the mailto env keys overlaid
 // Differs by design: route and MCP redact secrets to `<KEY>_SET` flags; the CLI
 // (a local operator tool weblx reads keys through) prints them unredacted.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/settings", noun = settings, verb = get, run = get)]
 pub struct SettingsGet {
     #[arg(skip = false)]
@@ -45,9 +39,8 @@ pub async fn get(_: Host, p: SettingsGet) -> Result<Map<String, Value>> {
     } else {
         settings.all()
     };
-    let env: Vec<(&str, Option<String>)> = SETTINGS_ENV_KEYS
-        .iter()
-        .map(|&k| (k, std::env::var(k).ok()))
+    let env: Vec<(&str, Option<String>)> = sources::mailto_keys()
+        .map(|k| (k, std::env::var(k).ok()))
         .collect();
     Ok(overlay_env(settings, &env))
 }
@@ -100,7 +93,7 @@ pub struct EnvUpdate {
 }
 
 pub async fn env_update(_: Host, p: EnvUpdate) -> Result<OkReceipt> {
-    if !ALLOWED_ENV_KEYS.contains(&p.key.as_str()) {
+    if !allowed_env_key(&p.key) {
         return Err(CoreError::BadRequest(format!(
             "Key '{}' is not settable via this endpoint",
             p.key
@@ -187,15 +180,13 @@ mod tests {
     }
 
     #[test]
-    fn every_allowed_env_key_is_settings_or_secret() {
-        // An unclassified key would be echoed by get (if secret) or dropped
-        // from the overlay (if a mailto).
-        for k in ALLOWED_ENV_KEYS {
-            assert!(
-                SETTINGS_ENV_KEYS.contains(&k) ^ ENV_SECRET_KEYS.contains(&k),
-                "{k} must be in exactly one of SETTINGS_ENV_KEYS / ENV_SECRET_KEYS"
-            );
+    fn mailto_keys_are_settable_and_never_secret() {
+        // A secret among them would be echoed by get.
+        for k in sources::mailto_keys() {
+            assert!(allowed_env_key(k) && !ENV_SECRET_KEYS.contains(&k), "{k}");
         }
+        assert!(allowed_env_key("CROSSREF_MAILTO"));
+        assert!(!allowed_env_key("PATH"));
     }
 
     #[test]

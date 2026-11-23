@@ -1,26 +1,23 @@
-//! doi_resolve — resolve a DOI to `models::PaperMetadata`. Plan §5.4. In order:
-//!   1. arXiv-issued DOI (`10.48550/arXiv.<id>`) -> fetch the arXiv record
-//!   2. Semantic Scholar  -> any DOI; uses the arXiv id when S2 exposes one
-//!   3. CrossRef          -> last resort (reuses `crossref::parse_doi_body`)
-//! NON-NEGOTIABLE: an arXiv 429 hit in strategy 1 or 2's arXiv-id branch is
+//! doi_resolve: a DOI to `models::PaperMetadata`. Plan §5.4. In order:
+//!   1. the source that issued the DOI (`Source::doi_issuer`)
+//!   2. Semantic Scholar: any DOI; a source's own record when S2 knows its id
+//!   3. the DOI lookups (`Source::by_doi`) of sources that file papers by DOI
+//! NON-NEGOTIABLE: a source's 429 in strategy 1 or in 2's id branch is
 //! RE-RAISED as a user-facing error, never swallowed into the fallback chain.
 
 use chrono::{NaiveDate, Utc};
 use reqwest::StatusCode;
 use serde_json::Value;
 
-use std::path::Path;
-
-use super::{arxiv, crossref, http};
+use super::{http, ByDoi, Env, SourceName};
 use crate::error::{CoreError, Result};
-use crate::models::{doi_source_id, PaperMetadata};
+use crate::models::{doi_source_id, PaperMetadata, DOI_ID_PREFIX};
 
 /// Fields requested from the Semantic Scholar graph API.
 const S2_FIELDS: &str = "title,authors,year,abstract,externalIds,venue,publicationDate,url";
 const S2_BASE: &str = "https://api.semanticscholar.org/graph/v1/paper/DOI:";
 /// Semantic Scholar is reached over exactly one host; the http guard enforces it.
 const S2_HOSTS: &[&str] = &["api.semanticscholar.org"];
-const RATELIMIT_MSG: &str = "arXiv rate limit reached. Please wait ~60 s and try again.";
 
 // ---------------------------------------------------------------------------
 // Pure helpers (sync, unit-tested).
@@ -41,51 +38,9 @@ pub fn strip_doi_url(doi: &str) -> String {
     .to_string()
 }
 
-/// An arXiv error is a rate-limit iff its message mentions `429`;
-/// `http::arxiv_get` surfaces a 429 as exactly that.
+/// A source's error is a rate-limit iff its message mentions `429`.
 fn is_ratelimited(e: &CoreError) -> bool {
     e.to_string().contains("429")
-}
-
-/// If `doi` contains an arXiv-issued DOI (`10.48550/arXiv.<id>`, case-insensitive)
-/// return the bare arXiv id (new-style `\d{4}\.\d{4,5}` tried first, else
-/// old-style `category/number`); else `None`.
-pub(crate) fn arxiv_doi_id(doi: &str) -> Option<String> {
-    let prefix = "10.48550/arxiv.";
-    let pos = doi.to_ascii_lowercase().find(prefix)?;
-    let rest = &doi[pos + prefix.len()..];
-    let b = rest.as_bytes();
-
-    // new-style: NNNN.NNNN or NNNN.NNNNN (\d{4}\.\d{4,5})
-    if b.len() >= 9
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'.'
-        && b[5..9].iter().all(u8::is_ascii_digit)
-    {
-        let end = if b.len() >= 10 && b[9].is_ascii_digit() {
-            10
-        } else {
-            9
-        };
-        return Some(rest[..end].to_string());
-    }
-
-    // old-style: [A-Za-z-]+/\d+
-    let cat = b
-        .iter()
-        .take_while(|&&c| c.is_ascii_alphabetic() || c == b'-')
-        .count();
-    if cat == 0 || b.get(cat) != Some(&b'/') {
-        return None;
-    }
-    let digits = b[cat + 1..]
-        .iter()
-        .take_while(|c| c.is_ascii_digit())
-        .count();
-    if digits == 0 {
-        return None;
-    }
-    Some(rest[..cat + 1 + digits].to_string())
 }
 
 /// Published date from a Semantic Scholar record: a valid ISO `publicationDate`
@@ -163,27 +118,26 @@ fn parse_s2(data: &Value, doi: &str) -> Option<PaperMetadata> {
 }
 
 // ---------------------------------------------------------------------------
-// Async strategies (against the sources::http + sources::arxiv seams).
+// Async strategies (against the sources::http + Source seams).
 // ---------------------------------------------------------------------------
 
-/// Strategy 1: if `doi` is an arXiv-issued DOI, fetch the arXiv record.
-/// `Ok(None)` for a non-arXiv DOI or any non-429 arXiv error; an arXiv 429
-/// is re-raised as the user-facing rate-limit error.
-async fn try_arxiv_doi(doi: &str, data_dir: &Path) -> Result<Option<PaperMetadata>> {
-    let Some(id) = arxiv_doi_id(doi) else {
-        return Ok(None);
-    };
-    match arxiv::fetch_by_id(&id, data_dir).await {
+/// Fetch a source's own record. `Ok(None)` for any error but a 429, which is
+/// re-raised as the user-facing rate-limit error.
+async fn try_source(source: SourceName, id: &str, env: &Env) -> Result<Option<PaperMetadata>> {
+    match env.fetch(source, id).await {
         Ok(m) => Ok(Some(m)),
-        Err(e) if is_ratelimited(&e) => Err(CoreError::BadRequest(RATELIMIT_MSG.to_string())),
+        Err(e) if is_ratelimited(&e) => Err(CoreError::BadRequest(format!(
+            "{} rate limit reached. Please wait ~60 s and try again.",
+            source.label()
+        ))),
         Err(_) => Ok(None),
     }
 }
 
-/// Strategy 2: look the DOI up on Semantic Scholar. If S2 exposes an arXiv id,
-/// fetch the full arXiv record (re-raising a 429); otherwise build from S2's own
-/// fields. Any fetch/parse failure resolves to `Ok(None)`.
-async fn try_semantic_scholar(doi: &str, data_dir: &Path) -> Result<Option<PaperMetadata>> {
+/// Strategy 2: look the DOI up on Semantic Scholar. If S2 knows a source's id for
+/// it, fetch that source's full record; otherwise build from S2's own fields.
+/// Any fetch/parse failure resolves to `Ok(None)`.
+async fn try_semantic_scholar(doi: &str, env: &Env) -> Result<Option<PaperMetadata>> {
     let url = format!("{S2_BASE}{doi}?fields={S2_FIELDS}");
     let resp = match http::get_guarded(&url, S2_HOSTS).await {
         Ok(r) if r.status() == StatusCode::OK => r,
@@ -196,49 +150,84 @@ async fn try_semantic_scholar(doi: &str, data_dir: &Path) -> Result<Option<Paper
         return Ok(None);
     }
 
-    let arxiv_id = data
-        .get("externalIds")
-        .and_then(|e| e.get("ArXiv"))
-        .and_then(Value::as_str);
-    if let Some(id) = arxiv_id {
-        match arxiv::fetch_by_id(id, data_dir).await {
-            Ok(m) => return Ok(Some(m)),
-            Err(e) if is_ratelimited(&e) => {
-                return Err(CoreError::BadRequest(RATELIMIT_MSG.to_string()))
+    for source in super::all() {
+        let id = source
+            .s2_key()
+            .and_then(|key| data.get("externalIds")?.get(key)?.as_str());
+        if let Some(id) = id {
+            if let Some(m) = try_source(*source, id, env).await? {
+                return Ok(Some(m));
             }
-            // Non-429 arXiv error: fall through and build from S2's own fields.
-            Err(_) => {}
         }
     }
     Ok(parse_s2(&data, doi))
 }
 
-/// Resolve a DOI, trying arXiv -> Semantic Scholar -> CrossRef. `data_dir` (DI)
-/// feeds the arXiv cool-down, `mailto` (DI) the CrossRef polite pool. Errors are
-/// user-facing: empty input, a propagated arXiv 429, or "could not resolve".
-pub async fn resolve_doi(doi: &str, data_dir: &Path, mailto: &str) -> Result<PaperMetadata> {
+/// DOI lookups whose records are filed under the DOI itself.
+fn filed_by_doi() -> Vec<(SourceName, &'static dyn ByDoi)> {
+    let mut found = super::by_doi();
+    found.retain(|(s, _)| s.id_prefix() == DOI_ID_PREFIX);
+    found
+}
+
+/// Papers with that title at the sources that file by DOI. Errors are swallowed.
+pub(crate) async fn search_title(title: &str, limit: u32, env: &Env) -> Vec<PaperMetadata> {
+    let mut found = Vec::new();
+    for (source, _) in filed_by_doi() {
+        let Some(search) = source.search() else {
+            continue;
+        };
+        let sort = search.sorts().first().map_or("", |s| s.value).to_string();
+        let hits = search.run(env.ctx(source), title.into(), limit, sort).await;
+        found.extend(hits.unwrap_or_default());
+    }
+    found
+}
+
+/// The refusal when no strategy found the DOI, naming what was asked.
+fn unresolved() -> CoreError {
+    let mut names = vec!["Semantic Scholar"];
+    names.extend(filed_by_doi().iter().map(|(s, _)| s.label()));
+    let mut text = format!(
+        "Could not resolve this DOI.\n\
+         • Check the DOI is correct\n\
+         • The paper may not be indexed by {}",
+        names.join(" or ")
+    );
+    for source in super::all() {
+        if let Some(issuer) = source.doi_issuer() {
+            text += &format!(
+                "\n• {}-hosted papers use DOIs starting with {}",
+                source.label(),
+                issuer.prefix()
+            );
+        }
+    }
+    CoreError::BadRequest(text)
+}
+
+/// Resolve a DOI: its issuer, then Semantic Scholar, then the DOI lookups. Errors
+/// are user-facing: empty input, a propagated 429, or "could not resolve".
+pub async fn resolve_doi(doi: &str, env: &Env) -> Result<PaperMetadata> {
     let doi = strip_doi_url(doi);
     if doi.is_empty() {
         return Err(CoreError::BadRequest("Please enter a DOI.".to_string()));
     }
 
-    if let Some(m) = try_arxiv_doi(&doi, data_dir).await? {
+    if let Some((source, id)) = super::of_doi(&doi) {
+        if let Some(m) = try_source(source, &id, env).await? {
+            return Ok(m);
+        }
+    }
+    if let Some(m) = try_semantic_scholar(&doi, env).await? {
         return Ok(m);
     }
-    if let Some(m) = try_semantic_scholar(&doi, data_dir).await? {
-        return Ok(m);
+    for (source, lookup) in filed_by_doi() {
+        if let Ok(Some(m)) = lookup.lookup(env.ctx(source), doi.clone()).await {
+            return Ok(m);
+        }
     }
-    if let Some(m) = crossref::fetch_by_doi(&doi, mailto).await {
-        return Ok(m);
-    }
-
-    Err(CoreError::BadRequest(
-        "Could not resolve this DOI.\n\
-         • Check the DOI is correct\n\
-         • The paper may not be indexed by Semantic Scholar or CrossRef\n\
-         • arXiv-hosted papers use DOIs starting with 10.48550/arXiv."
-            .to_string(),
-    ))
+    Err(unresolved())
 }
 
 // ---------------------------------------------------------------------------
@@ -275,33 +264,6 @@ mod tests {
         assert!(!is_ratelimited(&CoreError::Upstream(
             "Connection reset".into()
         )));
-    }
-
-    // ---- arxiv_doi_id ----
-    #[test]
-    fn arxiv_doi_id_matches_extracts_and_rejects() {
-        assert_eq!(
-            arxiv_doi_id("10.48550/arXiv.2204.12985").as_deref(),
-            Some("2204.12985")
-        );
-        // case-insensitive prefix.
-        assert_eq!(
-            arxiv_doi_id("10.48550/ARXIV.2204.12985").as_deref(),
-            Some("2204.12985")
-        );
-        // old-style category/number id.
-        assert_eq!(
-            arxiv_doi_id("10.48550/arXiv.hep-th/9901001").as_deref(),
-            Some("hep-th/9901001")
-        );
-        // a 5th minor digit is greedily taken (\d{4,5}).
-        assert_eq!(
-            arxiv_doi_id("10.48550/arXiv.2101.00001").as_deref(),
-            Some("2101.00001")
-        );
-        // non-arXiv DOI and blank -> no match.
-        assert!(arxiv_doi_id("10.1000/xyz123").is_none());
-        assert!(arxiv_doi_id("").is_none());
     }
 
     // ---- parse_s2 ----
@@ -367,11 +329,30 @@ mod tests {
         assert!(parse_s2(&serde_json::json!({}), "d").is_none());
     }
 
+    /// The refusal names every lookup and issuer, worded by what each declares.
+    #[test]
+    fn unresolved_names_the_declared_sources() {
+        assert_eq!(
+            unresolved().to_string(),
+            "Could not resolve this DOI.\n\
+             • Check the DOI is correct\n\
+             • The paper may not be indexed by Semantic Scholar or CrossRef\n\
+             • arXiv-hosted papers use DOIs starting with 10.48550/arXiv."
+        );
+    }
+
+    fn env(dir: &std::path::Path) -> Env {
+        Env {
+            data_dir: dir.into(),
+            mailto: |_| String::new(),
+        }
+    }
+
     // ---- resolve_doi network-free guards ----
     #[tokio::test]
     async fn resolve_rejects_empty_doi() {
         let dir = tempfile::tempdir().unwrap();
-        let err = resolve_doi("", dir.path(), "")
+        let err = resolve_doi("", &env(dir.path()))
             .await
             .expect_err("empty DOI must error");
         assert_eq!(err.http_status(), 400);
@@ -381,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_rejects_doi_url_that_strips_to_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let err = resolve_doi("https://doi.org/", dir.path(), "")
+        let err = resolve_doi("https://doi.org/", &env(dir.path()))
             .await
             .expect_err("a bare doi.org URL strips to empty");
         assert!(err.to_string().contains("Please enter a DOI"), "got {err}");

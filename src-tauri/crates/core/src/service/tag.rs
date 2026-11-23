@@ -27,27 +27,27 @@ pub struct TagDetail {
 }
 
 /// [`TagCreate`] reply.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct CreatedTag {
     pub tag_id: i64,
     pub label: String,
 }
 
 /// [`TagDelete`] reply.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct DeletedTag {
     pub deleted_tag_id: i64,
 }
 
 /// A paper's tags, after any change.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct PaperTags {
     pub source_id: String,
     pub tags: Vec<String>,
 }
 
 /// Every tag with its active-paper count.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/tags", verb = counts, run = counts, remote = Read)]
 pub struct TagCounts {}
 
@@ -58,7 +58,7 @@ pub fn counts(conn: &Connection) -> Result<TagsResponse> {
 }
 
 /// Every tag label, ordered.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/tag-labels", run = list_all_tags, remote = Read, alias(tag, list_all))]
 pub struct TagLabels {}
 
@@ -83,7 +83,7 @@ pub fn create(conn: &mut Connection, p: &TagCreate) -> Result<CreatedTag> {
 }
 
 /// A tag's papers and active projects, by label (any case).
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/tags/{label}", run = detail, remote = Read)]
 pub struct TagGet {
     /// Tag label, any case.
@@ -91,7 +91,7 @@ pub struct TagGet {
 }
 
 /// Delete a tag by id.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/tags/{tag_id}", run = delete, remote = Write)]
 pub struct TagDelete {
     /// Numeric tag id.
@@ -109,7 +109,7 @@ pub fn delete(conn: &mut Connection, p: &TagDelete) -> Result<DeletedTag> {
 }
 
 /// A paper's tags; an unknown paper has none.
-#[derive(Op, Args, Deserialize, JsonSchema)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/{source_id}/tags", noun = tag, run = paper_tags, remote = Read)]
 pub struct PaperTagList {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.

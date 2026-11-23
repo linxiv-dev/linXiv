@@ -98,7 +98,7 @@ git submodule update --init --recursive
 
 ## Features
 
-- **Paper search & fetch** — Search arXiv, OpenAlex, or CrossRef by keyword; fetch by ID; resolve by DOI (arXiv → Semantic Scholar → CrossRef fallback). Results are saved to a local SQLite database with per-paper version tracking.
+- **Paper search & fetch** — Search arXiv and other sources by keyword (`linxiv source list` shows what each one can do); fetch by ID; resolve by DOI. Results are saved to a local SQLite database with per-paper version tracking.
 - **Projects** — Organize papers into projects; scope notes and highlight annotations to a paper within a project; archive, restore, and trash with soft-delete.
 - **Notes & PDF annotations** — Attach freeform notes and PDF highlight annotations to papers, optionally scoped to a project.
 - **Tags** — Tag papers and projects; list and manage the full tag set.
@@ -200,7 +200,7 @@ linxiv fetch 2204.12985
 linxiv paper get 2204.12985
 ```
 
-Covers papers, tags, projects, notes, PDF annotations, PDFs, DOI resolution, the arXiv RSS home feed, authors, ORCID backfill, BibTeX import, Zotero import/export, arXiv version monitoring, trash, and library maintenance; see [docs/cli_ref/](docs/cli_ref/) for the full command reference.
+Covers papers, tags, projects, notes, PDF annotations, PDFs, DOI resolution, the RSS home feed, authors, ORCID backfill, BibTeX import, Zotero import/export, version monitoring, trash, and library maintenance; see [docs/cli_ref/](docs/cli_ref/) for the full command reference.
 
 ## MCP server
 
