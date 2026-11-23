@@ -2,6 +2,7 @@
 //! 413, not JSON 400, JSON not fitting the route's type 422 (router).
 
 use axum::{
+    body::{Body, Bytes},
     extract::Request,
     http::{header, StatusCode},
     response::{IntoResponse, Response},
@@ -47,6 +48,21 @@ pub async fn read_request(req: Request) -> Result<ApiRequest, ApiError> {
     read_request_limited(req, MAX_BODY).await
 }
 
+/// The whole body; over `limit` is a 413 [`ApiError`], unreadable a 400.
+pub async fn read_bytes(body: Body, limit: usize) -> Result<Bytes, ApiError> {
+    axum::body::to_bytes(body, limit).await.map_err(|e| {
+        let too_large = e
+            .into_inner()
+            .downcast::<http_body_util::LengthLimitError>()
+            .is_ok();
+        if too_large {
+            ApiError::new(413, format!("request body exceeds {limit} bytes"))
+        } else {
+            ApiError::new(400, "request body could not be read")
+        }
+    })
+}
+
 async fn read_request_limited(req: Request, limit: usize) -> Result<ApiRequest, ApiError> {
     let method = req.method().as_str().to_string();
     let path = req
@@ -54,19 +70,7 @@ async fn read_request_limited(req: Request, limit: usize) -> Result<ApiRequest, 
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_default();
-    let bytes = axum::body::to_bytes(req.into_body(), limit)
-        .await
-        .map_err(|e| {
-            let too_large = e
-                .into_inner()
-                .downcast::<http_body_util::LengthLimitError>()
-                .is_ok();
-            if too_large {
-                ApiError::new(413, format!("request body exceeds {limit} bytes"))
-            } else {
-                ApiError::new(400, "request body could not be read")
-            }
-        })?;
+    let bytes = read_bytes(req.into_body(), limit).await?;
     let body = if bytes.is_empty() {
         None
     } else {
@@ -81,7 +85,6 @@ async fn read_request_limited(req: Request, limit: usize) -> Result<ApiRequest, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
 
     fn post(body: &'static str) -> Request {
         Request::builder()

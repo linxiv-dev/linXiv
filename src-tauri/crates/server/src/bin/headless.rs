@@ -1,6 +1,6 @@
 //! Headless linXiv node (containerized / self-hosted): the full `/api/*` router
 //! over HTTP — share routes included — plus the iroh share node, the background
-//! sync, and `/api/status`, `/api/relay-access`, `/api/admin/*`, `/admin`.
+//! sync, and `/api/status`, `/api/relay-access`, `/api/admin/*`, `/admin`, `/mcp`.
 //!
 //! Auth: `LINXIV_API_TOKEN` gates every request but `GET /admin` behind
 //! `Authorization: Bearer <token>`. Fail-closed: a non-loopback
@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
+    body::Body,
     extract::{Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -45,6 +46,8 @@ const ADMIN_HTML: &str = include_str!("../headless_admin.html");
 struct Ctx {
     state: Arc<AppState>,
     share: Arc<ShareState>,
+    /// The op tools over MCP, at `/mcp`.
+    mcp: linxiv_mcp::http::Service,
     /// Bearer token; `None` only on loopback. `GET /admin` is exempt.
     token: Option<Arc<str>>,
     /// Process start, for `uptime_secs` in `GET /api/status`.
@@ -129,6 +132,7 @@ async fn main() {
     }
 
     let ctx = Ctx {
+        mcp: linxiv_mcp::http::service(state.host(), share_sync::nudge_write),
         state,
         share: Arc::new(share_state),
         token,
@@ -580,6 +584,7 @@ const DB_BACKUP: &str = "/api/admin/db/backup";
 const DB_IMPORT: &str = "/api/admin/db/import";
 const ACTORS: &str = "/api/admin/actors";
 const STATUS: &str = "/api/status";
+const MCP: &str = "/mcp";
 /// Every path `relay_admin`/`dispatch` match on that the admin page must call.
 #[cfg(test)]
 const ADMIN_ROUTES: &[&str] = &[
@@ -1003,6 +1008,9 @@ async fn dispatch(State(ctx): State<Ctx>, req: Request) -> Response {
     if req.method() == axum::http::Method::POST && req.uri().path() == "/api/relay-access" {
         return relay_access(&ctx, &req);
     }
+    if req.uri().path() == MCP {
+        return mcp(&ctx, req).await;
+    }
     let api_req = match http::read_request(req).await {
         Ok(r) => r,
         Err(e) => return http::api_response(Err(e)),
@@ -1022,6 +1030,19 @@ async fn dispatch(State(ctx): State<Ctx>, req: Request) -> Response {
         route(&ctx.state, api_req).await
     };
     http::api_response(result)
+}
+
+/// MCP over HTTP. The body is read here because rmcp reads it without a limit.
+async fn mcp(ctx: &Ctx, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let bytes = match http::read_bytes(body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(e) => return http::api_response(Err(e)),
+    };
+    ctx.mcp
+        .handle(Request::from_parts(parts, Body::from(bytes)))
+        .await
+        .map(Body::new)
 }
 
 /// Most recent `synced_at` across share listings. All values come from one
@@ -1340,6 +1361,114 @@ mod tests {
         st
     }
 
+    /// A `Ctx` over an empty in-memory library, its files under `dir`.
+    fn ctx(dir: &std::path::Path, token: Option<&str>) -> super::Ctx {
+        let state = library(&[]);
+        super::Ctx {
+            mcp: linxiv_mcp::http::service(state.host(), super::share_sync::nudge_write),
+            state,
+            share: super::Arc::new(super::ShareState::new(dir)),
+            token: token.map(Into::into),
+            started: super::Instant::now(),
+            relay: super::Arc::new(super::Mutex::new(super::RelayLog::open(
+                dir.join("relay.jsonl"),
+            ))),
+            transfers: super::Arc::new(super::Mutex::new(super::TransferLog::default())),
+        }
+    }
+
+    /// One JSON-RPC call to `/mcp`: the status, and the reply (null when not JSON).
+    async fn mcp_call(
+        ctx: &super::Ctx,
+        headers: &[(&str, &str)],
+        method: &str,
+        params: serde_json::Value,
+    ) -> (super::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let mut req = super::Request::post(super::MCP)
+            .header("host", "node.example")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let resp = super::app(ctx.clone())
+            .oneshot(req.body(super::Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    const BEARER: (&str, &str) = ("authorization", "Bearer t");
+
+    #[tokio::test]
+    async fn mcp_needs_the_token_and_a_local_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), Some("t"));
+        let status = async |headers: &[(&str, &str)]| {
+            mcp_call(&ctx, headers, "tools/list", json!({})).await.0
+        };
+        assert_eq!(status(&[]).await, super::StatusCode::UNAUTHORIZED);
+        assert_eq!(status(&[BEARER]).await, super::StatusCode::OK);
+        for origin in ["https://evil.example", "http://node.example"] {
+            assert_eq!(
+                status(&[BEARER, ("origin", origin)]).await,
+                super::StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            status(&[BEARER, ("origin", "http://localhost:6274")]).await,
+            super::StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_serves_tools_but_never_the_local_only_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), Some("t"));
+        let call = async |method: &str, params: serde_json::Value| {
+            mcp_call(&ctx, &[BEARER], method, params).await.1
+        };
+
+        let list = call("tools/list", json!({})).await;
+        let names: Vec<_> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for op in linxiv_core::op::OPS.iter() {
+            assert_eq!(names.contains(&op.mcp), !op.local_only(), "{}", op.mcp);
+        }
+
+        let made = call(
+            "tools/call",
+            json!({"name": "project_create", "arguments": {"name": "P"}}),
+        )
+        .await;
+        assert!(made["error"].is_null(), "{made}");
+        let shown = call(
+            "tools/call",
+            json!({"name": "project_list", "arguments": {}}),
+        )
+        .await;
+        let text = shown["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(r#""P""#), "{text}");
+
+        let blocked = call(
+            "tools/call",
+            json!({"name": "settings_get", "arguments": {}}),
+        )
+        .await;
+        assert_eq!(blocked["error"]["code"], -32602, "{blocked}");
+        assert!(blocked["result"].is_null());
+    }
+
     fn paper_count(st: &super::AppState) -> i64 {
         st.with_conn(|c| c.query_row("SELECT count(*) FROM PAPER", [], |r| r.get(0)))
             .unwrap()
@@ -1405,16 +1534,7 @@ mod tests {
     async fn json_routes_gzip_on_accept_encoding() {
         use tower::ServiceExt;
         let dir = tempfile::tempdir().unwrap();
-        let ctx = super::Ctx {
-            state: library(&[]),
-            share: super::Arc::new(super::ShareState::new(dir.path())),
-            token: None,
-            started: super::Instant::now(),
-            relay: super::Arc::new(super::Mutex::new(super::RelayLog::open(
-                dir.path().join("relay.jsonl"),
-            ))),
-            transfers: super::Arc::new(super::Mutex::new(super::TransferLog::default())),
-        };
+        let ctx = ctx(dir.path(), None);
         let req = |gzip: bool| {
             let b = super::Request::builder().uri("/api/stats");
             let b = if gzip {
