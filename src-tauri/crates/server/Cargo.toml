@@ -29,6 +29,8 @@ linxiv-core = { path = "../core" }
 # The share node (p2p transport) plus core's share documents, reached via the
 # share dispatcher; its docs live under the share dir.
 linxiv-share = { path = "../share", features = ["auth-keyhive", "sync-beelay"] }
+# The op tools, for the headless node's POST /mcp.
+linxiv-mcp = { path = "../mcp" }
 # Remote Query Mode node half (remote_query.rs): the linxiv-api/1 protocol
 # handler + NodeAddress, served on the share node's endpoint.
 linxiv-p2p = { path = "../p2p" }
