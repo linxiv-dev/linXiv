@@ -1,7 +1,7 @@
 # Workspace root is src-tauri (NOT the repo root): release sidecars resolve
 # beside current_exe(), so the cargo target/ dir must stay at src-tauri/target.
 [workspace]
-members = [".", "crates/core", "crates/cli", "crates/mcp", "crates/migrate", "crates/share", "crates/p2p", "crates/server"]
+members = [".", "crates/core", "crates/junc-opt", "crates/cli", "crates/mcp", "crates/migrate", "crates/share", "crates/p2p", "crates/server"]
 
 [package]
 name = "linxiv-app"
