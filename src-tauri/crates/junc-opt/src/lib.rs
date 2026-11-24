@@ -597,13 +597,32 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 // builds it per call with sea-query instead. Select also understands:
 //   #[columns("users.id", ...)]   on the struct: what to return
 //   #[row(T)]                     instead: the columns of a FromRow struct
-//                                 (compiled statements only)
 //   #[column("roles.name")]       on a field: what it filters
-// and, with #[dynamic] only:
-//   #[like]                       on a field: partial match
-//   #[public]                     on the struct: callable by anyone
+//   #[filter("age > :min")]       on the struct, any number of times: SQL to
+//                                 filter by, with a field's value at each `:field`
+//   #[limit], #[offset]           on a field: how many rows, and from where
 //   #[join("table", "left.column", "right.column")]
 //                                 on the struct: a join written out by hand
+// A field that has one of these jobs filters a column only if #[column] names
+// it. With #[dynamic] only:
+//   #[like]                       on a field: partial match
+//   #[public]                     on the struct: callable by anyone
+//   #[table(pattern => "name", ...)], #[order_by(pattern => "SQL", ...)]
+//                                 on a field: which table or order this call
+//                                 uses, by matching the field ("": no order)
+// and there a field that is `None` filters nothing, nor does a #[filter]
+// naming one.
+//
+// A compiled Insert also takes, on the struct:
+//   #[set("column", "SQL")]       a column whose value is SQL, with a field's
+//                                 value at each `:field`
+//   #[from("table")]              insert a row for each of that table's the
+//                                 #[filter]s keep; #[set] can use its columns
+//   #[or_ignore]                  skip a row the schema refuses (`OR IGNORE`)
+//   #[on_conflict("column, ...")] overwrite the row with those values, or only
+//                                 the assignments written after them
+//   #[row(T)]                     the inserted row comes back as a T
+// A field that a #[set] or #[filter] uses is not a column itself.
 //
 // This is where the endpoint meets the schema. While compiling, the macros
 // load the database schema (next to Cargo.toml: schema.sql, or every `*.sql`
@@ -633,7 +652,8 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 #[proc_macro_derive(
     Select,
     attributes(
-        schema, table, dynamic, public, join, columns, row, column, like, nocase, not, order_by
+        schema, table, dynamic, public, join, columns, row, column, like, nocase, not, order_by,
+        group_by, filter, limit, offset
     )
 )]
 pub fn derive_select(input: TokenStream) -> TokenStream {
@@ -643,7 +663,10 @@ pub fn derive_select(input: TokenStream) -> TokenStream {
         .into()
 }
 
-#[proc_macro_derive(Insert, attributes(schema, table, dynamic))]
+#[proc_macro_derive(
+    Insert,
+    attributes(schema, table, dynamic, row, set, from, filter, or_ignore, on_conflict)
+)]
 pub fn derive_insert(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     insert_impl(&input)
@@ -651,7 +674,10 @@ pub fn derive_insert(input: TokenStream) -> TokenStream {
         .into()
 }
 
-#[proc_macro_derive(FromRow, attributes(schema, table, column, from_sql, skip, serde))]
+#[proc_macro_derive(
+    FromRow,
+    attributes(schema, table, column, expr, from_sql, skip, serde)
+)]
 pub fn derive_from_row(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     from_row_impl(&input)
@@ -665,25 +691,37 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     if !has_attr(&input.attrs, "dynamic") {
         return select_compiled(input, &schema);
     }
-    for word in ["order_by", "row"] {
-        refuse_attr(
-            &input.attrs,
-            word,
-            "is for compiled statements; drop #[dynamic]",
-        )?;
+    let compiled_only = "is for compiled statements; drop #[dynamic]";
+    for word in ["order_by", "group_by"] {
+        refuse_attr(&input.attrs, word, compiled_only)?;
     }
-    for field in named_fields(input)? {
+    let fields = named_fields(input)?;
+    for field in &fields {
         for word in ["nocase", "not"] {
-            refuse_attr(
-                &field.attrs,
-                word,
-                "is for compiled statements; drop #[dynamic]",
-            )?;
+            refuse_attr(&field.attrs, word, compiled_only)?;
         }
     }
-    let table_lit = table_name(input)?;
-    let info = schema.table(&table_lit.value(), &table_lit)?;
-    let table = info.name.clone();
+    let varying = per_call(&fields, "table")?;
+    let mut tables = Vec::new();
+    for lit in match &varying {
+        Some((_, arms)) => arms.iter().map(|arm| arm.text.clone()).collect(),
+        None => vec![table_name(input)?],
+    } {
+        tables.push(schema.table(&lit.value(), &lit)?.name.clone());
+    }
+    let from = match &varying {
+        Some((field, arms)) => chosen(field, arms, &tables),
+        None => {
+            let table = &tables[0];
+            quote! { #table }
+        }
+    };
+    let table = tables[0].clone();
+    let info = schema
+        .tables
+        .get(&table.to_lowercase())
+        .expect("found above");
+    let at_table = LitStr::new(&table, name.span());
 
     // `#[public]`: an endpoint anyone may call. It can't touch a private column.
     let public_endpoint = input.attrs.iter().any(|a| a.path().is_ident("public"));
@@ -713,7 +751,7 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         None if public_endpoint => {
             let mut list = Vec::new();
             for column in &info.columns {
-                let name = LitStr::new(&format!("{table}.{}", column.name), table_lit.span());
+                let name = LitStr::new(&format!("{table}.{}", column.name), name.span());
                 let column = schema.column(&table, &name)?;
                 if schema.is_public(&column) {
                     list.push(column);
@@ -721,7 +759,7 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             }
             if list.is_empty() {
                 return Err(syn::Error::new_spanned(
-                    &table_lit,
+                    &at_table,
                     format!(
                         "`{table}` has no public columns, so a #[public] endpoint has nothing to return"
                     ),
@@ -739,10 +777,17 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         active: Option<proc_macro2::TokenStream>,
         condition: proc_macro2::TokenStream,
     }
+    let predicates = predicates(input, &fields)?;
     let mut filters = Vec::new();
-    for field in named_fields(input)? {
+    for (index, field) in fields.iter().enumerate() {
+        if !filters_column(&fields, index, predicates.iter()) {
+            continue;
+        }
         let ident = field.ident.as_ref().unwrap();
 
+        for table in &tables[1..] {
+            schema.column(table, &column_name(field)?)?;
+        }
         let column = schema.column(&table, &column_name(field)?)?;
         column.check_type(&field.ty)?;
         must_be_public(&column, "filter on")?;
@@ -799,15 +844,20 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 },
             )
         } else {
-            (
-                None,
+            // `None` means the caller isn't filtering on it
+            let given = is_type(&field.ty, "Option");
+            (given.then(|| quote! { let Some(value) = &self.#ident }), {
+                let value = match given {
+                    true => quote! { value },
+                    false => quote! { self.#ident },
+                };
                 quote! {
                     query.and_where(::sea_query::ExprTrait::eq(
                         ::sea_query::Expr::col(#expr),
-                        self.#ident.clone(),
+                        #value.clone(),
                     ));
-                },
-            )
+                }
+            })
         };
         filters.push(Filter {
             column,
@@ -817,26 +867,19 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     }
 
     // Joins written by hand with `#[join(...)]` are always applied, as given.
-    let mut written = Vec::new();
-    for attr in input.attrs.iter().filter(|a| a.path().is_ident("join")) {
-        let args = attr.parse_args_with(Punctuated::<LitStr, Token![,]>::parse_terminated)?;
-        let args: Vec<&LitStr> = args.iter().collect();
-        let [joined, left, right] = args[..] else {
-            return Err(syn::Error::new_spanned(
-                attr,
-                "expected #[join(\"table\", \"left.column\", \"right.column\")]",
-            ));
-        };
-        schema.table(&joined.value(), joined)?;
-        let left = schema.column(&table, left)?.tokens();
-        let right = schema.column(&table, right)?.tokens();
-        written.push(quote! {
-            query.inner_join(
-                ::sea_query::Alias::new(#joined),
-                ::sea_query::ExprTrait::equals(::sea_query::Expr::col(#left), #right),
-            );
-        });
-    }
+    let by_hand = written_joins(input, &schema, &table)?;
+    let written: Vec<_> = by_hand
+        .iter()
+        .map(|(joined, left, right)| {
+            let (left, right) = (left.tokens(), right.tokens());
+            quote! {
+                query.inner_join(
+                    ::sea_query::Alias::new(#joined),
+                    ::sea_query::ExprTrait::equals(::sea_query::Expr::col(#left), #right),
+                );
+            }
+        })
+        .collect();
 
     // Otherwise the joins come from the schema's foreign keys, and each call
     // only gets the ones it needs: a join is added when a filter the caller
@@ -870,6 +913,17 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         }
     });
 
+    let mut available = tables.clone();
+    available.extend(by_hand.iter().map(|(joined, ..)| joined.clone()));
+    let row = match input.attrs.iter().find(|a| a.path().is_ident("row")) {
+        Some(attr) => {
+            for word in ["columns", "public"] {
+                refuse_attr(&input.attrs, word, "doesn't go with #[row]")?;
+            }
+            Some(attr.parse_args::<Type>()?)
+        }
+        None => None,
+    };
     let default_columns = match &returned {
         Some(columns) => {
             // another table's column comes back as "table.column", so it
@@ -942,56 +996,309 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     } else {
         quote! { query.distinct(); }
     };
+    // `#[filter]`s, with what SQLite has to accept of the text written by hand:
+    // in every table and every order a call may use
+    let order = per_call(&fields, "order_by")?;
+    let mut checks = vec![String::new()];
+    if let Some((_, arms)) = &order {
+        checks = arms.iter().map(|arm| arm.text.value()).collect();
+        checks.retain(|order| !order.is_empty());
+    }
+    for table in &tables {
+        for order in &checks {
+            let mut sql = format!("SELECT * FROM {}", quote_ident(table));
+            by_hand.iter().for_each(|join| sql += &join_sql(join));
+            let conditions = conditions(&predicates, |_| "?".to_string());
+            if !conditions.is_empty() {
+                sql += &format!(" WHERE {}", conditions.join(" AND "));
+            }
+            if !order.is_empty() {
+                sql += &format!(" ORDER BY {order}");
+            }
+            schema.accepts(&sql, name)?;
+        }
+    }
+    let filter_texts = predicates.iter().map(|predicate| {
+        let text = format!("({})", predicate.sql(|_| "?".to_string()));
+        let idents = predicate
+            .fields
+            .iter()
+            .map(|i| fields[*i].ident.as_ref().unwrap());
+        let values = idents.clone();
+        let given = predicate
+            .fields
+            .iter()
+            .zip(idents.clone())
+            .map(|(i, ident)| match is_type(&fields[*i].ty, "Option") {
+                true => quote! { Some(#ident) },
+                false => quote! { #ident },
+            });
+        quote! {
+            if let ( #( #given, )* ) = ( #( &self.#idents, )* ) {
+                query.and_where(::sea_query::Expr::cust_with_values(
+                    #text,
+                    ::std::vec::Vec::<::sea_query::Value>::from([ #( #values.clone().into() ),* ]),
+                ));
+            }
+        }
+    });
+    // ORDER BY and LIMIT end the text, so they are added to what sea-query built
+    let order_code = order.iter().map(|(field, arms)| {
+        let texts: Vec<String> = arms.iter().map(|arm| arm.text.value()).collect();
+        let text = chosen(field, arms, &texts);
+        quote! {
+            let order: &str = #text;
+            if !order.is_empty() {
+                sql.push_str(" ORDER BY ");
+                sql.push_str(order);
+            }
+        }
+    });
+    let limit_code = limits(&fields).into_iter().map(|(word, index)| {
+        let (text, ident) = (format!(" {word} ?"), &fields[index].ident);
+        quote! {
+            sql.push_str(#text);
+            values.0.push(self.#ident.clone().into());
+        }
+    });
     let tracked = schema.tracked();
 
+    // what to fetch: for a #[row], always its columns
+    let fetched = match &row {
+        Some(row) => {
+            let columns = spliced(row, &tables, &available, "", "");
+            quote! { query.expr(::sea_query::Expr::cust(#columns)); }
+        }
+        None => quote! {
+            match only {
+                Some(columns) => {
+                    let mut any = false;
+                    for column in columns {
+                        if #allowed {
+                            query.column((
+                                ::sea_query::Alias::new(#table),
+                                ::sea_query::Alias::new(column.as_str()),
+                            ));
+                            any = true;
+                        }
+                    }
+                    // nothing the caller may have: fetch no column at all
+                    if !any {
+                        query.expr(::sea_query::Expr::value(1));
+                    }
+                }
+                None => { #default_columns }
+            }
+        },
+    };
+    let build = quote! {
+        let mut query = ::sea_query::Query::select();
+        // which of the possible joins this particular call needs
+        let mut needed = [false; #steps];
+        // and which of those must match for a row to come back
+        let mut inner = [false; #steps];
+        #fetched
+        query.from(::sea_query::Alias::new(#from));
+        #(#filter_code)*
+        #(#filter_texts)*
+        #(#join_code)*
+        #(#written)*
+        #distinct
+        let (mut sql, mut values) = query.build(::sea_query::SqliteQueryBuilder);
+        #(#order_code)*
+        #(#limit_code)*
+        (sql, values)
+    };
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let unused = quote! { #[allow(unused_mut, unused_variables, irrefutable_let_patterns)] };
+    if let Some(row) = row {
+        return Ok(quote! {
+            #tracked
+
+            impl #impl_generics DbCommand for #name #ty_generics #where_clause {
+                type Row = #row;
+                #unused
+                fn statement(&self) -> (String, ::sea_query::Values) { #build }
+            }
+        });
+    }
     Ok(quote! {
         #tracked
 
-        impl DbSelect for #name {
+        impl #impl_generics DbSelect for #name #ty_generics #where_clause {
             // `only` is what the caller asked for: columns of the main table.
             // Just those are fetched. With `None` the endpoint's usual
             // columns are.
-            #[allow(unused_mut, unused_variables)]
-            fn select(&self, only: Option<&[String]>) -> (String, ::sea_query::Values) {
-                let mut query = ::sea_query::Query::select();
-                // which of the possible joins this particular call needs
-                let mut needed = [false; #steps];
-                // and which of those must match for a row to come back
-                let mut inner = [false; #steps];
-                match only {
-                    Some(columns) => {
-                        let mut any = false;
-                        for column in columns {
-                            if #allowed {
-                                query.column((
-                                    ::sea_query::Alias::new(#table),
-                                    ::sea_query::Alias::new(column.as_str()),
-                                ));
-                                any = true;
-                            }
-                        }
-                        // nothing the caller may have: fetch no column at all
-                        if !any {
-                            query.expr(::sea_query::Expr::value(1));
-                        }
-                    }
-                    None => { #default_columns }
-                }
-                query.from(::sea_query::Alias::new(#table));
-                #(#filter_code)*
-                #(#join_code)*
-                #(#written)*
-                #distinct
-                query.build(::sea_query::SqliteQueryBuilder)
-            }
+            #unused
+            fn select(&self, only: Option<&[String]>) -> (String, ::sea_query::Values) { #build }
         }
 
-        impl DbCommand for #name {
+        impl #impl_generics DbCommand for #name #ty_generics #where_clause {
+            type Row = ::core::convert::Infallible;
             fn statement(&self) -> (String, ::sea_query::Values) {
                 DbSelect::select(self, None)
             }
         }
     })
+}
+
+// One arm of `#[table(pattern => "name", ...)]` or `#[order_by(...)]` on a field.
+struct Arm {
+    pattern: syn::Pat,
+    text: LitStr,
+}
+
+impl syn::parse::Parse for Arm {
+    fn parse(input: syn::parse::ParseStream) -> Result<Arm> {
+        let pattern = syn::Pat::parse_multi(input)?;
+        input.parse::<Token![=>]>()?;
+        let text = input.parse()?;
+        Ok(Arm { pattern, text })
+    }
+}
+
+// the field carrying `#[name(pattern => "text", ...)]`, with its arms
+fn per_call<'a>(fields: &[&'a Field], name: &str) -> Result<Option<(&'a Field, Vec<Arm>)>> {
+    for field in fields {
+        if let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident(name)) {
+            let arms = attr.parse_args_with(Punctuated::<Arm, Token![,]>::parse_terminated)?;
+            return Ok(Some((field, arms.into_iter().collect())));
+        }
+    }
+    Ok(None)
+}
+
+// the one of `texts` whose arm matches the field's value
+fn chosen(field: &Field, arms: &[Arm], texts: &[String]) -> proc_macro2::TokenStream {
+    let (ident, patterns) = (&field.ident, arms.iter().map(|arm| &arm.pattern));
+    quote! { match &self.#ident { #( #patterns => #texts, )* } }
+}
+
+// SQL from an attribute, with a `:field` wherever that field's value goes.
+struct Written {
+    /// the text between the placeholders
+    parts: Vec<String>,
+    /// the position of the field at each placeholder
+    fields: Vec<usize>,
+}
+
+impl Written {
+    fn parse(text: &LitStr, fields: &[&Field]) -> Result<Written> {
+        let mut found = Written {
+            parts: vec![String::new()],
+            fields: Vec::new(),
+        };
+        let mut quote = None;
+        let text_value = text.value();
+        let mut chars = text_value.chars().peekable();
+        while let Some(c) = chars.next() {
+            match quote {
+                Some(open) if c == open => quote = None,
+                None if c == '\'' || c == '"' => quote = Some(c),
+                None if c == ':' => {
+                    let mut name = String::new();
+                    while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
+                        name.push(c);
+                    }
+                    let position = fields
+                        .iter()
+                        .position(|f| f.ident.as_ref().is_some_and(|ident| *ident == name))
+                        .ok_or_else(|| {
+                            syn::Error::new_spanned(text, format!("there is no field `{name}`"))
+                        })?;
+                    found.fields.push(position);
+                    found.parts.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+            found.parts.last_mut().expect("starts with one").push(c);
+        }
+        Ok(found)
+    }
+
+    // the text, with the placeholder `mark` gives each field
+    fn sql(&self, mark: impl Fn(usize) -> String) -> String {
+        let mut sql = self.parts[0].clone();
+        for (field, part) in self.fields.iter().zip(&self.parts[1..]) {
+            sql += &mark(*field);
+            sql += part;
+        }
+        sql
+    }
+}
+
+// the `#[filter]`s
+fn predicates(input: &DeriveInput, fields: &[&Field]) -> Result<Vec<Written>> {
+    let attrs = input.attrs.iter().filter(|a| a.path().is_ident("filter"));
+    attrs
+        .map(|attr| Written::parse(&attr.parse_args()?, fields))
+        .collect()
+}
+
+// `(sql)` for each, with the placeholder `mark` gives each field
+fn conditions(predicates: &[Written], mark: impl Fn(usize) -> String) -> Vec<String> {
+    let sql = predicates.iter().map(|p| p.sql(&mark));
+    sql.map(|sql| format!("({sql})")).collect()
+}
+
+// Whether the value of field `index` is compared with a column: what it is for
+// when no written SQL or other attribute uses it, and always when it names one.
+fn filters_column<'a>(
+    fields: &[&Field],
+    index: usize,
+    mut written: impl Iterator<Item = &'a Written>,
+) -> bool {
+    let attrs = &fields[index].attrs;
+    let used = ["limit", "offset", "order_by", "table"]
+        .iter()
+        .any(|word| has_attr(attrs, word))
+        || written.any(|sql| sql.fields.contains(&index));
+    !used || has_attr(attrs, "column")
+}
+
+// LIMIT and OFFSET, where a field carries them: the word, the field's position
+fn limits(fields: &[&Field]) -> Vec<(&'static str, usize)> {
+    [("limit", "LIMIT"), ("offset", "OFFSET")]
+        .into_iter()
+        .filter_map(|(name, word)| {
+            let index = fields.iter().position(|f| has_attr(&f.attrs, name))?;
+            Some((word, index))
+        })
+        .collect()
+}
+
+// `#[join("table", "left.column", "right.column")]`, as many as there are
+type WrittenJoin = (String, ColumnRef, ColumnRef);
+
+fn written_joins(input: &DeriveInput, schema: &Schema, main: &str) -> Result<Vec<WrittenJoin>> {
+    let mut joins = Vec::new();
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("join")) {
+        let args = attr.parse_args_with(Punctuated::<LitStr, Token![,]>::parse_terminated)?;
+        let args: Vec<&LitStr> = args.iter().collect();
+        let [joined, left, right] = args[..] else {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected #[join(\"table\", \"left.column\", \"right.column\")]",
+            ));
+        };
+        let table = schema.table(&joined.value(), joined)?.name.clone();
+        joins.push((
+            table,
+            schema.column(main, left)?,
+            schema.column(main, right)?,
+        ));
+    }
+    Ok(joins)
+}
+
+fn join_sql((joined, left, right): &WrittenJoin) -> String {
+    format!(
+        " INNER JOIN {} ON {} = {}",
+        quote_ident(joined),
+        left.sql(),
+        right.sql()
+    )
 }
 
 fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
@@ -1000,22 +1307,57 @@ fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let table_lit = table_name(input)?;
     let info = schema.table(&table_lit.value(), &table_lit)?;
     let table = info.name.clone();
+    let fields = named_fields(input)?;
+    let dynamic = has_attr(&input.attrs, "dynamic");
+    if dynamic {
+        for word in ["row", "set", "from", "filter", "or_ignore", "on_conflict"] {
+            let why = "is for compiled statements; drop #[dynamic]";
+            refuse_attr(&input.attrs, word, why)?;
+        }
+    }
 
+    let mark = |index: usize| format!("?{}", index + 1);
+    let predicates = predicates(input, &fields)?;
+    let mut sets = Vec::new();
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("set")) {
+        let args = attr.parse_args_with(Punctuated::<LitStr, Token![,]>::parse_terminated)?;
+        let args: Vec<&LitStr> = args.iter().collect();
+        let [column, sql] = args[..] else {
+            let why = "expected #[set(\"column\", \"SQL\")]";
+            return Err(syn::Error::new_spanned(attr, why));
+        };
+        sets.push((column.value(), Written::parse(sql, &fields)?));
+    }
     let mut idents = Vec::new();
     let mut columns = Vec::new();
-    for field in named_fields(input)? {
+    let mut values = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
         let ident = field.ident.as_ref().unwrap();
+        idents.push(ident);
+        let written = sets.iter().map(|(_, sql)| sql).chain(&predicates);
+        if !filters_column(&fields, index, written) {
+            continue;
+        }
         let column = schema.column(&table, &LitStr::new(&ident.to_string(), ident.span()))?;
         column.check_type(&field.ty)?;
         columns.push(column.column);
-        idents.push(ident);
+        values.push(mark(index));
+    }
+    for (column, sql) in sets {
+        columns.push(column);
+        values.push(sql.sql(mark));
     }
 
     // the database would refuse the row at run time; refuse it now instead
     let missing: Vec<&str> = info
         .columns
         .iter()
-        .filter(|c| c.required && !columns.contains(&c.name))
+        .filter(|c| {
+            c.required
+                && !columns
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&c.name))
+        })
         .map(|c| c.name.as_str())
         .collect();
     if !missing.is_empty() {
@@ -1027,38 +1369,73 @@ fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             ),
         ));
     }
-    let tracked = schema.tracked();
 
-    if !has_attr(&input.attrs, "dynamic") {
-        let quoted: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-        let sql = if columns.is_empty() {
-            format!("INSERT INTO {} DEFAULT VALUES", quote_ident(&table))
-        } else {
-            let marks: Vec<String> = (1..=columns.len()).map(|n| format!("?{n}")).collect();
-            format!(
-                "INSERT INTO {} ({}) VALUES ({})",
-                quote_ident(&table),
-                quoted.join(", "),
-                marks.join(", ")
-            )
-        };
-        return compiled(input, &schema, &sql, quote! { #sql }, None, &idents);
+    if dynamic {
+        let tracked = schema.tracked();
+        return Ok(quote! {
+            #tracked
+
+            impl DbCommand for #name {
+                type Row = ::core::convert::Infallible;
+                fn statement(&self) -> (String, ::sea_query::Values) {
+                    let mut query = ::sea_query::Query::insert();
+                    query
+                        .into_table(::sea_query::Alias::new(#table))
+                        .columns([ #( ::sea_query::Alias::new(#columns) ),* ])
+                        .values_panic([ #( self.#idents.clone().into() ),* ]);
+                    query.build(::sea_query::SqliteQueryBuilder)
+                }
+            }
+        });
     }
 
-    Ok(quote! {
-        #tracked
-
-        impl DbCommand for #name {
-            fn statement(&self) -> (String, ::sea_query::Values) {
-                let mut query = ::sea_query::Query::insert();
-                query
-                    .into_table(::sea_query::Alias::new(#table))
-                    .columns([ #( ::sea_query::Alias::new(#columns) ),* ])
-                    .values_panic([ #( self.#idents.clone().into() ),* ]);
-                query.build(::sea_query::SqliteQueryBuilder)
+    let or_ignore = match has_attr(&input.attrs, "or_ignore") {
+        true => " OR IGNORE",
+        false => "",
+    };
+    let mut sql = format!("INSERT{or_ignore} INTO {}", quote_ident(&table));
+    if columns.is_empty() {
+        sql += " DEFAULT VALUES";
+    } else {
+        let quoted: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+        let values = values.join(", ");
+        sql += &format!(" ({}) ", quoted.join(", "));
+        match input.attrs.iter().find(|a| a.path().is_ident("from")) {
+            Some(attr) => {
+                let from: LitStr = attr.parse_args()?;
+                let from = quote_ident(&schema.table(&from.value(), &from)?.name);
+                sql += &format!("SELECT {values} FROM {from}");
             }
+            None => sql += &format!("VALUES ({values})"),
         }
-    })
+        if !predicates.is_empty() {
+            sql += &format!(" WHERE {}", conditions(&predicates, mark).join(" AND "));
+        }
+    }
+    if let Some(list) = string_list_attr(input, "on_conflict")? {
+        let mut list = list.iter().map(LitStr::value);
+        let target = list.next().unwrap_or_default();
+        let mut changes: Vec<String> = list.collect();
+        if changes.is_empty() {
+            let kept: Vec<&str> = target.split(',').map(str::trim).collect();
+            let others = columns
+                .iter()
+                .filter(|c| !kept.iter().any(|name| name.eq_ignore_ascii_case(c)));
+            changes = others
+                .map(|c| format!("{0} = excluded.{0}", quote_ident(c)))
+                .collect();
+        }
+        let changes = changes.join(", ");
+        sql += &format!(" ON CONFLICT ({target}) DO UPDATE SET {changes}");
+    }
+
+    let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("row")) else {
+        return compiled(input, &schema, &sql, quote! { #sql }, None, &idents);
+    };
+    let row: Type = attr.parse_args()?;
+    let tables = [table];
+    let text = spliced(&row, &tables, &tables, &format!("{sql} RETURNING "), "");
+    compiled(input, &schema, &sql, text, Some(row), &idents)
 }
 
 // ---- compiled statements ---------------------------------------------------
@@ -1070,34 +1447,46 @@ fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
 // against the schema before the code compiles. The crate using them needs a
 // `DbStatement` trait with that shape in scope.
 //
-// Select's filters are all applied, every call. On a field:
+// Select's filters are all applied, every call; a `None` is bound as NULL. On a field:
 //   #[nocase]   compare text ignoring case (`COLLATE NOCASE`)
 //   #[not]      keep rows that DON'T equal the value (`IS NOT`, NULL-safe)
-// and on the struct, `#[order_by("column", ...)]`. Joins come from the
-// foreign keys: INNER for a filter's table, LEFT for one only returned.
+// and on the struct, `#[order_by("column", "column DESC", ...)]` and
+// `#[group_by("column", ...)]`. They and #[columns] take any SQL expression too. `#[row((i64, String))]` reads the
+// #[columns] as a tuple. Joins come from the foreign keys: INNER for a filter's
+// table, LEFT for one only returned. #[join] replaces them, INNER as written,
+// and unlike them doesn't make the rows DISTINCT.
 
 fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::TokenStream> {
     let table_lit = table_name(input)?;
     let table = schema.table(&table_lit.value(), &table_lit)?.name.clone();
     let fixed = "needs #[dynamic]: a compiled statement's text can't change per call";
-    for word in ["public", "join"] {
-        refuse_attr(&input.attrs, word, fixed)?;
-    }
+    refuse_attr(&input.attrs, "public", fixed)?;
 
-    let returned = match string_list_attr(input, "columns")? {
-        Some(columns) => columns
-            .iter()
-            .map(|c| schema.column(&table, c))
-            .collect::<Result<Vec<_>>>()?,
-        None => Vec::new(),
+    let fields = named_fields(input)?;
+    let mark = |index: usize| format!("?{}", index + 1);
+    let terms = |name: &str| -> Result<Vec<Term>> {
+        let list = string_list_attr(input, name)?.unwrap_or_default();
+        list.iter()
+            .map(|t| schema.term(&table, t, &fields))
+            .collect()
     };
-
+    let returned = terms("columns")?;
+    let order = terms("order_by")?;
+    let group = terms("group_by")?;
+    let predicates = predicates(input, &fields)?;
     let mut filters = Vec::new();
-    let mut conditions = Vec::new();
+    let mut wheres = Vec::new();
     let mut idents = Vec::new();
-    for (index, field) in named_fields(input)?.into_iter().enumerate() {
-        let ident = field.ident.as_ref().unwrap();
-        refuse_attr(&field.attrs, "like", fixed)?;
+    for (index, field) in fields.iter().enumerate() {
+        idents.push(field.ident.as_ref().unwrap());
+        for word in ["like", "table", "order_by"] {
+            refuse_attr(&field.attrs, word, fixed)?;
+        }
+        let terms = returned.iter().chain(&order).chain(&group);
+        let terms = terms.map(|term| &term.sql);
+        if !filters_column(&fields, index, predicates.iter().chain(terms)) {
+            continue;
+        }
         if is_vec(&field.ty) {
             return Err(syn::Error::new_spanned(
                 field,
@@ -1122,21 +1511,20 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
             "="
         };
         let collate = if nocase { " COLLATE NOCASE" } else { "" };
-        conditions.push(format!("{} {op} ?{}{collate}", column.sql(), index + 1));
+        wheres.push(format!("{} {op} {}{collate}", column.sql(), mark(index)));
         filters.push(column);
-        idents.push(ident);
     }
+    wheres.extend(conditions(&predicates, mark));
 
-    let order = match string_list_attr(input, "order_by")? {
-        Some(columns) => columns
-            .iter()
-            .map(|c| schema.column(&table, c))
-            .collect::<Result<Vec<_>>>()?,
-        None => Vec::new(),
+    let by_hand = written_joins(input, schema, &table)?;
+    let mentioned: Vec<&ColumnRef> = (returned.iter().chain(&order).chain(&group))
+        .filter_map(|term| term.column.as_ref())
+        .chain(&filters)
+        .collect();
+    let plan = match by_hand.is_empty() {
+        true => schema.join_plan(&table, &mentioned)?,
+        false => JoinPlan::default(),
     };
-
-    let mentioned: Vec<&ColumnRef> = returned.iter().chain(&filters).chain(&order).collect();
-    let plan = schema.join_plan(&table, &mentioned)?;
     let inner: std::collections::BTreeSet<usize> =
         filters.iter().flat_map(|c| plan.route(&c.table)).collect();
 
@@ -1151,15 +1539,18 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
     } else {
         returned
             .iter()
-            .map(|c| match c.table == table {
-                true => c.sql(),
-                false => format!("{} AS {}", c.sql(), quote_ident(&c.to_string())),
+            .map(|term| match &term.column {
+                Some(c) if c.table != table => {
+                    format!("{} AS {}", c.sql(), quote_ident(&c.to_string()))
+                }
+                _ => term.sql.sql(mark),
             })
             .collect()
     };
     sql.push_str(&list.join(", "));
     let tail = sql.len();
     sql.push_str(&format!(" FROM {}", quote_ident(&table)));
+    let mut available = vec![table.clone()];
     for (index, step) in plan.steps.iter().enumerate() {
         let kind = if inner.contains(&index) {
             "INNER"
@@ -1173,21 +1564,50 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
             quote_ident(&step.parent),
             quote_ident(&step.parent_column),
         ));
+        available.push(step.table.clone());
     }
-    if !conditions.is_empty() {
-        sql.push_str(&format!(" WHERE {}", conditions.join(" AND ")));
+    for join in &by_hand {
+        sql.push_str(&join_sql(join));
+        available.push(join.0.clone());
     }
-    if !order.is_empty() {
-        let order: Vec<String> = order.iter().map(ColumnRef::sql).collect();
-        sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
+    if !wheres.is_empty() {
+        sql.push_str(&format!(" WHERE {}", wheres.join(" AND ")));
+    }
+    for (word, terms) in [("GROUP", group), ("ORDER", order)] {
+        if !terms.is_empty() {
+            let terms: Vec<String> = terms.iter().map(|term| term.sql.sql(mark)).collect();
+            sql.push_str(&format!(" {word} BY {}", terms.join(", ")));
+        }
+    }
+    for (word, index) in limits(&fields) {
+        sql.push_str(&format!(" {word} {}", mark(index)));
     }
     let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("row")) else {
         return compiled(input, schema, &sql, quote! { #sql }, None, &idents);
     };
-    refuse_attr(&input.attrs, "columns", "repeats the columns of #[row]")?;
     let row: Type = attr.parse_args()?;
-    let text = spliced(&row, &table, &sql[..head], &sql[tail..]);
+    if let Type::Tuple(tuple) = &row {
+        if tuple.elems.len() != returned.len() {
+            let why = format!("#[columns] names {} columns", returned.len());
+            return Err(syn::Error::new_spanned(tuple, why));
+        }
+        for (ty, term) in tuple.elems.iter().zip(&returned) {
+            if let Some(column) = &term.column {
+                column.check_type(ty)?;
+            }
+        }
+        return compiled(input, schema, &sql, quote! { #sql }, Some(row), &idents);
+    }
+    refuse_attr(&input.attrs, "columns", "repeats the columns of #[row]")?;
+    let text = spliced(&row, &[table], &available, &sql[..head], &sql[tail..]);
     compiled(input, schema, &sql, text, Some(row), &idents)
+}
+
+// One of the things #[columns] returns or #[order_by] sorts by.
+struct Term {
+    sql: Written,
+    /// the column, unless it is an expression
+    column: Option<ColumnRef>,
 }
 
 // The constant strings `parts`, joined while compiling.
@@ -1215,26 +1635,59 @@ fn joined(parts: &[proc_macro2::TokenStream]) -> proc_macro2::TokenStream {
     }}
 }
 
-// `head`, the columns `row` derives, `tail`. `row` checked its own columns;
-// here it must be of the same table.
-fn spliced(row: &Type, table: &str, head: &str, tail: &str) -> proc_macro2::TokenStream {
-    let wrong = format!("#[row] needs a row of `{table}`");
+// `head`, the columns `row` derives, `tail`. `row` checked its own columns; here
+// it must be of every one of `tables`, and need no table but the `available`.
+fn spliced(
+    row: &Type,
+    tables: &[String],
+    available: &[String],
+    head: &str,
+    tail: &str,
+) -> proc_macro2::TokenStream {
+    let wrong = format!("#[row] needs a row of `{}`", tables.join("` and `"));
+    let missing = "#[row] has a column of a table that isn't joined";
+    let (tables, available) = (name_list(tables), name_list(available));
     let text = joined(&[
         quote! { #head },
         quote! { <#row>::COLUMNS },
         quote! { #tail },
     ]);
     quote! {{
-        const fn same(a: &[u8], b: &[u8]) -> bool {
-            let mut at = 0;
-            while at < a.len() && at < b.len() && a[at] == b[at] {
-                at += 1;
+        // whether `all` has each of the names in `some`
+        const fn within(some: &[u8], all: &[u8]) -> bool {
+            let mut start = 0;
+            while start < some.len() {
+                let (mut entry, mut found) = (0, false);
+                while entry < all.len() {
+                    let mut n = 0;
+                    while some[start + n] == all[entry + n] && some[start + n] != b'\n' {
+                        n += 1;
+                    }
+                    found = found || some[start + n] == all[entry + n];
+                    while all[entry] != b'\n' {
+                        entry += 1;
+                    }
+                    entry += 1;
+                }
+                if !found {
+                    return false;
+                }
+                while some[start] != b'\n' {
+                    start += 1;
+                }
+                start += 1;
             }
-            at == a.len() && at == b.len()
+            true
         }
-        const _: () = assert!(same(<#row>::TABLE.as_bytes(), #table.as_bytes()), #wrong);
+        const _: () = assert!(within(#tables.as_bytes(), <#row>::TABLES.as_bytes()), #wrong);
+        const _: () = assert!(within(<#row>::JOINED.as_bytes(), #available.as_bytes()), #missing);
         #text
     }}
+}
+
+// the names, each ended by a newline
+fn name_list(names: &[String]) -> String {
+    names.iter().map(|name| format!("{name}\n")).collect()
 }
 
 // `impl DbStatement` with the SQL `text`, once SQLite has accepted `sql`
@@ -1274,25 +1727,34 @@ fn compiled(
 // does for tuples. A field's column has the field's name, or `#[column("X")]`.
 // On a field:
 //   #[from_sql(path)]   read it with `fn(ValueRef) -> FromSqlResult<Field>`
+//   #[expr("SQL")]      not a column: the value of the expression
 //   #[skip]             not in the row: `Default::default()`
 //   #[serde(flatten)]   another FromRow struct, read from the same row
 // `COLUMNS` is the select list. With `#[table]` each column is checked against
 // the schema as Select's are; without it nothing is, the row may be of any query.
+// A row that several tables or views have names them all: `#[table("a", "b")]`.
+// Another table's column, `#[column("b.name")]`, is there for Selects joining it.
 
 fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let (name, vis) = (&input.ident, &input.vis);
-    let own = match has_attr(&input.attrs, "table") {
-        true => {
-            let (schema, table_lit) = (Schema::load(input)?, table_name(input)?);
-            let table = schema.table(&table_lit.value(), &table_lit)?.name.clone();
-            Some((schema, table))
+    let own = match string_list_attr(input, "table")? {
+        Some(names) => {
+            let schema = Schema::load(input)?;
+            let mut tables = Vec::new();
+            for name in &names {
+                tables.push(schema.table(&name.value(), name)?.name.clone());
+            }
+            Some((schema, tables))
         }
-        false => None,
+        None => None,
     };
 
     let mut list = Vec::new();
     let mut parts = Vec::new();
     let mut reads = Vec::new();
+    // other tables the columns are from, and what says so for flattened rows
+    let mut others: Vec<String> = Vec::new();
+    let mut nested = Vec::new();
     for field in named_fields(input)? {
         let (ident, ty) = (&field.ident, &field.ty);
         if has_attr(&field.attrs, "skip") {
@@ -1300,25 +1762,32 @@ fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             continue;
         }
         if serde_flatten(field) {
-            refuse_attr(
-                &input.attrs,
-                "table",
-                "can't check a flattened field's columns",
-            )?;
             parts.push(quote! { <#ty>::COLUMNS });
+            nested.extend([quote! { <#ty>::TABLES }, quote! { <#ty>::JOINED }]);
             reads.push(quote! { #ident: row.try_into()? });
             continue;
         }
         let hook = field.attrs.iter().find(|a| a.path().is_ident("from_sql"));
         let mut column = column_name(field)?.value();
         let mut item = column.clone();
-        if let Some((schema, table)) = &own {
-            let found = schema.column(table, &column_name(field)?)?;
-            if hook.is_none() {
-                found.check_type(ty)?;
+        if let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident("expr")) {
+            let expr = attr.parse_args::<LitStr>()?.value();
+            item = format!("{expr} AS {}", quote_ident(&column));
+        } else if let Some((schema, tables)) = &own {
+            for table in tables {
+                let found = schema.column(table, &column_name(field)?)?;
+                if hook.is_none() {
+                    found.check_type(ty)?;
+                }
+                item = match tables.len() {
+                    1 => found.sql(),
+                    _ => quote_ident(&found.column),
+                };
+                if found.table != *table && !others.contains(&found.table) {
+                    others.push(found.table);
+                }
+                column = found.column;
             }
-            item = found.sql();
-            column = found.column;
         }
         parts.push(quote! { #item });
         list.push(item);
@@ -1344,14 +1813,26 @@ fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         });
     }
     let checked = match &own {
-        Some((schema, table)) => {
-            let (list, from) = (list.join(", "), quote_ident(table));
-            schema.accepts(&format!("SELECT {list} FROM {from}"), name)?;
+        Some((schema, tables)) => {
+            for table in tables {
+                let from: Vec<String> = std::iter::once(table)
+                    .chain(&others)
+                    .map(|table| quote_ident(table))
+                    .collect();
+                let sql = format!("SELECT {} FROM {}", list.join(", "), from.join(", "));
+                schema.accepts(&sql, name)?;
+            }
             let tracked = schema.tracked();
+            let (tables, others) = (name_list(tables), name_list(&others));
+            nested.push(quote! { #others });
+            let others = joined(&nested);
             quote! {
                 #tracked
                 #[allow(dead_code)]
-                impl #name { #vis const TABLE: &'static str = #table; }
+                impl #name {
+                    #vis const TABLES: &'static str = #tables;
+                    #vis const JOINED: &'static str = #others;
+                }
             }
         }
         None => quote! {},
@@ -1643,7 +2124,8 @@ impl Schema {
         let names: Vec<String> = db
             .prepare(
                 "SELECT name FROM sqlite_master \
-                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+                 UNION ALL SELECT 'sqlite_master'",
             )
             .and_then(|mut s| s.query_map([], |row| row.get(0))?.collect())
             .map_err(bad)?;
@@ -1765,12 +2247,13 @@ impl Schema {
 
     // a compile error at `at`, unless SQLite can prepare `sql`
     fn accepts(&self, sql: &str, at: &syn::Ident) -> Result<()> {
-        match self.db.prepare(sql) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(syn::Error::new_spanned(
-                at,
-                format!("SQLite refuses `{sql}`: {e}"),
-            )),
+        let refused = |e| syn::Error::new_spanned(at, format!("SQLite refuses `{sql}`: {e}"));
+        let stmt = self.db.prepare(sql).map_err(|e| refused(e.to_string()))?;
+        let mut names = (1..=stmt.parameter_count()).filter_map(|n| stmt.parameter_name(n));
+        // a `:field` where nothing fills it in
+        match names.find(|name| name.starts_with(':')) {
+            Some(name) => Err(refused(format!("nothing to bind to {name}"))),
+            None => Ok(()),
         }
     }
 
@@ -1788,6 +2271,28 @@ impl Schema {
                     known.join(", ")
                 ),
             )
+        })
+    }
+
+    // Reads one term of #[columns] or #[order_by]: a column, or any other SQL,
+    // either with a direction after it.
+    fn term(&self, main: &str, at: &LitStr, fields: &[&Field]) -> Result<Term> {
+        let text = at.value();
+        let (name, direction) = match text.rsplit_once(' ') {
+            Some((name, way)) if ["ASC", "DESC"].contains(&way) => (name, &text[name.len()..]),
+            _ => (text.as_str(), ""),
+        };
+        let word =
+            |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !name.split('.').all(word) {
+            let (sql, column) = (Written::parse(at, fields)?, None);
+            return Ok(Term { sql, column });
+        }
+        let column = self.column(main, &LitStr::new(name, at.span()))?;
+        let sql = LitStr::new(&format!("{}{direction}", column.sql()), at.span());
+        Ok(Term {
+            sql: Written::parse(&sql, fields)?,
+            column: Some(column),
         })
     }
 
@@ -1907,8 +2412,12 @@ impl Schema {
 // A macro never sees real types, only how they are spelled. So "is this a
 // list?" is literally "is the type written `Vec<...>`?".
 fn is_vec(ty: &Type) -> bool {
+    is_type(ty, "Vec")
+}
+
+fn is_type(ty: &Type, name: &str) -> bool {
     match ty {
-        Type::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "Vec"),
+        Type::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == name),
         _ => false,
     }
 }

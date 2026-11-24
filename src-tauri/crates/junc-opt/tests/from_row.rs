@@ -1,7 +1,7 @@
 // tests/from_row.rs
 //
 // FromRow reads a struct from a row; #[row] gives Select that struct's columns.
-use junc_opt::{FromRow, Select};
+use junc_opt::{FromRow, Insert, Select};
 use rusqlite::Connection;
 use rusqlite::types::{FromSql, FromSqlResult, ValueRef};
 
@@ -50,6 +50,35 @@ struct Counted {
     #[serde(flatten)]
     item: Item,
     count: i64,
+}
+
+// another table's column and a computed one, for a Select that joins the table
+#[derive(FromRow, Debug, PartialEq)]
+#[schema("tests/schema_dir")]
+#[table("items")]
+struct Labelled {
+    #[serde(flatten)]
+    item: Item,
+    #[column("owners.name")]
+    owner: String,
+    #[expr("length(LABEL)")]
+    size: i64,
+}
+
+#[derive(Select)]
+#[schema("tests/schema_dir")]
+#[table("items")]
+#[row(Labelled)]
+#[join("owners", "owners.id", "items.owner_id")]
+#[order_by("label DESC")]
+struct AllOwned;
+
+#[derive(Insert)]
+#[schema("tests/schema_dir")]
+#[table("items")]
+#[row(Item)]
+struct NewItem<'a> {
+    label: &'a str,
 }
 
 #[test]
@@ -105,6 +134,24 @@ fn rows_become_structs() {
             count: 3
         }
     );
+    let owned: Vec<Labelled> = db
+        .prepare(AllOwned::SQL)
+        .unwrap()
+        .query_map([], |r| r.try_into())
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let labelled = |name: &str| Labelled {
+        item: item(name, 1),
+        owner: "Ada".to_string(),
+        size: 3,
+    };
+    assert_eq!(owned, [labelled("pen"), labelled("Ink")]);
+    let new = NewItem { label: "mug" };
+    let mug: <NewItem as DbStatement>::Row = db
+        .query_row(NewItem::SQL, new.params().as_slice(), |r| r.try_into())
+        .unwrap();
+    assert_eq!(mug, item("mug", 0));
     db.execute("UPDATE ITEMS SET OWNER_ID = 'x'", []).unwrap();
     let bad: rusqlite::Result<Item> = db.query_row(&all, ["cup"], |r| r.try_into());
     assert!(matches!(
