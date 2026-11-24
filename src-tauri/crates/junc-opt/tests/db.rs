@@ -3,7 +3,7 @@
 // One struct per endpoint. The HTTP derives (GET/POST) say how it travels
 // over the wire, the database derives (Select/Insert) say what it runs when
 // it arrives. Everything runs against an in-memory SQLite database.
-use junc_opt::{GET, Insert, POST, Select};
+use junc_opt::{FromRow, GET, Insert, POST, Select};
 use rusqlite::{Connection, Row, params_from_iter, types::Value as SqlValue};
 use std::collections::BTreeMap;
 
@@ -19,6 +19,7 @@ trait ApiCommand {
 }
 
 trait DbCommand {
+    type Row;
     // the SQL with `?` placeholders, and the values that fill them
     fn statement(&self) -> (String, sea_query::Values);
 }
@@ -151,6 +152,31 @@ struct PublicUsers {
     name: String,
     #[column("roles.name")]
     role: Vec<String>,
+}
+
+#[derive(FromRow, Debug, PartialEq)]
+#[table("users", "roles")]
+struct Named {
+    id: i64,
+    name: String,
+}
+
+// the table and the order are this call's; a `None` filters nothing
+#[derive(Select)]
+#[dynamic]
+#[row(Named)]
+#[filter("id >= :first")]
+struct NamedThings<'a> {
+    #[table(true => "users", false => "roles")]
+    people: bool,
+    name: Option<&'a str>,
+    first: Option<i64>,
+    #[order_by(true => "name DESC", false => "")]
+    backwards: bool,
+    #[limit]
+    most: i64,
+    #[offset]
+    skip: i64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -666,4 +692,53 @@ fn a_kept_statement_is_reused_with_each_call_s_own_values() {
     };
     assert_ne!(roles(&["admin"]), roles(&["admin", "editor"]));
     assert_eq!(roles(&["admin"]), roles(&["viewer"]));
+}
+
+#[test]
+fn each_call_picks_its_table_filters_and_order() {
+    let db = seeded();
+    let names = |cmd: NamedThings| -> Vec<String> {
+        let named: Vec<Named> = fetch(&db, &cmd, |r| r.try_into());
+        named.into_iter().map(|n| n.name).collect()
+    };
+    let all = NamedThings {
+        people: false,
+        name: None,
+        first: None,
+        backwards: false,
+        most: -1,
+        skip: 0,
+    };
+    assert_eq!(
+        all.statement().0,
+        r#"SELECT "id", "name" FROM "roles" LIMIT ? OFFSET ?"#
+    );
+    assert_eq!(names(all), ["admin", "editor", "viewer"]);
+
+    let some = NamedThings {
+        people: true,
+        name: None,
+        first: Some(2),
+        backwards: true,
+        most: 2,
+        skip: 1,
+    };
+    assert_eq!(
+        some.statement().0,
+        concat!(
+            r#"SELECT "id", "name" FROM "users" WHERE (id >= ?) "#,
+            "ORDER BY name DESC LIMIT ? OFFSET ?",
+        )
+    );
+    assert_eq!(names(some), ["grace", "adaline"]);
+
+    let one = NamedThings {
+        people: true,
+        name: Some("ada"),
+        first: None,
+        backwards: false,
+        most: -1,
+        skip: 0,
+    };
+    assert_eq!(names(one), ["ada"]);
 }
