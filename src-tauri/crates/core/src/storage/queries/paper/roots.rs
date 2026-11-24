@@ -2,14 +2,49 @@
 //! between SOURCE_FK and SOURCE_ID.
 
 use chrono::NaiveDateTime;
-use junc_opt::FromRow;
+use junc_opt::{FromRow, Select};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::storage::db::{timestamp_from_sql, transaction};
+use crate::storage::db::{list_to_sql, timestamp_from_sql, transaction};
+use crate::storage::query::DbStatement;
 
 use super::fts::refresh_fts;
+
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[columns("SOURCE_FK", "SOURCE_ID")]
+#[row((i64, String))]
+#[filter("SOURCE_FK IN (SELECT value FROM json_each(:source_fks))")]
+struct IdsOfRoots {
+    source_fks: String,
+}
+
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[columns("SOURCE_ID", "SOURCE_FK")]
+#[row((String, i64))]
+#[filter("SOURCE_ID IN (SELECT value FROM json_each(:source_ids))")]
+struct FksOfIds {
+    source_ids: String,
+}
+
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[columns("SOURCE_ID", "SOURCE_FK")]
+#[row((String, i64))]
+#[filter("SOURCE_ID IN (SELECT value FROM json_each(:source_ids)) AND DELETED_AT IS NULL")]
+struct ActiveFksOfIds {
+    source_ids: String,
+}
+
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[row(PaperRoot)]
+struct RootById<'a> {
+    source_id: &'a str,
+}
 
 /// INSERT OR IGNORE the root, then reactivate it if it
 /// was soft-deleted. Returns SOURCE_FK. Runs in the caller's tx.
@@ -54,50 +89,30 @@ pub fn get_source_id(conn: &Connection, source_fk: i64) -> Result<Option<String>
 
 /// SOURCE_FK → SOURCE_ID map for a set of fks; nonexistent fks are simply
 /// absent. The batched sibling of `get_source_id` for callers that resolve
-/// many rows (e.g. share snapshots) — chunked to stay under SQLite's
-/// bound-variable limit.
+/// many rows (e.g. share snapshots).
 pub fn source_ids_by_fk(
     conn: &Connection,
     source_fks: &[i64],
 ) -> Result<std::collections::HashMap<i64, String>> {
-    let mut by_fk = std::collections::HashMap::with_capacity(source_fks.len());
-    for chunk in source_fks.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT SOURCE_FK, SOURCE_ID FROM PAPER_ROOTS WHERE SOURCE_FK IN ({placeholders})"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
-        by_fk.extend(rows.collect::<rusqlite::Result<Vec<(i64, String)>>>()?);
-    }
-    Ok(by_fk)
+    let source_fks = list_to_sql(source_fks);
+    Ok(IdsOfRoots { source_fks }.rows(conn)?.into_iter().collect())
 }
 
 /// SOURCE_ID → SOURCE_FK map for a set of ids; unknown ids are simply absent.
 /// The inverse of [`source_ids_by_fk`], for callers resolving many ids at once
-/// (e.g. bulk project membership ops) — chunked the same way. No status filter,
+/// (e.g. bulk project membership ops). No status filter,
 /// matching `get_paper_root`: trashed papers resolve.
 pub fn source_fks_by_id(
     conn: &Connection,
     source_ids: &[&str],
 ) -> Result<std::collections::HashMap<String, i64>> {
-    let mut by_id = std::collections::HashMap::with_capacity(source_ids.len());
-    for chunk in source_ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT SOURCE_ID, SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID IN ({placeholders})"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
-        by_id.extend(rows.collect::<rusqlite::Result<Vec<(String, i64)>>>()?);
-    }
-    Ok(by_id)
+    let source_ids = list_to_sql(source_ids);
+    Ok(FksOfIds { source_ids }.rows(conn)?.into_iter().collect())
 }
 
 /// PAPER_ROOTS row. No model exists (PAPER_ROOTS is storage-internal) and
 /// models.rs is out of scope this phase, so this local struct carries the row.
 #[derive(Debug, Clone, Serialize, FromRow)]
-#[schema("sql/tables")]
 #[table("PAPER_ROOTS")]
 pub struct PaperRoot {
     pub source_fk: i64,
@@ -112,36 +127,19 @@ pub struct PaperRoot {
 }
 
 /// SOURCE_ID -> SOURCE_FK for many ids in one batched
-/// pass, omitting soft-deleted roots. Chunked under SQLite's parameter cap.
+/// pass, omitting soft-deleted roots.
 pub fn active_source_fks(
     conn: &Connection,
     source_ids: &[String],
 ) -> Result<std::collections::HashMap<String, i64>> {
-    let mut out = std::collections::HashMap::new();
-    for chunk in source_ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT SOURCE_ID, SOURCE_FK FROM PAPER_ROOTS \
-             WHERE DELETED_AT IS NULL AND SOURCE_ID IN ({placeholders})"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
-        out.extend(rows.collect::<rusqlite::Result<Vec<(String, i64)>>>()?);
-    }
-    Ok(out)
+    let source_ids = list_to_sql(source_ids);
+    let found = ActiveFksOfIds { source_ids }.rows(conn)?;
+    Ok(found.into_iter().collect())
 }
 
 /// The PAPER_ROOTS row for a source_id, or None.
 pub fn get_paper_root(conn: &Connection, source_id: &str) -> Result<Option<PaperRoot>> {
-    Ok(conn
-        .query_row(
-            &format!(
-                "SELECT {} FROM PAPER_ROOTS WHERE SOURCE_ID = ?",
-                PaperRoot::COLUMNS
-            ),
-            [source_id],
-            |r| r.try_into(),
-        )
-        .optional()?)
+    RootById { source_id }.row(conn)
 }
 
 #[cfg(test)]

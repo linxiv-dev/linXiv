@@ -15,21 +15,14 @@ use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
 use crate::models::{PaperDetails, ProjectDetails, ProjectIn, ProjectOut, ProjectUpdateIn, Status};
-use crate::storage::db::{transaction, EnumSql};
+use crate::storage::db::transaction;
+pub use crate::storage::queries::project::Projects;
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
-use crate::storage::query::{self, Q};
 
 /// Single-project lookup key; an unset `project_fk` short-circuits to a None/no-op result.
 #[derive(Debug, Clone, Default)]
 pub struct Project {
     pub project_fk: Option<i64>,
-}
-
-/// Multi-project filter (any combination of fields).
-#[derive(Debug, Clone, Default)]
-pub struct Projects {
-    pub project_fks: Option<Vec<i64>>,
-    pub status: Option<Status>,
 }
 
 // ── Tag helpers ─────────────────────────────────────────────────────────────
@@ -82,7 +75,7 @@ fn fill_tags(conn: &Connection, mut p: ProjectDetails) -> Result<ProjectDetails>
     Ok(p)
 }
 
-/// Batched [`fill_tags`] for list paths: one chunked tag query, not one per project.
+/// Batched [`fill_tags`] for list paths: one tag query, not one per project.
 fn fill_tags_bulk(conn: &Connection, projects: &mut [ProjectDetails]) -> Result<()> {
     let ids: Vec<i64> = projects.iter().filter_map(|p| p.id).collect();
     let mut by_project = tq::project_tags_by_project(conn, &ids)?;
@@ -159,7 +152,7 @@ pub fn to_out(conn: &Connection, p: ProjectDetails) -> Result<ProjectOut> {
         .ok_or_else(|| CoreError::Internal("to_out_many dropped its input".into()))
 }
 
-/// Batched [`to_out`] for list paths: one chunked lookup for all `source_fks`.
+/// Batched [`to_out`] for list paths: one lookup for all `source_fks`.
 /// Order and per-project semantics (input-order source_ids, dropped unknown fks) match `to_out`.
 pub fn to_out_many(conn: &Connection, projects: Vec<ProjectDetails>) -> Result<Vec<ProjectOut>> {
     let mut seen = HashSet::new();
@@ -199,18 +192,7 @@ pub fn to_out_many(conn: &Connection, projects: Vec<ProjectDetails>) -> Result<V
 
 /// Projects matching any combination of the `Projects` filter fields (with tags).
 pub fn get_many(conn: &Connection, projects: &Projects) -> Result<Vec<ProjectDetails>> {
-    let condition = [
-        projects
-            .project_fks
-            .as_deref()
-            .filter(|fks| !fks.is_empty())
-            .map(|fks| query::_in("PROJECT_FK", fks.iter().copied())),
-        projects.status.map(|s| Q::new("STATUS = ?", EnumSql(s))),
-    ]
-    .into_iter()
-    .flatten()
-    .reduce(Q::and);
-    let mut projects = pq::list_projects(conn, condition, true)?;
+    let mut projects = pq::list_projects(conn, projects, true)?;
     fill_tags_bulk(conn, &mut projects)?;
     Ok(projects)
 }
@@ -594,10 +576,17 @@ pub fn hard_delete(conn: &mut Connection, project: &Project) -> Result<()> {
     Ok(())
 }
 
+fn trashed() -> Projects {
+    Projects {
+        status: Some(Status::Deleted),
+        ..Default::default()
+    }
+}
+
 /// Soft-deleted projects, newest-trashed first (archived_at desc; rows with no
 /// timestamp sort last).
 pub fn list_deleted(conn: &Connection) -> Result<Vec<ProjectDetails>> {
-    let mut projects = pq::list_projects(conn, Some(Q::new("STATUS = ?", "deleted")), true)?;
+    let mut projects = pq::list_projects(conn, &trashed(), true)?;
     projects.sort_by_key(|p| std::cmp::Reverse(p.archived_at));
     fill_tags_bulk(conn, &mut projects)?;
     Ok(projects)
@@ -606,7 +595,7 @@ pub fn list_deleted(conn: &Connection) -> Result<Vec<ProjectDetails>> {
 /// Hard-delete projects trashed more than `days` days ago. Returns the count purged.
 pub fn purge_old(conn: &mut Connection, days: i64) -> Result<usize> {
     let cutoff = Utc::now().naive_utc() - Duration::days(days);
-    let deleted = pq::list_projects(conn, Some(Q::new("STATUS = ?", "deleted")), false)?;
+    let deleted = pq::list_projects(conn, &trashed(), false)?;
     let old: Vec<i64> = deleted
         .iter()
         .filter(|p| p.archived_at.is_some_and(|a| a < cutoff))
@@ -1196,7 +1185,7 @@ mod tests {
         let by_ids = get_many(
             &conn,
             &Projects {
-                project_fks: Some(vec![a, b]),
+                project_fks: vec![a, b],
                 status: None,
             },
         )

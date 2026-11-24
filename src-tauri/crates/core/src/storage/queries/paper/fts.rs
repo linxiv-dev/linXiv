@@ -1,28 +1,35 @@
 //! Full-text storage and FTS index maintenance, plus the TeX-source backfill
 //! candidate queries.
 
+use junc_opt::Select;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::error::Result;
-use crate::storage::db::transaction;
+use crate::storage::db::{list_to_sql, transaction};
+use crate::storage::query::DbStatement;
 
 // papers_fts is keyed by rowid == PAPER_ID, one row per version with text;
 // source_id/version are UNINDEXED (display/join only).
 // init_db always creates papers_fts, so a DELETE/INSERT against it cannot miss.
 
-/// Rows the backfill works on: latest-version active papers with no full text
-/// whose id prefix and URL marker match one `served` pair.
+/// Rows the backfill works on, oldest-published first, each with how many there
+/// are: latest-version active papers with no full text whose id prefix and URL
+/// marker match one `served` pair.
 /// GLOB, not LIKE: LIKE is ASCII-case-insensitive.
-fn backfill_where(served: &[(&str, &str)]) -> String {
-    let mut any: Vec<String> = served
-        .iter()
-        .map(|(prefix, marker)| format!("(source_id GLOB '{prefix}*' AND url GLOB '*{marker}*')"))
-        .collect();
-    any.push("0".into());
-    format!(
-        "FROM latest_papers WHERE COALESCE(downloaded_source, 0) = 0 AND ({})",
-        any.join(" OR ")
-    )
+#[derive(Select)]
+#[table("latest_papers")]
+#[columns("COUNT(*) OVER ()", "source_id")]
+#[row((i64, String))]
+#[filter("COALESCE(downloaded_source, 0) = 0")]
+#[filter(
+    "EXISTS (SELECT 1 FROM json_each(:served) WHERE source_id GLOB (value ->> 0) || '*' \
+     AND url GLOB '*' || (value ->> 1) || '*')"
+)]
+#[order_by("published", "source_id")]
+struct Backfill {
+    served: String,
+    #[limit]
+    limit: i64,
 }
 
 /// SOURCE_IDs of those rows, oldest-published first. Ids ONLY: `list_papers`
@@ -32,22 +39,16 @@ pub fn full_text_backfill_candidates(
     conn: &Connection,
     served: &[(&str, &str)],
 ) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT source_id {} ORDER BY published ASC, source_id ASC",
-        backfill_where(served)
-    ))?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let served = list_to_sql(served);
+    let found = Backfill { served, limit: -1 }.rows(conn)?;
+    Ok(found.into_iter().map(|(_, id)| id).collect())
 }
 
 /// How many papers `full_text_backfill_candidates` would return, without
 /// materialising an id per row — the backlog readout polls this.
 pub fn full_text_backfill_count(conn: &Connection, served: &[(&str, &str)]) -> Result<i64> {
-    Ok(conn.query_row(
-        &format!("SELECT COUNT(*) {}", backfill_where(served)),
-        [],
-        |r| r.get(0),
-    )?)
+    let served = list_to_sql(served);
+    Ok(Backfill { served, limit: 1 }.scalar(conn)?.unwrap_or(0))
 }
 
 /// Re-derive a lineage's FTS rows from `paper_index_text` (dropped when the
@@ -115,7 +116,7 @@ pub fn has_full_text(conn: &Connection, source_id: &str, version: i64) -> Result
 
 /// One active version's stored TeX body, `None` when the version isn't stored
 /// (or the root is trashed — inherited from `papers`). The full-text-diff
-/// endpoint is the caller; every display read stays `PAPER_COLUMNS_NO_TEXT`.
+/// endpoint is the caller; `PaperDetails` reads never select the body.
 pub fn get_full_text(conn: &Connection, source_id: &str, version: i64) -> Result<Option<String>> {
     Ok(conn
         .query_row(

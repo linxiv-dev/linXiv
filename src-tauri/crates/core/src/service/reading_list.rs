@@ -48,7 +48,7 @@ pub fn set(
 // restored list keeps the row a fan-out skipped while it was trashed.
 
 /// One status per paper across non-trashed reading lists, keyed by SOURCE_ID.
-pub fn statuses(conn: &Connection) -> Result<Vec<(String, ReadingStatus)>> {
+pub fn statuses(conn: &Connection) -> Result<Vec<q::PaperStatus>> {
     q::statuses_by_source_id(conn)
 }
 
@@ -63,7 +63,7 @@ pub struct ReadingStatusesResponse {
 pub fn statuses_response(conn: &Connection) -> Result<ReadingStatusesResponse> {
     let statuses = statuses(conn)?
         .into_iter()
-        .map(|(sid, status)| Ok((sid, serde_json::to_value(status)?)))
+        .map(|p| Ok((p.source_id, serde_json::to_value(p.status)?)))
         .collect::<Result<_>>()?;
     Ok(ReadingStatusesResponse { statuses })
 }
@@ -243,7 +243,10 @@ mod tests {
 
         assert_eq!(
             statuses(&conn).unwrap(),
-            vec![("arxiv:1".to_string(), ReadingStatus::Reading)]
+            [q::PaperStatus {
+                source_id: "arxiv:1".to_string(),
+                status: ReadingStatus::Reading,
+            }]
         );
 
         // Unread clears both rows.

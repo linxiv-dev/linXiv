@@ -4143,6 +4143,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
  "schemars 1.2.1",
+ "sea-query",
  "serde",
  "serde_json",
  "serde_urlencoded",

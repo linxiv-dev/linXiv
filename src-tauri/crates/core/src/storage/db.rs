@@ -11,6 +11,7 @@ use serde::de::{DeserializeOwned, IntoDeserializer};
 use serde::Serialize;
 
 use crate::error::Result;
+use crate::models::Status;
 
 /// Open a connection with `PRAGMA foreign_keys = ON`.
 /// NON-NEGOTIABLE: the PRAGMA is per-connection, and only our bundled SQLite
@@ -49,9 +50,9 @@ pub fn transaction<T>(
 
 // ── decltype converters (explicit; no register_converter in rusqlite) ─────────
 
-/// LIST column ⇄ Vec<String>, stored as a JSON array TEXT.
-/// Serializing a string vec cannot fail; `[]` instead of an unwrap panic.
-pub fn list_to_sql(v: &[String]) -> String {
+/// LIST column ⇄ Vec<String>, stored as a JSON array TEXT; also any list bound for
+/// `json_each`. Serializing one cannot fail; `[]` instead of an unwrap panic.
+pub fn list_to_sql<T: Serialize>(v: &[T]) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string())
 }
 
@@ -111,12 +112,23 @@ pub fn enum_from_sql<T: DeserializeOwned>(v: ValueRef<'_>) -> FromSqlResult<T> {
 /// Binds an enum by its serde name.
 pub struct EnumSql<T>(pub T);
 
+impl<T: Serialize> EnumSql<T> {
+    fn name(&self) -> serde_json::Result<String> {
+        serde_json::to_value(&self.0).and_then(serde_json::from_value)
+    }
+}
+
 impl<T: Serialize> ToSql for EnumSql<T> {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        serde_json::to_value(&self.0)
-            .and_then(serde_json::from_value::<String>)
+        self.name()
             .map(ToSqlOutput::from)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+    }
+}
+
+impl From<Status> for sea_query::Value {
+    fn from(status: Status) -> Self {
+        EnumSql(status).name().ok().into()
     }
 }
 
@@ -138,7 +150,12 @@ mod tests {
         assert_eq!(fk, 1, "foreign_keys must be ON on every connection");
 
         assert_eq!(
-            list_from_sql(list_to_sql(&["a".into(), "b".into()]).as_str().into()).unwrap(),
+            list_from_sql(
+                list_to_sql::<String>(&["a".into(), "b".into()])
+                    .as_str()
+                    .into()
+            )
+            .unwrap(),
             vec!["a".to_string(), "b".to_string()]
         );
         let d = NaiveDate::from_ymd_opt(2024, 3, 5).unwrap();

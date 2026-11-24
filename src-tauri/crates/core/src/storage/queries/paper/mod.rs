@@ -29,7 +29,7 @@ pub use roots::{
 };
 pub use trash::{
     deleted_source_ids, hard_delete_paper, is_paper_deleted, list_deleted_papers, restore_paper,
-    soft_delete_paper, DeletedPaper,
+    soft_delete_paper, DeletedPaperDetails,
 };
 pub(crate) use write::write_paper_version_in_tx;
 pub use write::{

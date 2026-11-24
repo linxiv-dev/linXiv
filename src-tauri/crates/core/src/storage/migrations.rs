@@ -4,7 +4,7 @@
 //! DBs, so each MUST be idempotent — via a `PRAGMA`/index guard below or
 //! `IF NOT EXISTS` in the SQL. Re-running is the normal case: usually all no-op.
 //!
-//! Ground-truth SQL lives in `crates/core/sql/` (`migrations/`, plus `tables/`
+//! Ground-truth SQL lives in `crates/core/sql/migrations/` (and `schema/tables/`
 //! for tables added post-schema), embedded with `include_str!`; this file is
 //! guard logic plus call order, not SQL text.
 
@@ -262,7 +262,7 @@ fn author_full_name_index(conn: &Connection) -> Result<()> {
 /// existing DBs; `CREATE TABLE IF NOT EXISTS` keeps it idempotent. Its FK
 /// referents come from apply_tables, which runs first.
 fn annotation_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../sql/tables/ANNOTATION.sql"))?;
+    conn.execute_batch(include_str!("../../schema/tables/ANNOTATION.sql"))?;
     Ok(())
 }
 
@@ -271,7 +271,7 @@ fn annotation_table(conn: &Connection) -> Result<()> {
 /// Per-root poll bookkeeping for the version monitor: LAST_CHECKED_AT drives the
 /// stalest-first rotation, NEW_VERSION holds an un-acknowledged discovery.
 fn version_check_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../sql/tables/VERSION_CHECK.sql"))?;
+    conn.execute_batch(include_str!("../../schema/tables/VERSION_CHECK.sql"))?;
     Ok(())
 }
 
@@ -391,9 +391,9 @@ fn annotation_uuid(conn: &Connection) -> Result<()> {
 /// Added after the initial schema, so created here like ANNOTATION. Order matters:
 /// RSS_PAPER's FK needs RSS_PAPER_ROOTS to already exist.
 fn rss_feed_tables(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../sql/tables/RSS_PAPER_ROOTS.sql"))?;
-    conn.execute_batch(include_str!("../../sql/tables/RSS_PAPER.sql"))?;
-    conn.execute_batch(include_str!("../../sql/tables/RSS_FILTER_RULE.sql"))?;
+    conn.execute_batch(include_str!("../../schema/tables/RSS_PAPER_ROOTS.sql"))?;
+    conn.execute_batch(include_str!("../../schema/tables/RSS_PAPER.sql"))?;
+    conn.execute_batch(include_str!("../../schema/tables/RSS_FILTER_RULE.sql"))?;
     Ok(())
 }
 
@@ -402,7 +402,7 @@ fn rss_feed_tables(conn: &Connection) -> Result<()> {
 
 /// Added after the initial schema, same pattern as `rss_feed_tables` above.
 fn rss_cache_entry_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../sql/tables/RSS_CACHE_ENTRY.sql"))?;
+    conn.execute_batch(include_str!("../../schema/tables/RSS_CACHE_ENTRY.sql"))?;
     Ok(())
 }
 
@@ -462,14 +462,14 @@ fn paper_to_author_unique(conn: &Connection) -> Result<()> {
 /// `paper_to_reading_cascade_fk` call before quarantining: on a legacy upgrade
 /// they run before this reaches the end of `run_migrations`.
 fn integrity_quarantine_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../sql/tables/INTEGRITY_QUARANTINE.sql"))?;
+    conn.execute_batch(include_str!("../../schema/tables/INTEGRITY_QUARANTINE.sql"))?;
     Ok(())
 }
 
 // ── 23. PAPER_REPAIRS table (repair/merge identity trail) ───────────────────
 
 fn paper_repairs_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../sql/tables/PAPER_REPAIRS.sql"))?;
+    conn.execute_batch(include_str!("../../schema/tables/PAPER_REPAIRS.sql"))?;
     Ok(())
 }
 
@@ -479,7 +479,9 @@ fn paper_repairs_table(conn: &Connection) -> Result<()> {
 /// path of the pre-migration copy. Also called FIRST in `init_db` (before any
 /// other DDL) so a failing legacy upgrade still gets its row.
 pub fn schema_migration_events_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../sql/tables/SCHEMA_MIGRATION_EVENTS.sql"))?;
+    conn.execute_batch(include_str!(
+        "../../schema/tables/SCHEMA_MIGRATION_EVENTS.sql"
+    ))?;
     Ok(())
 }
 
@@ -521,7 +523,7 @@ fn note_lineage_fk(conn: &Connection) -> Result<()> {
     conn.execute_batch(include_str!(
         "../../sql/migrations/26_note_composite_lineage_fk.sql"
     ))?;
-    Ok(conn.execute_batch(include_str!("../../sql/tables/notes_fts.sql"))?)
+    Ok(conn.execute_batch(include_str!("../../schema/tables/notes_fts.sql"))?)
 }
 
 #[cfg(test)]
@@ -1786,7 +1788,7 @@ mod tests {
                  FOREIGN KEY (PAPER_ID_FK) REFERENCES PAPER(PAPER_ID)        ON DELETE SET NULL,
                  FOREIGN KEY (PROJECT_FK)  REFERENCES PROJECT(PROJECT_FK)
              );
-             -- Byte-identical to today's sql/tables/papers_fts.sql only by
+             -- Byte-identical to today's schema/tables/papers_fts.sql only by
              -- coincidence of history: this is the v0.2.0 shape, frozen. Do not
              -- retarget it at the sql/ file (see the doc comment above).
              CREATE VIRTUAL TABLE IF NOT EXISTS papers_fts USING fts5(paper_id, full_text);

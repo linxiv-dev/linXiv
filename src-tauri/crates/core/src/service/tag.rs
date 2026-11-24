@@ -299,7 +299,7 @@ pub fn detail(conn: &Connection, p: &TagGet) -> Result<TagDetail> {
         Vec::new()
     } else {
         let active = crate::service::project::Projects {
-            project_fks: Some(fks),
+            project_fks: fks,
             status: Some(Status::Active),
         };
         crate::service::project::get_many(conn, &active)?

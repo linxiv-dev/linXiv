@@ -1,12 +1,106 @@
 use std::collections::HashMap;
 
 use chrono::{NaiveDateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use junc_opt::{Insert, Select};
+use rusqlite::{params, Connection, Transaction};
 
 use crate::error::Result;
 use crate::models::{ProjectDetails, Status};
-use crate::storage::db::{timestamp_to_sql, transaction, EnumSql};
-use crate::storage::query::Q;
+use crate::storage::db::{list_to_sql, timestamp_to_sql, transaction, EnumSql};
+use crate::storage::query::{DbCommand, DbStatement};
+
+/// Multi-project filter (any combination of fields).
+#[derive(Debug, Clone, Default, Select)]
+#[dynamic]
+#[table("PROJECT")]
+#[row(ProjectDetails)]
+pub struct Projects {
+    #[column("PROJECT_FK")]
+    pub project_fks: Vec<i64>,
+    pub status: Option<Status>,
+}
+
+#[derive(Select)]
+#[table("PROJECT")]
+#[row(ProjectDetails)]
+struct ProjectById {
+    project_fk: i64,
+}
+
+#[derive(Select)]
+#[table("PROJECT_TO_PAPER")]
+#[columns("PROJECT_FK", "SOURCE_FK")]
+#[row((i64, i64))]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "PROJECT_TO_PAPER.SOURCE_FK")]
+#[filter("PROJECT_FK IN (SELECT value FROM json_each(:project_fks)) AND STATUS = 'active'")]
+#[order_by("PROJECT_TO_PAPER_FK")]
+struct ActiveMembers {
+    project_fks: String,
+}
+
+#[derive(Select)]
+#[table("PROJECT_TO_PAPER")]
+#[columns("SOURCE_FK", "PROJECT_FK")]
+#[row((i64, i64))]
+#[filter("SOURCE_FK IN (SELECT value FROM json_each(:source_fks))")]
+#[order_by("PROJECT_TO_PAPER_FK")]
+struct Memberships {
+    source_fks: String,
+}
+
+#[derive(Select)]
+#[table("PROJECT")]
+#[columns("SHARE_ID")]
+struct ShareIdOf {
+    project_fk: i64,
+}
+
+#[derive(Select)]
+#[table("PROJECT")]
+#[columns("PROJECT_FK")]
+#[filter("STATUS != 'deleted'")]
+struct LiveSharing<'a> {
+    share_id: &'a str,
+}
+
+/// A row for an existing project only.
+#[derive(Select)]
+#[table("PROJECT")]
+#[columns(
+    "(SELECT COUNT(*) FROM PROJECT_TO_PAPER p2p \
+      JOIN PAPER_ROOTS r ON r.SOURCE_FK = p2p.SOURCE_FK \
+      WHERE p2p.PROJECT_FK = PROJECT.PROJECT_FK AND r.STATUS = 'active')"
+)]
+struct ActivePapers {
+    project_fk: i64,
+}
+
+#[derive(Insert)]
+#[table("PROJECT")]
+struct NewProject<'a> {
+    name: &'a str,
+    description: &'a str,
+    color: Option<i32>,
+    status: EnumSql<Status>,
+    created_at: &'a str,
+    updated_at: &'a str,
+    archived_at: Option<&'a str>,
+}
+
+#[derive(Select)]
+#[table("PROJECT_TO_PAPER")]
+#[columns("SOURCE_FK")]
+struct Members {
+    project_fk: i64,
+}
+
+#[derive(Insert)]
+#[table("PROJECT_TO_PAPER")]
+#[or_ignore]
+struct NewMember {
+    project_fk: i64,
+    source_fk: i64,
+}
 
 /// Set SHARE_ID to `candidate` only if the row has none, then return the stored
 /// value (existing wins over the candidate). `None` if the project is absent.
@@ -19,24 +113,12 @@ pub fn ensure_share_id(
         "UPDATE PROJECT SET SHARE_ID = ?1 WHERE PROJECT_FK = ?2 AND SHARE_ID IS NULL",
         params![candidate, project_fk],
     )?;
-    Ok(conn
-        .query_row(
-            "SELECT SHARE_ID FROM PROJECT WHERE PROJECT_FK = ?1",
-            [project_fk],
-            |r| r.get(0),
-        )
-        .optional()?)
+    ShareIdOf { project_fk }.scalar(conn)
 }
 
 /// PROJECT_FK of the live (non-trashed) project claiming this SHARE_ID.
 pub fn find_by_share_id(conn: &Connection, share_id: &str) -> Result<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT PROJECT_FK FROM PROJECT WHERE SHARE_ID = ?1 AND STATUS != 'deleted'",
-            [share_id],
-            |r| r.get(0),
-        )
-        .optional()?)
+    LiveSharing { share_id }.scalar(conn)
 }
 
 /// Check if another non-trashed project (not project_fk) has claimed this SHARE_ID
@@ -46,14 +128,8 @@ pub fn share_id_claimed_by_other(
     project_fk: i64,
     share_id: &str,
 ) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM PROJECT WHERE SHARE_ID = ?1 AND PROJECT_FK != ?2 AND STATUS != 'deleted'",
-            params![share_id, project_fk],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+    let holders = LiveSharing { share_id }.scalars::<i64>(conn)?;
+    Ok(holders.into_iter().any(|fk| fk != project_fk))
 }
 
 /// Clear SHARE_ID from any live (non-trashed) holder of this share_id.
@@ -81,61 +157,39 @@ fn load_source_fks(conn: &Connection, project_fk: i64) -> Result<Vec<i64>> {
 }
 
 /// Batched [`load_source_fks`]: PROJECT_FK → active-membership SOURCE_FKs (in
-/// PROJECT_TO_PAPER_FK order) for a set of projects in one chunked query, so
+/// PROJECT_TO_PAPER_FK order) for a set of projects in one query, so
 /// list paths are not a membership query per project. Projects with no active
 /// papers are simply absent.
 pub fn source_fks_by_project(
     conn: &Connection,
     project_fks: &[i64],
 ) -> Result<HashMap<i64, Vec<i64>>> {
-    let mut by_project: HashMap<i64, Vec<i64>> = HashMap::with_capacity(project_fks.len());
-    for chunk in project_fks.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        // Per-project ordering survives chunking: a project's rows never span chunks.
-        let sql = format!(
-            "SELECT p2p.PROJECT_FK, p2p.SOURCE_FK FROM PROJECT_TO_PAPER p2p \
-             JOIN PAPER_ROOTS r ON r.SOURCE_FK = p2p.SOURCE_FK \
-             WHERE p2p.PROJECT_FK IN ({placeholders}) AND r.STATUS = 'active' \
-             ORDER BY p2p.PROJECT_TO_PAPER_FK"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
-        for row in rows {
-            let (pfk, sfk) = row?;
-            by_project.entry(pfk).or_default().push(sfk);
-        }
+    let project_fks = list_to_sql(project_fks);
+    Ok(grouped(ActiveMembers { project_fks }.rows(conn)?))
+}
+
+/// The second values by their first, in order.
+fn grouped(pairs: Vec<(i64, i64)>) -> HashMap<i64, Vec<i64>> {
+    let mut by_key: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (key, value) in pairs {
+        by_key.entry(key).or_default().push(value);
     }
-    Ok(by_project)
+    by_key
 }
 
 /// Bare existence probe, any status (mirrors `get_project`'s unfiltered row
 /// lookup) — the narrow form for guard sites that discard the row.
 pub fn project_exists(conn: &Connection, project_fk: i64) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM PROJECT WHERE PROJECT_FK = ?1",
-            [project_fk],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+    let row = ShareIdOf { project_fk }.scalar::<Option<String>>(conn)?;
+    Ok(row.is_some())
 }
 
 /// Active-membership count for one project (same PAPER_ROOTS `active` join as
 /// [`source_fks_by_project`]), `None` when the project is absent — the narrow
 /// form of `get_project(..).source_fks.len()`.
 pub fn active_paper_count(conn: &Connection, project_fk: i64) -> Result<Option<usize>> {
-    Ok(conn
-        .query_row(
-            "SELECT (SELECT COUNT(*) FROM PROJECT_TO_PAPER p2p \
-               JOIN PAPER_ROOTS r ON r.SOURCE_FK = p2p.SOURCE_FK \
-               WHERE p2p.PROJECT_FK = PROJECT.PROJECT_FK AND r.STATUS = 'active') \
-             FROM PROJECT WHERE PROJECT_FK = ?1",
-            [project_fk],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-        .map(|n| n as usize))
+    let count = ActivePapers { project_fk }.scalar::<i64>(conn)?;
+    Ok(count.map(|n| n as usize))
 }
 
 /// Full project row. `load_sources = false` leaves `source_fks` empty for the
@@ -145,16 +199,10 @@ pub fn get_project(
     project_id: i64,
     load_sources: bool,
 ) -> Result<Option<ProjectDetails>> {
-    let Some(mut proj) = conn
-        .query_row(
-            &format!(
-                "SELECT {} FROM PROJECT WHERE PROJECT_FK = ?",
-                ProjectDetails::COLUMNS
-            ),
-            [project_id],
-            |r| ProjectDetails::try_from(r),
-        )
-        .optional()?
+    let Some(mut proj) = (ProjectById {
+        project_fk: project_id,
+    })
+    .row(conn)?
     else {
         return Ok(None);
     };
@@ -164,27 +212,14 @@ pub fn get_project(
     Ok(Some(proj))
 }
 
-/// List projects by optional predicate. `load_sources = true` batches every
-/// project's membership into one chunked query (no N+1); `false` skips it.
+/// List the projects `matching` selects. `load_sources = true` batches every
+/// project's membership into one query (no N+1); `false` skips it.
 pub fn list_projects(
     conn: &Connection,
-    condition: Option<Q>,
+    matching: &Projects,
     load_sources: bool,
 ) -> Result<Vec<ProjectDetails>> {
-    let filter = condition
-        .as_ref()
-        .map(|q| format!(" WHERE {}", q.sql))
-        .unwrap_or_default();
-    let sql = format!("SELECT {} FROM PROJECT{filter}", ProjectDetails::COLUMNS);
-    let params = condition
-        .as_ref()
-        .map(|q| q.params_slice())
-        .unwrap_or_default();
-
-    let mut stmt = conn.prepare(&sql)?;
-    let mut out = stmt
-        .query_map(params.as_slice(), |r| r.try_into())?
-        .collect::<rusqlite::Result<Vec<ProjectDetails>>>()?;
+    let mut out = matching.rows(conn)?;
 
     if load_sources {
         let ids: Vec<i64> = out.iter().filter_map(|p| p.id).collect();
@@ -211,11 +246,16 @@ pub fn insert_project(
     archived_at: Option<NaiveDateTime>,
 ) -> Result<i64> {
     let now = timestamp_to_sql(Utc::now().naive_utc());
-    conn.execute(
-        "INSERT INTO PROJECT (NAME, DESCRIPTION, COLOR, STATUS, CREATED_AT, UPDATED_AT, ARCHIVED_AT) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-        params![name, description, color, EnumSql(status), now, archived_at.map(timestamp_to_sql)],
-    )?;
+    NewProject {
+        name,
+        description,
+        color,
+        status: EnumSql(status),
+        created_at: &now,
+        updated_at: &now,
+        archived_at: archived_at.map(timestamp_to_sql).as_deref(),
+    }
+    .execute(conn)?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -252,14 +292,8 @@ pub fn update_project_fields(
 /// Full membership replace, diffed against current rows so a retained paper's
 /// PAPER_TO_READING cascade never fires (not a blanket delete-then-reinsert).
 pub fn save_source_fks(tx: &Transaction, project_fk: i64, source_fks: &[i64]) -> Result<()> {
-    let existing: std::collections::HashSet<i64> = {
-        let mut stmt =
-            tx.prepare("SELECT SOURCE_FK FROM PROJECT_TO_PAPER WHERE PROJECT_FK = ?1")?;
-        let rows = stmt
-            .query_map([project_fk], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        rows
-    };
+    let existing = Members { project_fk }.scalars::<i64>(tx)?;
+    let existing: std::collections::HashSet<i64> = existing.into_iter().collect();
     let incoming: std::collections::HashSet<i64> = source_fks.iter().copied().collect();
 
     let to_remove: Vec<i64> = existing.difference(&incoming).copied().collect();
@@ -277,11 +311,12 @@ pub fn save_source_fks(tx: &Transaction, project_fk: i64, source_fks: &[i64]) ->
 /// Incremental add — INSERT OR IGNORE per row (idx_project_to_paper_unique makes
 /// dupes a no-op).
 pub fn add_papers(conn: &Connection, project_fk: i64, source_fks: &[i64]) -> Result<()> {
-    let mut stmt = conn.prepare(
-        "INSERT OR IGNORE INTO PROJECT_TO_PAPER (PROJECT_FK, SOURCE_FK) VALUES (?1, ?2)",
-    )?;
-    for &sfk in source_fks {
-        stmt.execute(params![project_fk, sfk])?;
+    for &source_fk in source_fks {
+        NewMember {
+            project_fk,
+            source_fk,
+        }
+        .execute(conn)?;
     }
     Ok(())
 }
@@ -316,29 +351,15 @@ pub fn get_paper_project_fks(conn: &Connection, source_fk: i64) -> Result<Vec<i6
 }
 
 /// Batched [`get_paper_project_fks`]: SOURCE_FK → PROJECT_FKs (any status, in
-/// PROJECT_TO_PAPER_FK order) for a set of papers in one chunked query, so
+/// PROJECT_TO_PAPER_FK order) for a set of papers in one query, so
 /// trash listing is not a membership query per paper. Papers in no project are
 /// simply absent.
 pub fn project_fks_by_source_fk(
     conn: &Connection,
     source_fks: &[i64],
 ) -> Result<HashMap<i64, Vec<i64>>> {
-    let mut by_paper: HashMap<i64, Vec<i64>> = HashMap::with_capacity(source_fks.len());
-    for chunk in source_fks.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        // Per-paper ordering survives chunking: a paper's rows never span chunks.
-        let sql = format!(
-            "SELECT SOURCE_FK, PROJECT_FK FROM PROJECT_TO_PAPER \
-             WHERE SOURCE_FK IN ({placeholders}) ORDER BY PROJECT_TO_PAPER_FK"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
-        for row in rows {
-            let (sfk, pfk) = row?;
-            by_paper.entry(sfk).or_default().push(pfk);
-        }
-    }
-    Ok(by_paper)
+    let source_fks = list_to_sql(source_fks);
+    Ok(grouped(Memberships { source_fks }.rows(conn)?))
 }
 
 /// Remove a paper from every project (select-then-delete, transactional);
@@ -430,16 +451,19 @@ mod tests {
         storage::init_db(&conn).unwrap();
         seed(&conn);
 
-        let all = list_projects(&conn, None, true).unwrap();
+        let all = list_projects(&conn, &Projects::default(), true).unwrap();
         assert_eq!(all.len(), 2);
 
         // load_sources=false skips the membership query (source_fks stay empty).
-        let lite = list_projects(&conn, None, false).unwrap();
+        let lite = list_projects(&conn, &Projects::default(), false).unwrap();
         assert!(lite.iter().all(|p| p.source_fks.is_empty()));
 
         let active = list_projects(
             &conn,
-            Some(Q::new("STATUS = ?", "active".to_string())),
+            &Projects {
+                status: Some(Status::Active),
+                ..Default::default()
+            },
             true,
         )
         .unwrap();

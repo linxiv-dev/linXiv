@@ -196,7 +196,7 @@ mod tests {
         let legacy_path = legacy_dir.join("papers.db");
         open(&legacy_path)
             .unwrap()
-            .execute_batch(include_str!("../../sql/tables/DB_VERSION.sql"))
+            .execute_batch(include_str!("../../schema/tables/DB_VERSION.sql"))
             .unwrap();
         let conn = open(&legacy_path).unwrap();
         init_db(&conn).unwrap();
@@ -245,7 +245,7 @@ mod tests {
         // Poisoned legacy shape: TAG without its TAG column makes migration 04's
         // SELECT fail after apply_tables no-ops on the existing table.
         let seed = open(&path).unwrap();
-        seed.execute_batch(include_str!("../../sql/tables/DB_VERSION.sql"))
+        seed.execute_batch(include_str!("../../schema/tables/DB_VERSION.sql"))
             .unwrap();
         seed.execute_batch("CREATE TABLE TAG (TAG_FK INTEGER PRIMARY KEY);")
             .unwrap();

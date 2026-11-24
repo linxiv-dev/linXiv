@@ -195,6 +195,7 @@ pub struct OkReceipt {
 /// Full paper view. D16: distinct from `SearchResultOut`; do not unify.
 /// `published`/`updated` are `Option<NaiveDate>` -> ISO string or `null`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
+#[table("papers", "latest_papers")]
 pub struct PaperDetails {
     pub paper_id: i64,
     pub source_id: String,
@@ -288,7 +289,6 @@ pub struct PaperDetailsAll {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
-#[schema("sql/tables")]
 #[table("AUTHOR")]
 pub struct BasicAuthorDetails {
     #[column("AUTHOR_FK")]
@@ -308,11 +308,13 @@ pub struct BasicAuthorDetails {
 }
 
 /// Flattened `BasicAuthorDetails` base + `paper_count`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
+#[table("AUTHOR")]
 pub struct AuthorWithCount {
     #[serde(flatten)]
     pub base: BasicAuthorDetails,
     #[serde(default)]
+    #[column("author_paper_counts.paper_count")]
     pub paper_count: i64,
 }
 
@@ -324,6 +326,7 @@ pub struct TagWithCount {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
+#[table("latest_papers")]
 pub struct AuthorPaperPreview {
     pub paper_id: i64,
     pub source_id: String,
@@ -382,7 +385,6 @@ impl std::str::FromStr for Status {
 }
 
 #[derive(Debug, Clone, Deserialize, FromRow)]
-#[schema("sql/tables")]
 #[table("PROJECT")]
 pub struct ProjectDetails {
     #[serde(default)]
@@ -447,7 +449,6 @@ pub struct ProjectOut {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
-#[schema("sql/tables")]
 #[table("NOTE")]
 pub struct NoteDetails {
     /// NOTE_SK is the primary key; a read row always has one.
@@ -485,7 +486,6 @@ pub struct NoteDetails {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
-#[schema("sql/tables")]
 #[table("ANNOTATION")]
 pub struct AnnotationDetails {
     #[serde(rename = "id")]
@@ -569,7 +569,6 @@ pub struct AnnotationUpdateIn {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-#[schema("sql/tables")]
 #[table("TAG")]
 pub struct TagDetails {
     #[column("TAG_FK")]

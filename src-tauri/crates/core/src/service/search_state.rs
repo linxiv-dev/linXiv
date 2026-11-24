@@ -111,10 +111,10 @@ pub struct SearchHistoryResponse {
     pub suggestions: Vec<String>,
 }
 
-/// `search-state get` envelope: the saved blob (untyped JSON) or `null`.
+/// `search-state get` envelope: the saved state or `null`.
 #[derive(Debug, Clone, serde::Serialize, JsonSchema, TS)]
 pub struct SearchStateResponse {
-    pub state: Option<Value>,
+    pub state: Option<q::SearchState>,
 }
 
 /// Past search terms starting with `prefix`, newest first.
@@ -123,7 +123,7 @@ pub fn suggestions(conn: &Connection, prefix: &str, limit: i64) -> Result<Vec<St
 }
 
 /// The saved state, or `None` when nothing has been saved yet.
-pub fn load(conn: &Connection) -> Result<Option<Value>> {
+pub fn load(conn: &Connection) -> Result<Option<q::SearchState>> {
     q::load_state(conn)
 }
 
@@ -191,7 +191,7 @@ mod tests {
         )
         .unwrap();
 
-        let st = load(&conn).unwrap().unwrap();
+        let st = json!(load(&conn).unwrap().unwrap());
         assert_eq!(st["source"], json!("arxiv"));
         assert_eq!(st["max_results"], json!(25));
         // the blank clause is not a search term

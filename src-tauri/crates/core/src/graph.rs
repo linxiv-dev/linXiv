@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use clap::Args;
-use junc_opt::FromRow;
+use junc_opt::{FromRow, Select};
 use rusqlite::types::{FromSql, FromSqlResult, ValueRef};
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -21,8 +21,9 @@ use crate::op::{register_op, Op};
 use crate::service::paper as svc_paper;
 use crate::service::project::{self, Projects};
 use crate::service::tag as svc_tag;
-use crate::storage::db::{list_from_sql, or_default};
+use crate::storage::db::list_from_sql;
 use crate::storage::queries::tag::READING_LIST_TAG;
+use crate::storage::query::DbStatement;
 
 const DEFAULT_PROJECT_COLOR: &str = "#5b8dee";
 
@@ -50,8 +51,6 @@ pub struct GraphPaper {
     pub source_id: String,
     /// `PAPER.TITLE` (NOT NULL); an empty string stays empty so the title
     /// filter can compare it unguarded.
-    #[column("title")]
-    #[from_sql(or_default)]
     pub label: String,
     pub category: Option<String>,
     /// Display spellings of this paper's tags, deduped on [`norm_tag`] and resolved
@@ -81,15 +80,17 @@ pub struct GraphPaper {
 
 /// One AUTHOR row linked to at least one paper on the canvas.
 #[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[table("AUTHOR")]
 pub struct GraphAuthor {
     /// `author::<AUTHOR_FK>`.
+    #[expr("'author::' || AUTHOR.AUTHOR_FK")]
     pub id: String,
     /// AUTHOR_FK, the `/authors/:id` route param.
-    #[column("author_fk")]
+    #[column("AUTHOR_FK")]
     pub author_id: i64,
     /// `AUTHOR.AUTHOR_FULL_NAME` — the canonical spelling, so it follows renames
     /// and merges that `PAPER_META.AUTHORS` does not see.
-    #[column("author_name")]
+    #[column("AUTHOR_FULL_NAME")]
     pub label: String,
     /// Papers on THIS canvas joined to this author — the hover inspector's degree line.
     #[skip]
@@ -156,7 +157,7 @@ impl GraphView {
 /// Paper rows: the latest version of each active root.
 const PAPER_NODES_SQL: &str = "\
     SELECT CAST(r.SOURCE_FK AS TEXT) AS id, r.SOURCE_FK AS source_fk, r.SOURCE_ID AS source_id, \
-           p.TITLE AS title, p.CATEGORY AS category, \
+           p.TITLE AS label, p.CATEGORY AS category, \
            m.TAGS AS tags, p.HAS_PDF AS has_pdf, m.PUBLISHED AS published, \
            m.URL AS url, m.DOI AS doi, m.SUMMARY AS summary \
     FROM PAPER_ROOTS r \
@@ -166,28 +167,38 @@ const PAPER_NODES_SQL: &str = "\
       AND r.STATUS = 'active' \
     ORDER BY r.SOURCE_FK";
 
+#[derive(FromRow)]
+#[table("PAPER_ROOTS")]
+struct PaperAuthor {
+    source_fk: i64,
+    #[serde(flatten)]
+    author: GraphAuthor,
+}
+
 /// One row per (latest active paper, linked author), in the paper's own author order,
-/// via PAPER_TO_AUTHOR. `exclude_single_authors` joins `author_paper_counts`, the Authors-page view.
-fn author_rows_sql(exclude_single_authors: bool) -> String {
-    let count_join = if exclude_single_authors {
-        "JOIN author_paper_counts apc \
-             ON apc.author_fk = a.AUTHOR_FK AND apc.paper_count > 1 "
-    } else {
-        ""
-    };
-    format!(
-        "SELECT r.SOURCE_FK AS source_fk, 'author::' || a.AUTHOR_FK AS id, a.AUTHOR_FK AS author_fk, \
-                a.AUTHOR_FULL_NAME AS author_name \
-         FROM PAPER_ROOTS r \
-         JOIN PAPER p ON p.SOURCE_FK = r.SOURCE_FK \
-         JOIN PAPER_TO_AUTHOR pta ON pta.PAPER_ID = p.PAPER_ID \
-         JOIN AUTHOR a ON a.AUTHOR_FK = pta.AUTHOR_FK \
-         {count_join}\
-         WHERE p.VERSION = (SELECT MAX(VERSION) FROM PAPER WHERE SOURCE_FK = r.SOURCE_FK) \
-           AND r.STATUS = 'active' \
-           AND a.AUTHOR_FULL_NAME IS NOT NULL \
-         ORDER BY r.SOURCE_FK, pta.AUTHOR_INDEX"
-    )
+/// via PAPER_TO_AUTHOR. `exclude_single_authors` asks `author_paper_counts`, the Authors-page view.
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[row(PaperAuthor)]
+#[join("PAPER", "PAPER.SOURCE_FK", "PAPER_ROOTS.SOURCE_FK")]
+#[join("PAPER_TO_AUTHOR", "PAPER_TO_AUTHOR.PAPER_ID", "PAPER.PAPER_ID")]
+#[join("AUTHOR", "AUTHOR.AUTHOR_FK", "PAPER_TO_AUTHOR.AUTHOR_FK")]
+#[filter("STATUS = 'active' AND AUTHOR_FULL_NAME IS NOT NULL")]
+#[filter(
+    "VERSION = (SELECT MAX(VERSION) FROM PAPER newest \
+     WHERE newest.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)"
+)]
+#[filter(
+    "NOT :exclude_single_authors OR AUTHOR.AUTHOR_FK IN \
+     (SELECT author_fk FROM author_paper_counts WHERE paper_count > 1)"
+)]
+#[order_by(
+    "SOURCE_FK",
+    "PAPER_TO_AUTHOR.AUTHOR_INDEX",
+    "CASE WHEN :exclude_single_authors THEN AUTHOR.AUTHOR_FK END"
+)]
+struct PaperAuthors {
+    exclude_single_authors: bool,
 }
 
 /// The whole Knowledge Graph payload in one answer
@@ -221,8 +232,8 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
     let active = project::get_many(
         conn,
         &Projects {
-            project_fks: None,
             status: Some(Status::Active),
+            ..Default::default()
         },
     )?;
     let mut paper_to_projects: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -354,17 +365,18 @@ fn author_rows(
     conn: &Connection,
     exclude_single_authors: bool,
 ) -> Result<(AuthorsByPaper, Vec<GraphAuthor>)> {
-    let mut stmt = conn.prepare(&author_rows_sql(exclude_single_authors))?;
-    let mut rows = stmt.query([])?;
+    let rows = PaperAuthors {
+        exclude_single_authors,
+    }
+    .rows(conn)?;
     let mut by_paper: AuthorsByPaper = HashMap::new();
     let mut seen: HashSet<i64> = HashSet::new();
     let mut all = Vec::new();
-    while let Some(row) = rows.next()? {
-        let author: GraphAuthor = row.try_into()?;
+    for PaperAuthor { source_fk, author } in rows {
         if seen.insert(author.author_id) {
             all.push(author.clone());
         }
-        let list = by_paper.entry(row.get("source_fk")?).or_default();
+        let list = by_paper.entry(source_fk).or_default();
         if !list.iter().any(|a| a.author_id == author.author_id) {
             list.push(author);
         }

@@ -16,13 +16,13 @@ pub use crate::storage::queries::paper::PaperSort;
 use crate::storage::queries::{
     note as note_store, paper as store, project as proj_store, search as search_store,
 };
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::NaiveDate;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub use store::DoiVersionCandidate;
+pub use store::{DeletedPaperDetails, DoiVersionCandidate};
 
 // ── lookup query objects ─────────────────────────────────────────────────────
 
@@ -49,20 +49,6 @@ impl PaperRef {
             version: None,
         }
     }
-}
-
-/// A soft-deleted paper enriched with its project memberships.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
-pub struct DeletedPaperDetails {
-    pub source_fk: i64,
-    pub source_id: String,
-    pub title: String,
-    pub authors: Vec<String>,
-    pub published: Option<NaiveDate>,
-    pub deleted_at: Option<NaiveDateTime>,
-    pub pdf_path: Option<String>,
-    pub had_pdf: bool,
-    pub project_fks: Vec<i64>,
 }
 
 // ── PDF filename helpers (pure; no FS/DB) ────────────────────────────────────
@@ -470,23 +456,13 @@ pub fn hard_delete(conn: &mut Connection, paper: &PaperRef) -> Result<Option<Str
 
 /// All soft-deleted papers, each enriched with its project memberships.
 pub fn list_deleted(conn: &Connection) -> Result<Vec<DeletedPaperDetails>> {
-    let rows = store::list_deleted_papers(conn)?;
-    let fks: Vec<i64> = rows.iter().map(|r| r.source_fk).collect();
+    let mut papers = store::list_deleted_papers(conn)?;
+    let fks: Vec<i64> = papers.iter().map(|p| p.source_fk).collect();
     let mut by_paper = proj_store::project_fks_by_source_fk(conn, &fks)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| DeletedPaperDetails {
-            project_fks: by_paper.remove(&row.source_fk).unwrap_or_default(),
-            source_fk: row.source_fk,
-            source_id: row.source_id,
-            title: row.title,
-            authors: row.authors,
-            published: row.published,
-            deleted_at: row.deleted_at,
-            pdf_path: row.pdf_path,
-            had_pdf: row.had_pdf,
-        })
-        .collect())
+    for p in &mut papers {
+        p.project_fks = by_paper.remove(&p.source_fk).unwrap_or_default();
+    }
+    Ok(papers)
 }
 
 /// Which of `source_ids` (namespaced) are already in the library.
@@ -1230,7 +1206,7 @@ mod tests {
     }
 
     /// Pins the paper_id lookup: the one version row that PK names. FULL_TEXT is
-    /// blanked, as on every `PAPER_COLUMNS_NO_TEXT` read.
+    /// blanked, as on every `PaperDetails` read.
     #[test]
     fn paper_by_id_returns_exact_version_with_full_text_blanked() {
         let mut conn = db();

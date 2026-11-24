@@ -606,10 +606,10 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 //                                 on the struct: a join written out by hand
 //
 // This is where the endpoint meets the schema. While compiling, the macros
-// load the database schema (schema.sql next to Cargo.toml, or the file or
-// directory of `*.sql` files named by `#[schema("...")]`) into a throwaway
-// SQLite database and ask it about every table and column the struct
-// mentions. Names match whatever their case, as in SQLite. So:
+// load the database schema (next to Cargo.toml: schema.sql, or every `*.sql`
+// file under schema/; or the file or directory `#[schema("...")]` names) into
+// a throwaway SQLite database and ask it about every table, view and column
+// the struct mentions. Names match whatever their case, as in SQLite. So:
 //
 //   - a table or column that doesn't exist is a compile error
 //   - a field whose type can't hold the column's values is a compile error
@@ -1580,27 +1580,30 @@ impl Schema {
         let at = &input.ident;
         let fail = |message: String| syn::Error::new_spanned(at, message);
 
-        let file = match input.attrs.iter().find(|a| a.path().is_ident("schema")) {
-            Some(attr) => attr.parse_args::<LitStr>()?.value(),
-            None => "schema.sql".to_string(),
-        };
         let root = std::env::var("CARGO_MANIFEST_DIR")
             .map_err(|_| fail("CARGO_MANIFEST_DIR is not set".to_string()))?;
-        let path = std::path::Path::new(&root).join(file);
+        let root = std::path::Path::new(&root);
+        let path = match input.attrs.iter().find(|a| a.path().is_ident("schema")) {
+            Some(attr) => root.join(attr.parse_args::<LitStr>()?.value()),
+            None => Some(root.join("schema.sql"))
+                .filter(|file| file.exists())
+                .unwrap_or_else(|| root.join("schema")),
+        };
         let shown = path.display().to_string();
 
-        // A directory holds one file per table: every `*.sql` in it, by name.
-        let files: Vec<std::path::PathBuf> = if path.is_dir() {
-            let mut files: Vec<_> = std::fs::read_dir(&path)
-                .map_err(|e| fail(format!("can't read the schema at {shown}: {e}")))?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|file| file.extension().is_some_and(|ext| ext == "sql"))
-                .collect();
-            files.sort();
-            files
-        } else {
-            vec![path.clone()]
-        };
+        // A directory holds any number of `*.sql` files, at any depth.
+        let mut files = Vec::new();
+        let mut found = vec![path.clone()];
+        while let Some(next) = found.pop() {
+            if next.is_dir() {
+                let entries = std::fs::read_dir(&next)
+                    .map_err(|e| fail(format!("can't read the schema at {shown}: {e}")))?;
+                found.extend(entries.filter_map(|entry| entry.ok().map(|entry| entry.path())));
+            } else if next == path || next.extension().is_some_and(|ext| ext == "sql") {
+                files.push(next);
+            }
+        }
+        files.sort();
         let mut pending = Vec::new();
         for file in &files {
             let sql = std::fs::read_to_string(file)
@@ -1639,7 +1642,8 @@ impl Schema {
 
         let names: Vec<String> = db
             .prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                "SELECT name FROM sqlite_master \
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
             )
             .and_then(|mut s| s.query_map([], |row| row.get(0))?.collect())
             .map_err(bad)?;

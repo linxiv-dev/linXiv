@@ -1,4 +1,4 @@
-//! Schema DDL. Plan §5.3 + D6. The `.sql` files live in `crates/core/sql/` and
+//! Schema DDL. Plan §5.3 + D6. The `.sql` files live in `crates/core/schema/` and
 //! are embedded with include_str!, keeping the crate self-contained.
 
 use rusqlite::Connection;
@@ -7,35 +7,35 @@ use crate::error::Result;
 
 // Table DDL in FK-dependency order.
 const TABLE_DDL: &[&str] = &[
-    include_str!("../../sql/tables/AUTHOR.sql"),
-    include_str!("../../sql/tables/TAG.sql"),
-    include_str!("../../sql/tables/PROJECT.sql"),
-    include_str!("../../sql/tables/PAPER_ROOTS.sql"),
-    include_str!("../../sql/tables/PAPER.sql"),
-    include_str!("../../sql/tables/PAPER_META.sql"),
-    include_str!("../../sql/tables/PAPER_TO_AUTHOR.sql"),
-    include_str!("../../sql/tables/PAPER_TO_TAG.sql"),
-    include_str!("../../sql/tables/PROJECT_TO_PAPER.sql"),
-    include_str!("../../sql/tables/PAPER_TO_READING.sql"),
-    include_str!("../../sql/tables/PROJECT_TO_TAG.sql"),
-    include_str!("../../sql/tables/NOTE.sql"),
-    include_str!("../../sql/tables/papers_fts.sql"),
+    include_str!("../../schema/tables/AUTHOR.sql"),
+    include_str!("../../schema/tables/TAG.sql"),
+    include_str!("../../schema/tables/PROJECT.sql"),
+    include_str!("../../schema/tables/PAPER_ROOTS.sql"),
+    include_str!("../../schema/tables/PAPER.sql"),
+    include_str!("../../schema/tables/PAPER_META.sql"),
+    include_str!("../../schema/tables/PAPER_TO_AUTHOR.sql"),
+    include_str!("../../schema/tables/PAPER_TO_TAG.sql"),
+    include_str!("../../schema/tables/PROJECT_TO_PAPER.sql"),
+    include_str!("../../schema/tables/PAPER_TO_READING.sql"),
+    include_str!("../../schema/tables/PROJECT_TO_TAG.sql"),
+    include_str!("../../schema/tables/NOTE.sql"),
+    include_str!("../../schema/tables/papers_fts.sql"),
     // After NOTE: its sync triggers reference the NOTE table.
-    include_str!("../../sql/tables/notes_fts.sql"),
-    include_str!("../../sql/tables/DB_VERSION.sql"),
-    include_str!("../../sql/tables/SEARCH_HISTORY.sql"),
-    include_str!("../../sql/tables/SEARCH_STATE.sql"),
+    include_str!("../../schema/tables/notes_fts.sql"),
+    include_str!("../../schema/tables/DB_VERSION.sql"),
+    include_str!("../../schema/tables/SEARCH_HISTORY.sql"),
+    include_str!("../../schema/tables/SEARCH_STATE.sql"),
 ];
 
 // Views are DROP-then-CREATE (idempotent); each references columns added by the
 // migrations, so on a legacy DB run_migrations MUST precede this — see init_db.
 const VIEW_DDL: &[&str] = &[
-    include_str!("../../sql/views/author_paper_counts.sql"),
-    include_str!("../../sql/views/papers.sql"),
+    include_str!("../../schema/views/author_paper_counts.sql"),
+    include_str!("../../schema/views/papers.sql"),
     // After papers.sql: paper_index_text selects from `papers`. Carries the
     // papers_fts sync triggers, which read it — see the file header for why
     // they cannot ride along with the table in TABLE_DDL.
-    include_str!("../../sql/views/paper_index_text.sql"),
+    include_str!("../../schema/views/paper_index_text.sql"),
 ];
 
 /// Create the base tables (FK-safe order). FTS5 + JSON1 are compiled in via

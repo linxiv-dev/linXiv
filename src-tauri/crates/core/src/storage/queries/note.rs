@@ -1,11 +1,132 @@
 use chrono::Utc;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use junc_opt::{Insert, Select};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::Result;
 use crate::models::NoteDetails;
-use crate::storage::db::timestamp_to_sql;
+use crate::storage::db::{list_to_sql, timestamp_to_sql};
+use crate::storage::query::DbStatement;
 
-const NOTE_COLS: &str = NoteDetails::COLUMNS;
+#[derive(Select)]
+#[table("NOTE")]
+#[row(NoteDetails)]
+#[filter(":all_projects OR PROJECT_FK IS :project_fk")]
+#[order_by("CREATED_AT")]
+struct NotesOfPaper {
+    source_fk: i64,
+    all_projects: bool,
+    project_fk: Option<i64>,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[row(NoteDetails)]
+struct NoteById {
+    note_sk: i64,
+}
+
+#[derive(Insert)]
+#[table("NOTE")]
+#[row(NoteDetails)]
+struct NewNote<'a> {
+    source_fk: i64,
+    paper_id_fk: Option<i64>,
+    project_fk: Option<i64>,
+    title: &'a str,
+    note: &'a str,
+    note_uuid: &'a str,
+    created_at: &'a str,
+    updated_at: &'a str,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[columns("NOTE_UUID", "NOTE_SK")]
+#[row((String, i64))]
+#[filter("NOTE_UUID IN (SELECT value FROM json_each(:uuids))")]
+struct IdsOfUuids {
+    uuids: String,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[row(NoteDetails)]
+#[order_by("CREATED_AT")]
+struct AllNotes;
+
+/// `instr`, not LIKE: NOTE has BLOB affinity, and instr searches blob and text
+/// rows alike.
+#[derive(Select)]
+#[table("NOTE")]
+#[row(NoteDetails)]
+#[filter("instr(NOTE, :needle) > 0")]
+#[filter(":project_fk IS NULL OR PROJECT_FK = :project_fk")]
+#[order_by("CREATED_AT")]
+struct NotesContaining<'a> {
+    needle: &'a str,
+    project_fk: Option<i64>,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[row(NoteDetails)]
+#[order_by("CREATED_AT")]
+struct NotesOfVersion {
+    paper_id_fk: i64,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[row(NoteDetails)]
+#[order_by("SOURCE_FK", "CREATED_AT")]
+struct NotesOfProject {
+    project_fk: i64,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[columns("NOTE")]
+struct ContentOfNote {
+    note_sk: i64,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[columns("COUNT(*)")]
+#[filter(":project_fk IS NULL OR PROJECT_FK = :project_fk")]
+struct NoteCount {
+    source_fk: i64,
+    project_fk: Option<i64>,
+}
+
+#[derive(Select)]
+#[table("PROJECT_TO_PAPER")]
+#[columns(
+    "SOURCE_FK",
+    "(SELECT COUNT(*) FROM NOTE WHERE NOTE.SOURCE_FK = PROJECT_TO_PAPER.SOURCE_FK \
+      AND NOTE.PROJECT_FK = PROJECT_TO_PAPER.PROJECT_FK)"
+)]
+#[row((i64, i64))]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "PROJECT_TO_PAPER.SOURCE_FK")]
+#[filter("STATUS = 'active'")]
+#[order_by("PROJECT_TO_PAPER_FK")]
+struct NoteCountsOfProject {
+    project_fk: i64,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[columns("SOURCE_FK")]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "NOTE.SOURCE_FK")]
+#[filter("STATUS = 'active'")]
+#[filter("TITLE LIKE :pattern ESCAPE '\\' OR NOTE LIKE :pattern ESCAPE '\\'")]
+#[group_by("SOURCE_FK")]
+#[order_by("MAX(NOTE.UPDATED_AT) DESC")]
+struct PapersWithNotesLike<'a> {
+    pattern: &'a str,
+    #[limit]
+    limit: i64,
+}
 
 /// Notes for a paper, 3-way scoped:
 ///   * `all_projects` true    → SOURCE_FK only (library + all projects)
@@ -18,49 +139,24 @@ pub fn get_notes(
     project_id: Option<i64>,
     all_projects: bool,
 ) -> Result<Vec<NoteDetails>> {
-    let project_clause = if all_projects {
-        "1 = 1"
-    } else if project_id.is_some() {
-        "PROJECT_FK = ?2"
-    } else {
-        "PROJECT_FK IS NULL"
-    };
-    let mut params: Vec<i64> = vec![source_fk];
-    if !all_projects {
-        if let Some(id) = project_id {
-            params.push(id);
-        }
+    NotesOfPaper {
+        source_fk,
+        all_projects,
+        project_fk: project_id,
     }
-    query_notes(
-        conn,
-        &format!(
-            "SELECT {NOTE_COLS} FROM NOTE WHERE SOURCE_FK = ?1 AND {project_clause} \
-             ORDER BY CREATED_AT ASC"
-        ),
-        &params,
-    )
+    .rows(conn)
 }
 
 /// Single note by NOTE_SK, `None` if absent.
 pub fn get_note(conn: &Connection, note_id: i64) -> Result<Option<NoteDetails>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {NOTE_COLS} FROM NOTE WHERE NOTE_SK = ?1"),
-            [note_id],
-            |r| r.try_into(),
-        )
-        .optional()?)
+    NoteById { note_sk: note_id }.row(conn)
 }
 
 /// Just one note's content — for frontmatter checks that never need the hydrated
 /// row. `None` if the note is absent; NULL content coalesces to "".
 pub fn get_note_content(conn: &Connection, note_id: i64) -> Result<Option<String>> {
-    Ok(conn
-        .query_row("SELECT NOTE FROM NOTE WHERE NOTE_SK = ?1", [note_id], |r| {
-            r.get::<_, Option<String>>(0)
-        })
-        .optional()?
-        .map(Option::unwrap_or_default))
+    let content = ContentOfNote { note_sk: note_id }.scalar::<Option<String>>(conn)?;
+    Ok(content.map(Option::unwrap_or_default))
 }
 
 /// INSERT a note, RETURNING the created row (no re-SELECT); CREATED_AT/UPDATED_AT
@@ -78,14 +174,18 @@ pub fn create_note(
     let uuid = uuid
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    Ok(conn.query_row(
-        &format!(
-            "INSERT INTO NOTE (SOURCE_FK, PAPER_ID_FK, PROJECT_FK, TITLE, NOTE, NOTE_UUID, CREATED_AT, UPDATED_AT) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7) RETURNING {NOTE_COLS}"
-        ),
-        params![source_fk, paper_id_fk, project_id, title, content, uuid, now],
-        |r| r.try_into(),
-    )?)
+    let created = NewNote {
+        source_fk,
+        paper_id_fk,
+        project_fk: project_id,
+        title,
+        note: content,
+        note_uuid: &uuid,
+        created_at: &now,
+        updated_at: &now,
+    }
+    .row(conn)?;
+    Ok(created.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
 }
 
 /// Partial update via COALESCE: a None arg leaves the column unchanged.
@@ -101,7 +201,8 @@ pub fn patch_note(
         .query_row(
             &format!(
                 "UPDATE NOTE SET TITLE = COALESCE(?1, TITLE), NOTE = COALESCE(?2, NOTE), \
-                 UPDATED_AT = ?3 WHERE NOTE_SK = ?4 RETURNING {NOTE_COLS}"
+                 UPDATED_AT = ?3 WHERE NOTE_SK = ?4 RETURNING {}",
+                NoteDetails::COLUMNS
             ),
             params![title, content, now, note_id],
             |r| r.try_into(),
@@ -117,94 +218,59 @@ pub fn delete_note(conn: &Connection, note_id: i64) -> Result<bool> {
 
 /// Count notes on a paper, optionally narrowed to a project.
 pub fn count_notes(conn: &Connection, source_fk: i64, project_id: Option<i64>) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM NOTE WHERE SOURCE_FK = ?1 AND (?2 IS NULL OR PROJECT_FK = ?2)",
-        params![source_fk, project_id],
-        |r| r.get(0),
-    )?)
+    let count = NoteCount {
+        source_fk,
+        project_fk: project_id,
+    };
+    Ok(count.scalar(conn)?.unwrap_or(0))
 }
 
-/// NOTE_UUID -> NOTE_SK for many uuids in one batched pass, chunked under
-/// SQLite's parameter cap.
+/// NOTE_UUID -> NOTE_SK for many uuids in one pass.
 pub fn ids_by_uuid(
     conn: &Connection,
     uuids: &[String],
 ) -> Result<std::collections::HashMap<String, i64>> {
-    let mut out = std::collections::HashMap::new();
-    for chunk in uuids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT NOTE_UUID, NOTE_SK FROM NOTE WHERE NOTE_UUID IN ({placeholders})"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
-        out.extend(rows.collect::<rusqlite::Result<Vec<(String, i64)>>>()?);
-    }
-    Ok(out)
+    let uuids = list_to_sql(uuids);
+    Ok(IdsOfUuids { uuids }.rows(conn)?.into_iter().collect())
 }
 
 pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM NOTE WHERE NOTE_UUID = ?1",
-            [uuid],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
-}
-
-/// Map a `SELECT` of `NoteDetails::COLUMNS` (with its params) to NoteDetails rows.
-fn query_notes(conn: &Connection, sql: &str, params: &[i64]) -> Result<Vec<NoteDetails>> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params_from_iter(params.iter().copied()), |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    Ok(!ids_by_uuid(conn, &[uuid.to_owned()])?.is_empty())
 }
 
 /// Every note, CREATED_AT ASC.
 pub fn list_all_notes(conn: &Connection) -> Result<Vec<NoteDetails>> {
-    query_notes(
-        conn,
-        &format!("SELECT {NOTE_COLS} FROM NOTE ORDER BY CREATED_AT ASC"),
-        &[],
-    )
+    AllNotes.rows(conn)
 }
 
 /// Notes whose body contains `needle` (optionally project-scoped), CREATED_AT ASC.
-/// A prefilter — callers must still verify the match exactly. `instr`, not LIKE:
-/// NOTE has BLOB affinity, and instr searches blob and text rows alike.
+/// A prefilter — callers must still verify the match exactly.
 pub fn list_notes_containing(
     conn: &Connection,
     needle: &str,
     project_id: Option<i64>,
 ) -> Result<Vec<NoteDetails>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {NOTE_COLS} FROM NOTE \
-         WHERE instr(NOTE, ?1) > 0 AND (?2 IS NULL OR PROJECT_FK = ?2) \
-         ORDER BY CREATED_AT ASC"
-    ))?;
-    let rows = stmt.query_map(params![needle, project_id], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    NotesContaining {
+        needle,
+        project_fk: project_id,
+    }
+    .rows(conn)
 }
 
 /// Notes pinned to a specific paper version (PAPER_ID_FK), CREATED_AT ASC.
 pub fn get_notes_by_paper_id(conn: &Connection, paper_id: i64) -> Result<Vec<NoteDetails>> {
-    query_notes(
-        conn,
-        &format!("SELECT {NOTE_COLS} FROM NOTE WHERE PAPER_ID_FK = ?1 ORDER BY CREATED_AT ASC"),
-        &[paper_id],
-    )
+    NotesOfVersion {
+        paper_id_fk: paper_id,
+    }
+    .rows(conn)
 }
 
 /// All notes in a project, SOURCE_FK ASC then CREATED_AT ASC.
 pub fn get_project_notes(conn: &Connection, project_id: i64) -> Result<Vec<NoteDetails>> {
-    query_notes(
-        conn,
-        &format!(
-            "SELECT {NOTE_COLS} FROM NOTE WHERE PROJECT_FK = ?1 \
-             ORDER BY SOURCE_FK ASC, CREATED_AT ASC"
-        ),
-        &[project_id],
-    )
+    NotesOfProject {
+        project_fk: project_id,
+    }
+    .rows(conn)
 }
 
 /// (SOURCE_FK, count) for each active paper in the project; papers with no
@@ -213,19 +279,10 @@ pub fn note_counts_by_paper_for_project(
     conn: &Connection,
     project_id: i64,
 ) -> Result<Vec<(i64, i64)>> {
-    let mut stmt = conn.prepare(
-        "SELECT pp.SOURCE_FK AS source_fk, COALESCE(n.cnt, 0) AS note_count \
-         FROM PROJECT_TO_PAPER pp \
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = pp.SOURCE_FK \
-         LEFT JOIN ( \
-             SELECT SOURCE_FK, COUNT(*) AS cnt FROM NOTE \
-             WHERE PROJECT_FK = ?1 GROUP BY SOURCE_FK \
-         ) AS n ON n.SOURCE_FK = pp.SOURCE_FK \
-         WHERE pp.PROJECT_FK = ?1 AND r.STATUS = 'active' \
-         ORDER BY pp.PROJECT_TO_PAPER_FK",
-    )?;
-    let rows = stmt.query_map([project_id], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    NoteCountsOfProject {
+        project_fk: project_id,
+    }
+    .rows(conn)
 }
 
 /// Escape LIKE wildcards so a literal query matches literally
@@ -240,17 +297,11 @@ fn escape_like(s: &str) -> String {
 /// `query`, most-recently-updated first.
 pub fn search_notes_source_fks(conn: &Connection, query: &str, limit: i64) -> Result<Vec<i64>> {
     let pattern = format!("%{}%", escape_like(query));
-    let mut stmt = conn.prepare(
-        "SELECT n.SOURCE_FK FROM NOTE n \
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = n.SOURCE_FK \
-         WHERE r.STATUS = 'active' \
-           AND (n.TITLE LIKE ?1 ESCAPE '\\' OR n.NOTE LIKE ?1 ESCAPE '\\') \
-         GROUP BY n.SOURCE_FK \
-         ORDER BY MAX(n.UPDATED_AT) DESC \
-         LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![pattern, limit], |r| r.get::<_, i64>(0))?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    PapersWithNotesLike {
+        pattern: &pattern,
+        limit,
+    }
+    .scalars(conn)
 }
 
 #[cfg(test)]

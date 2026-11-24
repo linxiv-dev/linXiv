@@ -2083,8 +2083,18 @@ export type SearchSaveState = {
   sort_prefs?: { [key in string]: JsonValue } | null,
 };
 
+export type SearchState = {
+  clauses: JsonValue,
+  source: string,
+  max_results: number,
+  results: JsonValue,
+  saved_ids: JsonValue,
+  sort_prefs: JsonValue | null,
+  updated_at: string,
+};
+
 export type SearchStateResponse = {
-  state: JsonValue | null,
+  state: SearchState | null,
 };
 
 export type SettingsGet = {
