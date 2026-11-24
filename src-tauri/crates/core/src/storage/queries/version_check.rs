@@ -2,8 +2,8 @@
 //! PAPER_ROOTS root: LAST_CHECKED_AT + un-acknowledged NEW_VERSION flag). The
 //! poll pass itself lives in `service::version_monitor`; this module owns the SQL.
 
-use junc_opt::{FromRow, Select};
-use rusqlite::{params, Connection};
+use junc_opt::{FromRow, Insert, Select, Update};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
@@ -41,8 +41,14 @@ pub struct NewVersion {
 #[row(Candidate)]
 #[filter("STATUS = 'active'")]
 #[filter("EXISTS (SELECT 1 FROM PAPER WHERE PAPER.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)")]
-#[filter("EXISTS (SELECT 1 FROM json_each(:prefixes) WHERE SOURCE_ID GLOB value || '*')")]
-#[order_by("VERSION_CHECK.LAST_CHECKED_AT", "SOURCE_FK")]
+#[filter(
+    "EXISTS (WITH wanted AS MATERIALIZED (SELECT value || '*' AS ids FROM json_each(:prefixes)) \
+     SELECT 1 FROM wanted WHERE SOURCE_ID GLOB ids)"
+)]
+#[order_by(
+    "(SELECT LAST_CHECKED_AT FROM VERSION_CHECK v WHERE v.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)",
+    "SOURCE_FK"
+)]
 struct StaleRoots {
     prefixes: String,
     #[limit]
@@ -59,6 +65,28 @@ struct StaleRoots {
 struct NewVersions {
     #[limit]
     limit: i64,
+}
+
+#[derive(Insert)]
+#[table("VERSION_CHECK")]
+#[set("LAST_CHECKED_AT", "datetime('now')")]
+#[on_conflict(
+    "SOURCE_FK",
+    "LAST_CHECKED_AT = excluded.LAST_CHECKED_AT",
+    "NEW_VERSION = COALESCE(excluded.NEW_VERSION, NEW_VERSION)"
+)]
+struct Check {
+    source_fk: i64,
+    new_version: Option<i64>,
+}
+
+#[derive(Update)]
+#[table("VERSION_CHECK")]
+#[set("NEW_VERSION", "NULL")]
+#[filter("NEW_VERSION IS NOT NULL")]
+struct Acknowledged {
+    #[key]
+    source_fk: i64,
 }
 
 /// The stalest `limit` active roots in the `prefixes` namespaces: never-checked
@@ -79,14 +107,11 @@ pub fn stale_candidates(
 /// Record one check: bump LAST_CHECKED_AT; set NEW_VERSION when a discovery was
 /// made, otherwise keep any still-unacknowledged flag from an earlier pass.
 pub fn record_check(conn: &Connection, source_fk: i64, new_version: Option<i64>) -> Result<()> {
-    conn.execute(
-        "INSERT INTO VERSION_CHECK (SOURCE_FK, LAST_CHECKED_AT, NEW_VERSION)
-         VALUES (?1, datetime('now'), ?2)
-         ON CONFLICT(SOURCE_FK) DO UPDATE SET
-           LAST_CHECKED_AT = excluded.LAST_CHECKED_AT,
-           NEW_VERSION = COALESCE(excluded.NEW_VERSION, NEW_VERSION)",
-        params![source_fk, new_version],
-    )?;
+    Check {
+        source_fk,
+        new_version,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -98,18 +123,14 @@ pub fn list_new_versions(conn: &Connection) -> Result<Vec<NewVersion>> {
 /// Clear the new-version flag for one root (user dismissed / viewed it).
 /// Returns false when there was nothing to clear.
 pub fn ack(conn: &Connection, source_fk: i64) -> Result<bool> {
-    let n = conn.execute(
-        "UPDATE VERSION_CHECK SET NEW_VERSION = NULL
-         WHERE SOURCE_FK = ?1 AND NEW_VERSION IS NOT NULL",
-        [source_fk],
-    )?;
-    Ok(n > 0)
+    Ok(Acknowledged { source_fk }.execute(conn)? > 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::{self, db};
+    use rusqlite::params;
 
     /// Insert an active root + one PAPER row per version. Returns the SOURCE_FK.
     fn seed_root(conn: &Connection, source_id: &str, versions: &[i64]) -> i64 {

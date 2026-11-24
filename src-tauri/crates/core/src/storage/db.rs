@@ -21,16 +21,20 @@ use crate::models::Status;
 /// `backup.rs::ensure_no_live_connections` relies on `open` failing ONLY for
 /// unopenable files; the mode is sticky per DB file, synchronous stays FULL.
 pub fn open(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    let conn = set_up(Connection::open(path)?)?;
     let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()));
     Ok(conn)
 }
 
 /// In-memory DB (tests / ephemeral) — same FK PRAGMA contract as `open`.
 pub fn open_in_memory() -> Result<Connection> {
-    let conn = Connection::open_in_memory()?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    set_up(Connection::open_in_memory()?)
+}
+
+fn set_up(conn: Connection) -> Result<Connection> {
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    // A save runs 13 statements per paper and an import adds its own; rusqlite keeps 16.
+    conn.set_prepared_statement_cache_capacity(64);
     Ok(conn)
 }
 

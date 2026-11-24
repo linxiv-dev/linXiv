@@ -1,16 +1,63 @@
 //! PDF path/flag bookkeeping on PAPER / PAPER_META.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use junc_opt::{FromRow, Select, Update};
+use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
 use crate::storage::db::transaction;
+use crate::storage::query::{DbCommand, DbStatement};
+
+use super::merge::version_snapshot;
+
+#[derive(FromRow)]
+#[table("papers", "latest_papers")]
+struct StoredPdf {
+    version: i64,
+    pdf_path: Option<String>,
+}
+
+/// One version's, or without one the latest's.
+#[derive(Select)]
+#[dynamic]
+#[row(StoredPdf)]
+struct PdfOf<'a> {
+    source_id: &'a str,
+    #[column("version")]
+    #[table(Some(_) => "papers", None => "latest_papers")]
+    version: Option<i64>,
+}
+
+/// For one version, or without one for all.
+#[derive(Update)]
+#[table("PAPER_META")]
+#[filter(
+    "PAPER_ID IN (SELECT PAPER_ID FROM PAPER \
+     WHERE SOURCE_ID = :source_id AND VERSION = COALESCE(:version, VERSION))"
+)]
+struct NewPath<'a> {
+    source_id: &'a str,
+    version: Option<i64>,
+    pdf_path: &'a str,
+}
+
+#[derive(Update)]
+#[table("PAPER")]
+struct HasPdf<'a> {
+    #[key]
+    source_id: &'a str,
+    #[key]
+    version: i64,
+    has_pdf: bool,
+}
 
 /// Flip HAS_PDF for one paper version.
 pub fn set_has_pdf(conn: &Connection, source_id: &str, version: i64, has: bool) -> Result<()> {
-    conn.execute(
-        "UPDATE PAPER SET HAS_PDF = ? WHERE SOURCE_ID = ? AND VERSION = ?",
-        params![has as i64, source_id, version],
-    )?;
+    HasPdf {
+        source_id,
+        version,
+        has_pdf: has,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -22,18 +69,12 @@ pub fn set_pdf_path(
     path: &str,
     version: Option<i64>,
 ) -> Result<()> {
-    match version.filter(|v| *v != 0) {
-        Some(v) => conn.execute(
-            "UPDATE PAPER_META SET PDF_PATH = ? WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ? AND VERSION = ?)",
-            params![path, source_id, v],
-        )?,
-        None => conn.execute(
-            "UPDATE PAPER_META SET PDF_PATH = ? WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ?)",
-            params![path, source_id],
-        )?,
-    };
+    NewPath {
+        source_id,
+        version: version.filter(|v| *v != 0),
+        pdf_path: path,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -44,16 +85,8 @@ pub fn pdf_path_for_version(
     source_fk: i64,
     version: i64,
 ) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT m.PDF_PATH FROM PAPER p \
-             JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-             WHERE p.SOURCE_FK = ?1 AND p.VERSION = ?2",
-            params![source_fk, version],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
+    let mut versions = version_snapshot(conn, source_fk)?.into_iter();
+    Ok(versions.find(|(v, _)| *v == version).and_then(|(_, p)| p))
 }
 
 /// Resolved (version, stored PDF_PATH) for one active (source_id, version) row,
@@ -64,19 +97,9 @@ pub fn pdf_path_for_source(
     source_id: &str,
     version: Option<i64>,
 ) -> Result<Option<(i64, Option<String>)>> {
-    let row = match version.filter(|v| *v != 0) {
-        Some(v) => conn.query_row(
-            "SELECT version, pdf_path FROM papers WHERE source_id = ?1 AND version = ?2",
-            params![source_id, v],
-            |r| r.try_into(),
-        ),
-        None => conn.query_row(
-            "SELECT version, pdf_path FROM latest_papers WHERE source_id = ?1",
-            params![source_id],
-            |r| r.try_into(),
-        ),
-    };
-    Ok(row.optional()?)
+    let version = version.filter(|v| *v != 0);
+    let found = PdfOf { source_id, version }.rows(conn)?;
+    Ok(found.into_iter().next().map(|p| (p.version, p.pdf_path)))
 }
 
 /// Write PDF_PATH and HAS_PDF=1 for one version in a single transaction so a
@@ -88,26 +111,17 @@ pub fn mark_pdf_saved(
     version: i64,
 ) -> Result<()> {
     transaction(conn, |tx| {
-        let meta_rows = tx.execute(
-            "UPDATE PAPER_META SET PDF_PATH = ? WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ? AND VERSION = ?)",
-            params![path, source_id, version],
-        )?;
-        if meta_rows == 0 {
+        let path = NewPath {
+            source_id,
+            version: Some(version),
+            pdf_path: path,
+        };
+        if path.execute(tx)? == 0 {
             return Err(CoreError::Internal(format!(
                 "mark_pdf_saved: no PAPER or PAPER_META row for source_id={source_id:?} version={version}"
             )));
         }
-        let paper_rows = tx.execute(
-            "UPDATE PAPER SET HAS_PDF = 1 WHERE SOURCE_ID = ? AND VERSION = ?",
-            params![source_id, version],
-        )?;
-        if paper_rows == 0 {
-            return Err(CoreError::Internal(format!(
-                "mark_pdf_saved: no PAPER row for source_id={source_id:?} version={version}"
-            )));
-        }
-        Ok(())
+        set_has_pdf(tx, source_id, version, true)
     })
 }
 

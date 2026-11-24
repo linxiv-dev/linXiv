@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use chrono::{NaiveDateTime, Utc};
-use junc_opt::{Insert, Select};
-use rusqlite::{params, Connection, Transaction};
+use junc_opt::{Delete, Insert, Select, Update};
+use rusqlite::{Connection, Transaction};
 
 use crate::error::Result;
 use crate::models::{ProjectDetails, Status};
@@ -102,6 +102,82 @@ struct NewMember {
     source_fk: i64,
 }
 
+#[derive(Update)]
+#[table("PROJECT")]
+#[filter("SHARE_ID IS NULL")]
+struct NewShareId<'a> {
+    #[key]
+    project_fk: i64,
+    share_id: &'a str,
+}
+
+/// By the trashed projects that hold it, or by the live ones.
+#[derive(Update)]
+#[table("PROJECT")]
+#[set("SHARE_ID", "NULL")]
+#[filter("(STATUS = 'deleted') = :trashed")]
+struct ReleasedShareId<'a> {
+    #[key]
+    share_id: &'a str,
+    trashed: bool,
+}
+
+#[derive(Update)]
+#[table("PROJECT")]
+struct ChangedProject<'a> {
+    #[key]
+    project_fk: i64,
+    name: &'a str,
+    description: &'a str,
+    color: Option<i32>,
+    status: EnumSql<Status>,
+    updated_at: String,
+    archived_at: Option<String>,
+}
+
+#[derive(Delete)]
+#[table("PROJECT_TO_PAPER")]
+#[filter("PROJECT_FK IN (SELECT value FROM json_each(:project_fks))")]
+#[filter("SOURCE_FK IN (SELECT value FROM json_each(:source_fks))")]
+pub(super) struct RemovedMembers {
+    pub project_fks: String,
+    pub source_fks: String,
+}
+
+#[derive(Delete)]
+#[table("PROJECT_TO_PAPER")]
+struct ClearedMembers {
+    project_fk: i64,
+}
+
+#[derive(Delete)]
+#[table("PROJECT_TO_TAG")]
+struct ClearedTags {
+    project_fk: i64,
+}
+
+#[derive(Update)]
+#[table("NOTE")]
+#[set("PROJECT_FK", "NULL")]
+struct ReleasedNotes {
+    #[key]
+    project_fk: i64,
+}
+
+#[derive(Update)]
+#[table("ANNOTATION")]
+#[set("PROJECT_FK", "NULL")]
+struct ReleasedAnnotations {
+    #[key]
+    project_fk: i64,
+}
+
+#[derive(Delete)]
+#[table("PROJECT")]
+struct DeletedProject {
+    project_fk: i64,
+}
+
 /// Set SHARE_ID to `candidate` only if the row has none, then return the stored
 /// value (existing wins over the candidate). `None` if the project is absent.
 pub fn ensure_share_id(
@@ -109,10 +185,11 @@ pub fn ensure_share_id(
     project_fk: i64,
     candidate: &str,
 ) -> Result<Option<String>> {
-    conn.execute(
-        "UPDATE PROJECT SET SHARE_ID = ?1 WHERE PROJECT_FK = ?2 AND SHARE_ID IS NULL",
-        params![candidate, project_fk],
-    )?;
+    NewShareId {
+        project_fk,
+        share_id: candidate,
+    }
+    .execute(conn)?;
     ShareIdOf { project_fk }.scalar(conn)
 }
 
@@ -134,18 +211,14 @@ pub fn share_id_claimed_by_other(
 
 /// Clear SHARE_ID from any live (non-trashed) holder of this share_id.
 pub fn release_share_id(conn: &Connection, share_id: &str) -> Result<usize> {
-    Ok(conn.execute(
-        "UPDATE PROJECT SET SHARE_ID = NULL WHERE SHARE_ID = ?1 AND STATUS != 'deleted'",
-        [share_id],
-    )?)
+    let trashed = false;
+    ReleasedShareId { share_id, trashed }.execute(conn)
 }
 
 /// Clear SHARE_ID from any trashed (STATUS = 'deleted') holder of this share_id.
 pub fn release_share_id_from_deleted(conn: &Connection, share_id: &str) -> Result<usize> {
-    Ok(conn.execute(
-        "UPDATE PROJECT SET SHARE_ID = NULL WHERE SHARE_ID = ?1 AND STATUS = 'deleted'",
-        [share_id],
-    )?)
+    let trashed = true;
+    ReleasedShareId { share_id, trashed }.execute(conn)
 }
 
 /// Active-paper membership in PROJECT_TO_PAPER_FK (insertion) order;
@@ -196,18 +269,14 @@ pub fn active_paper_count(conn: &Connection, project_fk: i64) -> Result<Option<u
 /// caller to fill via the bulk loader.
 pub fn get_project(
     conn: &Connection,
-    project_id: i64,
+    project_fk: i64,
     load_sources: bool,
 ) -> Result<Option<ProjectDetails>> {
-    let Some(mut proj) = (ProjectById {
-        project_fk: project_id,
-    })
-    .row(conn)?
-    else {
+    let Some(mut proj) = (ProjectById { project_fk }).row(conn)? else {
         return Ok(None);
     };
     if load_sources {
-        proj.source_fks = load_source_fks(conn, project_id)?;
+        proj.source_fks = load_source_fks(conn, project_fk)?;
     }
     Ok(Some(proj))
 }
@@ -272,21 +341,16 @@ pub fn update_project_fields(
     status: Status,
     archived_at: Option<NaiveDateTime>,
 ) -> Result<bool> {
-    let now = timestamp_to_sql(Utc::now().naive_utc());
-    let n = conn.execute(
-        "UPDATE PROJECT SET NAME = ?1, DESCRIPTION = ?2, COLOR = ?3, STATUS = ?4, \
-         UPDATED_AT = ?5, ARCHIVED_AT = ?6 WHERE PROJECT_FK = ?7",
-        params![
-            name,
-            description,
-            color,
-            EnumSql(status),
-            now,
-            archived_at.map(timestamp_to_sql),
-            project_fk
-        ],
-    )?;
-    Ok(n > 0)
+    let changed = ChangedProject {
+        project_fk,
+        name,
+        description,
+        color,
+        status: EnumSql(status),
+        updated_at: timestamp_to_sql(Utc::now().naive_utc()),
+        archived_at: archived_at.map(timestamp_to_sql),
+    };
+    Ok(changed.execute(conn)? > 0)
 }
 
 /// Full membership replace, diffed against current rows so a retained paper's
@@ -297,9 +361,7 @@ pub fn save_source_fks(tx: &Transaction, project_fk: i64, source_fks: &[i64]) ->
     let incoming: std::collections::HashSet<i64> = source_fks.iter().copied().collect();
 
     let to_remove: Vec<i64> = existing.difference(&incoming).copied().collect();
-    if !to_remove.is_empty() {
-        remove_papers(tx, project_fk, &to_remove)?;
-    }
+    remove_papers(tx, project_fk, &to_remove)?;
     let to_add: Vec<i64> = source_fks
         .iter()
         .copied()
@@ -321,13 +383,13 @@ pub fn add_papers(conn: &Connection, project_fk: i64, source_fks: &[i64]) -> Res
     Ok(())
 }
 
-/// Incremental remove — DELETE per (project, paper).
+/// Incremental remove.
 pub fn remove_papers(conn: &Connection, project_fk: i64, source_fks: &[i64]) -> Result<()> {
-    let mut stmt =
-        conn.prepare("DELETE FROM PROJECT_TO_PAPER WHERE PROJECT_FK = ?1 AND SOURCE_FK = ?2")?;
-    for &sfk in source_fks {
-        stmt.execute(params![project_fk, sfk])?;
+    RemovedMembers {
+        project_fks: list_to_sql(&[project_fk]),
+        source_fks: list_to_sql(source_fks),
     }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -367,12 +429,11 @@ pub fn project_fks_by_source_fk(
 pub fn remove_paper_from_all_projects(conn: &mut Connection, source_fk: i64) -> Result<Vec<i64>> {
     transaction(conn, |tx| {
         let fks = get_paper_project_fks(tx, source_fk)?;
-        if !fks.is_empty() {
-            tx.execute(
-                "DELETE FROM PROJECT_TO_PAPER WHERE SOURCE_FK = ?1",
-                [source_fk],
-            )?;
+        RemovedMembers {
+            project_fks: list_to_sql(&fks),
+            source_fks: list_to_sql(&[source_fk]),
         }
+        .execute(tx)?;
         Ok(fks)
     })
 }
@@ -382,23 +443,11 @@ pub fn remove_paper_from_all_projects(conn: &mut Connection, source_fk: i64) -> 
 /// (ADR-0009). No-ops if the project is absent.
 pub fn hard_delete_project(conn: &mut Connection, project_fk: i64) -> Result<()> {
     transaction(conn, |tx| {
-        tx.execute(
-            "DELETE FROM PROJECT_TO_PAPER WHERE PROJECT_FK = ?1",
-            [project_fk],
-        )?;
-        tx.execute(
-            "DELETE FROM PROJECT_TO_TAG WHERE PROJECT_FK = ?1",
-            [project_fk],
-        )?;
-        tx.execute(
-            "UPDATE NOTE SET PROJECT_FK = NULL WHERE PROJECT_FK = ?1",
-            [project_fk],
-        )?;
-        tx.execute(
-            "UPDATE ANNOTATION SET PROJECT_FK = NULL WHERE PROJECT_FK = ?1",
-            [project_fk],
-        )?;
-        tx.execute("DELETE FROM PROJECT WHERE PROJECT_FK = ?1", [project_fk])?;
+        ClearedMembers { project_fk }.execute(tx)?;
+        ClearedTags { project_fk }.execute(tx)?;
+        ReleasedNotes { project_fk }.execute(tx)?;
+        ReleasedAnnotations { project_fk }.execute(tx)?;
+        DeletedProject { project_fk }.execute(tx)?;
         Ok(())
     })
 }

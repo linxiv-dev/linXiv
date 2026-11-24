@@ -1,6 +1,6 @@
 use chrono::Utc;
-use junc_opt::{Insert, Select};
-use rusqlite::{params, Connection, OptionalExtension};
+use junc_opt::{Delete, Insert, Select, Update};
+use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::NoteDetails;
@@ -37,6 +37,25 @@ struct NewNote<'a> {
     note_uuid: &'a str,
     created_at: &'a str,
     updated_at: &'a str,
+}
+
+#[derive(Update)]
+#[table("NOTE")]
+#[row(NoteDetails)]
+#[set("TITLE", "COALESCE(:title, TITLE)")]
+#[set("NOTE", "COALESCE(:content, NOTE)")]
+struct PatchedNote<'a> {
+    #[key]
+    note_sk: i64,
+    title: Option<&'a str>,
+    content: Option<&'a str>,
+    updated_at: &'a str,
+}
+
+#[derive(Delete)]
+#[table("NOTE")]
+struct DeletedNote {
+    note_sk: i64,
 }
 
 #[derive(Select)]
@@ -192,28 +211,22 @@ pub fn create_note(
 /// RETURNING the updated row; None if no row matched NOTE_SK.
 pub fn patch_note(
     conn: &Connection,
-    note_id: i64,
+    note_sk: i64,
     title: Option<&str>,
     content: Option<&str>,
 ) -> Result<Option<NoteDetails>> {
-    let now = timestamp_to_sql(Utc::now().naive_utc());
-    Ok(conn
-        .query_row(
-            &format!(
-                "UPDATE NOTE SET TITLE = COALESCE(?1, TITLE), NOTE = COALESCE(?2, NOTE), \
-                 UPDATED_AT = ?3 WHERE NOTE_SK = ?4 RETURNING {}",
-                NoteDetails::COLUMNS
-            ),
-            params![title, content, now, note_id],
-            |r| r.try_into(),
-        )
-        .optional()?)
+    PatchedNote {
+        note_sk,
+        title,
+        content,
+        updated_at: &timestamp_to_sql(Utc::now().naive_utc()),
+    }
+    .row(conn)
 }
 
 /// Hard-delete one note row; false if absent.
-pub fn delete_note(conn: &Connection, note_id: i64) -> Result<bool> {
-    let n = conn.execute("DELETE FROM NOTE WHERE NOTE_SK = ?1", [note_id])?;
-    Ok(n > 0)
+pub fn delete_note(conn: &Connection, note_sk: i64) -> Result<bool> {
+    Ok(DeletedNote { note_sk }.execute(conn)? > 0)
 }
 
 /// Count notes on a paper, optionally narrowed to a project.
@@ -258,31 +271,22 @@ pub fn list_notes_containing(
 }
 
 /// Notes pinned to a specific paper version (PAPER_ID_FK), CREATED_AT ASC.
-pub fn get_notes_by_paper_id(conn: &Connection, paper_id: i64) -> Result<Vec<NoteDetails>> {
-    NotesOfVersion {
-        paper_id_fk: paper_id,
-    }
-    .rows(conn)
+pub fn get_notes_by_paper_id(conn: &Connection, paper_id_fk: i64) -> Result<Vec<NoteDetails>> {
+    NotesOfVersion { paper_id_fk }.rows(conn)
 }
 
 /// All notes in a project, SOURCE_FK ASC then CREATED_AT ASC.
-pub fn get_project_notes(conn: &Connection, project_id: i64) -> Result<Vec<NoteDetails>> {
-    NotesOfProject {
-        project_fk: project_id,
-    }
-    .rows(conn)
+pub fn get_project_notes(conn: &Connection, project_fk: i64) -> Result<Vec<NoteDetails>> {
+    NotesOfProject { project_fk }.rows(conn)
 }
 
 /// (SOURCE_FK, count) for each active paper in the project; papers with no
 /// notes get 0, in PROJECT_TO_PAPER_FK order.
 pub fn note_counts_by_paper_for_project(
     conn: &Connection,
-    project_id: i64,
+    project_fk: i64,
 ) -> Result<Vec<(i64, i64)>> {
-    NoteCountsOfProject {
-        project_fk: project_id,
-    }
-    .rows(conn)
+    NoteCountsOfProject { project_fk }.rows(conn)
 }
 
 /// Escape LIKE wildcards so a literal query matches literally

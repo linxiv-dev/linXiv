@@ -4,15 +4,18 @@
 //! DBs, so each MUST be idempotent — via a `PRAGMA`/index guard below or
 //! `IF NOT EXISTS` in the SQL. Re-running is the normal case: usually all no-op.
 //!
-//! Ground-truth SQL lives in `crates/core/sql/migrations/` (and `schema/tables/`
-//! for tables added post-schema), embedded with `include_str!`; this file is
-//! guard logic plus call order, not SQL text.
+//! DDL lives in `crates/core/sql/migrations/` (and `schema/tables/` for tables
+//! added post-schema), embedded with `include_str!`; the rest is derived here.
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, OptionalExtension};
+use junc_opt::{Delete, Insert, Select, Update};
+use rusqlite::Connection;
 
 use crate::error::Result;
+use crate::storage::queries::tag::{DeletedTag, UntaggedPapers, UntaggedProjects};
+use crate::storage::query::DbStatement;
+use crate::storage::schema::Definition;
 
 /// Run all idempotent post-schema migrations in order. Call between
 /// `apply_tables` and `apply_views` (views select columns these add); see
@@ -27,7 +30,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     author_full_name_index(conn)?;
     annotation_table(conn)?;
     version_check_table(conn)?;
-    notes_fts_backfill(conn)?;
+    UnindexedNotes.execute(conn)?;
     project_reading_list_flag(conn)?;
     paper_to_reading_cascade_fk(conn)?;
     project_share_id(conn)?;
@@ -60,12 +63,11 @@ fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
 }
 
 fn index_exists(conn: &Connection, name: &str) -> Result<bool> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name = ?1",
-        [name],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
+    let index = Definition {
+        kind: "index",
+        name,
+    };
+    Ok(index.row(conn)?.is_some())
 }
 
 /// Whether PAPER_TO_READING already has a FK referencing PROJECT_TO_PAPER
@@ -133,6 +135,59 @@ fn search_state_sort_json(conn: &Connection) -> Result<()> {
 
 // ── 4. TAG case-insensitive unique label ─────────────────────────────────────
 
+#[derive(Select)]
+#[table("TAG")]
+#[columns("TAG_FK", "TAG")]
+#[row((i64, Option<String>))]
+#[order_by("TAG_FK")]
+struct Labels;
+
+/// The tag about to be deleted, and the one it folds into.
+#[derive(Insert)]
+#[table("INTEGRITY_QUARANTINE")]
+#[from("TAG")]
+#[set("SOURCE_TABLE", "'TAG'")]
+#[set("SOURCE_KEY", "TAG_FK")]
+#[set(
+    "REASON",
+    "'tag_label_unique_index: case-fold duplicate of TAG_FK ' || :canonical"
+)]
+#[set(
+    "PAYLOAD_JSON",
+    "json_object('TAG_FK', TAG_FK, 'TAG', TAG, \
+     'CREATED_AT', CREATED_AT, 'UPDATED_AT', UPDATED_AT)"
+)]
+#[filter("TAG_FK = :tag_fk")]
+struct QuarantinedTag {
+    tag_fk: i64,
+    canonical: i64,
+}
+
+#[derive(Update)]
+#[table("PROJECT_TO_TAG")]
+#[or_ignore]
+struct RemappedProjects {
+    #[column("TAG_FK")]
+    canonical: i64,
+    #[key]
+    tag_fk: i64,
+}
+
+#[derive(Update)]
+#[table("PAPER_TO_TAG")]
+#[or_ignore]
+struct RemappedPapers {
+    #[column("TAG_FK")]
+    canonical: i64,
+    #[key]
+    tag_fk: i64,
+}
+
+#[derive(Delete)]
+#[table("PAPER_TO_TAG")]
+#[filter("PTT_FK NOT IN (SELECT MIN(PTT_FK) FROM PAPER_TO_TAG GROUP BY PAPER_ID, TAG_FK)")]
+struct DoublePaperTags;
+
 /// Collapse case-variant duplicate tags onto the canonical (lowest-TAG_FK) row,
 /// remap the bridge tables, then enforce `UNIQUE (TAG COLLATE NOCASE)`.
 /// Deleted loser TAG rows are quarantined in INTEGRITY_QUARANTINE first.
@@ -141,10 +196,7 @@ fn tag_label_unique_index(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     // fetchall first; the remap loop issues writes that would invalidate a live cursor.
-    let rows: Vec<(i64, Option<String>)> = conn
-        .prepare("SELECT TAG_FK, TAG FROM TAG ORDER BY TAG_FK")?
-        .query_map([], |r| r.try_into())?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows = Labels.rows(conn)?;
 
     // canonical = min TAG_FK per lowercased label (rows are FK-ordered).
     let mut canonical: HashMap<String, i64> = HashMap::new();
@@ -155,46 +207,26 @@ fn tag_label_unique_index(conn: &Connection) -> Result<()> {
     }
 
     let mut remapped = false;
-    for (fk, tag) in &rows {
+    for &(tag_fk, ref tag) in &rows {
         let Some(t) = tag else { continue };
-        let canon = canonical[&t.to_lowercase()];
-        if canon != *fk {
+        let canonical = canonical[&t.to_lowercase()];
+        if canonical != tag_fk {
             if !remapped {
                 integrity_quarantine_table(conn)?;
             }
             remapped = true;
-            conn.execute(
-                include_str!("../../sql/migrations/04_tag_label_quarantine_tag.sql"),
-                [*fk, canon],
-            )?;
+            QuarantinedTag { tag_fk, canonical }.execute(conn)?;
             // UPDATE OR IGNORE absorbs the link onto the canonical FK; the DELETE
             // sweeps any link that could not move (canonical link already existed).
-            conn.execute(
-                include_str!("../../sql/migrations/04_tag_label_remap_project_to_tag.sql"),
-                [canon, *fk],
-            )?;
-            conn.execute(
-                include_str!("../../sql/migrations/04_tag_label_delete_project_to_tag_orphan.sql"),
-                [*fk],
-            )?;
-            conn.execute(
-                include_str!("../../sql/migrations/04_tag_label_remap_paper_to_tag.sql"),
-                [canon, *fk],
-            )?;
-            conn.execute(
-                include_str!("../../sql/migrations/04_tag_label_delete_paper_to_tag_orphan.sql"),
-                [*fk],
-            )?;
-            conn.execute(
-                include_str!("../../sql/migrations/04_tag_label_delete_tag.sql"),
-                [*fk],
-            )?;
+            RemappedProjects { canonical, tag_fk }.execute(conn)?;
+            UntaggedProjects { tag_fk }.execute(conn)?;
+            RemappedPapers { canonical, tag_fk }.execute(conn)?;
+            UntaggedPapers { tag_fk }.execute(conn)?;
+            DeletedTag { tag_fk }.execute(conn)?;
         }
     }
     if remapped {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/04_tag_label_dedup_paper_to_tag.sql"
-        ))?;
+        DoublePaperTags.execute(conn)?;
     }
     conn.execute_batch(include_str!(
         "../../sql/migrations/04_tag_label_unique_index.sql"
@@ -204,10 +236,19 @@ fn tag_label_unique_index(conn: &Connection) -> Result<()> {
 
 // ── 5. PROJECT_TO_TAG unique (PROJECT_FK, TAG_FK) ────────────────────────────
 
+#[derive(Delete)]
+#[table("PROJECT_TO_TAG")]
+#[filter(
+    "PROJECT_TO_TAG_FK NOT IN \
+     (SELECT MIN(PROJECT_TO_TAG_FK) FROM PROJECT_TO_TAG GROUP BY PROJECT_FK, TAG_FK)"
+)]
+struct DoubleProjectTags;
+
 fn project_to_tag_unique_index(conn: &Connection) -> Result<()> {
     if index_exists(conn, "idx_project_to_tag_unique")? {
         return Ok(());
     }
+    DoubleProjectTags.execute(conn)?;
     conn.execute_batch(include_str!(
         "../../sql/migrations/05_project_to_tag_unique_index.sql"
     ))?;
@@ -226,23 +267,28 @@ fn project_to_paper_unique_index(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[derive(Delete)]
+#[table("PROJECT_TO_PAPER")]
+#[filter(
+    "PROJECT_TO_PAPER_FK NOT IN \
+     (SELECT MIN(PROJECT_TO_PAPER_FK) FROM PROJECT_TO_PAPER GROUP BY PROJECT_FK, SOURCE_FK)"
+)]
+struct DoubleMembers;
+
 /// Pre-schema dedup of PROJECT_TO_PAPER — the one migration that MUST run
 /// BEFORE `apply_tables`: once PAPER_TO_READING's composite FK exists, ANY DML
 /// on PROJECT_TO_PAPER with an unindexed parent key fails "foreign key
 /// mismatch". No-ops when the table is missing or the unique index exists.
 /// Pinned by `schema::tests::dedup_project_to_paper_must_run_before_apply_tables`.
 pub fn dedup_project_to_paper(conn: &Connection) -> Result<()> {
-    let table_exists: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='PROJECT_TO_PAPER'",
-        [],
-        |r| r.get(0),
-    )?;
-    if table_exists == 0 || index_exists(conn, "idx_project_to_paper_unique")? {
+    let table = Definition {
+        kind: "table",
+        name: "PROJECT_TO_PAPER",
+    };
+    if table.row(conn)?.is_none() || index_exists(conn, "idx_project_to_paper_unique")? {
         return Ok(());
     }
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/00_dedup_project_to_paper.sql"
-    ))?;
+    DoubleMembers.execute(conn)?;
     Ok(())
 }
 
@@ -279,12 +325,13 @@ fn version_check_table(conn: &Connection) -> Result<()> {
 
 /// The notes_fts triggers only index NOTE rows written after the table existed;
 /// index any pre-existing note (`NOT IN` skips rows already indexed).
-fn notes_fts_backfill(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/10_notes_fts_backfill.sql"
-    ))?;
-    Ok(())
-}
+#[derive(Insert)]
+#[table("notes_fts")]
+#[from("NOTE", "TITLE, SOURCE_FK")]
+#[set("rowid", "NOTE_SK")]
+#[set("note", "CAST(NOTE AS TEXT)")]
+#[filter("NOTE_SK NOT IN (SELECT rowid FROM notes_fts)")]
+struct UnindexedNotes;
 
 // ── 11. PROJECT.IS_READING_LIST flag ─────────────────────────────────────────
 
@@ -301,6 +348,36 @@ fn project_reading_list_flag(conn: &Connection) -> Result<()> {
 
 // ── 12. PAPER_TO_READING → PROJECT_TO_PAPER composite cascade FK ────────────
 
+/// Statuses without a membership, which the rebuild drops.
+#[derive(Insert)]
+#[table("INTEGRITY_QUARANTINE")]
+#[from("PAPER_TO_READING")]
+#[set("SOURCE_TABLE", "'PAPER_TO_READING'")]
+#[set("SOURCE_KEY", "PROJECT_FK || ':' || SOURCE_FK")]
+#[set(
+    "REASON",
+    "'paper_to_reading_cascade_fk: no PROJECT_TO_PAPER membership'"
+)]
+#[set(
+    "PAYLOAD_JSON",
+    "json_object('PROJECT_FK', PROJECT_FK, 'SOURCE_FK', SOURCE_FK, \
+     'STATUS', STATUS, 'UPDATED_AT', UPDATED_AT)"
+)]
+#[filter(
+    "NOT EXISTS (SELECT 1 FROM PROJECT_TO_PAPER m \
+     WHERE m.PROJECT_FK = PAPER_TO_READING.PROJECT_FK AND m.SOURCE_FK = PAPER_TO_READING.SOURCE_FK)"
+)]
+struct QuarantinedStatuses;
+
+/// The rest.
+#[derive(Insert)]
+#[schema("schema", "sql/migrations/12_paper_to_reading_new.sql")]
+#[table("PAPER_TO_READING_NEW")]
+#[from("PAPER_TO_READING", "PROJECT_FK, SOURCE_FK, STATUS, UPDATED_AT")]
+#[join("PROJECT_TO_PAPER", "PROJECT_TO_PAPER.PROJECT_FK", "PROJECT_FK")]
+#[filter("PROJECT_TO_PAPER.SOURCE_FK = PAPER_TO_READING.SOURCE_FK")]
+struct KeptStatuses;
+
 /// Rebuilds PAPER_TO_READING with a composite `ON DELETE CASCADE` FK to
 /// PROJECT_TO_PAPER so reading status drops with project membership (SQLite has
 /// no ADD CONSTRAINT; fresh installs get it from TABLE_DDL, guard no-ops). MUST
@@ -311,10 +388,16 @@ fn paper_to_reading_cascade_fk(conn: &Connection) -> Result<()> {
     }
     // The rebuild quarantines its orphan drops; the table must already exist.
     integrity_quarantine_table(conn)?;
-    conn.execute_batch(include_str!(
+    let tx = conn.unchecked_transaction()?;
+    QuarantinedStatuses.execute(&tx)?;
+    tx.execute_batch(include_str!(
+        "../../sql/migrations/12_paper_to_reading_new.sql"
+    ))?;
+    KeptStatuses.execute(&tx)?;
+    tx.execute_batch(include_str!(
         "../../sql/migrations/12_paper_to_reading_cascade_fk.sql"
     ))?;
-    Ok(())
+    Ok(tx.commit()?)
 }
 
 // ── 13. PROJECT.SHARE_ID (persisted share identity, uuid v4) ─────────────────
@@ -444,11 +527,18 @@ fn paper_source_fk_index(conn: &Connection) -> Result<()> {
 
 // ── 21. PAPER_TO_AUTHOR (PAPER_ID, AUTHOR_FK) unique index ──────────────────
 
+/// Keeps the oldest row (the original AUTHOR_INDEX).
+#[derive(Delete)]
+#[table("PAPER_TO_AUTHOR")]
+#[filter("PTA_FK NOT IN (SELECT MIN(PTA_FK) FROM PAPER_TO_AUTHOR GROUP BY PAPER_ID, AUTHOR_FK)")]
+struct DoubleAuthors;
+
 /// Dedupe + unique index so re-linking an author is idempotent. Guarded on
 /// the index: once it exists no duplicate can form, so the DELETE sweep only
 /// ever runs once per install.
 fn paper_to_author_unique(conn: &Connection) -> Result<()> {
     if !index_exists(conn, "idx_paper_to_author_unique")? {
+        DoubleAuthors.execute(conn)?;
         conn.execute_batch(include_str!(
             "../../sql/migrations/21_paper_to_author_unique.sql"
         ))?;
@@ -487,6 +577,19 @@ pub fn schema_migration_events_table(conn: &Connection) -> Result<()> {
 
 // ── 25. papers_fts one row per version, keyed by rowid == PAPER_ID ───────────
 
+/// The `paper_index_text` derivation, inlined against the base tables: the view
+/// may be absent or an old shape when migrations run.
+#[derive(Insert)]
+#[table("papers_fts")]
+#[from("PAPER", "SOURCE_ID, VERSION")]
+#[join("PAPER_META", "PAPER_META.PAPER_ID", "PAPER_ID")]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "SOURCE_FK")]
+#[set("rowid", "PAPER.PAPER_ID")]
+#[set("full_text", "FULL_TEXT")]
+#[filter("PAPER_ROOTS.STATUS = 'active'")]
+#[filter("COALESCE(FULL_TEXT, '') != ''")]
+struct IndexedVersions;
+
 /// Rebuild + repopulate papers_fts with one row per version with text, keyed
 /// by rowid == PAPER_ID, so every stored body is searchable and every keyed
 /// delete is a rowid lookup. Guarded on the stored DDL: both legacy shapes
@@ -494,22 +597,39 @@ pub fn schema_migration_events_table(conn: &Connection) -> Result<()> {
 /// migration absorbed) lack the `version` column. Fresh installs get the new
 /// shape from TABLE_DDL and skip.
 fn papers_fts_per_version(conn: &Connection) -> Result<()> {
-    let ddl: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'papers_fts'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match ddl {
-        Some(sql) if !sql.contains("version") => Ok(conn.execute_batch(include_str!(
-            "../../sql/migrations/25_papers_fts_per_version.sql"
-        ))?),
+    let table = Definition {
+        kind: "table",
+        name: "papers_fts",
+    };
+    match table.scalar::<String>(conn)? {
+        Some(sql) if !sql.contains("version") => {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!(
+                "../../sql/migrations/25_papers_fts_per_version.sql"
+            ))?;
+            IndexedVersions.execute(&tx)?;
+            Ok(tx.commit()?)
+        }
         _ => Ok(()),
     }
 }
 
 // ── 26. NOTE composite same-lineage FK ───────────────────────────────────────
+
+/// Every note; a pin to another lineage's paper becomes NULL.
+#[derive(Insert)]
+#[schema("schema", "sql/migrations/26_note_new.sql")]
+#[table("NOTE_NEW")]
+#[from(
+    "NOTE",
+    "NOTE_SK, SOURCE_FK, PROJECT_FK, TITLE, NOTE, NOTE_UUID, CREATED_AT, UPDATED_AT"
+)]
+#[set(
+    "PAPER_ID_FK",
+    "(SELECT p.PAPER_ID FROM PAPER p \
+     WHERE p.PAPER_ID = NOTE.PAPER_ID_FK AND p.SOURCE_FK = NOTE.SOURCE_FK)"
+)]
+struct KeptNotes;
 
 /// Rebuild NOTE with a deferred composite (SOURCE_FK, PAPER_ID_FK) FK to PAPER
 /// so a version pin from another lineage is DDL-refused (SQLite cannot ADD a
@@ -520,9 +640,13 @@ fn note_lineage_fk(conn: &Connection) -> Result<()> {
     if note_has_lineage_fk(conn)? {
         return Ok(());
     }
-    conn.execute_batch(include_str!(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(include_str!("../../sql/migrations/26_note_new.sql"))?;
+    KeptNotes.execute(&tx)?;
+    tx.execute_batch(include_str!(
         "../../sql/migrations/26_note_composite_lineage_fk.sql"
     ))?;
+    tx.commit()?;
     Ok(conn.execute_batch(include_str!("../../schema/tables/notes_fts.sql"))?)
 }
 
@@ -1107,7 +1231,7 @@ mod tests {
         conn.execute("DELETE FROM notes_fts WHERE rowid = 1", [])
             .unwrap();
 
-        notes_fts_backfill(&conn).unwrap();
+        UnindexedNotes.execute(&conn).unwrap();
 
         let hits: i64 = conn
             .query_row(
@@ -1920,7 +2044,7 @@ mod tests {
             "the single non-duplicate tag must survive untouched"
         );
 
-        // notes_fts_backfill must have indexed the pre-existing NOTE row (it
+        // UnindexedNotes must have indexed the pre-existing NOTE row (it
         // predates the notes_fts table, which didn't exist at v0.2.0 either).
         let fts_hits: i64 = conn
             .query_row(

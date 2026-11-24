@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use chrono::NaiveDateTime;
-use junc_opt::{FromRow, Select};
-use rusqlite::{params, Connection};
+use junc_opt::{Delete, FromRow, Insert, Select, Update};
+use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,17 +15,160 @@ use crate::error::Result;
 use crate::storage::db::{enum_from_sql, EnumSql};
 use crate::storage::query::DbStatement;
 
+#[derive(Insert)]
+#[table("RSS_PAPER_ROOTS")]
+#[or_ignore]
+struct NewRoot<'a> {
+    source_id: &'a str,
+}
+
+#[derive(Insert)]
+#[table("RSS_PAPER")]
+#[or_ignore]
+#[from("RSS_PAPER_ROOTS", "SOURCE_ID, SOURCE_FK")]
+#[filter("SOURCE_ID = :source_id")]
+struct SeenVersion<'a> {
+    source_id: &'a str,
+    version: i64,
+    title: &'a str,
+}
+
+#[derive(Insert)]
+#[table("RSS_PAPER_ROOTS")]
+#[set("REMOVAL_TYPE", "'DOI'")]
+#[set("REMOVED_AT", "datetime('now')")]
+#[on_conflict("SOURCE_ID")]
+struct BlockedRoot<'a> {
+    source_id: &'a str,
+}
+
+#[derive(Insert)]
+#[table("RSS_PAPER")]
+#[from("RSS_PAPER_ROOTS", "SOURCE_ID, SOURCE_FK")]
+#[set("TITLE", "''")]
+#[set("REMOVAL_TYPE", "'VER'")]
+#[set("REMOVED_AT", "datetime('now')")]
+#[filter("SOURCE_ID = :source_id")]
+#[on_conflict(
+    "SOURCE_ID, VERSION",
+    "REMOVAL_TYPE = excluded.REMOVAL_TYPE",
+    "REMOVED_AT = excluded.REMOVED_AT"
+)]
+struct DismissedVersion<'a> {
+    source_id: &'a str,
+    version: i64,
+}
+
+#[derive(Select)]
+#[table("RSS_PAPER_ROOTS")]
+#[columns("SOURCE_ID")]
+#[filter("REMOVAL_TYPE = 'DOI'")]
+struct BlockedRoots;
+
+#[derive(Select)]
+#[table("RSS_PAPER")]
+#[columns("SOURCE_ID", "VERSION")]
+#[row((String, i64))]
+#[filter("REMOVAL_TYPE = 'VER'")]
+struct DismissedVersions;
+
+#[derive(Insert)]
+#[table("RSS_CACHE_ENTRY")]
+#[or_ignore]
+struct NewEntry<'a> {
+    feed_url: &'a str,
+    dedup_key: &'a str,
+    source_id: Option<&'a str>,
+    entry_json: &'a str,
+    published_at: Option<&'a str>,
+}
+
+#[derive(Select)]
+#[table("RSS_CACHE_ENTRY")]
+#[columns("ENTRY_FK", "ENTRY_JSON")]
+#[row((i64, String))]
+#[filter("FETCHED_AT >= datetime('now', '-' || :days || ' days')")]
+#[order_by("COALESCE(PUBLISHED_AT, FETCHED_AT) DESC", "ENTRY_FK DESC")]
+struct CachedEntries<'a> {
+    feed_url: &'a str,
+    days: i64,
+    #[limit]
+    limit: i64,
+}
+
+#[derive(Insert)]
+#[table("RSS_FILTER_RULE")]
+struct NewRule<'a> {
+    field: EnumSql<FilterField>,
+    keywords: &'a str,
+    action: EnumSql<FilterAction>,
+}
+
+#[derive(Update)]
+#[table("RSS_PAPER_ROOTS")]
+#[set("REMOVAL_TYPE", "'NOT'")]
+#[set("REMOVED_AT", "NULL")]
+struct RestoredRoot<'a> {
+    #[key]
+    source_id: &'a str,
+}
+
+#[derive(Update)]
+#[table("RSS_PAPER")]
+#[set("REMOVAL_TYPE", "'NOT'")]
+#[set("REMOVED_AT", "NULL")]
+struct RestoredVersion<'a> {
+    #[key]
+    source_id: &'a str,
+    #[key]
+    version: i64,
+}
+
+/// Dismissed versions, and seen ones, which only [`StaleRoots`] reads.
+#[derive(Delete)]
+#[table("RSS_PAPER")]
+#[filter(
+    "REMOVAL_TYPE = 'VER' AND REMOVED_AT < datetime('now', '-' || :dismissed_hours || ' hours') \
+     OR REMOVAL_TYPE = 'NOT' AND CREATED_AT < datetime('now', '-' || :seen_days || ' days')"
+)]
+struct StaleVersions {
+    dismissed_hours: i64,
+    seen_days: i64,
+}
+
+/// Blocked roots, and seen ones once no RSS_PAPER child references them (cascade
+/// only flows parent->child, so a stale child alone won't take its root with it).
+#[derive(Delete)]
+#[table("RSS_PAPER_ROOTS")]
+#[filter(
+    "REMOVAL_TYPE = 'DOI' AND REMOVED_AT < datetime('now', '-' || :blocked_days || ' days') \
+     OR REMOVAL_TYPE = 'NOT' AND CREATED_AT < datetime('now', '-' || :seen_days || ' days') \
+     AND NOT EXISTS (SELECT 1 FROM RSS_PAPER v WHERE v.SOURCE_FK = RSS_PAPER_ROOTS.SOURCE_FK)"
+)]
+struct StaleRoots {
+    blocked_days: i64,
+    seen_days: i64,
+}
+
+#[derive(Delete)]
+#[table("RSS_CACHE_ENTRY")]
+#[filter("FETCHED_AT < datetime('now', '-' || :days || ' days')")]
+struct StaleEntries<'a> {
+    feed_url: &'a str,
+    days: i64,
+}
+
 /// Record that a feed entry was seen: INSERT OR IGNORE the root + version row.
-/// Runs once per surviving entry on every feed page, so both statements are
-/// prepare_cached and the root's SOURCE_FK is read inside the version INSERT.
+/// Runs once per surviving entry on every feed page, so the root's SOURCE_FK
+/// is read inside the version INSERT.
 pub fn upsert_seen(conn: &Connection, source_id: &str, version: i64, title: &str) -> Result<()> {
-    conn.prepare_cached("INSERT OR IGNORE INTO RSS_PAPER_ROOTS (SOURCE_ID) VALUES (?1)")?
-        .execute([source_id])?;
-    conn.prepare_cached(
-        "INSERT OR IGNORE INTO RSS_PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK)
-         SELECT ?1, ?2, ?3, SOURCE_FK FROM RSS_PAPER_ROOTS WHERE SOURCE_ID = ?1",
-    )?
-    .execute(params![source_id, version, title])?;
+    NewRoot { source_id }.execute(conn)?;
+    SeenVersion {
+        source_id,
+        version,
+        title,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -34,67 +177,33 @@ pub fn upsert_seen(conn: &Connection, source_id: &str, version: i64, title: &str
 /// version (`RSS_PAPER.REMOVAL_TYPE = 'VER'`) -- a later version resurfaces.
 pub fn dismiss(conn: &Connection, source_id: &str, version: i64, permanent: bool) -> Result<()> {
     if permanent {
-        conn.execute(
-            "INSERT INTO RSS_PAPER_ROOTS (SOURCE_ID, REMOVAL_TYPE, REMOVED_AT)
-             VALUES (?1, 'DOI', datetime('now'))
-             ON CONFLICT(SOURCE_ID) DO UPDATE SET
-               REMOVAL_TYPE = 'DOI', REMOVED_AT = excluded.REMOVED_AT",
-            [source_id],
-        )?;
+        BlockedRoot { source_id }.execute(conn)?;
         return Ok(());
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO RSS_PAPER_ROOTS (SOURCE_ID) VALUES (?1)",
-        [source_id],
-    )?;
-    let source_fk: i64 = conn.query_row(
-        "SELECT SOURCE_FK FROM RSS_PAPER_ROOTS WHERE SOURCE_ID = ?1",
-        [source_id],
-        |r| r.get(0),
-    )?;
-    conn.execute(
-        "INSERT INTO RSS_PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK, REMOVAL_TYPE, REMOVED_AT)
-         VALUES (?1, ?2, '', ?3, 'VER', datetime('now'))
-         ON CONFLICT(SOURCE_ID, VERSION) DO UPDATE SET
-           REMOVAL_TYPE = 'VER', REMOVED_AT = excluded.REMOVED_AT",
-        params![source_id, version, source_fk],
-    )?;
+    NewRoot { source_id }.execute(conn)?;
+    DismissedVersion { source_id, version }.execute(conn)?;
     Ok(())
 }
 
 /// Reverse `dismiss` with the same arguments: reset the 'DOI' or 'VER' mark to 'NOT'.
 pub fn undismiss(conn: &Connection, source_id: &str, version: i64, permanent: bool) -> Result<()> {
     if permanent {
-        conn.execute(
-            "UPDATE RSS_PAPER_ROOTS SET REMOVAL_TYPE = 'NOT', REMOVED_AT = NULL
-             WHERE SOURCE_ID = ?1",
-            [source_id],
-        )?;
+        RestoredRoot { source_id }.execute(conn)?;
     } else {
-        conn.execute(
-            "UPDATE RSS_PAPER SET REMOVAL_TYPE = 'NOT', REMOVED_AT = NULL
-             WHERE SOURCE_ID = ?1 AND VERSION = ?2",
-            params![source_id, version],
-        )?;
+        RestoredVersion { source_id, version }.execute(conn)?;
     }
     Ok(())
 }
 
 /// Every SOURCE_ID dismissed permanently (`RSS_PAPER_ROOTS.REMOVAL_TYPE = 'DOI'`).
 pub fn blocked_source_ids(conn: &Connection) -> Result<HashSet<String>> {
-    let mut stmt =
-        conn.prepare("SELECT SOURCE_ID FROM RSS_PAPER_ROOTS WHERE REMOVAL_TYPE = 'DOI'")?;
-    let rows = stmt.query_map([], |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    Ok(BlockedRoots.scalars(conn)?.into_iter().collect())
 }
 
 /// Every `(SOURCE_ID, VERSION)` pair dismissed at the version level
 /// (`RSS_PAPER.REMOVAL_TYPE = 'VER'`).
 pub fn dismissed_versions(conn: &Connection) -> Result<HashSet<(String, i64)>> {
-    let mut stmt =
-        conn.prepare("SELECT SOURCE_ID, VERSION FROM RSS_PAPER WHERE REMOVAL_TYPE = 'VER'")?;
-    let rows = stmt.query_map([], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    Ok(DismissedVersions.rows(conn)?.into_iter().collect())
 }
 
 // ponytail: not yet user-configurable (no settings UI wired up) -- hardcoded
@@ -107,40 +216,16 @@ const DOI_DISMISS_PRUNE_DAYS: i64 = 730;
 pub fn prune_dismissed(conn: &Connection, cache_retention_days: i64) -> Result<()> {
     // Floored at cache_retention_days: a dismissal can't be forgotten while
     // the RSS_CACHE_ENTRY row it hides is still served, or it reappears silently.
-    let ver_cutoff_hours = VER_DISMISS_PRUNE_HOURS.max(cache_retention_days.saturating_mul(24));
-    conn.execute(
-        "DELETE FROM RSS_PAPER
-         WHERE REMOVAL_TYPE = 'VER'
-           AND REMOVED_AT < datetime('now', '-' || ?1 || ' hours')",
-        [ver_cutoff_hours],
-    )?;
-    // 'NOT' (never-dismissed) rows: only the orphan check below reads them.
-    conn.execute(
-        "DELETE FROM RSS_PAPER
-         WHERE REMOVAL_TYPE = 'NOT'
-           AND CREATED_AT < datetime('now', '-' || ?1 || ' days')",
-        [cache_retention_days],
-    )?;
-    // Floored like the VER cutoff above -- same reappearance risk if retention
-    // is ever set past the DOI default.
-    let doi_cutoff_days = DOI_DISMISS_PRUNE_DAYS.max(cache_retention_days);
-    conn.execute(
-        "DELETE FROM RSS_PAPER_ROOTS
-         WHERE REMOVAL_TYPE = 'DOI'
-           AND REMOVED_AT < datetime('now', '-' || ?1 || ' days')",
-        [doi_cutoff_days],
-    )?;
-    // Orphaned 'NOT' root: only once no RSS_PAPER child references it (cascade
-    // only flows parent->child, so a stale child alone won't take this with it).
-    conn.execute(
-        "DELETE FROM RSS_PAPER_ROOTS
-         WHERE REMOVAL_TYPE = 'NOT'
-           AND CREATED_AT < datetime('now', '-' || ?1 || ' days')
-           AND NOT EXISTS (
-               SELECT 1 FROM RSS_PAPER WHERE RSS_PAPER.SOURCE_FK = RSS_PAPER_ROOTS.SOURCE_FK
-           )",
-        [cache_retention_days],
-    )?;
+    StaleVersions {
+        dismissed_hours: VER_DISMISS_PRUNE_HOURS.max(cache_retention_days.saturating_mul(24)),
+        seen_days: cache_retention_days,
+    }
+    .execute(conn)?;
+    StaleRoots {
+        blocked_days: DOI_DISMISS_PRUNE_DAYS.max(cache_retention_days),
+        seen_days: cache_retention_days,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -162,24 +247,20 @@ pub fn merge_cache_entries(
     entries: &[CacheEntry],
 ) -> Result<()> {
     let tx = conn.transaction()?;
-    {
-        let mut insert = tx.prepare_cached(
-            "INSERT OR IGNORE INTO RSS_CACHE_ENTRY
-                 (FEED_URL, DEDUP_KEY, SOURCE_ID, ENTRY_JSON, PUBLISHED_AT)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        for e in entries {
-            insert.execute(params![
-                feed_url,
-                e.dedup_key,
-                e.source_id,
-                e.entry_json,
-                // Space-separated to match datetime('now')'s format -- sorted as a raw
-                // string below, so 'T' would sort newer than same-day ' '-form times.
-                e.published_at
-                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string()),
-            ])?;
+    for e in entries {
+        // Space-separated to match datetime('now')'s format -- sorted as a raw
+        // string below, so 'T' would sort newer than same-day ' '-form times.
+        let published_at = e
+            .published_at
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
+        NewEntry {
+            feed_url,
+            dedup_key: &e.dedup_key,
+            source_id: e.source_id.as_deref(),
+            entry_json: &e.entry_json,
+            published_at: published_at.as_deref(),
         }
+        .execute(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -197,19 +278,13 @@ pub fn load_cache_entries(
     feed_url: &str,
     retention_days: i64,
 ) -> Result<Vec<Value>> {
-    let mut stmt = conn.prepare(
-        "SELECT ENTRY_FK, ENTRY_JSON
-         FROM RSS_CACHE_ENTRY
-         WHERE FEED_URL = ?1
-           AND FETCHED_AT >= datetime('now', '-' || ?2 || ' days')
-         ORDER BY COALESCE(PUBLISHED_AT, FETCHED_AT) DESC, ENTRY_FK DESC
-         LIMIT ?3",
-    )?;
-    let rows = stmt.query_map(params![feed_url, retention_days, MAX_LOADED_ENTRIES], |r| {
-        r.try_into()
-    })?;
-    Ok(rows
-        .collect::<rusqlite::Result<Vec<(i64, String)>>>()?
+    let found = CachedEntries {
+        feed_url,
+        days: retention_days,
+        limit: MAX_LOADED_ENTRIES,
+    }
+    .rows(conn)?;
+    Ok(found
         .iter()
         .filter_map(|(entry_fk, s)| match serde_json::from_str(s) {
             Ok(v) => Some(v),
@@ -228,12 +303,11 @@ pub fn prune_cache_entries(
     feed_url: &str,
     retention_days: i64,
 ) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM RSS_CACHE_ENTRY
-         WHERE FEED_URL = ?1
-           AND FETCHED_AT < datetime('now', '-' || ?2 || ' days')",
-        params![feed_url, retention_days],
-    )?)
+    StaleEntries {
+        feed_url,
+        days: retention_days,
+    }
+    .execute(conn)
 }
 
 /// `RSS_FILTER_RULE.FIELD` -- a real enum instead of `String` so ts-rs emits
@@ -284,32 +358,19 @@ pub struct FilterRule {
     pub enabled: bool,
 }
 
-#[derive(Select)]
-#[table("RSS_FILTER_RULE")]
-#[row(FilterRule)]
-#[order_by("RULE_ID")]
-struct AllRules;
-
-pub fn list_rules(conn: &Connection) -> Result<Vec<FilterRule>> {
-    AllRules.rows(conn)
-}
-
 pub fn create_rule(
     conn: &Connection,
     field: FilterField,
     keywords: &str,
     action: FilterAction,
 ) -> Result<i64> {
-    conn.execute(
-        "INSERT INTO RSS_FILTER_RULE (FIELD, KEYWORDS, ACTION) VALUES (?1, ?2, ?3)",
-        params![EnumSql(field), keywords, EnumSql(action)],
-    )?;
+    NewRule {
+        field: EnumSql(field),
+        keywords,
+        action: EnumSql(action),
+    }
+    .execute(conn)?;
     Ok(conn.last_insert_rowid())
-}
-
-/// Returns false when no rule with that id existed.
-pub fn delete_rule(conn: &Connection, rule_id: i64) -> Result<bool> {
-    Ok(conn.execute("DELETE FROM RSS_FILTER_RULE WHERE RULE_ID = ?1", [rule_id])? > 0)
 }
 
 fn field_value<'a>(
@@ -391,7 +452,9 @@ pub fn is_hidden(rules: &[CompiledRule], title: &str, summary: &str, authors: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::feed_ops::{FeedRuleDelete, FeedRuleList};
     use crate::storage;
+    use rusqlite::params;
 
     fn conn() -> Connection {
         let c = storage::open_in_memory().unwrap();
@@ -635,7 +698,7 @@ mod tests {
     fn rule_crud_round_trips() {
         let c = conn();
         let id = create_rule(&c, FilterField::Title, "quantum", FilterAction::Deny).unwrap();
-        let rules = list_rules(&c).unwrap();
+        let rules = FeedRuleList {}.rows(&c).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].rule_id, id);
         assert_eq!(rules[0].field, FilterField::Title);
@@ -653,9 +716,9 @@ mod tests {
             .unwrap();
         assert_eq!((f.as_str(), a.as_str()), ("TITLE", "DENY"));
 
-        assert!(delete_rule(&c, id).unwrap());
-        assert!(list_rules(&c).unwrap().is_empty());
-        assert!(!delete_rule(&c, id).unwrap());
+        assert_eq!(FeedRuleDelete { rule_id: id }.execute(&c).unwrap(), 1);
+        assert!(FeedRuleList {}.rows(&c).unwrap().is_empty());
+        assert_eq!(FeedRuleDelete { rule_id: id }.execute(&c).unwrap(), 0);
     }
 
     #[test]

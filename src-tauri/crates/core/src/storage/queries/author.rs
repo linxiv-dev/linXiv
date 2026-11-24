@@ -3,9 +3,8 @@
 
 use std::collections::HashSet;
 
-use junc_opt::{FromRow, Select};
-use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use junc_opt::{Delete, FromRow, Insert, Select, Update};
+use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
 use crate::models::{AuthorPaperPreview, AuthorWithCount, BasicAuthorDetails};
@@ -137,14 +136,108 @@ struct MetaOfAuthors<'a> {
     author_fks: &'a str,
 }
 
+#[derive(Select)]
+#[table("PAPER_TO_AUTHOR")]
+#[columns("COUNT(DISTINCT PAPER.SOURCE_FK)")]
+#[join("PAPER", "PAPER.PAPER_ID", "PAPER_TO_AUTHOR.PAPER_ID")]
+struct LinkedPapers {
+    author_fk: i64,
+}
+
+#[derive(Insert)]
+#[table("AUTHOR")]
+struct NewAuthor<'a> {
+    author_full_name: &'a str,
+    author_first: Option<&'a str>,
+    author_last: Option<&'a str>,
+    author_orcid: Option<&'a str>,
+}
+
+#[derive(Insert)]
+#[table("PAPER_TO_AUTHOR")]
+#[or_ignore]
+struct AuthorLink {
+    paper_id: i64,
+    author_fk: i64,
+    author_index: Option<i64>,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[columns("source_id")]
+struct SourceIdOf {
+    paper_id: i64,
+}
+
+#[derive(Update)]
+#[table("AUTHOR")]
+#[filter("AUTHOR_ORCID IS NULL")]
+struct FoundOrcid<'a> {
+    #[key]
+    author_fk: i64,
+    author_orcid: &'a str,
+}
+
+#[derive(Update)]
+#[dynamic]
+#[table("AUTHOR")]
+struct ChangedAuthor<'a> {
+    #[key]
+    author_fk: i64,
+    author_full_name: Option<&'a str>,
+    author_first: Option<&'a str>,
+    author_last: Option<&'a str>,
+    author_orcid: Option<&'a str>,
+}
+
+#[derive(Delete)]
+#[table("AUTHOR")]
+#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:author_fks))")]
+struct DeletedAuthors<'a> {
+    author_fks: &'a str,
+}
+
+#[derive(Delete)]
+#[table("PAPER_TO_AUTHOR")]
+#[filter("PAPER_ID IN (SELECT paper_id FROM papers WHERE source_id = :source_id)")]
+struct Unlinked<'a> {
+    author_fk: i64,
+    source_id: &'a str,
+}
+
+#[derive(Update)]
+#[table("PAPER_META")]
+struct NewAuthors {
+    #[key]
+    paper_id: i64,
+    authors: String,
+}
+
+/// All but the first of a paper's links to any of these authors.
+#[derive(Delete)]
+#[table("PAPER_TO_AUTHOR")]
+#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:author_fks))")]
+#[filter(
+    "PTA_FK NOT IN (SELECT MIN(PTA_FK) FROM PAPER_TO_AUTHOR \
+     WHERE AUTHOR_FK IN (SELECT value FROM json_each(:author_fks)) GROUP BY PAPER_ID)"
+)]
+struct DoubleLinks {
+    author_fks: String,
+}
+
+#[derive(Update)]
+#[table("PAPER_TO_AUTHOR")]
+#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:dups))")]
+struct Repointed<'a> {
+    author_fk: i64,
+    dups: &'a str,
+}
+
 // ── reads ─────────────────────────────────────────────────────────────────
 
 /// One author by FK, or None.
-pub fn get_author(conn: &Connection, author_id: i64) -> Result<Option<BasicAuthorDetails>> {
-    AuthorById {
-        author_fk: author_id,
-    }
-    .row(conn)
+pub fn get_author(conn: &Connection, author_fk: i64) -> Result<Option<BasicAuthorDetails>> {
+    AuthorById { author_fk }.row(conn)
 }
 
 /// `name` Some -> exact match under
@@ -210,35 +303,23 @@ pub fn list_with_paper_count(conn: &Connection, min_papers: i64) -> Result<Vec<A
 /// Latest-version active papers linked
 /// to an author, resolved via PAPER_ROOTS so a stale PAPER_TO_AUTHOR version does
 /// not hide a newer version. Ordered by title with NULLs last.
-pub fn get_paper_previews(conn: &Connection, author_id: i64) -> Result<Vec<AuthorPaperPreview>> {
-    PapersOfAuthor {
-        author_fk: author_id,
-    }
-    .rows(conn)
+pub fn get_paper_previews(conn: &Connection, author_fk: i64) -> Result<Vec<AuthorPaperPreview>> {
+    PapersOfAuthor { author_fk }.rows(conn)
 }
 
 /// Distinct paper roots linked to this author, regardless of paper status.
-pub fn count_paper_links(conn: &Connection, author_id: i64) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(DISTINCT p.SOURCE_FK) \
-         FROM PAPER_TO_AUTHOR pta \
-         JOIN PAPER p ON p.PAPER_ID = pta.PAPER_ID \
-         WHERE pta.AUTHOR_FK = ?",
-        params![author_id],
-        |r| r.get(0),
-    )?)
+pub fn count_paper_links(conn: &Connection, author_fk: i64) -> Result<i64> {
+    let count = LinkedPapers { author_fk };
+    Ok(count.scalar(conn)?.unwrap_or(0))
 }
 
 /// Other authors sharing `author_id`'s ORCID — a same-ORCID match is a near-certain
 /// duplicate. Empty if the author has no ORCID (NULL never equals NULL in SQL).
 pub fn orcid_merge_candidates(
     conn: &Connection,
-    author_id: i64,
+    author_fk: i64,
 ) -> Result<Vec<BasicAuthorDetails>> {
-    SharingOrcid {
-        author_fk: author_id,
-    }
-    .rows(conn)
+    SharingOrcid { author_fk }.rows(conn)
 }
 
 /// An ORCID-less author linked to a DOI-bearing paper, for `service::orcid_backfill`.
@@ -270,12 +351,12 @@ pub fn orcid_backfill_candidates(conn: &Connection, limit: i64) -> Result<Vec<Or
 
 /// Set `AUTHOR_ORCID` only if it's currently NULL — never overwrites a
 /// manually-set or already-harvested value. Returns whether a row changed.
-pub fn fill_orcid_if_null(conn: &Connection, author_id: i64, orcid: &str) -> Result<bool> {
-    let changed = conn.execute(
-        "UPDATE AUTHOR SET AUTHOR_ORCID = ? WHERE AUTHOR_FK = ? AND AUTHOR_ORCID IS NULL",
-        params![orcid, author_id],
-    )?;
-    Ok(changed > 0)
+pub fn fill_orcid_if_null(conn: &Connection, author_fk: i64, orcid: &str) -> Result<bool> {
+    let found = FoundOrcid {
+        author_fk,
+        author_orcid: orcid,
+    };
+    Ok(found.execute(conn)? > 0)
 }
 
 /// Plain INSERT (no dedup; the full-name index is non-unique by design).
@@ -287,11 +368,13 @@ pub fn create_author(
     last_name: Option<&str>,
     orcid: Option<&str>,
 ) -> Result<i64> {
-    conn.execute(
-        "INSERT INTO AUTHOR (AUTHOR_FULL_NAME, AUTHOR_FIRST, AUTHOR_LAST, AUTHOR_ORCID) \
-         VALUES (?, ?, ?, ?)",
-        params![full_name, first_name, last_name, orcid],
-    )?;
+    NewAuthor {
+        author_full_name: full_name,
+        author_first: first_name,
+        author_last: last_name,
+        author_orcid: orcid,
+    }
+    .execute(conn)?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -299,45 +382,28 @@ pub fn create_author(
 /// skipped. No provided field -> no-op.
 pub fn update_author(
     conn: &Connection,
-    author_id: i64,
+    author_fk: i64,
     full_name: Option<&str>,
     first_name: Option<&str>,
     last_name: Option<&str>,
     orcid: Option<&str>,
 ) -> Result<()> {
-    let mut sets: Vec<&str> = Vec::new();
-    let mut p: Vec<Value> = Vec::new();
-    for (col, val) in [
-        ("AUTHOR_FULL_NAME", full_name),
-        ("AUTHOR_FIRST", first_name),
-        ("AUTHOR_LAST", last_name),
-        ("AUTHOR_ORCID", orcid),
-    ] {
-        if let Some(v) = val.filter(|s| !s.is_empty()) {
-            sets.push(col);
-            p.push(Value::Text(v.to_string()));
-        }
+    ChangedAuthor {
+        author_fk,
+        author_full_name: full_name.filter(|s| !s.is_empty()),
+        author_first: first_name.filter(|s| !s.is_empty()),
+        author_last: last_name.filter(|s| !s.is_empty()),
+        author_orcid: orcid.filter(|s| !s.is_empty()),
     }
-    if sets.is_empty() {
-        return Ok(());
-    }
-    let assigns = sets
-        .iter()
-        .map(|c| format!("{c} = ?"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    p.push(Value::Integer(author_id));
-    conn.execute(
-        &format!("UPDATE AUTHOR SET {assigns} WHERE AUTHOR_FK = ?"),
-        params_from_iter(&p),
-    )?;
+    .execute(conn)?;
     Ok(())
 }
 
 /// Delete the AUTHOR row by FK. Fails on the FK constraint while the author is
 /// still linked via PAPER_TO_AUTHOR, so callers unlink (or merge) first.
 pub fn delete_author(conn: &Connection, author_id: i64) -> Result<()> {
-    conn.execute("DELETE FROM AUTHOR WHERE AUTHOR_FK = ?", params![author_id])?;
+    let author_fks = &list_to_sql(&[author_id]);
+    DeletedAuthors { author_fks }.execute(conn)?;
     Ok(())
 }
 
@@ -349,11 +415,12 @@ pub fn link_author_to_paper(
     paper_id: i64,
     author_index: Option<i64>,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO PAPER_TO_AUTHOR (PAPER_ID, AUTHOR_FK, AUTHOR_INDEX) \
-         VALUES (?, ?, ?)",
-        params![paper_id, author_fk, author_index],
-    )?;
+    AuthorLink {
+        paper_id,
+        author_fk,
+        author_index,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -362,21 +429,14 @@ pub fn link_author_to_paper(
 /// caller addresses any one version's id). Returns `false` when `paper_id`
 /// doesn't resolve to an active paper, so the route can 404.
 pub fn unlink_author_from_paper(conn: &Connection, author_fk: i64, paper_id: i64) -> Result<bool> {
-    let source_id: Option<String> = conn
-        .query_row(
-            "SELECT source_id FROM papers WHERE paper_id = ?",
-            params![paper_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(source_id) = source_id else {
+    let Some(source_id) = SourceIdOf { paper_id }.scalar::<String>(conn)? else {
         return Ok(false);
     };
-    conn.execute(
-        "DELETE FROM PAPER_TO_AUTHOR WHERE AUTHOR_FK = ?1 AND PAPER_ID IN \
-         (SELECT paper_id FROM papers WHERE source_id = ?2)",
-        params![author_fk, source_id],
-    )?;
+    Unlinked {
+        author_fk,
+        source_id: &source_id,
+    }
+    .execute(conn)?;
     Ok(true)
 }
 
@@ -394,20 +454,13 @@ pub fn merge_authors(
         .copied()
         .filter(|&d| d != canonical_id)
         .collect();
-    let placeholders = vec!["?"; dups.len()].join(",");
     db::transaction(conn, |tx| {
-        let canonical_row: Option<Option<String>> = tx
-            .query_row(
-                "SELECT AUTHOR_FULL_NAME FROM AUTHOR WHERE AUTHOR_FK = ?",
-                params![canonical_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(canonical_name) = canonical_row else {
+        let Some(canonical) = get_author(tx, canonical_id)? else {
             return Err(CoreError::NotFound(format!(
                 "author {canonical_id} not found"
             )));
         };
+        let canonical_name = canonical.full_name;
         if dups.is_empty() {
             return Ok(Vec::new());
         }
@@ -419,7 +472,6 @@ pub fn merge_authors(
             .map(str::to_lowercase)
             .collect();
         let canonical_lower = canonical_name.as_deref().map(str::to_lowercase);
-        let mut update_meta = tx.prepare("UPDATE PAPER_META SET AUTHORS = ? WHERE PAPER_ID = ?")?;
         for meta in (MetaOfAuthors { author_fks }).rows(tx)? {
             // NULL authors stay NULL.
             if meta.authors.is_empty() {
@@ -443,37 +495,26 @@ pub fn merge_authors(
                     merged.push(resolved);
                 }
             }
-            update_meta.execute(params![list_to_sql(&merged), meta.paper_id])?;
+            NewAuthors {
+                paper_id: meta.paper_id,
+                authors: list_to_sql(&merged),
+            }
+            .execute(tx)?;
         }
         // Collapse double-links BEFORE re-pointing: the unique
         // (PAPER_ID, AUTHOR_FK) index rejects an UPDATE that would land two
         // rows on the same pair, so keep the lowest PTA_FK per paper across
         // canonical + dups and drop the rest first.
-        let all_placeholders = vec!["?"; dups.len() + 1].join(", ");
-        tx.execute(
-            &format!(
-                "DELETE FROM PAPER_TO_AUTHOR WHERE AUTHOR_FK IN ({all_placeholders}) \
-                 AND PTA_FK NOT IN (\
-                     SELECT MIN(PTA_FK) FROM PAPER_TO_AUTHOR \
-                      WHERE AUTHOR_FK IN ({all_placeholders}) GROUP BY PAPER_ID)"
-            ),
-            params_from_iter(
-                std::iter::once(canonical_id)
-                    .chain(dups.iter().copied())
-                    .chain(std::iter::once(canonical_id))
-                    .chain(dups.iter().copied()),
-            ),
-        )?;
-        tx.execute(
-            &format!(
-                "UPDATE PAPER_TO_AUTHOR SET AUTHOR_FK = ? WHERE AUTHOR_FK IN ({placeholders})"
-            ),
-            params_from_iter(std::iter::once(canonical_id).chain(dups.iter().copied())),
-        )?;
-        tx.execute(
-            &format!("DELETE FROM AUTHOR WHERE AUTHOR_FK IN ({placeholders})"),
-            params_from_iter(dups.iter().copied()),
-        )?;
+        DoubleLinks {
+            author_fks: list_to_sql(&[&dups[..], &[canonical_id]].concat()),
+        }
+        .execute(tx)?;
+        Repointed {
+            author_fk: canonical_id,
+            dups: author_fks,
+        }
+        .execute(tx)?;
+        DeletedAuthors { author_fks }.execute(tx)?;
         Ok(existing.into_iter().map(|(fk, _)| fk).collect())
     })
 }
@@ -482,6 +523,7 @@ pub fn merge_authors(
 mod tests {
     use super::*;
     use crate::storage::{db::open_in_memory, init_db};
+    use rusqlite::params;
 
     // Seeds one active paper root with two authors linked, returns (paper_id, a1, a2).
     fn seed(conn: &Connection) -> (i64, i64, i64) {

@@ -1,8 +1,8 @@
 //! Full-text storage and FTS index maintenance, plus the TeX-source backfill
 //! candidate queries.
 
-use junc_opt::Select;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use junc_opt::{Delete, Insert, Select, Update};
+use rusqlite::{Connection, Transaction};
 
 use crate::error::Result;
 use crate::storage::db::{list_to_sql, transaction};
@@ -12,24 +12,80 @@ use crate::storage::query::DbStatement;
 // source_id/version are UNINDEXED (display/join only).
 // init_db always creates papers_fts, so a DELETE/INSERT against it cannot miss.
 
-/// Rows the backfill works on, oldest-published first, each with how many there
-/// are: latest-version active papers with no full text whose id prefix and URL
-/// marker match one `served` pair.
+/// A read of the rows the backfill works on: latest-version active papers with no
+/// full text whose id prefix and URL marker match one `served` pair.
 /// GLOB, not LIKE: LIKE is ASCII-case-insensitive.
-#[derive(Select)]
-#[table("latest_papers")]
-#[columns("COUNT(*) OVER ()", "source_id")]
-#[row((i64, String))]
-#[filter("COALESCE(downloaded_source, 0) = 0")]
+macro_rules! backfill {
+    ($name:ident, $(#[$($read:tt)*])*) => {
+        #[derive(Select)]
+        #[table("latest_papers")]
+        $(#[$($read)*])*
+        #[filter("COALESCE(downloaded_source, 0) = 0")]
+        #[filter(
+            "EXISTS (WITH pair AS MATERIALIZED (SELECT (value ->> 0) || '*' AS ids, \
+             '*' || (value ->> 1) || '*' AS urls FROM json_each(:served)) \
+             SELECT 1 FROM pair WHERE source_id GLOB ids AND url GLOB urls)"
+        )]
+        struct $name {
+            served: String,
+        }
+    };
+}
+backfill!(Backfill, #[columns("source_id")] #[order_by("+published", "source_id")]);
+backfill!(BackfillCount, #[columns("COUNT(*)")]);
+
+#[derive(Insert)]
+#[table("papers_fts")]
+#[from("paper_index_text", "source_id, version, full_text")]
+#[set("rowid", "paper_id")]
+#[filter("source_id = :source_id")]
+struct IndexedLineage<'a> {
+    source_id: &'a str,
+}
+
+/// Through PAPER (served by `idx_paper_source_fk_version`), so renamed and
+/// transplanted rows are found whatever source_id string they carry.
+#[derive(Delete)]
+#[table("papers_fts")]
 #[filter(
-    "EXISTS (SELECT 1 FROM json_each(:served) WHERE source_id GLOB (value ->> 0) || '*' \
-     AND url GLOB '*' || (value ->> 1) || '*')"
+    "rowid IN (SELECT PAPER_ID FROM PAPER \
+     WHERE SOURCE_FK = (SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = :source_id))"
 )]
-#[order_by("published", "source_id")]
-struct Backfill {
-    served: String,
-    #[limit]
-    limit: i64,
+pub(super) struct UnindexedLineage<'a> {
+    pub source_id: &'a str,
+}
+
+#[derive(Update)]
+#[table("PAPER_META")]
+#[set("DOWNLOADED_SOURCE", "1")]
+struct FetchedText<'a> {
+    #[key]
+    paper_id: i64,
+    full_text: Option<&'a str>,
+}
+
+#[derive(Select)]
+#[table("PAPER")]
+#[columns("PAPER_ID")]
+struct IdOfVersion<'a> {
+    source_id: &'a str,
+    version: i64,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[columns("full_text IS NOT NULL AND full_text != ''")]
+struct HasFullText<'a> {
+    source_id: &'a str,
+    version: i64,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[columns("full_text")]
+struct FullText<'a> {
+    source_id: &'a str,
+    version: i64,
 }
 
 /// SOURCE_IDs of those rows, oldest-published first. Ids ONLY: `list_papers`
@@ -40,36 +96,24 @@ pub fn full_text_backfill_candidates(
     served: &[(&str, &str)],
 ) -> Result<Vec<String>> {
     let served = list_to_sql(served);
-    let found = Backfill { served, limit: -1 }.rows(conn)?;
-    Ok(found.into_iter().map(|(_, id)| id).collect())
+    Backfill { served }.scalars(conn)
 }
 
 /// How many papers `full_text_backfill_candidates` would return, without
 /// materialising an id per row — the backlog readout polls this.
 pub fn full_text_backfill_count(conn: &Connection, served: &[(&str, &str)]) -> Result<i64> {
     let served = list_to_sql(served);
-    Ok(Backfill { served, limit: 1 }.scalar(conn)?.unwrap_or(0))
+    Ok(BackfillCount { served }.scalar(conn)?.unwrap_or(0))
 }
 
 /// Re-derive a lineage's FTS rows from `paper_index_text` (dropped when the
 /// view yields nothing) — the same derivation the PAPER_META triggers run, so
 /// the paths can't disagree. Only for writes no trigger sees: a SOURCE_ID
 /// rename, an undelete, a merge; FULL_TEXT writers are covered by trigger
-/// already. The DELETE routes through PAPER (served by
-/// `idx_paper_source_fk_version`) so renamed/transplanted rows are still found
-/// by rowid whatever source_id string they carry.
+/// already.
 pub(super) fn refresh_fts(tx: &Transaction, source_id: &str) -> Result<()> {
-    tx.execute(
-        "DELETE FROM papers_fts \
-         WHERE rowid IN (SELECT PAPER_ID FROM PAPER \
-                         WHERE SOURCE_FK = (SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = ?))",
-        [source_id],
-    )?;
-    tx.execute(
-        "INSERT INTO papers_fts(rowid, source_id, version, full_text) \
-         SELECT paper_id, source_id, version, full_text FROM paper_index_text WHERE source_id = ?",
-        [source_id],
-    )?;
+    UnindexedLineage { source_id }.execute(tx)?;
+    IndexedLineage { source_id }.execute(tx)?;
     Ok(())
 }
 
@@ -83,18 +127,14 @@ pub fn set_full_text(
     full_text: Option<&str>,
 ) -> Result<()> {
     transaction(conn, |tx| {
-        let pid: Option<i64> = tx
-            .query_row(
-                "SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ? AND VERSION = ?",
-                params![source_id, version],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(pid) = pid else { return Ok(()) };
-        tx.execute(
-            "UPDATE PAPER_META SET FULL_TEXT = ?, DOWNLOADED_SOURCE = 1 WHERE PAPER_ID = ?",
-            params![full_text, pid],
-        )?;
+        let Some(paper_id) = (IdOfVersion { source_id, version }).scalar(tx)? else {
+            return Ok(());
+        };
+        FetchedText {
+            paper_id,
+            full_text,
+        }
+        .execute(tx)?;
         Ok(())
     })
 }
@@ -103,29 +143,16 @@ pub fn set_full_text(
 /// commit-time guard that keeps an empty re-fetch from erasing an indexed one.
 /// One boolean column: the body can run to megabytes and no caller wants it.
 pub fn has_full_text(conn: &Connection, source_id: &str, version: i64) -> Result<bool> {
-    Ok(conn
-        .query_row(
-            "SELECT full_text IS NOT NULL AND full_text != '' FROM papers \
-             WHERE source_id = ? AND version = ?",
-            params![source_id, version],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(false))
+    let found = HasFullText { source_id, version }.scalar(conn)?;
+    Ok(found.unwrap_or(false))
 }
 
 /// One active version's stored TeX body, `None` when the version isn't stored
 /// (or the root is trashed — inherited from `papers`). The full-text-diff
 /// endpoint is the caller; `PaperDetails` reads never select the body.
 pub fn get_full_text(conn: &Connection, source_id: &str, version: i64) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT full_text FROM papers WHERE source_id = ? AND version = ?",
-            params![source_id, version],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten())
+    let found = FullText { source_id, version }.scalar(conn)?;
+    Ok(found.flatten())
 }
 
 #[cfg(test)]

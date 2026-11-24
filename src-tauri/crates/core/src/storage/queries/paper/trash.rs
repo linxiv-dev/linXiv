@@ -2,7 +2,7 @@
 
 use chrono::{NaiveDate, NaiveDateTime};
 use junc_opt::{FromRow, Select};
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
@@ -11,7 +11,8 @@ use crate::storage::db::{
 };
 use crate::storage::query::DbStatement;
 
-use super::fts::refresh_fts;
+use super::fts::{refresh_fts, UnindexedLineage};
+use super::roots::{DeletedRoot, NewStatus, RootStatus};
 
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
@@ -27,35 +28,26 @@ struct DeletedIds {
 #[order_by("deleted_at DESC")]
 struct DeletedPapers;
 
-/// Latest-version PDF_PATH for a paper (helper for the delete fns).
-fn latest_pdf_path(tx: &Transaction, source_id: &str) -> Result<Option<String>> {
-    Ok(tx
-        .query_row(
-            "SELECT PDF_PATH FROM PAPER_META WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ? ORDER BY VERSION DESC LIMIT 1)",
-            [source_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
+/// Latest-version PDF_PATH for a paper.
+#[derive(Select)]
+#[table("PAPER_META")]
+#[columns("PDF_PATH")]
+#[filter(
+    "PAPER_ID IN (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = :source_id \
+     ORDER BY VERSION DESC LIMIT 1)"
+)]
+struct LatestPdf<'a> {
+    source_id: &'a str,
 }
 
 /// STATUS='deleted', drop the FTS entry. Returns the stored PDF_PATH so the
 /// caller can unlink the file (filesystem side-effects are service-layer).
 pub fn soft_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Option<String>> {
     transaction(conn, |tx| {
-        let path = latest_pdf_path(tx, source_id)?;
-        tx.execute(
-            "DELETE FROM papers_fts \
-             WHERE rowid IN (SELECT PAPER_ID FROM PAPER \
-                             WHERE SOURCE_FK = (SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = ?))",
-            [source_id],
-        )?;
-        tx.execute(
-            "UPDATE PAPER_ROOTS SET STATUS = 'deleted', DELETED_AT = datetime('now'), \
-             UPDATED_AT = datetime('now') WHERE SOURCE_ID = ?",
-            [source_id],
-        )?;
+        let path = LatestPdf { source_id }.scalar(tx)?.flatten();
+        UnindexedLineage { source_id }.execute(tx)?;
+        let status = "deleted";
+        NewStatus { source_id, status }.execute(tx)?;
         Ok(path)
     })
 }
@@ -64,21 +56,11 @@ pub fn soft_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Optio
 /// `soft_delete_paper` dropped. Returns the stored PDF_PATH (the file may be gone).
 pub fn restore_paper(conn: &mut Connection, source_id: &str) -> Result<Option<String>> {
     transaction(conn, |tx| {
-        let path: Option<Option<String>> = tx
-            .query_row(
-                "SELECT PDF_PATH FROM PAPER_META WHERE PAPER_ID IN \
-                 (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ? ORDER BY VERSION DESC LIMIT 1)",
-                [source_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        tx.execute(
-            "UPDATE PAPER_ROOTS SET STATUS = 'active', DELETED_AT = NULL, \
-             UPDATED_AT = datetime('now') WHERE SOURCE_ID = ?",
-            [source_id],
-        )?;
+        let path = LatestPdf { source_id }.scalar(tx)?.flatten();
+        let status = "active";
+        NewStatus { source_id, status }.execute(tx)?;
         refresh_fts(tx, source_id)?;
-        Ok(path.flatten())
+        Ok(path)
     })
 }
 
@@ -87,30 +69,19 @@ pub fn restore_paper(conn: &mut Connection, source_id: &str) -> Result<Option<St
 /// PDF_PATH for the caller to unlink.
 pub fn hard_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Option<String>> {
     transaction(conn, |tx| {
-        let path = latest_pdf_path(tx, source_id)?;
+        let path = LatestPdf { source_id }.scalar(tx)?.flatten();
         // Before the root goes: the FTS delete resolves rowids through the
         // root's SOURCE_FK.
-        tx.execute(
-            "DELETE FROM papers_fts \
-             WHERE rowid IN (SELECT PAPER_ID FROM PAPER \
-                             WHERE SOURCE_FK = (SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = ?))",
-            [source_id],
-        )?;
-        tx.execute("DELETE FROM PAPER_ROOTS WHERE SOURCE_ID = ?", [source_id])?;
+        UnindexedLineage { source_id }.execute(tx)?;
+        DeletedRoot { source_id }.execute(tx)?;
         Ok(path)
     })
 }
 
 /// True if a PAPER_ROOTS row exists with STATUS='deleted'.
 pub fn is_paper_deleted(conn: &Connection, source_id: &str) -> Result<bool> {
-    let row: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM PAPER_ROOTS WHERE SOURCE_ID = ? AND STATUS = 'deleted'",
-            [source_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(row.is_some())
+    let root = RootStatus { source_id }.row(conn)?;
+    Ok(root.is_some_and(|(_, status)| status == "deleted"))
 }
 
 /// Which of `source_ids` are soft-deleted — the batched sibling of

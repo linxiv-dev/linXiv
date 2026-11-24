@@ -3,14 +3,150 @@
 //! is the one transaction re-pointing every dependent row and deleting the loser.
 //! Winner metadata is canonical; tags union, PDFs adopt.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use junc_opt::{Delete, Select, Update};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::{CoreError, Result};
-use crate::storage::db::{list_from_sql, list_to_sql, transaction};
+use crate::storage::db::{list_to_sql, transaction};
+use crate::storage::queries::project::{get_paper_project_fks, RemovedMembers};
+use crate::storage::query::DbStatement;
 
-use super::fts::refresh_fts;
-use super::write::sync_paper_tags_for_versions;
+use super::fts::{refresh_fts, UnindexedLineage};
+use super::roots::{DeletedRoot, RootByFk};
+use super::write::{store_tags, NewRepair, Tags, VersionsOfRoot};
+
+#[derive(Select)]
+#[table("PROJECT_TO_PAPER")]
+#[columns("PROJECT_FK")]
+#[join("PROJECT", "PROJECT.PROJECT_FK", "PROJECT_TO_PAPER.PROJECT_FK")]
+#[filter("SHARE_ID IS NOT NULL AND SHARE_ID != ''")]
+struct SharedProjectsOf {
+    source_fk: i64,
+}
+
+#[derive(Select)]
+#[table("PAPER")]
+#[columns("VERSION", "PAPER_META.PDF_PATH")]
+#[row((i64, Option<String>))]
+#[order_by("VERSION")]
+struct PdfsOfRoot {
+    source_fk: i64,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[row(Tags)]
+#[order_by("version DESC")]
+struct TagsOfRoot {
+    source_fk: i64,
+}
+
+#[derive(Select)]
+#[table("SEARCH_STATE")]
+#[columns("SAVED_IDS_JSON")]
+#[filter("ID = 1")]
+struct SavedIds;
+
+#[derive(Update)]
+#[table("SEARCH_STATE")]
+#[filter("ID = 1")]
+struct NewSavedIds {
+    saved_ids_json: String,
+}
+
+#[derive(Update)]
+#[table("NOTE")]
+struct RepinnedNotes {
+    #[column("PAPER_ID_FK")]
+    winner: i64,
+    #[key]
+    #[column("PAPER_ID_FK")]
+    loser: i64,
+}
+
+/// The loser's rows of a table become the winner's.
+macro_rules! moved {
+    ($name:ident, $(#[$($attr:tt)*])*) => {
+        #[derive(Update)]
+        $(#[$($attr)*])*
+        struct $name {
+            #[column("SOURCE_FK")]
+            winner: i64,
+            #[key]
+            #[column("SOURCE_FK")]
+            loser: i64,
+        }
+    };
+}
+moved!(MovedNotes, #[table("NOTE")]);
+moved!(MovedAnnotations, #[table("ANNOTATION")]);
+moved!(MovedStatuses, #[table("PAPER_TO_READING")]);
+moved!(
+    MovedMembers,
+    #[table("PROJECT_TO_PAPER")]
+    #[set("UPDATED_AT", "datetime('now')")]
+);
+// Where the winner is a member without a status. Re-key only; the status is
+// unchanged, so UPDATED_AT stays.
+moved!(
+    AdoptedStatuses,
+    #[table("PAPER_TO_READING")]
+    #[filter("PROJECT_FK IN (SELECT PROJECT_FK FROM PROJECT_TO_PAPER WHERE SOURCE_FK = :winner)")]
+    #[filter("PROJECT_FK NOT IN (SELECT PROJECT_FK FROM PAPER_TO_READING WHERE SOURCE_FK = :winner)")]
+);
+
+#[derive(Update)]
+#[table("PAPER")]
+#[set("UPDATED_AT", "datetime('now')")]
+struct Transplanted<'a> {
+    source_id: &'a str,
+    #[column("SOURCE_FK")]
+    winner: i64,
+    #[key]
+    #[column("SOURCE_FK")]
+    loser: i64,
+    #[key]
+    version: i64,
+}
+
+/// An adopted file counts as an update, a cleared pointer doesn't.
+#[derive(Update)]
+#[table("PAPER")]
+#[set("UPDATED_AT", "iif(:has_pdf, datetime('now'), UPDATED_AT)")]
+struct MergedPdf {
+    #[key]
+    source_fk: i64,
+    #[key]
+    version: i64,
+    #[column("HAS_PDF")]
+    has_pdf: bool,
+}
+
+#[derive(Update)]
+#[table("PAPER_META")]
+#[filter(
+    "PAPER_ID IN (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = :winner AND VERSION = :version)"
+)]
+struct MergedPath<'a> {
+    winner: i64,
+    version: i64,
+    pdf_path: Option<&'a str>,
+}
+
+#[derive(Delete)]
+#[table("VERSION_CHECK")]
+struct ForgottenCheck {
+    source_fk: i64,
+}
+
+#[derive(Update)]
+#[table("PAPER_ROOTS")]
+#[set("UPDATED_AT", "datetime('now')")]
+struct TouchedRoot {
+    #[key]
+    source_fk: i64,
+}
 
 /// What happens to one loser version, decided by [`merge_plan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,13 +203,9 @@ pub struct MergeStats {
 
 /// A root's (id, status), or a typed miss.
 fn require_root(conn: &Connection, source_fk: i64) -> Result<(String, String)> {
-    conn.query_row(
-        "SELECT SOURCE_ID, STATUS FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
-        [source_fk],
-        |r| r.try_into(),
-    )
-    .optional()?
-    .ok_or_else(|| CoreError::PaperNotFound(source_fk.to_string()))
+    RootByFk { source_fk }
+        .row(conn)?
+        .ok_or_else(|| CoreError::PaperNotFound(source_fk.to_string()))
 }
 
 /// Non-empty stored PDF path for a version, if any — NULL and `''` both
@@ -88,14 +220,10 @@ fn stored_pdf(path: Option<String>) -> Option<String> {
 fn ensure_loser_not_shared(conn: &Connection, loser_fk: i64, loser_id: &str) -> Result<()> {
     // Any status: a trashed project keeps its SHARE_ID and can be restored,
     // so its peers' docs still carry the member list.
-    let loser_shared: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM PROJECT_TO_PAPER ptp \
-         JOIN PROJECT pr ON pr.PROJECT_FK = ptp.PROJECT_FK \
-         WHERE ptp.SOURCE_FK = ? AND pr.SHARE_ID IS NOT NULL AND pr.SHARE_ID != '')",
-        [loser_fk],
-        |r| r.get(0),
-    )?;
-    if loser_shared {
+    let shared = SharedProjectsOf {
+        source_fk: loser_fk,
+    };
+    if shared.scalar::<i64>(conn)?.is_some() {
         return Err(CoreError::Conflict(format!(
             "Cannot merge {loser_id:?} away: it belongs to a shared project, and peers' \
              sync docs would re-create it. Remove it from the shared project first."
@@ -105,14 +233,11 @@ fn ensure_loser_not_shared(conn: &Connection, loser_fk: i64, loser_id: &str) -> 
 }
 
 /// A root's (VERSION, PDF_PATH) rows, ascending — the drift check's unit.
-fn version_snapshot(conn: &Connection, source_fk: i64) -> Result<Vec<(i64, Option<String>)>> {
-    let mut stmt = conn.prepare(
-        "SELECT p.VERSION, m.PDF_PATH FROM PAPER p \
-         LEFT JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-         WHERE p.SOURCE_FK = ? ORDER BY p.VERSION ASC",
-    )?;
-    let rows = stmt.query_map([source_fk], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+pub(super) fn version_snapshot(
+    conn: &Connection,
+    source_fk: i64,
+) -> Result<Vec<(i64, Option<String>)>> {
+    PdfsOfRoot { source_fk }.rows(conn)
 }
 
 /// Classify every loser version against the winner's version set. Read-only.
@@ -201,20 +326,14 @@ pub fn merge_paper_roots(
     plan: &MergePlan,
     version_pdf_paths: &[(i64, String)],
 ) -> Result<MergeStats> {
-    let new_path = |version: i64| -> Option<&str> {
-        version_pdf_paths
-            .iter()
-            .find(|(v, _)| *v == version)
-            .map(|(_, p)| p.as_str())
-    };
     transaction(conn, |tx| {
         tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
         let mut stats = MergeStats::default();
-        let (w, l) = (plan.winner_fk, plan.loser_fk);
+        let (winner, loser) = (plan.winner_fk, plan.loser_fk);
 
         // Re-check every plan-time premise: the plan ran outside this
         // transaction, and the import lock doesn't cover other processes.
-        for (fk, id) in [(w, &plan.winner_id), (l, &plan.loser_id)] {
+        for (fk, id) in [(winner, &plan.winner_id), (loser, &plan.loser_id)] {
             let (cur_id, status) = require_root(tx, fk)?;
             if cur_id != *id || status != "active" {
                 return Err(CoreError::Conflict(format!(
@@ -222,9 +341,9 @@ pub fn merge_paper_roots(
                 )));
             }
         }
-        ensure_loser_not_shared(tx, l, &plan.loser_id)?;
-        if version_snapshot(tx, l)? != plan.loser_snapshot
-            || version_snapshot(tx, w)? != plan.winner_snapshot
+        ensure_loser_not_shared(tx, loser, &plan.loser_id)?;
+        if version_snapshot(tx, loser)? != plan.loser_snapshot
+            || version_snapshot(tx, winner)? != plan.winner_snapshot
         {
             return Err(CoreError::Conflict(format!(
                 "Paper {:?} or {:?} gained or lost versions (or a PDF was attached) while \
@@ -234,148 +353,94 @@ pub fn merge_paper_roots(
         }
 
         // 1. Re-pin notes pinned to collapsing loser versions.
+        let loser_rows = VersionsOfRoot { source_fk: loser }.rows(tx)?;
+        let winner_rows = VersionsOfRoot { source_fk: winner }.rows(tx)?;
+        let id_of = |rows: &[(i64, i64)], version: i64| {
+            let row = rows.iter().find(|(_, v)| *v == version);
+            row.map(|(paper_id, _)| *paper_id)
+        };
         for action in &plan.actions {
             let (VersionAction::AdoptPdf { version, .. } | VersionAction::Collapse { version, .. }) =
                 action
             else {
                 continue;
             };
-            let ids: Option<(i64, i64)> = tx
-                .query_row(
-                    "SELECT lp.PAPER_ID, wp.PAPER_ID FROM PAPER lp, PAPER wp \
-                     WHERE lp.SOURCE_FK = ?1 AND wp.SOURCE_FK = ?2 \
-                       AND lp.VERSION = ?3 AND wp.VERSION = ?3",
-                    params![l, w, version],
-                    |r| r.try_into(),
-                )
-                .optional()?;
-            if let Some((loser_pid, winner_pid)) = ids {
-                tx.execute(
-                    "UPDATE NOTE SET PAPER_ID_FK = ? WHERE PAPER_ID_FK = ?",
-                    params![winner_pid, loser_pid],
-                )?;
+            if let (Some(loser), Some(winner)) =
+                (id_of(&loser_rows, *version), id_of(&winner_rows, *version))
+            {
+                RepinnedNotes { winner, loser }.execute(tx)?;
             }
         }
 
         // 2. Root-level children.
-        stats.notes_moved =
-            tx.execute("UPDATE NOTE SET SOURCE_FK = ? WHERE SOURCE_FK = ?", [w, l])?;
-        stats.annotations_moved = tx.execute(
-            "UPDATE ANNOTATION SET SOURCE_FK = ? WHERE SOURCE_FK = ?",
-            [w, l],
-        )?;
+        stats.notes_moved = MovedNotes { winner, loser }.execute(tx)?;
+        stats.annotations_moved = MovedAnnotations { winner, loser }.execute(tx)?;
 
         // 3 + 4. Memberships and reading status.
-        stats.reading_statuses_moved = tx.execute(
-            // Re-key only; the status is unchanged, so UPDATED_AT stays.
-            "UPDATE PAPER_TO_READING SET SOURCE_FK = ?1 \
-             WHERE SOURCE_FK = ?2 \
-               AND PROJECT_FK IN (SELECT PROJECT_FK FROM PROJECT_TO_PAPER WHERE SOURCE_FK = ?1) \
-               AND PROJECT_FK NOT IN (SELECT PROJECT_FK FROM PAPER_TO_READING WHERE SOURCE_FK = ?1)",
-            [w, l],
-        )?;
-        stats.memberships_collapsed = tx.execute(
-            "DELETE FROM PROJECT_TO_PAPER WHERE SOURCE_FK = ?2 \
-             AND PROJECT_FK IN (SELECT PROJECT_FK FROM PROJECT_TO_PAPER WHERE SOURCE_FK = ?1)",
-            [w, l],
-        )?;
+        stats.reading_statuses_moved = AdoptedStatuses { winner, loser }.execute(tx)?;
+        stats.memberships_collapsed = RemovedMembers {
+            project_fks: list_to_sql(&get_paper_project_fks(tx, winner)?),
+            source_fks: list_to_sql(&[loser]),
+        }
+        .execute(tx)?;
         // Disjoint projects: status child first, then the membership parent.
-        stats.reading_statuses_moved += tx.execute(
-            "UPDATE PAPER_TO_READING SET SOURCE_FK = ?1 WHERE SOURCE_FK = ?2",
-            [w, l],
-        )?;
-        stats.memberships_moved = tx.execute(
-            "UPDATE PROJECT_TO_PAPER SET SOURCE_FK = ?1, UPDATED_AT = datetime('now') \
-             WHERE SOURCE_FK = ?2",
-            [w, l],
-        )?;
+        stats.reading_statuses_moved += MovedStatuses { winner, loser }.execute(tx)?;
+        stats.memberships_moved = MovedMembers { winner, loser }.execute(tx)?;
 
         // Tag lists must be read BEFORE the loser loses its rows.
-        let read_tags = |fk: i64| -> Result<Vec<String>> {
-            Ok(tx
-                .query_row(
-                    "SELECT m.TAGS FROM PAPER p JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-                     WHERE p.SOURCE_FK = ? ORDER BY p.VERSION DESC LIMIT 1",
-                    [fk],
-                    |r| Ok(list_from_sql(r.get_ref(0)?)?),
-                )
-                .optional()?
-                .unwrap_or_default())
-        };
         // Case-insensitive dedup: idx_tag_label_unique is NOCASE, so "ML"
         // and "ml" are one TAG_FK — treating them as distinct would write
         // duplicate PAPER_TO_TAG rows for one logical tag.
-        let mut merged_tags = read_tags(w)?;
-        for t in read_tags(l)? {
+        let tags_of = |source_fk| TagsOfRoot { source_fk }.row(tx);
+        let mut merged_tags = tags_of(winner)?.unwrap_or_default().tags;
+        for t in tags_of(loser)?.unwrap_or_default().tags {
             if !merged_tags.iter().any(|m| m.eq_ignore_ascii_case(&t)) {
                 stats.tags_added.push(t.clone());
                 merged_tags.push(t);
             }
         }
 
-        // 5. Transplants.
-        for action in &plan.actions {
-            let VersionAction::Transplant { version, .. } = action else {
-                continue;
-            };
-            tx.execute(
-                "UPDATE PAPER SET SOURCE_ID = ?1, SOURCE_FK = ?2, UPDATED_AT = datetime('now') \
-                 WHERE SOURCE_FK = ?3 AND VERSION = ?4",
-                params![plan.winner_id, w, l, version],
-            )?;
-            match new_path(*version) {
-                Some(p) => tx.execute(
-                    "UPDATE PAPER_META SET PDF_PATH = ?1 WHERE PAPER_ID IN \
-                     (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ?2 AND VERSION = ?3)",
-                    params![p, w, version],
-                )?,
-                // File was missing on disk: clear the stale pointer.
-                None => {
-                    tx.execute(
-                        "UPDATE PAPER_META SET PDF_PATH = NULL WHERE PAPER_ID IN \
-                         (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ?1 AND VERSION = ?2)",
-                        params![w, version],
-                    )?;
-                    tx.execute(
-                        "UPDATE PAPER SET HAS_PDF = 0 WHERE SOURCE_FK = ?1 AND VERSION = ?2",
-                        params![w, version],
-                    )?
+        // Without a path the file was missing on disk, and the stale pointer is
+        // cleared.
+        let store_path = |version: i64, adopted: bool| -> Result<()> {
+            let mut paths = version_pdf_paths.iter();
+            let pdf_path = paths.find(|(v, _)| *v == version).map(|(_, p)| p.as_str());
+            MergedPath {
+                winner,
+                version,
+                pdf_path,
+            }
+            .execute(tx)?;
+            let has_pdf = pdf_path.is_some();
+            if adopted || !has_pdf {
+                MergedPdf {
+                    source_fk: winner,
+                    version,
+                    has_pdf,
                 }
-            };
-            stats.versions_transplanted += 1;
-        }
+                .execute(tx)?;
+            }
+            Ok(())
+        };
 
-        // 6. Adoptions. No rename for this version means the loser's file was
-        // gone too — clear the winner's (ghost or NULL) pointer, mirroring the
-        // Transplant branch, instead of leaving a stale path behind.
+        // 5 + 6. Transplants and adoptions. No rename for an adopted version means
+        // the loser's file was gone too: its (ghost or NULL) pointer is cleared,
+        // as a transplant's is.
         for action in &plan.actions {
-            let VersionAction::AdoptPdf { version, .. } = action else {
-                continue;
-            };
-            match new_path(*version) {
-                Some(p) => {
-                    tx.execute(
-                        "UPDATE PAPER_META SET PDF_PATH = ?1 WHERE PAPER_ID IN \
-                         (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ?2 AND VERSION = ?3)",
-                        params![p, w, version],
-                    )?;
-                    tx.execute(
-                        "UPDATE PAPER SET HAS_PDF = 1, UPDATED_AT = datetime('now') \
-                         WHERE SOURCE_FK = ?1 AND VERSION = ?2",
-                        params![w, version],
-                    )?;
+            match action {
+                VersionAction::Transplant { version, .. } => {
+                    Transplanted {
+                        source_id: &plan.winner_id,
+                        winner,
+                        loser,
+                        version: *version,
+                    }
+                    .execute(tx)?;
+                    store_path(*version, false)?;
+                    stats.versions_transplanted += 1;
                 }
-                None => {
-                    tx.execute(
-                        "UPDATE PAPER_META SET PDF_PATH = NULL WHERE PAPER_ID IN \
-                         (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ?1 AND VERSION = ?2)",
-                        params![w, version],
-                    )?;
-                    tx.execute(
-                        "UPDATE PAPER SET HAS_PDF = 0 WHERE SOURCE_FK = ?1 AND VERSION = ?2",
-                        params![w, version],
-                    )?;
-                }
+                VersionAction::AdoptPdf { version, .. } => store_path(*version, true)?,
+                VersionAction::Collapse { .. } => {}
             }
         }
         stats.versions_collapsed = plan
@@ -386,35 +451,19 @@ pub fn merge_paper_roots(
 
         // 7. Tag union across every surviving version (both halves of dual
         // tag storage; transplanted rows get the winner SOURCE_ID re-synced).
-        tx.execute(
-            "UPDATE PAPER_META SET TAGS = ?1 WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ?2)",
-            params![list_to_sql(&merged_tags), w],
-        )?;
-        let winner_rows: Vec<(i64, i64)> = {
-            let mut stmt = tx.prepare("SELECT PAPER_ID, VERSION FROM PAPER WHERE SOURCE_FK = ?")?;
-            let rows = stmt.query_map([w], |r| r.try_into())?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        sync_paper_tags_for_versions(tx, &winner_rows, &plan.winner_id, Some(&merged_tags))?;
+        let winner_rows = VersionsOfRoot { source_fk: winner }.rows(tx)?;
+        store_tags(tx, &winner_rows, &plan.winner_id, &merged_tags)?;
 
         // VERSION_CHECK: the loser's row dies with its root (cascade), but the
         // winner's NEW_VERSION was computed against a version series the
         // transplants may just have changed — drop it and let the next check
         // re-derive rather than surface a stale "new version" pill.
-        tx.execute("DELETE FROM VERSION_CHECK WHERE SOURCE_FK = ?", [w])?;
+        ForgottenCheck { source_fk: winner }.execute(tx)?;
 
         // SEARCH_STATE saved-ids (the Search page's "already saved" checkmarks)
         // durably hold source_id strings with no FK: rewrite the loser's id to
         // the winner's so the mark survives the merge instead of dangling.
-        let saved: Option<String> = tx
-            .query_row(
-                "SELECT SAVED_IDS_JSON FROM SEARCH_STATE WHERE ID = 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(json) = saved {
+        if let Some(json) = SavedIds.scalar::<String>(tx)? {
             if let Ok(serde_json::Value::Array(ids)) = serde_json::from_str(&json) {
                 let mut out: Vec<serde_json::Value> = Vec::with_capacity(ids.len());
                 for v in ids {
@@ -428,32 +477,25 @@ pub fn merge_paper_roots(
                         out.push(mapped);
                     }
                 }
-                tx.execute(
-                    "UPDATE SEARCH_STATE SET SAVED_IDS_JSON = ? WHERE ID = 1",
-                    [serde_json::Value::Array(out).to_string()],
-                )?;
+                let saved_ids_json = serde_json::Value::Array(out).to_string();
+                NewSavedIds { saved_ids_json }.execute(tx)?;
             }
         }
 
         // Ledger trail: the loser id's disappearance is findable afterwards.
-        tx.execute(
-            "INSERT INTO PAPER_REPAIRS (OLD_SOURCE_ID, NEW_SOURCE_ID, ACTOR) \
-             VALUES (?1, ?2, 'merge')",
-            params![plan.loser_id, plan.winner_id],
-        )?;
+        NewRepair {
+            old_source_id: &plan.loser_id,
+            new_source_id: &plan.winner_id,
+            actor: "merge",
+        }
+        .execute(tx)?;
 
         // 8 + 9. FTS, then the loser root (cascade collapses its leftover rows).
-        tx.execute(
-            "DELETE FROM papers_fts \
-             WHERE rowid IN (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ?)",
-            [l],
-        )?;
-        tx.execute("DELETE FROM PAPER_ROOTS WHERE SOURCE_FK = ?", [l])?;
+        let source_id = plan.loser_id.as_str();
+        UnindexedLineage { source_id }.execute(tx)?;
+        DeletedRoot { source_id }.execute(tx)?;
         refresh_fts(tx, &plan.winner_id)?;
-        tx.execute(
-            "UPDATE PAPER_ROOTS SET UPDATED_AT = datetime('now') WHERE SOURCE_FK = ?",
-            [w],
-        )?;
+        TouchedRoot { source_fk: winner }.execute(tx)?;
         Ok(stats)
     })
 }
@@ -887,6 +929,21 @@ mod tests {
             0,
             "orphaned PAPER_META rows"
         );
+    }
+
+    #[test]
+    fn merge_keeps_tags_when_the_newest_version_has_no_meta() {
+        let mut conn = db();
+        let (w, l) = loaded_fixture(&conn);
+        conn.execute(
+            "DELETE FROM PAPER_META WHERE PAPER_ID IN \
+             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ? AND VERSION = 2)",
+            [l],
+        )
+        .unwrap();
+        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
+        let stats = merge_paper_roots(&mut conn, &plan, &[]).unwrap();
+        assert_eq!(stats.tags_added, vec!["vision".to_string()]);
     }
 
     #[test]

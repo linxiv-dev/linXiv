@@ -2093,6 +2093,8 @@ impl Schema {
         }
         let bad = |e: rusqlite::Error| fail(format!("the schema at {shown} didn't load: {e}"));
         let db = rusqlite::Connection::open_in_memory().map_err(bad)?;
+        // the unique index a foreign key needs may come from elsewhere
+        db.execute_batch("PRAGMA foreign_keys = OFF").map_err(bad)?;
         let files: Vec<String> = pending.iter().map(|(file, _)| file.clone()).collect();
 
         // A file may need one that sorts after it (a trigger on a later

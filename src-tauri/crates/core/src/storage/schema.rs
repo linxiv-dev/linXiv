@@ -1,9 +1,22 @@
 //! Schema DDL. Plan §5.3 + D6. The `.sql` files live in `crates/core/schema/` and
 //! are embedded with include_str!, keeping the crate self-contained.
 
+use junc_opt::Select;
 use rusqlite::Connection;
 
 use crate::error::Result;
+use crate::storage::query::DbStatement;
+
+/// The DDL of one table or index.
+#[derive(Select)]
+#[table("sqlite_master")]
+#[columns("sql")]
+#[row((Option<String>,))]
+pub(super) struct Definition<'a> {
+    #[column("type")]
+    pub kind: &'a str,
+    pub name: &'a str,
+}
 
 // Table DDL in FK-dependency order.
 const TABLE_DDL: &[&str] = &[

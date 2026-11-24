@@ -1,47 +1,197 @@
 //! Saving paper versions and repairing stored metadata, including the dual
 //! tag/author storage sync (JSON columns AND relational join tables).
 
-use chrono::NaiveDate;
-use rusqlite::types::Value;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use junc_opt::{Delete, FromRow, Insert, Select, Update};
+use rusqlite::{Connection, Transaction};
 
 use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
 use crate::storage::db::{date_to_sql, list_from_sql, list_to_sql, transaction};
+use crate::storage::queries::author::{create_author, fill_orcid_if_null, link_author_to_paper};
+use crate::storage::queries::tag::{tag_fk_for_label, NewTags};
+use crate::storage::query::DbStatement;
 
 use super::fts::refresh_fts;
-use super::roots::ensure_paper_root_row;
+use super::roots::{ensure_paper_root_row, get_source_id};
 
-/// Nullable LIST column value: `Some([..])` -> JSON TEXT, `None` -> NULL.
-fn opt_list_val(v: &Option<Vec<String>>) -> Value {
-    match v {
-        Some(x) => Value::Text(list_to_sql(x)),
-        None => Value::Null,
-    }
+#[derive(Select)]
+#[table("AUTHOR")]
+#[columns("AUTHOR_FK")]
+struct AuthorFkByName<'a> {
+    #[column("AUTHOR_FULL_NAME")]
+    #[nocase]
+    name: &'a str,
 }
 
-/// Nullable DATE column value.
-fn opt_date_val(d: &Option<NaiveDate>) -> Value {
-    match d {
-        Some(d) => Value::Text(date_to_sql(*d)),
-        None => Value::Null,
-    }
+#[derive(Select)]
+#[table("PAPER_TO_AUTHOR")]
+#[columns("AUTHOR_FK")]
+struct LinkedAuthors {
+    paper_id: i64,
+}
+
+#[derive(Insert)]
+#[table("PAPER_TO_TAG")]
+struct NewPaperTag<'a> {
+    paper_id: i64,
+    source_id: &'a str,
+    version: i64,
+    tag_fk: i64,
+}
+
+/// UPDATED_AT is date('now'), not the column's datetime('now') default:
+/// legacy rows store date-only strings, kept for parity.
+#[derive(Insert)]
+#[table("PAPER")]
+#[or_ignore]
+#[set("HAS_PDF", "0")]
+#[set("UPDATED_AT", "date('now')")]
+struct NewVersion<'a> {
+    source_id: &'a str,
+    version: i64,
+    title: &'a str,
+    category: Option<&'a str>,
+    source_fk: i64,
+}
+
+#[derive(Insert)]
+#[table("PAPER_META")]
+#[set("DOWNLOADED_SOURCE", "NULL")]
+struct NewMeta<'a> {
+    paper_id: i64,
+    url: Option<&'a str>,
+    published: &'a str,
+    updated: Option<&'a str>,
+    categories: Option<&'a str>,
+    doi: Option<&'a str>,
+    journal_ref: Option<&'a str>,
+    comment: Option<&'a str>,
+    summary: &'a str,
+    provider: &'a str,
+    authors: &'a str,
+    tags: Option<&'a str>,
+}
+
+#[derive(Default, FromRow)]
+#[table("papers", "latest_papers")]
+pub(super) struct Tags {
+    #[from_sql(list_from_sql)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(Tags)]
+struct TagsOfLatest<'a> {
+    source_id: &'a str,
+}
+
+#[derive(Select)]
+#[table("PAPER")]
+#[columns("PAPER_ID", "VERSION")]
+#[row((i64, i64))]
+struct VersionsOf<'a> {
+    source_id: &'a str,
+}
+
+#[derive(Select)]
+#[table("PAPER")]
+#[columns("PAPER_ID", "VERSION")]
+#[row((i64, i64))]
+#[order_by("VERSION")]
+pub(super) struct VersionsOfRoot {
+    pub source_fk: i64,
+}
+
+#[derive(Insert)]
+#[table("PAPER_REPAIRS")]
+pub(super) struct NewRepair<'a> {
+    pub old_source_id: &'a str,
+    pub new_source_id: &'a str,
+    pub actor: &'a str,
+}
+
+#[derive(Delete)]
+#[table("PAPER_TO_AUTHOR")]
+struct ClearedAuthors {
+    paper_id: i64,
+}
+
+/// Those of `author_fks` that are bare names without a paper.
+#[derive(Delete)]
+#[table("AUTHOR")]
+#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:author_fks))")]
+#[filter("AUTHOR_ORCID IS NULL AND AUTHOR_FIRST IS NULL AND AUTHOR_LAST IS NULL")]
+#[filter("NOT EXISTS (SELECT 1 FROM PAPER_TO_AUTHOR WHERE AUTHOR_FK = AUTHOR.AUTHOR_FK)")]
+struct Orphans {
+    author_fks: String,
+}
+
+#[derive(Delete)]
+#[table("PAPER_TO_TAG")]
+struct ClearedTags {
+    paper_id: i64,
+}
+
+#[derive(Update)]
+#[table("PAPER")]
+struct RenamedVersions<'a> {
+    #[key]
+    source_fk: i64,
+    source_id: &'a str,
+}
+
+#[derive(Update)]
+#[table("PAPER_ROOTS")]
+struct RenamedRoot<'a> {
+    #[key]
+    source_fk: i64,
+    source_id: &'a str,
+}
+
+#[derive(Update)]
+#[table("PAPER_TO_TAG")]
+struct RenamedTags<'a> {
+    #[key]
+    #[column("SOURCE_ID")]
+    old_id: &'a str,
+    source_id: &'a str,
+}
+
+#[derive(Update)]
+#[table("PAPER")]
+struct RepairedVersion<'a> {
+    #[key]
+    paper_id: i64,
+    title: &'a str,
+    category: Option<&'a str>,
+}
+
+#[derive(Update)]
+#[table("PAPER_META")]
+#[set("UPDATED_AT", "datetime('now')")]
+struct RepairedMeta<'a> {
+    #[key]
+    paper_id: i64,
+    authors: String,
+    published: String,
+    doi: Option<&'a str>,
+    url: Option<&'a str>,
+    summary: &'a str,
+    tags: Option<String>,
+}
+
+/// The tags of the latest version, `None` without an active one.
+fn latest_tags(tx: &Transaction, source_id: &str) -> Result<Option<Vec<String>>> {
+    Ok(TagsOfLatest { source_id }.row(tx)?.map(|row| row.tags))
 }
 
 /// Find (case-insensitive) or create an AUTHOR row.
 fn author_fk_for_name(tx: &Transaction, full_name: &str) -> Result<i64> {
-    if let Some(fk) = tx
-        .prepare_cached(
-            "SELECT AUTHOR_FK FROM AUTHOR WHERE AUTHOR_FULL_NAME = ? COLLATE NOCASE LIMIT 1",
-        )?
-        .query_row([full_name], |r| r.get::<_, i64>(0))
-        .optional()?
-    {
+    if let Some(fk) = (AuthorFkByName { name: full_name }).scalar(tx)? {
         return Ok(fk);
     }
-    tx.prepare_cached("INSERT INTO AUTHOR (AUTHOR_FULL_NAME) VALUES (?)")?
-        .execute([full_name])?;
-    Ok(tx.last_insert_rowid())
+    create_author(tx, full_name, None, None, None)
 }
 
 /// Relational half of dual author storage: replaces the PAPER_TO_AUTHOR rows,
@@ -55,47 +205,27 @@ fn sync_paper_authors(
     authors: &[String],
     author_orcids: Option<&[Option<String>]>,
 ) -> Result<()> {
-    let old_fks: Vec<i64> = {
-        let mut stmt =
-            tx.prepare_cached("SELECT AUTHOR_FK FROM PAPER_TO_AUTHOR WHERE PAPER_ID = ?")?;
-        let rows = stmt.query_map([paper_id], |r| r.get::<_, i64>(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+    let old_fks = LinkedAuthors { paper_id }.scalars::<i64>(tx)?;
     // No old links (every fresh insert) means the DELETE below has nothing to
     // delete — same WHERE clause as the SELECT — so skip it.
     if !old_fks.is_empty() {
-        tx.prepare_cached("DELETE FROM PAPER_TO_AUTHOR WHERE PAPER_ID = ?")?
-            .execute([paper_id])?;
+        ClearedAuthors { paper_id }.execute(tx)?;
     }
-    // OR IGNORE: metadata occasionally lists the same author twice; the
-    // unique link index keeps the first occurrence (and its AUTHOR_INDEX).
-    let mut link = tx.prepare_cached(
-        "INSERT OR IGNORE INTO PAPER_TO_AUTHOR (PAPER_ID, AUTHOR_FK, AUTHOR_INDEX) VALUES (?, ?, ?)",
-    )?;
-    let mut fill_orcid = tx.prepare_cached(
-        "UPDATE AUTHOR SET AUTHOR_ORCID = ? WHERE AUTHOR_FK = ? AND AUTHOR_ORCID IS NULL",
-    )?;
     for (i, name) in authors.iter().enumerate() {
         let aid = author_fk_for_name(tx, name)?;
-        link.execute(params![paper_id, aid, i as i64])?;
+        // Metadata occasionally lists the same author twice; the unique link
+        // index keeps the first occurrence (and its AUTHOR_INDEX).
+        link_author_to_paper(tx, aid, paper_id, Some(i as i64))?;
         if let Some(orcid) = author_orcids
             .and_then(|v| v.get(i))
             .and_then(|o| o.as_deref())
         {
-            fill_orcid.execute(params![orcid, aid])?;
+            fill_orcid_if_null(tx, aid, orcid)?;
         }
     }
-    for chunk in old_fks.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        tx.execute(
-            &format!(
-                "DELETE FROM AUTHOR WHERE AUTHOR_FK IN ({placeholders}) \
-                 AND AUTHOR_ORCID IS NULL AND AUTHOR_FIRST IS NULL AND AUTHOR_LAST IS NULL \
-                 AND NOT EXISTS (SELECT 1 FROM PAPER_TO_AUTHOR \
-                                 WHERE AUTHOR_FK = AUTHOR.AUTHOR_FK)"
-            ),
-            rusqlite::params_from_iter(chunk.iter()),
-        )?;
+    if !old_fks.is_empty() {
+        let author_fks = list_to_sql(&old_fks);
+        Orphans { author_fks }.execute(tx)?;
     }
     Ok(())
 }
@@ -115,15 +245,14 @@ pub(super) fn sync_paper_tags(
 /// Multi-version form of `sync_paper_tags`: same replacement for every
 /// (PAPER_ID, VERSION) row of one source_id, resolving each tag label's TAG_FK
 /// once instead of once per version.
-pub(super) fn sync_paper_tags_for_versions(
+fn sync_paper_tags_for_versions(
     tx: &Transaction,
     rows: &[(i64, i64)],
     source_id: &str,
     tags: Option<&[String]>,
 ) -> Result<()> {
-    let mut delete = tx.prepare_cached("DELETE FROM PAPER_TO_TAG WHERE PAPER_ID = ?")?;
-    for (paper_id, _) in rows {
-        delete.execute([paper_id])?;
+    for &(paper_id, _) in rows {
+        ClearedTags { paper_id }.execute(tx)?;
     }
     // No rows means nothing to link — bail before FK resolution so a tag label
     // never gets a TAG row created without any paper referencing it.
@@ -133,17 +262,37 @@ pub(super) fn sync_paper_tags_for_versions(
     let tag_fks: Vec<i64> = tags
         .iter()
         .filter(|label| !label.is_empty())
-        .map(|label| super::super::tag::tag_fk_for_label(tx, label))
+        .map(|label| tag_fk_for_label(tx, label))
         .collect::<Result<_>>()?;
-    let mut insert = tx.prepare_cached(
-        "INSERT INTO PAPER_TO_TAG (PAPER_ID, SOURCE_ID, VERSION, TAG_FK) VALUES (?, ?, ?, ?)",
-    )?;
-    for (paper_id, version) in rows {
-        for tid in &tag_fks {
-            insert.execute(params![paper_id, source_id, version, tid])?;
+    for &(paper_id, version) in rows {
+        for &tag_fk in &tag_fks {
+            NewPaperTag {
+                paper_id,
+                source_id,
+                version,
+                tag_fk,
+            }
+            .execute(tx)?;
         }
     }
     Ok(())
+}
+
+/// Both halves of dual tag storage, for every (PAPER_ID, VERSION) row of one
+/// source_id.
+pub(super) fn store_tags(
+    tx: &Transaction,
+    rows: &[(i64, i64)],
+    source_id: &str,
+    tags: &[String],
+) -> Result<()> {
+    let paper_ids: Vec<i64> = rows.iter().map(|(paper_id, _)| *paper_id).collect();
+    NewTags {
+        paper_ids: list_to_sql(&paper_ids),
+        tags: list_to_sql(tags),
+    }
+    .execute(tx)?;
+    sync_paper_tags_for_versions(tx, rows, source_id, Some(tags))
 }
 
 /// Union of the paper's own tags and the extra tags, deduped. `None`/empty
@@ -176,45 +325,33 @@ pub(crate) fn write_paper_version_in_tx(
 ) -> Result<()> {
     let merged_tags = merge_tags(&meta.tags, extra_tags);
     let source_fk = ensure_paper_root_row(tx, &meta.source_id)?;
-    // UPDATED_AT is date('now'), not the column's datetime('now') default:
-    // legacy rows store date-only strings, kept for parity.
-    let changed = tx.prepare_cached(
-        "INSERT OR IGNORE INTO PAPER (SOURCE_ID, VERSION, TITLE, CATEGORY, HAS_PDF, SOURCE_FK, UPDATED_AT) \
-         VALUES (?, ?, ?, ?, 0, ?, date('now'))",
-    )?.execute(
-        params![
-            meta.source_id,
-            meta.version,
-            meta.title,
-            meta.category,
-            source_fk
-        ],
-    )?;
-    if changed == 0 {
+    let added = NewVersion {
+        source_id: &meta.source_id,
+        version: meta.version,
+        title: &meta.title,
+        category: meta.category.as_deref(),
+        source_fk,
+    }
+    .execute(tx)?;
+    if added == 0 {
         return Ok(());
     }
     let paper_id = tx.last_insert_rowid();
-    let source = meta.source.clone().unwrap_or_default();
-    tx.prepare_cached(
-        "INSERT INTO PAPER_META (\
-            PAPER_ID, URL, PUBLISHED, UPDATED, CATEGORIES, DOI, JOURNAL_REF, \
-            COMMENT, SUMMARY, PROVIDER, PDF_PATH, FULL_TEXT, DOWNLOADED_SOURCE, AUTHORS, TAGS\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
-    )?
-    .execute(params![
+    NewMeta {
         paper_id,
-        meta.url,
-        date_to_sql(meta.published),
-        opt_date_val(&meta.updated),
-        opt_list_val(&meta.categories),
-        meta.doi,
-        meta.journal_ref,
-        meta.comment,
-        meta.summary,
-        source,
-        list_to_sql(&meta.authors),
-        opt_list_val(&merged_tags),
-    ])?;
+        url: meta.url.as_deref(),
+        published: &date_to_sql(meta.published),
+        updated: meta.updated.map(date_to_sql).as_deref(),
+        categories: meta.categories.as_deref().map(list_to_sql).as_deref(),
+        doi: meta.doi.as_deref(),
+        journal_ref: meta.journal_ref.as_deref(),
+        comment: meta.comment.as_deref(),
+        summary: &meta.summary,
+        provider: meta.source.as_deref().unwrap_or_default(),
+        authors: &list_to_sql(&meta.authors),
+        tags: merged_tags.as_deref().map(list_to_sql).as_deref(),
+    }
+    .execute(tx)?;
     sync_paper_authors(tx, paper_id, &meta.authors, meta.author_orcids.as_deref())?;
     sync_paper_tags(
         tx,
@@ -261,14 +398,7 @@ pub fn add_paper_tags(
     tags: &[String],
 ) -> Result<Vec<String>> {
     transaction(conn, |tx| {
-        let current = tx
-            .query_row(
-                "SELECT tags FROM latest_papers WHERE source_id = ?",
-                [source_id],
-                |r| Ok(list_from_sql(r.get_ref(0)?)?),
-            )
-            .optional()?;
-        let Some(mut merged) = current else {
+        let Some(mut merged) = latest_tags(tx, source_id)? else {
             return Err(CoreError::NotFound(format!(
                 "paper {source_id:?} not found"
             )));
@@ -278,17 +408,8 @@ pub fn add_paper_tags(
                 merged.push(t.clone());
             }
         }
-        tx.execute(
-            "UPDATE PAPER_META SET TAGS = ? WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ?)",
-            params![list_to_sql(&merged), source_id],
-        )?;
-        let versions: Vec<(i64, i64)> = {
-            let mut stmt = tx.prepare("SELECT PAPER_ID, VERSION FROM PAPER WHERE SOURCE_ID = ?")?;
-            let rows = stmt.query_map([source_id], |r| r.try_into())?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        sync_paper_tags_for_versions(tx, &versions, source_id, Some(&merged))?;
+        let versions = VersionsOf { source_id }.rows(tx)?;
+        store_tags(tx, &versions, source_id, &merged)?;
         Ok(merged)
     })
 }
@@ -303,30 +424,14 @@ pub fn remove_paper_tags(
 ) -> Result<Vec<String>> {
     let remove: std::collections::HashSet<&str> = tags.iter().map(String::as_str).collect();
     transaction(conn, |tx| {
-        let current = tx
-            .query_row(
-                "SELECT tags FROM latest_papers WHERE source_id = ?",
-                [source_id],
-                |r| Ok(list_from_sql(r.get_ref(0)?)?),
-            )
-            .optional()?;
-        let Some(mut updated) = current else {
+        let Some(mut updated) = latest_tags(tx, source_id)? else {
             return Err(CoreError::NotFound(format!(
                 "paper {source_id:?} not found"
             )));
         };
         updated.retain(|t| !remove.contains(t.as_str()));
-        tx.execute(
-            "UPDATE PAPER_META SET TAGS = ? WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ?)",
-            params![list_to_sql(&updated), source_id],
-        )?;
-        let versions: Vec<(i64, i64)> = {
-            let mut stmt = tx.prepare("SELECT PAPER_ID, VERSION FROM PAPER WHERE SOURCE_ID = ?")?;
-            let rows = stmt.query_map([source_id], |r| r.try_into())?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        sync_paper_tags_for_versions(tx, &versions, source_id, Some(&updated))?;
+        let versions = VersionsOf { source_id }.rows(tx)?;
+        store_tags(tx, &versions, source_id, &updated)?;
         Ok(updated)
     })
 }
@@ -345,39 +450,29 @@ pub fn repair_paper(
         // (PAPER.SOURCE_ID) while child rows (PAPER_TO_TAG) still reference the
         // old value, no matter the statement order.
         tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
-        let old_id: Option<String> = tx
-            .query_row(
-                "SELECT SOURCE_ID FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
-                [source_fk],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(old_id) = old_id else { return Ok(()) };
+        let Some(old_id) = get_source_id(tx, source_fk)? else {
+            return Ok(());
+        };
         let new_id = &meta.source_id;
         let renamed = *new_id != old_id;
         if renamed {
-            tx.execute(
-                "UPDATE PAPER SET SOURCE_ID = ? WHERE SOURCE_FK = ?",
-                params![new_id, source_fk],
-            )?;
-            tx.execute(
-                "UPDATE PAPER_ROOTS SET SOURCE_ID = ? WHERE SOURCE_FK = ?",
-                params![new_id, source_fk],
-            )?;
-            tx.execute(
-                "UPDATE PAPER_TO_TAG SET SOURCE_ID = ? WHERE SOURCE_ID = ?",
-                params![new_id, old_id],
-            )?;
+            let (old_id, source_id) = (old_id.as_str(), new_id.as_str());
+            RenamedVersions {
+                source_fk,
+                source_id,
+            }
+            .execute(tx)?;
+            RenamedRoot {
+                source_fk,
+                source_id,
+            }
+            .execute(tx)?;
+            RenamedTags { old_id, source_id }.execute(tx)?;
         }
 
-        let row: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT PAPER_ID, VERSION FROM PAPER WHERE SOURCE_FK = ? ORDER BY VERSION DESC LIMIT 1",
-                [source_fk],
-                |r| r.try_into(),
-            )
-            .optional()?;
-        let Some((pid, ver)) = row else { return Ok(()) };
+        let Some((pid, ver)) = (VersionsOfRoot { source_fk }).rows(tx)?.pop() else {
+            return Ok(());
+        };
 
         if renamed {
             // The FTS keys (rowid == PAPER_ID) survive the rename; re-derive
@@ -385,34 +480,32 @@ pub fn repair_paper(
             refresh_fts(tx, new_id)?;
         }
 
-        tx.execute(
-            "UPDATE PAPER SET TITLE = ?, CATEGORY = ? WHERE PAPER_ID = ?",
-            params![meta.title, meta.category, pid],
-        )?;
-        tx.execute(
-            "UPDATE PAPER_META SET \
-                AUTHORS = ?, PUBLISHED = ?, DOI = ?, URL = ?, \
-                SUMMARY = ?, TAGS = ?, UPDATED_AT = datetime('now') \
-             WHERE PAPER_ID = ?",
-            params![
-                list_to_sql(&meta.authors),
-                date_to_sql(meta.published),
-                meta.doi,
-                meta.url,
-                meta.summary,
-                opt_list_val(&meta.tags),
-                pid,
-            ],
-        )?;
+        RepairedVersion {
+            paper_id: pid,
+            title: &meta.title,
+            category: meta.category.as_deref(),
+        }
+        .execute(tx)?;
+        RepairedMeta {
+            paper_id: pid,
+            authors: list_to_sql(&meta.authors),
+            published: date_to_sql(meta.published),
+            doi: meta.doi.as_deref(),
+            url: meta.url.as_deref(),
+            summary: &meta.summary,
+            tags: meta.tags.as_deref().map(list_to_sql),
+        }
+        .execute(tx)?;
         sync_paper_authors(tx, pid, &meta.authors, meta.author_orcids.as_deref())?;
         sync_paper_tags(tx, pid, new_id, ver, meta.tags.as_deref())?;
         // `actor` = Some: leave a PAPER_REPAIRS trail row (None = import replay).
         if let Some(actor) = actor {
-            tx.execute(
-                "INSERT INTO PAPER_REPAIRS (OLD_SOURCE_ID, NEW_SOURCE_ID, ACTOR) \
-                 VALUES (?1, ?2, ?3)",
-                params![old_id, new_id, actor],
-            )?;
+            NewRepair {
+                old_source_id: &old_id,
+                new_source_id: new_id,
+                actor,
+            }
+            .execute(tx)?;
         }
         Ok(())
     })
