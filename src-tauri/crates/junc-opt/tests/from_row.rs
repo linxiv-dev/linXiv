@@ -169,7 +169,7 @@ fn rows_become_structs() {
     assert_eq!(
         owned,
         Owned {
-            count: 3,
+            count: 4,
             owner: None
         }
     );

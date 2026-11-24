@@ -6,7 +6,7 @@ use sea_query::Values;
 
 use crate::error::Result;
 
-/// A statement with SQL fixed at compile time, as junc-opt's `Select`/`Insert` derive.
+/// A statement with SQL fixed at compile time, as junc-opt's derives write it.
 pub trait DbStatement {
     const SQL: &'static str;
     type Row;
@@ -61,7 +61,7 @@ pub trait DbStatement {
     }
 }
 
-/// A statement whose text varies per call, as junc-opt's `#[dynamic]` derives.
+/// A statement whose text varies per call, as junc-opt's `#[dynamic]` writes it.
 pub trait DbCommand {
     type Row;
     fn statement(&self) -> (String, Values);
@@ -72,21 +72,29 @@ pub trait DbCommand {
         for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
     {
         let (sql, values) = self.statement();
-        let values = values.into_iter().map(bound);
-        let values = values.collect::<rusqlite::Result<Vec<Value>>>()?;
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values), |r| r.try_into())?;
+        let rows = stmt.query_map(params_from_iter(bound(values)?), |r| r.try_into())?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Runs it; the number of rows changed, 0 when there is nothing to run.
+    fn execute(&self, conn: &Connection) -> Result<usize> {
+        let (sql, values) = self.statement();
+        if sql.is_empty() {
+            return Ok(0);
+        }
+        Ok(conn.execute(&sql, params_from_iter(bound(values)?))?)
     }
 }
 
-/// sea-query's value as rusqlite's.
-fn bound(value: sea_query::Value) -> rusqlite::Result<Value> {
-    match value {
+/// sea-query's values as rusqlite's.
+fn bound(values: Values) -> rusqlite::Result<Vec<Value>> {
+    let each = values.into_iter().map(|value| match value {
         sea_query::Value::BigInt(n) => Ok(n.into()),
         sea_query::Value::String(s) => Ok(s.into()),
         other => Err(rusqlite::Error::ToSqlConversionFailure(
             format!("can't bind {other:?}").into(),
         )),
-    }
+    });
+    each.collect()
 }

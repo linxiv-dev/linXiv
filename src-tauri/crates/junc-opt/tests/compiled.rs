@@ -1,14 +1,19 @@
 // tests/compiled.rs
 //
-// Without #[dynamic], Select and Insert write their SQL while compiling.
+// Without #[dynamic], the derives write their SQL while compiling.
 // The schema here is a directory, one file per table.
-use junc_opt::{Insert, Select};
+use junc_opt::{Delete, FromRow, Insert, Select, Update};
 use rusqlite::{Connection, Row};
 
 trait DbStatement {
     const SQL: &'static str;
     type Row;
     fn params(&self) -> Vec<&dyn rusqlite::ToSql>;
+}
+
+trait DbCommand {
+    type Row;
+    fn statement(&self) -> (String, sea_query::Values);
 }
 
 fn rows<S: DbStatement, T>(
@@ -127,6 +132,62 @@ struct CountOwner<'a> {
 struct ThingPerOwner<'a> {
     after: i64,
     what: &'a str,
+    but: &'a str,
+}
+
+// the items of an ATTACHed database whose owner is here, under their id here
+#[derive(Insert)]
+#[schema("tests/schema_dir", "tests/attached.sql")]
+#[table("ITEMS")]
+#[from("other.ITEMS", "LABEL")]
+#[join("owner_map", "owner_map.theirs", "OWNER_ID")]
+#[set("OWNER_ID", "ours")]
+#[filter("LABEL NOT IN (SELECT LABEL FROM main.ITEMS)")]
+struct TheirItems;
+
+#[derive(Debug, PartialEq, FromRow)]
+#[schema("tests/schema_dir")]
+#[table("ITEMS")]
+struct Item {
+    label: String,
+    owner_id: Option<i64>,
+}
+
+// one owner's items go to another, or to nobody, if there are any
+#[derive(Update)]
+#[schema("tests/schema_dir")]
+#[table("ITEMS")]
+#[row(Item)]
+#[set("LABEL", "LABEL || :suffix")]
+#[filter("LABEL <> :but")]
+struct Handed<'a> {
+    #[column("OWNER_ID")]
+    to: Option<i64>,
+    #[key]
+    #[column("OWNER_ID")]
+    from: i64,
+    suffix: &'a str,
+    but: &'a str,
+}
+
+// only what is given changes
+#[derive(Update)]
+#[dynamic]
+#[schema("tests/schema_dir")]
+#[table("owners")]
+struct Edited<'a> {
+    #[key]
+    id: i64,
+    name: Option<&'a str>,
+    item_count: Option<i64>,
+}
+
+#[derive(Delete)]
+#[schema("tests/schema_dir")]
+#[table("ITEMS")]
+#[filter("LABEL <> :but")]
+struct Dropped<'a> {
+    owner_id: i64,
     but: &'a str,
 }
 
@@ -274,4 +335,80 @@ fn written_inserts_run() {
 
     let views = rows(&db, &NamesOf { kind: "view" }, |r| r.get::<_, String>(0));
     assert_eq!(views, ["owned"]);
+}
+
+#[test]
+fn rows_come_from_an_attached_database() {
+    let db = seeded();
+    db.execute_batch(include_str!("attached.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO other.ITEMS (LABEL, OWNER_ID) VALUES ('lamp', 7), ('rug', 8);
+         INSERT INTO owner_map VALUES (7, 1);",
+    )
+    .unwrap();
+    assert_eq!(db.execute(TheirItems::SQL, []), Ok(1));
+    assert_eq!(db.execute(TheirItems::SQL, []), Ok(0));
+    let owner: i64 = db
+        .query_row(
+            "SELECT OWNER_ID FROM main.ITEMS WHERE LABEL = 'lamp'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, 1);
+}
+
+#[test]
+fn updates_change_the_rows_their_keys_and_filters_keep() {
+    let db = seeded();
+    let handed = Handed {
+        to: None,
+        from: 1,
+        suffix: "!",
+        but: "Ink",
+    };
+    let item = |label: &str, owner_id| Item {
+        label: label.to_string(),
+        owner_id,
+    };
+    let changed = rows(&db, &handed, |r| Item::try_from(r));
+    assert_eq!(changed, [item("pen!", None)]);
+    assert_eq!(rows(&db, &handed, |r| Item::try_from(r)), []);
+
+    let edit = |name, item_count| {
+        let id = 1;
+        Edited {
+            id,
+            name,
+            item_count,
+        }
+        .statement()
+    };
+    assert_eq!(edit(None, None).0, "");
+    let (sql, values) = edit(None, Some(7));
+    assert_eq!(values.0, [7i64.into(), 1i64.into()]);
+    assert_eq!(db.execute(&sql, [7, 1]), Ok(1));
+    let (sql, values) = edit(Some("Eve"), None);
+    assert_eq!(values.0, ["Eve".into(), 1i64.into()]);
+    assert_eq!(db.execute(&sql, ("Eve", 1)), Ok(1));
+    let owner: (String, i64) = db
+        .query_row("SELECT name, item_count FROM owners", [], |r| r.try_into())
+        .unwrap();
+    assert_eq!(owner, ("Eve".to_string(), 7));
+}
+
+#[test]
+fn deletes_drop_the_rows_their_fields_and_filters_keep() {
+    let db = seeded();
+    let dropped = Dropped {
+        owner_id: 1,
+        but: "pen",
+    };
+    let run = || db.execute(Dropped::SQL, dropped.params().as_slice());
+    assert_eq!(run(), Ok(1));
+    assert_eq!(run(), Ok(0));
+    let left: i64 = db
+        .query_row("SELECT COUNT(*) FROM ITEMS", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 2);
 }
