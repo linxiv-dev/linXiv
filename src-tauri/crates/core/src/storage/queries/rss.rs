@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use chrono::NaiveDateTime;
-use junc_opt::FromRow;
+use junc_opt::{FromRow, Select};
 use rusqlite::{params, Connection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use ts_rs::TS;
 
 use crate::error::Result;
 use crate::storage::db::{enum_from_sql, EnumSql};
+use crate::storage::query::DbStatement;
 
 /// Record that a feed entry was seen: INSERT OR IGNORE the root + version row.
 /// Runs once per surviving entry on every feed page, so both statements are
@@ -272,7 +273,6 @@ pub enum FilterAction {
 }
 
 #[derive(Debug, Clone, Serialize, TS, JsonSchema, FromRow)]
-#[schema("sql/tables")]
 #[table("RSS_FILTER_RULE")]
 pub struct FilterRule {
     pub rule_id: i64,
@@ -284,13 +284,14 @@ pub struct FilterRule {
     pub enabled: bool,
 }
 
+#[derive(Select)]
+#[table("RSS_FILTER_RULE")]
+#[row(FilterRule)]
+#[order_by("RULE_ID")]
+struct AllRules;
+
 pub fn list_rules(conn: &Connection) -> Result<Vec<FilterRule>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {} FROM RSS_FILTER_RULE ORDER BY RULE_ID",
-        FilterRule::COLUMNS
-    ))?;
-    let rows = stmt.query_map([], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    AllRules.rows(conn)
 }
 
 pub fn create_rule(

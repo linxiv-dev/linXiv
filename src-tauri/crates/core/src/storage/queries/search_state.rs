@@ -2,10 +2,37 @@
 //! verbatim from the request body and parsed back on load; a malformed stored
 //! column degrades the whole row to `None`.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use junc_opt::{FromRow, Select};
+use rusqlite::{params, Connection};
 use serde_json::Value;
 
 use crate::error::{CoreError, Result};
+use crate::storage::query::DbStatement;
+
+/// The saved state; the field order is the wire's key order.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("SEARCH_STATE")]
+pub struct SearchState {
+    #[column("CLAUSES_JSON")]
+    pub clauses: Value,
+    pub source: String,
+    pub max_results: i64,
+    #[column("RESULTS_JSON")]
+    pub results: Value,
+    #[column("SAVED_IDS_JSON")]
+    pub saved_ids: Value,
+    #[column("SORT_JSON")]
+    pub sort_prefs: Option<Value>,
+    #[from_sql(String::column_result)]
+    pub updated_at: String,
+}
+
+#[derive(Select)]
+#[table("SEARCH_STATE")]
+#[row(SearchState)]
+struct StateById {
+    id: i64,
+}
 
 fn to_json_string(v: &Value) -> Result<String> {
     serde_json::to_string(v).map_err(|e| CoreError::Internal(e.to_string()))
@@ -40,33 +67,13 @@ pub fn save_state(
     Ok(())
 }
 
-/// The ID = 1 row as a JSON object with a pinned key order, or `None` if
-/// unsaved or any stored JSON column fails to parse.
-pub fn load_state(conn: &Connection) -> Result<Option<Value>> {
-    type Row = (String, String, i64, String, String, Option<String>, String);
-    let row: Option<Row> = conn
-        .query_row(
-            "SELECT CLAUSES_JSON, SOURCE, MAX_RESULTS, RESULTS_JSON, SAVED_IDS_JSON, SORT_JSON, UPDATED_AT \
-             FROM SEARCH_STATE WHERE ID = 1",
-            [],
-            |r| r.try_into(),
-        )
-        .optional()?;
-    let Some((clauses, source, max_results, results, saved_ids, sort, updated_at)) = row else {
-        return Ok(None);
-    };
-    let built = (|| -> std::result::Result<Value, serde_json::Error> {
-        Ok(serde_json::json!({
-            "clauses":     serde_json::from_str::<Value>(&clauses)?,
-            "source":      source,
-            "max_results": max_results,
-            "results":     serde_json::from_str::<Value>(&results)?,
-            "saved_ids":   serde_json::from_str::<Value>(&saved_ids)?,
-            "sort_prefs":  match &sort { Some(s) => serde_json::from_str::<Value>(s)?, None => Value::Null },
-            "updated_at":  updated_at,
-        }))
-    })();
-    Ok(built.ok()) // malformed stored JSON → None
+/// The ID = 1 row, or `None` if unsaved or any stored JSON column fails to parse.
+pub fn load_state(conn: &Connection) -> Result<Option<SearchState>> {
+    match (StateById { id: 1 }).try_row(conn) {
+        // malformed stored JSON
+        Err(rusqlite::Error::FromSqlConversionFailure(..)) => Ok(None),
+        row => Ok(row?),
+    }
 }
 
 #[cfg(test)]
@@ -94,7 +101,7 @@ mod tests {
         )
         .unwrap();
 
-        let st = load_state(&conn).unwrap().unwrap();
+        let st = json!(load_state(&conn).unwrap().unwrap());
         assert_eq!(st["clauses"], clauses);
         assert_eq!(st["source"], json!("arxiv"));
         assert_eq!(st["max_results"], json!(25));
@@ -126,8 +133,13 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM SEARCH_STATE", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 1);
-        let st2 = load_state(&conn).unwrap().unwrap();
+        let st2 = json!(load_state(&conn).unwrap().unwrap());
         assert_eq!(st2["source"], json!("openalex"));
         assert_eq!(st2["sort_prefs"], json!({ "by": "date" }));
+
+        // any malformed JSON column hides the whole state
+        conn.execute("UPDATE SEARCH_STATE SET SORT_JSON = '{'", [])
+            .unwrap();
+        assert_eq!(load_state(&conn).unwrap(), None);
     }
 }

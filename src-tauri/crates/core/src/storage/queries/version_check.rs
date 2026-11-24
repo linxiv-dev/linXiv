@@ -2,61 +2,78 @@
 //! PAPER_ROOTS root: LAST_CHECKED_AT + un-acknowledged NEW_VERSION flag). The
 //! poll pass itself lives in `service::version_monitor`; this module owns the SQL.
 
-use junc_opt::FromRow;
+use junc_opt::{FromRow, Select};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use crate::error::Result;
+use crate::storage::db::list_to_sql;
+use crate::storage::query::DbStatement;
 
 pub const MAX_VERSION_CHECK_BATCH: i64 = 100;
 
 /// One saved paper due for a check: its root + the newest stored version.
 #[derive(Debug, Clone, FromRow)]
+#[table("PAPER_ROOTS")]
 pub struct Candidate {
     pub source_fk: i64,
     pub source_id: String,
+    #[expr("(SELECT MAX(VERSION) FROM PAPER WHERE PAPER.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)")]
     pub known_version: i64,
 }
 
 /// A newly discovered (and now captured) version, for the poll report / badge list.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("VERSION_CHECK")]
 pub struct NewVersion {
     pub source_fk: i64,
+    #[column("PAPER_ROOTS.SOURCE_ID")]
     pub source_id: String,
+    #[column("PAPER.TITLE")]
     pub title: String,
     #[column("NEW_VERSION")]
     pub version: i64,
 }
 
-/// The stalest `limit` active roots in the `prefixes` namespaces: never-checked
-/// first, then oldest LAST_CHECKED_AT; version-less and deleted roots excluded.
 /// GLOB, not LIKE (LIKE is ASCII-case-insensitive).
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[row(Candidate)]
+#[filter("STATUS = 'active'")]
+#[filter("EXISTS (SELECT 1 FROM PAPER WHERE PAPER.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)")]
+#[filter("EXISTS (SELECT 1 FROM json_each(:prefixes) WHERE SOURCE_ID GLOB value || '*')")]
+#[order_by("VERSION_CHECK.LAST_CHECKED_AT", "SOURCE_FK")]
+struct StaleRoots {
+    prefixes: String,
+    #[limit]
+    limit: i64,
+}
+
+#[derive(Select)]
+#[table("VERSION_CHECK")]
+#[row(NewVersion)]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
+#[join("PAPER", "PAPER.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
+#[filter("PAPER.VERSION = NEW_VERSION AND STATUS = 'active'")]
+#[order_by("LAST_CHECKED_AT DESC")]
+struct NewVersions {
+    #[limit]
+    limit: i64,
+}
+
+/// The stalest `limit` active roots in the `prefixes` namespaces: never-checked
+/// first (NULL sorts first), then oldest LAST_CHECKED_AT; version-less and
+/// deleted roots excluded.
 pub fn stale_candidates(
     conn: &Connection,
     limit: i64,
     prefixes: &[&str],
 ) -> Result<Vec<Candidate>> {
-    let limit = limit.clamp(1, MAX_VERSION_CHECK_BATCH);
-    let in_namespace: Vec<String> = prefixes
-        .iter()
-        .map(|p| format!("r.SOURCE_ID GLOB '{p}*'"))
-        .collect();
-    if in_namespace.is_empty() {
-        return Ok(Vec::new());
+    StaleRoots {
+        prefixes: list_to_sql(prefixes),
+        limit: limit.clamp(1, MAX_VERSION_CHECK_BATCH),
     }
-    let in_namespace = in_namespace.join(" OR ");
-    let mut stmt = conn.prepare(&format!(
-        "SELECT r.SOURCE_FK, r.SOURCE_ID, MAX(p.VERSION) AS known_version
-         FROM PAPER_ROOTS r
-         JOIN PAPER p ON p.SOURCE_FK = r.SOURCE_FK
-         LEFT JOIN VERSION_CHECK v ON v.SOURCE_FK = r.SOURCE_FK
-         WHERE r.STATUS = 'active' AND ({in_namespace})
-         GROUP BY r.SOURCE_FK
-         ORDER BY (v.LAST_CHECKED_AT IS NOT NULL), v.LAST_CHECKED_AT ASC, r.SOURCE_FK ASC
-         LIMIT ?1"
-    ))?;
-    let rows = stmt.query_map([limit], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    .rows(conn)
 }
 
 /// Record one check: bump LAST_CHECKED_AT; set NEW_VERSION when a discovery was
@@ -75,17 +92,7 @@ pub fn record_check(conn: &Connection, source_fk: i64, new_version: Option<i64>)
 
 /// Papers with an un-acknowledged newly-found version (the badge/list surface).
 pub fn list_new_versions(conn: &Connection) -> Result<Vec<NewVersion>> {
-    let mut stmt = conn.prepare(
-        "SELECT v.SOURCE_FK, r.SOURCE_ID, p.TITLE, v.NEW_VERSION
-         FROM VERSION_CHECK v
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = v.SOURCE_FK
-         JOIN PAPER p ON p.SOURCE_FK = v.SOURCE_FK AND p.VERSION = v.NEW_VERSION
-         WHERE v.NEW_VERSION IS NOT NULL AND r.STATUS = 'active'
-         ORDER BY v.LAST_CHECKED_AT DESC
-         LIMIT 100",
-    )?;
-    let rows = stmt.query_map([], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    NewVersions { limit: 100 }.rows(conn)
 }
 
 /// Clear the new-version flag for one root (user dismissed / viewed it).

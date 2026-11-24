@@ -1,7 +1,8 @@
-//! Composable WHERE-clause builder (plan §5.3), and the runner for compiled statements.
+//! The runner for derived statements.
 
-use rusqlite::types::{FromSql, ToSql};
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::types::{FromSql, ToSql, Value};
+use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
+use sea_query::Values;
 
 use crate::error::Result;
 
@@ -26,9 +27,17 @@ pub trait DbStatement {
     where
         for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
     {
+        Ok(self.try_row(conn)?)
+    }
+
+    /// [`Self::row`] with SQLite's own error.
+    fn try_row(&self, conn: &Connection) -> rusqlite::Result<Option<Self::Row>>
+    where
+        for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
+    {
         let mut stmt = conn.prepare_cached(Self::SQL)?;
         let row = stmt.query_row(self.params().as_slice(), |r| r.try_into());
-        Ok(row.optional()?)
+        row.optional()
     }
 
     /// Every row's first column.
@@ -52,58 +61,32 @@ pub trait DbStatement {
     }
 }
 
-/// A SQL predicate fragment plus its bound params. Compose with and/or/not.
-pub struct Q {
-    pub sql: String,
-    pub params: Vec<Box<dyn ToSql>>,
-}
+/// A statement whose text varies per call, as junc-opt's `#[dynamic]` derives.
+pub trait DbCommand {
+    type Row;
+    fn statement(&self) -> (String, Values);
 
-impl Q {
-    /// `Q::new("AUTHOR_FK = ?", author_fk)` — one fragment, one param.
-    pub fn new(sql: impl Into<String>, param: impl ToSql + 'static) -> Self {
-        Q {
-            sql: sql.into(),
-            params: vec![Box::new(param)],
-        }
-    }
-
-    /// `(self AND other)`.
-    pub fn and(mut self, mut other: Q) -> Q {
-        self.sql = format!("({} AND {})", self.sql, other.sql);
-        self.params.append(&mut other.params);
-        self
-    }
-
-    /// Borrowed params for `conn.execute(&q.sql, q.params_slice())`.
-    pub fn params_slice(&self) -> Vec<&dyn ToSql> {
-        self.params.iter().map(|p| p.as_ref()).collect()
+    /// Every row.
+    fn rows(&self, conn: &Connection) -> Result<Vec<Self::Row>>
+    where
+        for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
+    {
+        let (sql, values) = self.statement();
+        let values = values.into_iter().map(bound);
+        let values = values.collect::<rusqlite::Result<Vec<Value>>>()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), |r| r.try_into())?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
-/// `col IN (?, ?, …)`. Caller ensures `vals` is non-empty.
-pub fn _in<T: ToSql + 'static>(col: &str, vals: impl IntoIterator<Item = T>) -> Q {
-    let params: Vec<Box<dyn ToSql>> = vals
-        .into_iter()
-        .map(|v| Box::new(v) as Box<dyn ToSql>)
-        .collect();
-    let marks = vec!["?"; params.len()].join(",");
-    Q {
-        sql: format!("{col} IN ({marks})"),
-        params,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compose_and_or_not_and_in() {
-        let q = Q::new("a = ?", 1i64).and(Q::new("b = ?", 2i64));
-        assert_eq!(q.sql, "(a = ? AND b = ?)");
-        assert_eq!(q.params.len(), 2);
-        let q = _in("id", vec![1i64, 2, 3]);
-        assert_eq!(q.sql, "id IN (?,?,?)");
-        assert_eq!(q.params.len(), 3);
+/// sea-query's value as rusqlite's.
+fn bound(value: sea_query::Value) -> rusqlite::Result<Value> {
+    match value {
+        sea_query::Value::BigInt(n) => Ok(n.into()),
+        sea_query::Value::String(s) => Ok(s.into()),
+        other => Err(rusqlite::Error::ToSqlConversionFailure(
+            format!("can't bind {other:?}").into(),
+        )),
     }
 }

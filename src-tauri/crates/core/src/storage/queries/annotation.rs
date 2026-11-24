@@ -4,13 +4,64 @@
 //! SOURCE_FK → PAPER_ROOTS ON DELETE CASCADE needs their foreign_keys PRAGMA.
 
 use chrono::Utc;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use junc_opt::{Insert, Select};
+use rusqlite::{params, Connection};
 
 use crate::error::Result;
 use crate::models::AnnotationDetails;
 use crate::storage::db::timestamp_to_sql;
+use crate::storage::query::DbStatement;
 
-const COLS: &str = AnnotationDetails::COLUMNS;
+#[derive(Select)]
+#[table("ANNOTATION")]
+#[row(AnnotationDetails)]
+#[filter(":all_projects OR PROJECT_FK IS :project_fk")]
+#[order_by("CREATED_AT")]
+struct AnnotationsOfPaper {
+    source_fk: i64,
+    all_projects: bool,
+    project_fk: Option<i64>,
+}
+
+#[derive(Select)]
+#[table("ANNOTATION")]
+#[row(AnnotationDetails)]
+struct AnnotationById {
+    annotation_sk: i64,
+}
+
+#[derive(Select)]
+#[table("ANNOTATION")]
+#[row(AnnotationDetails)]
+#[order_by("CREATED_AT")]
+struct AllAnnotations;
+
+#[derive(Select)]
+#[table("ANNOTATION")]
+#[row(AnnotationDetails)]
+#[order_by("SOURCE_FK", "CREATED_AT")]
+struct AnnotationsOfProject {
+    project_fk: i64,
+}
+
+#[derive(Insert)]
+#[table("ANNOTATION")]
+struct NewAnnotation<'a> {
+    source_fk: i64,
+    project_fk: Option<i64>,
+    anchor: &'a str,
+    comment: &'a str,
+    annotation_uuid: &'a str,
+    created_at: &'a str,
+    updated_at: &'a str,
+}
+
+#[derive(Select)]
+#[table("ANNOTATION")]
+#[columns("ANNOTATION_SK")]
+struct IdOfUuid<'a> {
+    annotation_uuid: &'a str,
+}
 
 /// Annotations for a paper, 3-way scoped exactly like `note::get_notes`:
 ///   * `all_projects` true   → SOURCE_FK only (library + every project)
@@ -24,31 +75,20 @@ pub fn get_annotations(
     project_id: Option<i64>,
     all_projects: bool,
 ) -> Result<Vec<AnnotationDetails>> {
-    let project_clause = if all_projects {
-        "1 = 1"
-    } else if project_id.is_some() {
-        "PROJECT_FK = ?2"
-    } else {
-        "PROJECT_FK IS NULL"
-    };
-    let sql = format!(
-        "SELECT {COLS} FROM ANNOTATION \
-         WHERE SOURCE_FK = ?1 AND {project_clause} ORDER BY CREATED_AT ASC"
-    );
-
-    let mut params: Vec<i64> = vec![source_fk];
-    params.extend(if all_projects { None } else { project_id });
-    query_annotations(conn, &sql, &params)
+    AnnotationsOfPaper {
+        source_fk,
+        all_projects,
+        project_fk: project_id,
+    }
+    .rows(conn)
 }
 
 /// Single annotation by ANNOTATION_SK, None if absent.
 pub fn get_annotation(conn: &Connection, annotation_id: i64) -> Result<Option<AnnotationDetails>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLS} FROM ANNOTATION WHERE ANNOTATION_SK = ?1"
-    ))?;
-    Ok(stmt
-        .query_row([annotation_id], |r| r.try_into())
-        .optional()?)
+    AnnotationById {
+        annotation_sk: annotation_id,
+    }
+    .row(conn)
 }
 
 /// INSERT an annotation, returns the new ANNOTATION_SK. Both timestamps stamped now.
@@ -65,11 +105,16 @@ pub fn create_annotation(
     let uuid = uuid
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    conn.execute(
-        "INSERT INTO ANNOTATION (SOURCE_FK, PROJECT_FK, ANCHOR, COMMENT, ANNOTATION_UUID, CREATED_AT, UPDATED_AT) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-        params![source_fk, project_id, anchor, comment, uuid, now],
-    )?;
+    NewAnnotation {
+        source_fk,
+        project_fk: project_id,
+        anchor,
+        comment,
+        annotation_uuid: &uuid,
+        created_at: &now,
+        updated_at: &now,
+    }
+    .execute(conn)?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -105,29 +150,16 @@ pub fn delete_annotation(conn: &Connection, annotation_id: i64) -> Result<bool> 
 
 /// True if some annotation already has this UUID.
 pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
-    let mut stmt = conn.prepare("SELECT 1 FROM ANNOTATION WHERE ANNOTATION_UUID = ?1 LIMIT 1")?;
-    Ok(stmt.exists([uuid])?)
-}
-
-fn query_annotations(
-    conn: &Connection,
-    sql: &str,
-    params: &[i64],
-) -> Result<Vec<AnnotationDetails>> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map(params_from_iter(params), |r| r.try_into())?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let found = IdOfUuid {
+        annotation_uuid: uuid,
+    }
+    .scalar::<i64>(conn)?;
+    Ok(found.is_some())
 }
 
 /// Every annotation, CREATED_AT ASC.
 pub fn list_all_annotations(conn: &Connection) -> Result<Vec<AnnotationDetails>> {
-    query_annotations(
-        conn,
-        &format!("SELECT {COLS} FROM ANNOTATION ORDER BY CREATED_AT ASC"),
-        &[],
-    )
+    AllAnnotations.rows(conn)
 }
 
 /// All annotations scoped to a project, SOURCE_FK ASC then CREATED_AT ASC.
@@ -136,13 +168,10 @@ pub fn get_project_annotations(
     conn: &Connection,
     project_id: i64,
 ) -> Result<Vec<AnnotationDetails>> {
-    query_annotations(
-        conn,
-        &format!(
-            "SELECT {COLS} FROM ANNOTATION WHERE PROJECT_FK = ?1 ORDER BY SOURCE_FK ASC, CREATED_AT ASC"
-        ),
-        &[project_id],
-    )
+    AnnotationsOfProject {
+        project_fk: project_id,
+    }
+    .rows(conn)
 }
 
 #[cfg(test)]

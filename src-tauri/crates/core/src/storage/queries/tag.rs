@@ -8,7 +8,6 @@ use crate::storage::query::DbStatement;
 
 /// TAG_FK by label, COLLATE NOCASE like the UNIQUE index `idx_tag_label_unique`.
 #[derive(Select)]
-#[schema("sql/tables")]
 #[table("TAG")]
 #[columns("TAG_FK")]
 struct TagFkByLabel<'a> {
@@ -18,14 +17,12 @@ struct TagFkByLabel<'a> {
 }
 
 #[derive(Insert)]
-#[schema("sql/tables")]
 #[table("TAG")]
 struct NewTag<'a> {
     tag: &'a str,
 }
 
 #[derive(Select)]
-#[schema("sql/tables")]
 #[table("TAG")]
 #[row(TagDetails)]
 struct TagById {
@@ -33,7 +30,6 @@ struct TagById {
 }
 
 #[derive(Select)]
-#[schema("sql/tables")]
 #[table("TAG")]
 #[columns("TAG")]
 struct LabelById {
@@ -42,7 +38,6 @@ struct LabelById {
 
 /// Every tag but `hidden` (COLLATE NOCASE; NULL labels kept), by label.
 #[derive(Select)]
-#[schema("sql/tables")]
 #[table("TAG")]
 #[row(TagDetails)]
 #[order_by("TAG")]
@@ -54,7 +49,6 @@ struct TagsExcept<'a> {
 }
 
 #[derive(Select)]
-#[schema("sql/tables")]
 #[table("TAG")]
 #[row(TagDetails)]
 #[order_by("TAG")]
@@ -65,7 +59,6 @@ struct TagsOfPaper {
 
 /// The stored label matching `label` (COLLATE NOCASE), unless it is `hidden`.
 #[derive(Select)]
-#[schema("sql/tables")]
 #[table("TAG")]
 #[columns("TAG")]
 struct VisibleLabel<'a> {
@@ -79,7 +72,6 @@ struct VisibleLabel<'a> {
 }
 
 #[derive(Select)]
-#[schema("sql/tables")]
 #[table("PROJECT_TO_TAG")]
 #[columns("PROJECT_FK")]
 #[order_by("PROJECT_FK")]
@@ -90,7 +82,6 @@ struct ProjectsTagged<'a> {
 }
 
 #[derive(FromRow)]
-#[schema("sql/tables")]
 #[table("PAPER_META")]
 struct PaperTags {
     paper_id: i64,
@@ -98,9 +89,18 @@ struct PaperTags {
     tags: Vec<String>,
 }
 
+#[derive(Select)]
+#[table("PROJECT_TO_TAG")]
+#[columns("PROJECT_FK", "TAG.TAG")]
+#[row((i64, Option<String>))]
+#[filter("PROJECT_FK IN (SELECT value FROM json_each(:project_fks))")]
+#[order_by("TAG.TAG")]
+struct TagsOfProjects {
+    project_fks: String,
+}
+
 /// The tag lists of every paper linked to a tag.
 #[derive(Select)]
-#[schema("sql/tables")]
 #[table("PAPER_META")]
 #[row(PaperTags)]
 struct MetaOfTag {
@@ -223,7 +223,7 @@ pub fn get_project_tags(conn: &Connection, project_id: i64) -> Result<Vec<String
 }
 
 /// Batched [`get_project_tags`]: PROJECT_FK → label-ordered tags for a set of
-/// projects in one chunked query, so list paths are not a tag query per
+/// projects in one query, so list paths are not a tag query per
 /// project. Untagged projects are simply absent.
 pub fn project_tags_by_project(
     conn: &Connection,
@@ -231,24 +231,12 @@ pub fn project_tags_by_project(
 ) -> Result<std::collections::HashMap<i64, Vec<String>>> {
     let mut by_project: std::collections::HashMap<i64, Vec<String>> =
         std::collections::HashMap::with_capacity(project_ids.len());
-    for chunk in project_ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        // Per-project label ordering survives chunking: a project's rows never
-        // span chunks.
-        let sql = format!(
-            "SELECT DISTINCT ptt.PROJECT_FK, t.TAG, t.TAG_FK FROM TAG t \
-             JOIN PROJECT_TO_TAG ptt ON ptt.TAG_FK = t.TAG_FK \
-             WHERE ptt.PROJECT_FK IN ({placeholders}) ORDER BY t.TAG"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| r.try_into())?;
-        for row in rows {
-            let (pfk, label) = row?;
-            // TAG is nullable, but linked tags always carry a label in
-            // practice — drop nulls rather than surface a None label.
-            if let Some(label) = label {
-                by_project.entry(pfk).or_default().push(label);
-            }
+    let project_fks = db::list_to_sql(project_ids);
+    for (pfk, label) in (TagsOfProjects { project_fks }).rows(conn)? {
+        // TAG is nullable, but linked tags always carry a label in
+        // practice — drop nulls rather than surface a None label.
+        if let Some(label) = label {
+            by_project.entry(pfk).or_default().push(label);
         }
     }
     Ok(by_project)

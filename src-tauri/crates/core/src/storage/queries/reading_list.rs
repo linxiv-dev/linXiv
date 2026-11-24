@@ -5,6 +5,7 @@
 //! Callers must pass a connection opened via `storage::db::open` (FK cascades
 //! depend on its `foreign_keys` PRAGMA).
 
+use junc_opt::FromRow;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -93,11 +94,19 @@ pub fn reading_list_fks_for_paper(conn: &Connection, source_fk: i64) -> Result<V
     Ok(fks)
 }
 
+/// A paper's status, over all reading lists.
+#[derive(Debug, PartialEq, FromRow)]
+pub struct PaperStatus {
+    pub source_id: String,
+    #[from_sql(enum_from_sql)]
+    pub status: ReadingStatus,
+}
+
 /// One aggregated status per paper across all non-trashed reading lists, keyed
 /// by SOURCE_ID. Where rows disagree, the most recently updated wins — the bare
 /// STATUS column comes from the MAX(UPDATED_AT) row (SQLite's documented
 /// MIN/MAX bare-column behavior).
-pub fn statuses_by_source_id(conn: &Connection) -> Result<Vec<(String, ReadingStatus)>> {
+pub fn statuses_by_source_id(conn: &Connection) -> Result<Vec<PaperStatus>> {
     let mut stmt = conn.prepare(
         "SELECT r.SOURCE_ID, ptr.STATUS, MAX(ptr.UPDATED_AT)
          FROM PAPER_TO_READING ptr
@@ -105,7 +114,7 @@ pub fn statuses_by_source_id(conn: &Connection) -> Result<Vec<(String, ReadingSt
          JOIN PROJECT p ON p.PROJECT_FK = ptr.PROJECT_FK AND p.STATUS != 'deleted'
          GROUP BY ptr.SOURCE_FK",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, enum_from_sql(r.get_ref(1)?)?)))?;
+    let rows = stmt.query_map([], |r| r.try_into())?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -124,7 +133,7 @@ pub fn set_reading_status(
                 params![project_fk, source_fk],
             )?;
         }
-        _ => {
+        ReadingStatus::Reading | ReadingStatus::Read => {
             conn.execute(
                 "INSERT INTO PAPER_TO_READING (PROJECT_FK, SOURCE_FK, STATUS, UPDATED_AT) \
                  VALUES (?1, ?2, ?3, datetime('now')) \
@@ -272,13 +281,20 @@ mod tests {
         );
     }
 
+    fn paper_status(source_id: &str, status: ReadingStatus) -> PaperStatus {
+        PaperStatus {
+            source_id: source_id.to_string(),
+            status,
+        }
+    }
+
     #[test]
     fn statuses_aggregate_per_paper_and_hide_trashed_lists() {
         let conn = setup();
         set_reading_status(&conn, 10, 1, ReadingStatus::Reading).unwrap();
         assert_eq!(
             statuses_by_source_id(&conn).unwrap(),
-            vec![("arxiv:1".to_string(), ReadingStatus::Reading)]
+            [paper_status("arxiv:1", ReadingStatus::Reading)]
         );
 
         // A second reading list with a later-updated row for the same paper wins.
@@ -305,7 +321,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             statuses_by_source_id(&conn).unwrap(),
-            vec![("arxiv:1".to_string(), ReadingStatus::Read)]
+            [paper_status("arxiv:1", ReadingStatus::Read)]
         );
 
         // Trashing the winning list hides its row; the older one resurfaces.
@@ -316,7 +332,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             statuses_by_source_id(&conn).unwrap(),
-            vec![("arxiv:1".to_string(), ReadingStatus::Reading)]
+            [paper_status("arxiv:1", ReadingStatus::Reading)]
         );
     }
 }

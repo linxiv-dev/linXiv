@@ -71,6 +71,8 @@ ts-rs = { version = "12", features = ["chrono-impl", "serde-json-impl", "no-serd
 # Operations (`op`): one `#[derive(Op)]` declaration per op, collected by linkme;
 # schemars (rmcp's version) and clap derive its MCP schema and CLI subcommand.
 junc-opt = { path = "../junc-opt" }
+# Builds junc-opt's `#[dynamic]` statements; same version and features as its dev-dependency.
+sea-query = { version = "1.0.2", default-features = false, features = ["backend-sqlite"] }
 # 0.3.37+ moved to syn 3; pinned so only one syn major builds.
 linkme = "=0.3.36"
 schemars = { version = "1.2", features = ["chrono04"] }

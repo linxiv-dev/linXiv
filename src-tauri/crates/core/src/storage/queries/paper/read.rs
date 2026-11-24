@@ -2,14 +2,124 @@
 //! queries over the `papers` / `latest_papers` views.
 
 use chrono::NaiveDate;
-use junc_opt::FromRow;
-use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use junc_opt::{FromRow, Select};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::models::{PaperDetails, NO_PUBLISHED_DATE};
-use crate::storage::db::date_from_sql;
+use crate::models::PaperDetails;
+use crate::storage::db::{date_from_sql, list_to_sql};
+use crate::storage::query::{DbCommand, DbStatement};
+
+/// One version, or without one the latest.
+#[derive(Select)]
+#[dynamic]
+#[row(PaperDetails)]
+struct PaperVersion<'a> {
+    source_id: &'a str,
+    #[column("version")]
+    #[table(Some(_) => "papers", None => "latest_papers")]
+    version: Option<i64>,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[row(PaperDetails)]
+struct PaperById {
+    paper_id: i64,
+}
+
+/// `paper_id` breaks ties so paging is stable. Oldest-first leads with an
+/// extra term so undated papers sink; `idx_paper_meta_published_dated`
+/// indexes that exact expression — change one and the other must follow.
+#[derive(Select)]
+#[dynamic]
+#[row(PaperDetails)]
+#[filter("source_fk IN (SELECT SOURCE_FK FROM PROJECT_TO_PAPER WHERE PROJECT_FK = :project)")]
+struct PaperList<'a> {
+    #[table(true => "latest_papers", false => "papers")]
+    latest_only: bool,
+    category: Option<&'a str>,
+    project: Option<i64>,
+    #[order_by(
+        (PaperSort::Published, true) => "published DESC, paper_id DESC",
+        (PaperSort::Published, false) =>
+            "(published > '0001-01-01') DESC, published ASC, paper_id ASC",
+        (PaperSort::Added, true) => "source_fk DESC, paper_id DESC",
+        (PaperSort::Added, false) => "source_fk ASC, paper_id ASC",
+        (PaperSort::Title, true) => "title COLLATE NOCASE DESC, paper_id DESC",
+        (PaperSort::Title, false) => "title COLLATE NOCASE ASC, paper_id ASC",
+    )]
+    sort: (PaperSort, bool),
+    #[limit]
+    limit: i64,
+    #[offset]
+    offset: i64,
+}
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(PaperDetails)]
+struct PapersWithPdf {
+    has_pdf: bool,
+}
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(PaperDetails)]
+#[filter("source_fk IN (SELECT value FROM json_each(:source_fks))")]
+#[order_by("published DESC", "paper_id DESC")]
+struct PapersOfRoots {
+    source_fks: String,
+}
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(PaperDetails)]
+#[filter(
+    "tags IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(latest_papers.tags) \
+     WHERE json_each.value = :label COLLATE NOCASE)"
+)]
+#[order_by("published DESC", "paper_id DESC")]
+struct PapersTagged<'a> {
+    label: &'a str,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[columns("source_id")]
+#[filter("source_id IN (SELECT value FROM json_each(:source_ids))")]
+struct StoredIds {
+    source_ids: String,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[row(PaperDetails)]
+#[order_by("version")]
+struct AllVersions<'a> {
+    source_id: &'a str,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[row(PaperVersionMeta)]
+#[order_by("version")]
+struct VersionMetas<'a> {
+    source_id: &'a str,
+}
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(DoiVersionCandidate)]
+#[filter("source_fk != :source_fk")]
+#[filter(
+    "EXISTS (SELECT 1 FROM latest_papers own WHERE own.source_fk = :source_fk \
+     AND own.doi != '' AND latest_papers.doi = own.doi COLLATE NOCASE)"
+)]
+struct SharingDoi {
+    source_fk: i64,
+}
 
 /// A specific version, or the latest if `None`. No FULL_TEXT —
 /// `has_full_text` answers the one stored-body question.
@@ -19,37 +129,16 @@ pub fn get_paper(
     version: Option<i64>,
 ) -> Result<Option<PaperDetails>> {
     // A version of 0 is treated as unset -> fall through to latest.
-    let (sql, params): (String, Vec<Value>) = match version.filter(|v| *v != 0) {
-        Some(v) => (
-            format!(
-                "SELECT {PAPER_COLUMNS_NO_TEXT} FROM papers WHERE source_id = ? AND version = ?"
-            ),
-            vec![Value::Text(source_id.to_string()), Value::Integer(v)],
-        ),
-        None => (
-            format!("SELECT {PAPER_COLUMNS_NO_TEXT} FROM latest_papers WHERE source_id = ?"),
-            vec![Value::Text(source_id.to_string())],
-        ),
-    };
-    let mut stmt = conn.prepare(&sql)?;
-    Ok(stmt
-        .query_row(params_from_iter(&params), |r| r.try_into())
-        .optional()?)
+    let version = version.filter(|v| *v != 0);
+    let found = PaperVersion { source_id, version }.rows(conn)?;
+    Ok(found.into_iter().next())
 }
 
 /// One exact PAPER version by PK. No FULL_TEXT, so the lookup never hauls a
 /// TeX corpus row into memory.
 pub fn get_paper_by_id(conn: &Connection, paper_id: i64) -> Result<Option<PaperDetails>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {PAPER_COLUMNS_NO_TEXT} FROM papers WHERE paper_id = ?"
-    ))?;
-    Ok(stmt.query_row([paper_id], |r| r.try_into()).optional()?)
+    PaperById { paper_id }.row(conn)
 }
-
-/// The columns of `PaperDetails`, so never FULL_TEXT.
-/// Every `PaperDetails` read uses this instead of `SELECT *`: nothing reads the
-/// body through the struct, and `SELECT *` would haul a multi-MB TeX body.
-const PAPER_COLUMNS_NO_TEXT: &str = PaperDetails::COLUMNS;
 
 /// What the library list is ordered by. Each arm's column is indexed (migration
 /// 18), so the ORDER BY drives its scan off the index instead of sorting the
@@ -73,70 +162,6 @@ impl PaperSort {
     pub fn default_desc(self) -> bool {
         self != Self::Title
     }
-
-    /// `paper_id` breaks ties so paging is stable. Oldest-first leads with an
-    /// extra term so undated papers sink; `idx_paper_meta_published_dated`
-    /// indexes that exact expression — change one and the other must follow.
-    fn order_by(self, desc: bool) -> String {
-        let dir = if desc { "DESC" } else { "ASC" };
-        let col = match self {
-            Self::Published => "published",
-            Self::Added => "source_fk",
-            Self::Title => "title COLLATE NOCASE",
-        };
-        let undated_last = match (self, desc) {
-            (Self::Published, false) => format!("(published > '{NO_PUBLISHED_DATE}') DESC, "),
-            _ => String::new(),
-        };
-        format!(" ORDER BY {undated_last}{col} {dir}, paper_id {dir}")
-    }
-}
-
-/// SQL + bind params for the list-papers filter/order/pagination.
-fn list_papers_sql(
-    latest_only: bool,
-    limit: Option<i64>,
-    offset: i64,
-    category: Option<&str>,
-    project: Option<i64>,
-    sort: PaperSort,
-    desc: bool,
-) -> (String, Vec<Value>) {
-    let view = if latest_only {
-        "latest_papers"
-    } else {
-        "papers"
-    };
-    let mut sql = format!("SELECT {PAPER_COLUMNS_NO_TEXT} FROM {view}");
-    let mut params: Vec<Value> = Vec::new();
-    let mut wheres: Vec<&str> = Vec::new();
-    if let Some(cat) = category {
-        wheres.push("category = ?");
-        params.push(Value::Text(cat.to_string()));
-    }
-    if let Some(pid) = project {
-        wheres.push("source_fk IN (SELECT SOURCE_FK FROM PROJECT_TO_PAPER WHERE PROJECT_FK = ?)");
-        params.push(Value::Integer(pid));
-    }
-    if !wheres.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&wheres.join(" AND "));
-    }
-    sql.push_str(&sort.order_by(desc));
-    match limit {
-        Some(l) => {
-            sql.push_str(" LIMIT ? OFFSET ?");
-            params.push(Value::Integer(l));
-            params.push(Value::Integer(offset));
-        }
-        // No limit but a nonzero offset still needs LIMIT -1 (all rows) to skip.
-        None if offset != 0 => {
-            sql.push_str(" LIMIT -1 OFFSET ?");
-            params.push(Value::Integer(offset));
-        }
-        None => {}
-    }
-    (sql, params)
 }
 
 /// Optional exact-category filter; limit/offset apply to the filtered result.
@@ -172,49 +197,31 @@ pub fn list_papers_sorted(
     sort: PaperSort,
     desc: bool,
 ) -> Result<Vec<PaperDetails>> {
-    let (sql, params) = list_papers_sql(latest_only, limit, offset, category, project, sort, desc);
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(&params), |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    PaperList {
+        latest_only,
+        category,
+        project,
+        sort: (sort, desc),
+        limit: limit.unwrap_or(-1),
+        offset,
+    }
+    .rows(conn)
 }
 
 /// Latest-version papers whose PDF flag is set — the source rows for every
 /// saved-PDF listing. Filters in SQL so the whole library is never scanned.
 pub fn list_pdf_papers(conn: &Connection) -> Result<Vec<PaperDetails>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {PAPER_COLUMNS_NO_TEXT} FROM latest_papers WHERE has_pdf = 1"
-    ))?;
-    let rows = stmt.query_map([], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    PapersWithPdf { has_pdf: true }.rows(conn)
 }
 
 /// Latest-version rows for the given roots, filtered in SQL so export/share
-/// never materializes the whole library. Chunked under SQLite's bound-variable
-/// limit, then sorted in Rust to the `list_papers` default order (chunking
-/// would scramble a SQL ORDER BY).
+/// never materializes the whole library, in the `list_papers` default order.
 pub fn get_papers_by_source_fks(
     conn: &Connection,
     source_fks: &[i64],
 ) -> Result<Vec<PaperDetails>> {
-    let mut out: Vec<PaperDetails> = Vec::new();
-    for chunk in source_fks.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT {PAPER_COLUMNS_NO_TEXT} FROM latest_papers \
-             WHERE source_fk IN ({placeholders})"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        for paper in stmt.query_map(params_from_iter(chunk.iter()), |r| r.try_into())? {
-            out.push(paper?);
-        }
-    }
-    // Reversed cmp = SQL DESC: NULLs and the undated sentinel both sink.
-    out.sort_by(|a, b| {
-        b.published
-            .cmp(&a.published)
-            .then(b.paper_id.cmp(&a.paper_id))
-    });
-    Ok(out)
+    let source_fks = list_to_sql(source_fks);
+    PapersOfRoots { source_fks }.rows(conn)
 }
 
 /// Distinct primary categories across latest active papers, NULLs excluded,
@@ -233,50 +240,31 @@ pub fn get_categories(conn: &Connection) -> Result<Vec<String>> {
 /// PAPER_TO_TAG — the relational half skips empty labels and case-folds into a
 /// shared TAG row. `published DESC` (NULL dates last), `paper_id DESC` ties.
 pub fn get_papers_by_json_tag(conn: &Connection, label: &str) -> Result<Vec<PaperDetails>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {PAPER_COLUMNS_NO_TEXT} FROM latest_papers WHERE tags IS NOT NULL \
-         AND EXISTS (SELECT 1 FROM json_each(latest_papers.tags) \
-                     WHERE json_each.value = ? COLLATE NOCASE) \
-         ORDER BY published DESC, paper_id DESC"
-    ))?;
-    let rows = stmt.query_map([label], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    PapersTagged { label }.rows(conn)
 }
 
 /// Which of `source_ids` are stored and active. Ids are namespaced
 /// (`arxiv:2204.12985`); unknown ids are simply absent from the result.
-/// Chunked to stay under SQLite's bound-variable limit; the seen-set keeps
-/// the output duplicate-free when input duplicates span chunks.
 pub fn existing_source_ids(conn: &Connection, source_ids: &[String]) -> Result<Vec<String>> {
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    // Chunked: callers see each 900 ids' matches in turn.
     for chunk in source_ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT DISTINCT source_id FROM papers WHERE source_id IN ({placeholders})"
-        ))?;
-        let rows = stmt.query_map(params_from_iter(chunk), |r| r.get::<_, String>(0))?;
-        for row in rows {
-            let sid = row?;
-            if seen.insert(sid.clone()) {
-                out.push(sid);
-            }
-        }
+        let source_ids = list_to_sql(chunk);
+        out.extend(StoredIds { source_ids }.scalars::<String>(conn)?);
     }
+    out.retain(|id| seen.insert(id.clone()));
     Ok(out)
 }
 
 /// Every stored (active) version, oldest-first.
 pub fn get_all_versions(conn: &Connection, source_id: &str) -> Result<Vec<PaperDetails>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {PAPER_COLUMNS_NO_TEXT} FROM papers WHERE source_id = ? ORDER BY version ASC"
-    ))?;
-    let rows = stmt.query_map([source_id], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    AllVersions { source_id }.rows(conn)
 }
 
 /// One `version_meta` row: the four scalars the versions listing needs.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("papers")]
 pub struct PaperVersionMeta {
     pub version: i64,
     #[from_sql(date_from_sql)]
@@ -289,17 +277,13 @@ pub struct PaperVersionMeta {
 /// [`get_all_versions`] minus the full-row hydration: every stored (active)
 /// version's four listing scalars, oldest-first.
 pub fn version_meta(conn: &Connection, source_id: &str) -> Result<Vec<PaperVersionMeta>> {
-    let mut stmt = conn.prepare(
-        "SELECT version, published, updated, has_pdf FROM papers \
-         WHERE source_id = ? ORDER BY version ASC",
-    )?;
-    let rows = stmt.query_map([source_id], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    VersionMetas { source_id }.rows(conn)
 }
 
 /// Another paper root sharing this root's DOI — same underlying work resolved
 /// independently by a different source (e.g. arXiv vs OpenAlex/Crossref).
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("latest_papers")]
 pub struct DoiVersionCandidate {
     pub source_fk: i64,
     pub source_id: String,
@@ -321,14 +305,7 @@ pub fn find_doi_version_candidates(
     conn: &Connection,
     source_fk: i64,
 ) -> Result<Vec<DoiVersionCandidate>> {
-    let mut stmt = conn.prepare(
-        "SELECT b.source_fk, b.source_id, b.title, b.source, b.published, b.doi \
-         FROM latest_papers b, latest_papers a \
-         WHERE a.source_fk = ? AND b.source_fk != a.source_fk \
-           AND a.doi IS NOT NULL AND a.doi != '' AND b.doi = a.doi COLLATE NOCASE",
-    )?;
-    let rows = stmt.query_map(params![source_fk], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    SharingDoi { source_fk }.rows(conn)
 }
 
 #[cfg(test)]
@@ -658,10 +635,18 @@ mod tests {
         init_db(&conn).unwrap();
 
         let plan = |sort, desc| -> Vec<String> {
-            let (sql, _) = list_papers_sql(true, None, 0, None, None, sort, desc);
+            let (sql, _) = PaperList {
+                latest_only: true,
+                category: None,
+                project: None,
+                sort: (sort, desc),
+                limit: -1,
+                offset: 0,
+            }
+            .statement();
             conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
-                .query_map([], |r| r.get::<_, String>(3))
+                .query_map([-1, 0], |r| r.get::<_, String>(3))
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap()

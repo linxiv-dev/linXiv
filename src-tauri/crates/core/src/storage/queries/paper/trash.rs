@@ -1,14 +1,31 @@
 //! Soft/hard delete and the trash lifecycle over PAPER_ROOTS.
 
 use chrono::{NaiveDate, NaiveDateTime};
-use junc_opt::FromRow;
+use junc_opt::{FromRow, Select};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::storage::db::{date_from_sql, list_from_sql, timestamp_from_sql, transaction};
+use crate::storage::db::{
+    date_from_sql, list_from_sql, list_to_sql, timestamp_from_sql, transaction,
+};
+use crate::storage::query::DbStatement;
 
 use super::fts::refresh_fts;
+
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[columns("SOURCE_ID")]
+#[filter("SOURCE_ID IN (SELECT value FROM json_each(:source_ids)) AND STATUS = 'deleted'")]
+struct DeletedIds {
+    source_ids: String,
+}
+
+#[derive(Select)]
+#[table("deleted_papers")]
+#[row(DeletedPaperDetails)]
+#[order_by("deleted_at DESC")]
+struct DeletedPapers;
 
 /// Latest-version PDF_PATH for a paper (helper for the delete fns).
 fn latest_pdf_path(tx: &Transaction, source_id: &str) -> Result<Option<String>> {
@@ -98,48 +115,38 @@ pub fn is_paper_deleted(conn: &Connection, source_id: &str) -> Result<bool> {
 
 /// Which of `source_ids` are soft-deleted — the batched sibling of
 /// [`is_paper_deleted`] for callers checking many ids (e.g. share import).
-/// Chunked like the other bulk id queries; unknown ids are simply absent.
+/// Unknown ids are simply absent.
 pub fn deleted_source_ids(
     conn: &Connection,
     source_ids: &[String],
 ) -> Result<std::collections::HashSet<String>> {
-    let mut out = std::collections::HashSet::new();
-    for chunk in source_ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT SOURCE_ID FROM PAPER_ROOTS WHERE STATUS = 'deleted' \
-             AND SOURCE_ID IN ({placeholders})"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| r.get::<_, String>(0))?;
-        for row in rows {
-            out.insert(row?);
-        }
-    }
-    Ok(out)
+    let source_ids = list_to_sql(source_ids);
+    let found = DeletedIds { source_ids }.scalars(conn)?;
+    Ok(found.into_iter().collect())
 }
 
-/// A soft-deleted paper from the `deleted_papers` view. Local struct (no model;
-/// models.rs out of scope this phase).
-#[derive(Debug, Clone, Serialize, FromRow)]
-pub struct DeletedPaper {
+/// A soft-deleted paper; the service fills in its project memberships.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("deleted_papers")]
+pub struct DeletedPaperDetails {
     pub source_fk: i64,
     pub source_id: String,
-    #[from_sql(timestamp_from_sql)]
-    pub deleted_at: Option<NaiveDateTime>,
     pub title: String,
     #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
     #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
+    #[from_sql(timestamp_from_sql)]
+    pub deleted_at: Option<NaiveDateTime>,
     pub pdf_path: Option<String>,
     pub had_pdf: bool,
+    #[skip]
+    pub project_fks: Vec<i64>,
 }
 
 /// All soft-deleted papers, newest-deleted first.
-pub fn list_deleted_papers(conn: &Connection) -> Result<Vec<DeletedPaper>> {
-    let mut stmt = conn.prepare("SELECT * FROM deleted_papers ORDER BY deleted_at DESC")?;
-    let rows = stmt.query_map([], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+pub fn list_deleted_papers(conn: &Connection) -> Result<Vec<DeletedPaperDetails>> {
+    DeletedPapers.rows(conn)
 }
 
 #[cfg(test)]

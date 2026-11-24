@@ -1,9 +1,20 @@
 use std::collections::HashMap;
 
+use junc_opt::Select;
 use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::PaperDetails;
+use crate::storage::db::list_to_sql;
+use crate::storage::query::DbStatement;
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(PaperDetails)]
+#[filter("source_id IN (SELECT value FROM json_each(:source_ids))")]
+struct LatestOf {
+    source_ids: String,
+}
 
 /// FTS5 over TeX source AND note content: the latest version of each matching
 /// paper, ranked by bm25 (lower = better); a paper matched both ways (or on
@@ -63,22 +74,13 @@ pub fn search_full_text(conn: &Connection, query: &str, limit: i64) -> Result<Ve
     let mut scored: Vec<(String, f64)> = best.into_iter().collect();
     scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     scored.truncate(limit as usize);
-    if scored.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let sql = format!(
-        "SELECT {} FROM latest_papers WHERE source_id IN ({})",
-        PaperDetails::COLUMNS,
-        vec!["?"; scored.len()].join(", ")
-    );
-    let mut stmt = conn.prepare(&sql)?;
     let ids: Vec<&str> = scored.iter().map(|(sid, _)| sid.as_str()).collect();
-    let mut by_source_id: HashMap<String, PaperDetails> = HashMap::new();
-    for paper in stmt.query_map(rusqlite::params_from_iter(ids), |r| r.try_into())? {
-        let details: PaperDetails = paper?;
-        by_source_id.insert(details.source_id.clone(), details);
-    }
+    let source_ids = list_to_sql(&ids);
+    let papers = LatestOf { source_ids }.rows(conn)?;
+    let mut by_source_id: HashMap<String, PaperDetails> = papers
+        .into_iter()
+        .map(|paper| (paper.source_id.clone(), paper))
+        .collect();
     Ok(scored
         .into_iter()
         .filter_map(|(sid, _)| by_source_id.remove(&sid))
