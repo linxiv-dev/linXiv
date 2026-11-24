@@ -5,13 +5,14 @@
 //! Callers must pass a connection opened via `storage::db::open` (FK cascades
 //! depend on its `foreign_keys` PRAGMA).
 
-use junc_opt::FromRow;
-use rusqlite::{params, Connection, OptionalExtension};
+use junc_opt::{Delete, FromRow, Insert, Select};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::storage::db::{enum_from_sql, EnumSql};
 use crate::storage::queries::tag::READING_LIST_TAG;
+use crate::storage::query::DbStatement;
 
 /// A paper's reading status within a reading list. The default `Unread` is never
 /// stored — it is the absence of a PAPER_TO_READING row.
@@ -41,20 +42,92 @@ impl std::str::FromStr for ReadingStatus {
     }
 }
 
+/// A paper's status, in one reading list or over all.
+#[derive(Debug, PartialEq, FromRow)]
+#[table("PAPER_TO_READING")]
+pub struct PaperStatus {
+    #[column("PAPER_ROOTS.SOURCE_ID")]
+    pub source_id: String,
+    #[from_sql(enum_from_sql)]
+    pub status: ReadingStatus,
+}
+
+#[derive(Select)]
+#[table("PAPER_TO_READING")]
+#[row(PaperStatus)]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "PAPER_TO_READING.SOURCE_FK")]
+struct StatusIn {
+    project_fk: i64,
+    source_fk: i64,
+}
+
+/// Whether the project carries the tag.
+#[derive(Select)]
+#[table("PROJECT")]
+#[columns(
+    "EXISTS (SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK \
+     WHERE pt.PROJECT_FK = PROJECT.PROJECT_FK AND t.TAG = :tag COLLATE NOCASE)"
+)]
+struct Tagged<'a> {
+    project_fk: i64,
+    tag: &'a str,
+}
+
+#[derive(Select)]
+#[table("PROJECT_TO_PAPER")]
+#[columns("PROJECT_FK")]
+#[join("PROJECT", "PROJECT.PROJECT_FK", "PROJECT_TO_PAPER.PROJECT_FK")]
+#[filter("STATUS != 'deleted'")]
+#[filter(
+    "EXISTS (SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK \
+     WHERE pt.PROJECT_FK = PROJECT_TO_PAPER.PROJECT_FK AND t.TAG = :tag COLLATE NOCASE)"
+)]
+struct TaggedWith<'a> {
+    source_fk: i64,
+    tag: &'a str,
+}
+
+/// Each paper's most recent status: a bare column comes from the MAX row
+/// (SQLite's documented MIN/MAX behavior).
+#[derive(Select)]
+#[table("PAPER_TO_READING")]
+#[row(PaperStatus)]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "PAPER_TO_READING.SOURCE_FK")]
+#[join("PROJECT", "PROJECT.PROJECT_FK", "PAPER_TO_READING.PROJECT_FK")]
+#[filter("PROJECT.STATUS != 'deleted'")]
+#[group_by("SOURCE_FK")]
+#[order_by("SOURCE_FK", "MAX(PAPER_TO_READING.UPDATED_AT)")]
+struct LatestStatuses;
+
+#[derive(Insert)]
+#[table("PAPER_TO_READING")]
+#[set("UPDATED_AT", "datetime('now')")]
+#[on_conflict("PROJECT_FK, SOURCE_FK")]
+struct SetStatus {
+    project_fk: i64,
+    source_fk: i64,
+    status: EnumSql<ReadingStatus>,
+}
+
+#[derive(Delete)]
+#[table("PAPER_TO_READING")]
+struct ClearedStatus {
+    project_fk: i64,
+    source_fk: i64,
+}
+
 /// This paper's reading status in the given reading list. `Unread` if no row.
 pub fn get_reading_status(
     conn: &Connection,
     project_fk: i64,
     source_fk: i64,
 ) -> Result<ReadingStatus> {
-    Ok(conn
-        .query_row(
-            "SELECT STATUS FROM PAPER_TO_READING WHERE PROJECT_FK = ?1 AND SOURCE_FK = ?2",
-            params![project_fk, source_fk],
-            |r| Ok(enum_from_sql(r.get_ref(0)?)?),
-        )
-        .optional()?
-        .unwrap_or(ReadingStatus::Unread))
+    let found = StatusIn {
+        project_fk,
+        source_fk,
+    }
+    .row(conn)?;
+    Ok(found.map_or(ReadingStatus::Unread, |paper| paper.status))
 }
 
 /// Whether the project is a reading list, or `None` if the project row doesn't
@@ -62,17 +135,11 @@ pub fn get_reading_status(
 /// the frontend reads and the only one ever set). `PROJECT.IS_READING_LIST` is
 /// superseded — no write path ever set it; the column remains but has no readers.
 pub fn is_reading_list_project(conn: &Connection, project_fk: i64) -> Result<Option<bool>> {
-    let flag: Option<bool> = conn
-        .query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK
-                WHERE pt.PROJECT_FK = p.PROJECT_FK AND t.TAG = ?2 COLLATE NOCASE)
-             FROM PROJECT p WHERE p.PROJECT_FK = ?1",
-            params![project_fk, READING_LIST_TAG],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(flag)
+    Tagged {
+        project_fk,
+        tag: READING_LIST_TAG,
+    }
+    .scalar(conn)
 }
 
 /// PROJECT_FKs of every non-trashed reading list this paper is a member of —
@@ -80,42 +147,17 @@ pub fn is_reading_list_project(conn: &Connection, project_fk: i64) -> Result<Opt
 /// projects are skipped so a status write can't silently touch rows the UI
 /// hides; archived lists are included (their statuses stay visible).
 pub fn reading_list_fks_for_paper(conn: &Connection, source_fk: i64) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT ptp.PROJECT_FK FROM PROJECT_TO_PAPER ptp
-         JOIN PROJECT p ON p.PROJECT_FK = ptp.PROJECT_FK
-         WHERE ptp.SOURCE_FK = ?1 AND p.STATUS != 'deleted'
-           AND EXISTS (
-             SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK
-             WHERE pt.PROJECT_FK = ptp.PROJECT_FK AND t.TAG = ?2 COLLATE NOCASE)",
-    )?;
-    let fks = stmt
-        .query_map(params![source_fk, READING_LIST_TAG], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    Ok(fks)
-}
-
-/// A paper's status, over all reading lists.
-#[derive(Debug, PartialEq, FromRow)]
-pub struct PaperStatus {
-    pub source_id: String,
-    #[from_sql(enum_from_sql)]
-    pub status: ReadingStatus,
+    TaggedWith {
+        source_fk,
+        tag: READING_LIST_TAG,
+    }
+    .scalars(conn)
 }
 
 /// One aggregated status per paper across all non-trashed reading lists, keyed
-/// by SOURCE_ID. Where rows disagree, the most recently updated wins — the bare
-/// STATUS column comes from the MAX(UPDATED_AT) row (SQLite's documented
-/// MIN/MAX bare-column behavior).
+/// by SOURCE_ID. Where rows disagree, the most recently updated wins.
 pub fn statuses_by_source_id(conn: &Connection) -> Result<Vec<PaperStatus>> {
-    let mut stmt = conn.prepare(
-        "SELECT r.SOURCE_ID, ptr.STATUS, MAX(ptr.UPDATED_AT)
-         FROM PAPER_TO_READING ptr
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = ptr.SOURCE_FK
-         JOIN PROJECT p ON p.PROJECT_FK = ptr.PROJECT_FK AND p.STATUS != 'deleted'
-         GROUP BY ptr.SOURCE_FK",
-    )?;
-    let rows = stmt.query_map([], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    LatestStatuses.rows(conn)
 }
 
 /// Set this paper's reading status. `Unread` deletes the row (back to default);
@@ -128,19 +170,20 @@ pub fn set_reading_status(
 ) -> Result<()> {
     match status {
         ReadingStatus::Unread => {
-            conn.execute(
-                "DELETE FROM PAPER_TO_READING WHERE PROJECT_FK = ?1 AND SOURCE_FK = ?2",
-                params![project_fk, source_fk],
-            )?;
+            ClearedStatus {
+                project_fk,
+                source_fk,
+            }
+            .execute(conn)?;
         }
         ReadingStatus::Reading | ReadingStatus::Read => {
-            conn.execute(
-                "INSERT INTO PAPER_TO_READING (PROJECT_FK, SOURCE_FK, STATUS, UPDATED_AT) \
-                 VALUES (?1, ?2, ?3, datetime('now')) \
-                 ON CONFLICT (PROJECT_FK, SOURCE_FK) \
-                 DO UPDATE SET STATUS = ?3, UPDATED_AT = datetime('now')",
-                params![project_fk, source_fk, EnumSql(status)],
-            )?;
+            let status = EnumSql(status);
+            SetStatus {
+                project_fk,
+                source_fk,
+                status,
+            }
+            .execute(conn)?;
         }
     }
     Ok(())

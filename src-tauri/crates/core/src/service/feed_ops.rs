@@ -1,7 +1,7 @@
 //! Feed ops: the home RSS/Atom window (fetch + filtered page), dismissals, filter rules.
 
 use clap::Args;
-use rusqlite::Connection;
+use junc_opt::{Delete, Select};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ts_rs::TS;
@@ -11,8 +11,9 @@ use crate::error::{CoreError, Result};
 use crate::models::OkReceipt;
 use crate::op::{register_op, Host, Op};
 use crate::service::feed::{
-    self, CreatedFeedRule, FeedResponse, FeedRulesResponse, FilterAction, FilterField,
+    self, CreatedFeedRule, FeedResponse, FilterAction, FilterField, FilterRule,
 };
+use crate::storage::query::DbStatement;
 
 /// Fetch a feed URL (at most once per 5 minutes per URL), merge it into the cached window, return the filtered page.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
@@ -56,8 +57,11 @@ pub async fn get(host: Host, p: FeedGet) -> Result<FeedResponse> {
 
 /// Hide a feed entry (this version), or block the whole paper with `permanent`.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/feed/dismiss", verb = dismiss, run = dismiss, remote = Write,
-     alias(mcp = dismiss_feed_entry))]
+#[op(POST "/api/feed/dismiss", verb = dismiss, remote = Write, alias(mcp = dismiss_feed_entry),
+     run = {
+         feed::dismiss(conn, &p.source_id, p.version, p.permanent)?;
+         Ok(OkReceipt { ok: true })
+     })]
 pub struct FeedDismiss {
     /// The entry's `source_id`, e.g. arxiv:2204.12985; a bare id resolves.
     // `arxiv_id` is an alias for one release.
@@ -73,41 +77,34 @@ pub struct FeedDismiss {
     pub permanent: bool,
 }
 
-pub fn dismiss(conn: &Connection, p: &FeedDismiss) -> Result<OkReceipt> {
-    feed::dismiss(conn, &p.source_id, p.version, p.permanent)?;
-    Ok(OkReceipt { ok: true })
-}
-
 /// Undo a dismiss; takes the fields the dismiss sent.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/feed/undismiss", verb = undismiss, run = undismiss, remote = Write)]
+#[op(POST "/api/feed/undismiss", verb = undismiss, remote = Write,
+     run = {
+         feed::undismiss(conn, &p.entry.source_id, p.entry.version, p.entry.permanent)?;
+         Ok(OkReceipt { ok: true })
+     })]
 pub struct FeedUndismiss {
     #[command(flatten)]
     #[serde(flatten)]
     pub entry: FeedDismiss,
 }
 
-pub fn undismiss(conn: &Connection, p: &FeedUndismiss) -> Result<OkReceipt> {
-    let e = &p.entry;
-    feed::undismiss(conn, &e.source_id, e.version, e.permanent)?;
-    Ok(OkReceipt { ok: true })
-}
-
 /// List the feed auto-filter rules.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/feed/rules", noun = feed_rule, run = list_rules, remote = Read,
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/feed/rules", noun = feed_rule, remote = Read, reply = FeedRulesResponse { rules },
      alias(feed, rules, list), alias(mcp = list_feed_rules))]
+#[table("RSS_FILTER_RULE")]
+#[row(FilterRule)]
+#[order_by("RULE_ID")]
 pub struct FeedRuleList {}
-
-pub fn list_rules(conn: &Connection) -> Result<FeedRulesResponse> {
-    Ok(FeedRulesResponse {
-        rules: feed::list_rules(conn)?,
-    })
-}
 
 /// Add a feed auto-filter rule: keywords matched against a field, DENY (default) or ALLOW.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/feed/rules", noun = feed_rule, run = create_rule, remote = Write,
+#[op(POST "/api/feed/rules", noun = feed_rule, remote = Write,
+     run = Ok(CreatedFeedRule {
+         rule_id: feed::create_rule(conn, p.field, &p.keywords, p.action)?,
+     }),
      alias(feed, rules, add), alias(mcp = create_feed_rule))]
 pub struct FeedRuleCreate {
     /// Entry field the keywords match against.
@@ -123,21 +120,12 @@ pub struct FeedRuleCreate {
     pub action: FilterAction,
 }
 
-pub fn create_rule(conn: &Connection, p: &FeedRuleCreate) -> Result<CreatedFeedRule> {
-    let rule_id = feed::create_rule(conn, p.field, &p.keywords, p.action)?;
-    Ok(CreatedFeedRule { rule_id })
-}
-
 /// Delete a feed auto-filter rule by id.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/feed/rules/{rule_id}", noun = feed_rule, run = delete_rule,
-     remote = Write, alias(feed, rules, delete), alias(mcp = delete_feed_rule))]
+#[derive(Op, Delete, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/feed/rules/{rule_id}", noun = feed_rule, remote = Write,
+     alias(feed, rules, delete), alias(mcp = delete_feed_rule))]
+#[table("RSS_FILTER_RULE")]
 pub struct FeedRuleDelete {
     /// Numeric rule id.
     pub rule_id: i64,
-}
-
-pub fn delete_rule(conn: &Connection, p: &FeedRuleDelete) -> Result<OkReceipt> {
-    feed::delete_rule(conn, p.rule_id)?;
-    Ok(OkReceipt { ok: true })
 }

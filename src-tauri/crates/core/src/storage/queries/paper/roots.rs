@@ -2,8 +2,8 @@
 //! between SOURCE_FK and SOURCE_ID.
 
 use chrono::NaiveDateTime;
-use junc_opt::{FromRow, Select};
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use junc_opt::{Delete, FromRow, Insert, Select, Update};
+use rusqlite::{Connection, Transaction};
 use serde::Serialize;
 
 use crate::error::Result;
@@ -46,20 +46,56 @@ struct RootById<'a> {
     source_id: &'a str,
 }
 
+#[derive(Insert)]
+#[table("PAPER_ROOTS")]
+#[or_ignore]
+struct NewRoot<'a> {
+    source_id: &'a str,
+}
+
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[columns("SOURCE_FK", "STATUS")]
+#[row((i64, String))]
+pub(super) struct RootStatus<'a> {
+    pub source_id: &'a str,
+}
+
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[columns("SOURCE_ID", "STATUS")]
+#[row((String, String))]
+pub(super) struct RootByFk {
+    pub source_fk: i64,
+}
+
+/// DELETED_AT says when, while deleted.
+#[derive(Update)]
+#[table("PAPER_ROOTS")]
+#[set("DELETED_AT", "iif(:status = 'deleted', datetime('now'), NULL)")]
+#[set("UPDATED_AT", "datetime('now')")]
+pub(super) struct NewStatus<'a> {
+    #[key]
+    pub source_id: &'a str,
+    #[column("STATUS")]
+    pub status: &'a str,
+}
+
+#[derive(Delete)]
+#[table("PAPER_ROOTS")]
+pub(super) struct DeletedRoot<'a> {
+    pub source_id: &'a str,
+}
+
 /// INSERT OR IGNORE the root, then reactivate it if it
 /// was soft-deleted. Returns SOURCE_FK. Runs in the caller's tx.
 pub(super) fn ensure_paper_root_row(tx: &Transaction, source_id: &str) -> Result<i64> {
-    tx.prepare_cached("INSERT OR IGNORE INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)")?
-        .execute([source_id])?;
-    let (fk, status): (i64, String) = tx
-        .prepare_cached("SELECT SOURCE_FK, STATUS FROM PAPER_ROOTS WHERE SOURCE_ID = ?")?
-        .query_row([source_id], |r| r.try_into())?;
+    NewRoot { source_id }.execute(tx)?;
+    let root = RootStatus { source_id }.row(tx)?;
+    let (fk, status) = root.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if status == "deleted" {
-        tx.execute(
-            "UPDATE PAPER_ROOTS SET STATUS = 'active', DELETED_AT = NULL, \
-             UPDATED_AT = datetime('now') WHERE SOURCE_ID = ?",
-            [source_id],
-        )?;
+        let status = "active";
+        NewStatus { source_id, status }.execute(tx)?;
         // Soft delete drops the FTS row but keeps FULL_TEXT, and STATUS lives on
         // PAPER_ROOTS — no PAPER_META write happens here, so no trigger fires.
         // Re-deriving is the un-delete's job. Without this, re-adding a trashed
@@ -78,13 +114,7 @@ pub fn ensure_paper_root(conn: &mut Connection, source_id: &str) -> Result<i64> 
 
 /// SOURCE_ID for a SOURCE_FK, or None.
 pub fn get_source_id(conn: &Connection, source_fk: i64) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT SOURCE_ID FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
-            [source_fk],
-            |r| r.get(0),
-        )
-        .optional()?)
+    RootByFk { source_fk }.scalar(conn)
 }
 
 /// SOURCE_FK → SOURCE_ID map for a set of fks; nonexistent fks are simply

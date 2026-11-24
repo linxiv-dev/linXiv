@@ -86,13 +86,8 @@ async fn create_rule_defaults_action_to_deny() {
     .await
     .unwrap();
     assert!(res["rule_id"].as_i64().is_some());
-    let rules = st
-        .with_conn(|conn| linxiv_core::service::feed::list_rules(conn))
-        .unwrap();
-    assert_eq!(
-        rules[0].action,
-        linxiv_core::service::feed::FilterAction::Deny
-    );
+    let listed = get_in(&st, "/api/feed/rules").await.unwrap();
+    assert_eq!(listed["rules"][0]["action"], "DENY");
 }
 
 #[tokio::test]

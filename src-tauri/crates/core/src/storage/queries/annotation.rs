@@ -4,13 +4,13 @@
 //! SOURCE_FK → PAPER_ROOTS ON DELETE CASCADE needs their foreign_keys PRAGMA.
 
 use chrono::Utc;
-use junc_opt::{Insert, Select};
-use rusqlite::{params, Connection};
+use junc_opt::{Delete, Insert, Select, Update};
+use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::AnnotationDetails;
 use crate::storage::db::timestamp_to_sql;
-use crate::storage::query::DbStatement;
+use crate::storage::query::{DbCommand, DbStatement};
 
 #[derive(Select)]
 #[table("ANNOTATION")]
@@ -56,6 +56,23 @@ struct NewAnnotation<'a> {
     updated_at: &'a str,
 }
 
+#[derive(Update)]
+#[dynamic]
+#[table("ANNOTATION")]
+struct ChangedAnnotation<'a> {
+    #[key]
+    annotation_sk: i64,
+    comment: &'a str,
+    anchor: Option<&'a str>,
+    updated_at: &'a str,
+}
+
+#[derive(Delete)]
+#[table("ANNOTATION")]
+struct DeletedAnnotation {
+    annotation_sk: i64,
+}
+
 #[derive(Select)]
 #[table("ANNOTATION")]
 #[columns("ANNOTATION_SK")]
@@ -84,11 +101,8 @@ pub fn get_annotations(
 }
 
 /// Single annotation by ANNOTATION_SK, None if absent.
-pub fn get_annotation(conn: &Connection, annotation_id: i64) -> Result<Option<AnnotationDetails>> {
-    AnnotationById {
-        annotation_sk: annotation_id,
-    }
-    .row(conn)
+pub fn get_annotation(conn: &Connection, annotation_sk: i64) -> Result<Option<AnnotationDetails>> {
+    AnnotationById { annotation_sk }.row(conn)
 }
 
 /// INSERT an annotation, returns the new ANNOTATION_SK. Both timestamps stamped now.
@@ -121,39 +135,27 @@ pub fn create_annotation(
 /// Update the comment, and the anchor when given; false if no row matched.
 pub fn patch_annotation(
     conn: &Connection,
-    annotation_id: i64,
+    annotation_sk: i64,
     comment: &str,
     anchor: Option<&str>,
 ) -> Result<bool> {
-    let now = timestamp_to_sql(Utc::now().naive_utc());
-    let n = match anchor {
-        Some(anchor) => conn.execute(
-            "UPDATE ANNOTATION SET COMMENT = ?1, ANCHOR = ?2, UPDATED_AT = ?3 WHERE ANNOTATION_SK = ?4",
-            params![comment, anchor, now, annotation_id],
-        )?,
-        None => conn.execute(
-            "UPDATE ANNOTATION SET COMMENT = ?1, UPDATED_AT = ?2 WHERE ANNOTATION_SK = ?3",
-            params![comment, now, annotation_id],
-        )?,
+    let changed = ChangedAnnotation {
+        annotation_sk,
+        comment,
+        anchor,
+        updated_at: &timestamp_to_sql(Utc::now().naive_utc()),
     };
-    Ok(n > 0)
+    Ok(changed.execute(conn)? > 0)
 }
 
 /// Hard-delete one annotation row; false if absent.
-pub fn delete_annotation(conn: &Connection, annotation_id: i64) -> Result<bool> {
-    let n = conn.execute(
-        "DELETE FROM ANNOTATION WHERE ANNOTATION_SK = ?1",
-        [annotation_id],
-    )?;
-    Ok(n > 0)
+pub fn delete_annotation(conn: &Connection, annotation_sk: i64) -> Result<bool> {
+    Ok(DeletedAnnotation { annotation_sk }.execute(conn)? > 0)
 }
 
 /// True if some annotation already has this UUID.
-pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
-    let found = IdOfUuid {
-        annotation_uuid: uuid,
-    }
-    .scalar::<i64>(conn)?;
+pub fn uuid_taken(conn: &Connection, annotation_uuid: &str) -> Result<bool> {
+    let found = IdOfUuid { annotation_uuid }.scalar::<i64>(conn)?;
     Ok(found.is_some())
 }
 
@@ -166,12 +168,9 @@ pub fn list_all_annotations(conn: &Connection) -> Result<Vec<AnnotationDetails>>
 /// Feeds the export manifest and the share snapshot.
 pub fn get_project_annotations(
     conn: &Connection,
-    project_id: i64,
+    project_fk: i64,
 ) -> Result<Vec<AnnotationDetails>> {
-    AnnotationsOfProject {
-        project_fk: project_id,
-    }
-    .rows(conn)
+    AnnotationsOfProject { project_fk }.rows(conn)
 }
 
 #[cfg(test)]

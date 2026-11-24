@@ -14,9 +14,11 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::{CoreError, Result};
+use crate::service::feed_ops::FeedRuleList;
 use crate::sources::{feed as src_feed, pdf_link, stored_id};
 use crate::storage::queries::paper;
 use crate::storage::queries::rss;
+use crate::storage::query::DbStatement;
 
 pub use crate::storage::queries::rss::{FilterAction, FilterField, FilterRule};
 
@@ -106,11 +108,6 @@ pub struct FeedResponse {
     pub saved_source_ids: Vec<String>,
     /// Alias for one release: the arXiv ones, bare.
     pub saved_arxiv_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
-pub struct FeedRulesResponse {
-    pub rules: Vec<FilterRule>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
@@ -244,7 +241,7 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
     };
     let blocked = rss::blocked_source_ids(&tx).unwrap_or_default();
     let dismissed_versions = rss::dismissed_versions(&tx).unwrap_or_default();
-    let rules = rss::compile_rules(rss::list_rules(&tx).unwrap_or_default());
+    let rules = rss::compile_rules(FeedRuleList {}.rows(&tx).unwrap_or_default());
 
     entries.retain(|entry| {
         let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("");
@@ -324,10 +321,6 @@ pub fn undismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> 
     rss::undismiss(conn, &stored_id(id), version, permanent)
 }
 
-pub fn list_rules(conn: &Connection) -> Result<Vec<FilterRule>> {
-    rss::list_rules(conn)
-}
-
 /// Create an auto-filter rule. Field/action validity is the type's job
 /// (deserialization rejects unknown variants); only keywords needs checking.
 pub fn create_rule(
@@ -342,17 +335,11 @@ pub fn create_rule(
     rss::create_rule(conn, field, keywords, action)
 }
 
-/// Remove an auto-filter rule; `NotFound` when no such rule exists.
-pub fn delete_rule(conn: &Connection, rule_id: i64) -> Result<()> {
-    if !rss::delete_rule(conn, rule_id)? {
-        return Err(CoreError::NotFound("no such rule".into()));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::op::{Job, Op};
+    use crate::service::feed_ops::FeedRuleDelete;
     use crate::storage::{init_db, open_in_memory};
 
     fn conn() -> Connection {
@@ -515,14 +502,18 @@ mod tests {
 
     #[test]
     fn create_rule_requires_keywords() {
-        let c = conn();
+        let mut c = conn();
         assert!(matches!(
             create_rule(&c, FilterField::Title, "  ", FilterAction::Deny),
             Err(CoreError::Validation(_))
         ));
         let id = create_rule(&c, FilterField::Title, "llm", FilterAction::Deny).unwrap();
-        delete_rule(&c, id).unwrap();
-        assert!(matches!(delete_rule(&c, id), Err(CoreError::NotFound(_))));
+        let mut delete = || match FeedRuleDelete::run(FeedRuleDelete { rule_id: id }) {
+            Job::Db(run) => run(&mut c),
+            Job::Host(_) => unreachable!(),
+        };
+        delete().unwrap();
+        assert!(matches!(delete(), Err(CoreError::NotFound(_))));
     }
 
     /// Invalid field/action strings die at deserialization now, not in the

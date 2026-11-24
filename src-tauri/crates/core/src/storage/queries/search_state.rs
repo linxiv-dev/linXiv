@@ -2,8 +2,8 @@
 //! verbatim from the request body and parsed back on load; a malformed stored
 //! column degrades the whole row to `None`.
 
-use junc_opt::{FromRow, Select};
-use rusqlite::{params, Connection};
+use junc_opt::{FromRow, Insert, Select};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::error::{CoreError, Result};
@@ -34,6 +34,20 @@ struct StateById {
     id: i64,
 }
 
+#[derive(Insert)]
+#[table("SEARCH_STATE")]
+#[set("ID", "1")]
+#[set("UPDATED_AT", "datetime('now')")]
+#[on_conflict("ID")]
+struct SavedState<'a> {
+    clauses_json: String,
+    source: &'a str,
+    max_results: i64,
+    results_json: String,
+    saved_ids_json: String,
+    sort_json: Option<String>,
+}
+
 fn to_json_string(v: &Value) -> Result<String> {
     serde_json::to_string(v).map_err(|e| CoreError::Internal(e.to_string()))
 }
@@ -49,21 +63,15 @@ pub fn save_state(
     saved_ids: &Value,
     sort_prefs: Option<&Value>,
 ) -> Result<()> {
-    let sort = sort_prefs.map(to_json_string).transpose()?;
-    conn.execute(
-        "INSERT INTO SEARCH_STATE \
-            (ID, CLAUSES_JSON, SOURCE, MAX_RESULTS, RESULTS_JSON, SAVED_IDS_JSON, SORT_JSON, UPDATED_AT) \
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, datetime('now')) \
-         ON CONFLICT(ID) DO UPDATE SET \
-            CLAUSES_JSON   = excluded.CLAUSES_JSON, \
-            SOURCE         = excluded.SOURCE, \
-            MAX_RESULTS    = excluded.MAX_RESULTS, \
-            RESULTS_JSON   = excluded.RESULTS_JSON, \
-            SAVED_IDS_JSON = excluded.SAVED_IDS_JSON, \
-            SORT_JSON      = excluded.SORT_JSON, \
-            UPDATED_AT     = datetime('now')",
-        params![to_json_string(clauses)?, source, max_results, to_json_string(results)?, to_json_string(saved_ids)?, sort],
-    )?;
+    SavedState {
+        clauses_json: to_json_string(clauses)?,
+        source,
+        max_results,
+        results_json: to_json_string(results)?,
+        saved_ids_json: to_json_string(saved_ids)?,
+        sort_json: sort_prefs.map(to_json_string).transpose()?,
+    }
+    .execute(conn)?;
     Ok(())
 }
 

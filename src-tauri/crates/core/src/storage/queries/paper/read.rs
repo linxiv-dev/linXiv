@@ -68,7 +68,7 @@ struct PapersWithPdf {
 #[table("latest_papers")]
 #[row(PaperDetails)]
 #[filter("source_fk IN (SELECT value FROM json_each(:source_fks))")]
-#[order_by("published DESC", "paper_id DESC")]
+#[order_by("+published DESC", "paper_id DESC")]
 struct PapersOfRoots {
     source_fks: String,
 }
@@ -89,6 +89,7 @@ struct PapersTagged<'a> {
 #[table("papers")]
 #[columns("source_id")]
 #[filter("source_id IN (SELECT value FROM json_each(:source_ids))")]
+#[group_by("source_id")]
 struct StoredIds {
     source_ids: String,
 }
@@ -114,12 +115,26 @@ struct VersionMetas<'a> {
 #[row(DoiVersionCandidate)]
 #[filter("source_fk != :source_fk")]
 #[filter(
-    "EXISTS (SELECT 1 FROM latest_papers own WHERE own.source_fk = :source_fk \
-     AND own.doi != '' AND latest_papers.doi = own.doi COLLATE NOCASE)"
+    "doi = (SELECT own.doi FROM latest_papers own WHERE own.source_fk = :source_fk \
+     AND own.doi != '') COLLATE NOCASE"
 )]
 struct SharingDoi {
     source_fk: i64,
 }
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[columns("category")]
+#[filter("category IS NOT NULL")]
+#[group_by("category")]
+#[order_by("category")]
+struct Categories;
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[columns("COUNT(*)", "COUNT(*) FILTER (WHERE has_pdf <> 0)")]
+#[row((i64, i64))]
+struct PaperCounts;
 
 /// A specific version, or the latest if `None`. No FULL_TEXT —
 /// `has_full_text` answers the one stored-body question.
@@ -227,12 +242,12 @@ pub fn get_papers_by_source_fks(
 /// Distinct primary categories across latest active papers, NULLs excluded,
 /// ascending in BINARY (byte-order) collation.
 pub fn get_categories(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT category FROM latest_papers \
-         WHERE category IS NOT NULL ORDER BY category",
-    )?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    Categories.scalars(conn)
+}
+
+/// How many latest papers there are, and how many of them have a PDF.
+pub fn paper_counts(conn: &Connection) -> Result<(i64, i64)> {
+    Ok(PaperCounts.row(conn)?.unwrap_or_default())
 }
 
 /// Latest papers whose JSON TAGS list holds `label`, matched whole and
@@ -246,15 +261,8 @@ pub fn get_papers_by_json_tag(conn: &Connection, label: &str) -> Result<Vec<Pape
 /// Which of `source_ids` are stored and active. Ids are namespaced
 /// (`arxiv:2204.12985`); unknown ids are simply absent from the result.
 pub fn existing_source_ids(conn: &Connection, source_ids: &[String]) -> Result<Vec<String>> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<String> = Vec::new();
-    // Chunked: callers see each 900 ids' matches in turn.
-    for chunk in source_ids.chunks(900) {
-        let source_ids = list_to_sql(chunk);
-        out.extend(StoredIds { source_ids }.scalars::<String>(conn)?);
-    }
-    out.retain(|id| seen.insert(id.clone()));
-    Ok(out)
+    let source_ids = list_to_sql(source_ids);
+    StoredIds { source_ids }.scalars(conn)
 }
 
 /// Every stored (active) version, oldest-first.
@@ -297,9 +305,9 @@ pub struct DoiVersionCandidate {
 /// Other active paper roots whose latest version shares `source_fk`'s DOI —
 /// likely the same work under a different source, for a "these look like the
 /// same paper" suggestion. Empty if this root has no DOI (NULL/'' never
-/// matches; mirrors `orcid_merge_candidates`'s self-join shape). Case-insensitive:
-/// sources normalize DOI casing differently (e.g. OpenAlex lowercases).
-// ponytail: unindexed self-join scan; fine at desktop-library scale, add a
+/// matches). Case-insensitive: sources normalize DOI casing differently (e.g.
+/// OpenAlex lowercases).
+// ponytail: unindexed scan; fine at desktop-library scale, add a
 // PAPER_META(DOI) index if this ever profiles hot.
 pub fn find_doi_version_candidates(
     conn: &Connection,
@@ -741,8 +749,7 @@ mod tests {
         assert_eq!(found, vec!["arxiv:2204.12985".to_string()]);
         assert!(existing_source_ids(&conn, &[]).unwrap().is_empty());
 
-        // Over the 900-per-chunk bound: the stored id in the last chunk is
-        // still found, and a duplicate spanning chunks reports only once.
+        // A long list: a stored id in it twice is reported once.
         let mut many: Vec<String> = (0..1000).map(|i| format!("arxiv:absent{i}")).collect();
         many[0] = "arxiv:2204.12985".into();
         many.push("arxiv:2204.12985".into());

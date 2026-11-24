@@ -7,6 +7,8 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::storage::query::DbStatement;
+use crate::storage::schema::Definition;
 
 /// Result of a successful `backup`: where it landed and how big it is.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -228,14 +230,13 @@ pub fn validate_backup_source(src: &Path) -> Result<()> {
     // Open + query PAPER: forces the header read, confirms a linXiv DB.
     let check = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| CoreError::BadRequest(format!("cannot read backup file: {e}")))?;
-    let is_linxiv_db: i64 = check
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='PAPER'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| CoreError::BadRequest(format!("not a valid SQLite database: {e}")))?;
-    if is_linxiv_db != 1 {
+    let paper = Definition {
+        kind: "table",
+        name: "PAPER",
+    }
+    .try_row(&check)
+    .map_err(|e| CoreError::BadRequest(format!("not a valid SQLite database: {e}")))?;
+    if paper.is_none() {
         return Err(CoreError::BadRequest(
             "not a valid linXiv database: no PAPER table".to_string(),
         ));

@@ -5,6 +5,7 @@ use crate::error::Result;
 use crate::models::PaperDetails;
 use crate::op::{register_op, Op};
 use crate::service::{paper, tag};
+use crate::storage::queries::paper::paper_counts;
 use clap::Args;
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -31,19 +32,15 @@ pub struct Stats {
 pub fn stats(conn: &Connection) -> Result<Stats> {
     // Counts stay in SQL; only the 10 recent rows are materialized (this used
     // to haul the whole library into memory just to count it).
-    let count = |sql: &str| -> Result<usize> {
-        Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
-    };
-    let paper_count = count("SELECT COUNT(*) FROM latest_papers")?;
-    let pdf_count = count("SELECT COUNT(*) FROM latest_papers WHERE has_pdf <> 0")?;
+    let (paper_count, pdf_count) = paper_counts(conn)?;
     let tag_count = tag::list_all_tags(conn)?.len();
     let category_count = paper::get_categories(conn)?.len();
     let recent_papers = paper::list_papers(conn, true, Some(10), 0, None)?;
     Ok(Stats {
-        paper_count,
+        paper_count: paper_count as usize,
         tag_count,
         category_count,
-        pdf_count,
+        pdf_count: pdf_count as usize,
         recent_papers,
     })
 }

@@ -2,9 +2,46 @@
 //! user_settings, so the caller gates `add_term` on the flag and passes
 //! `max_history`; these functions are pure DB. Term/prefix trimming is done here.
 
-use rusqlite::{params, Connection};
+use junc_opt::{Delete, Insert, Select};
+use rusqlite::Connection;
 
 use crate::error::Result;
+use crate::storage::query::DbStatement;
+
+#[derive(Insert)]
+#[table("SEARCH_HISTORY")]
+#[set("USE_COUNT", "1")]
+#[set("LAST_USED_AT", "datetime('now')")]
+#[on_conflict(
+    "TERM",
+    "USE_COUNT = USE_COUNT + 1",
+    "LAST_USED_AT = excluded.LAST_USED_AT"
+)]
+struct UsedTerm<'a> {
+    term: &'a str,
+}
+
+/// All but the `kept` most recently used.
+#[derive(Delete)]
+#[table("SEARCH_HISTORY")]
+#[filter(
+    "HISTORY_ID NOT IN (SELECT HISTORY_ID FROM SEARCH_HISTORY \
+     ORDER BY LAST_USED_AT DESC, USE_COUNT DESC LIMIT :kept)"
+)]
+struct OldTerms {
+    kept: i64,
+}
+
+#[derive(Select)]
+#[table("SEARCH_HISTORY")]
+#[columns("TERM")]
+#[filter("TERM LIKE :pattern COLLATE NOCASE")]
+#[order_by("USE_COUNT DESC", "LAST_USED_AT DESC")]
+struct TermsLike {
+    pattern: String,
+    #[limit]
+    limit: i64,
+}
 
 /// Upsert TERM (exact, case-sensitive `UNIQUE`), bump USE_COUNT, then
 /// prune to the `max_history` most-recently-used rows. A blank term is a no-op.
@@ -13,20 +50,8 @@ pub fn add_term(conn: &Connection, term: &str, max_history: i64) -> Result<()> {
     if stripped.is_empty() {
         return Ok(());
     }
-    conn.execute(
-        "INSERT INTO SEARCH_HISTORY (TERM, USE_COUNT, LAST_USED_AT) \
-         VALUES (?1, 1, datetime('now')) \
-         ON CONFLICT(TERM) DO UPDATE SET \
-            USE_COUNT    = USE_COUNT + 1, \
-            LAST_USED_AT = datetime('now')",
-        params![stripped],
-    )?;
-    conn.execute(
-        "DELETE FROM SEARCH_HISTORY WHERE HISTORY_ID NOT IN ( \
-            SELECT HISTORY_ID FROM SEARCH_HISTORY \
-            ORDER BY LAST_USED_AT DESC, USE_COUNT DESC LIMIT ?1)",
-        params![max_history],
-    )?;
+    UsedTerm { term: stripped }.execute(conn)?;
+    OldTerms { kept: max_history }.execute(conn)?;
     Ok(())
 }
 
@@ -38,12 +63,7 @@ pub fn get_suggestions(conn: &Connection, prefix: &str, limit: i64) -> Result<Ve
         return Ok(Vec::new());
     }
     let pattern = format!("{stripped}%");
-    let mut stmt = conn.prepare(
-        "SELECT TERM FROM SEARCH_HISTORY WHERE TERM LIKE ?1 COLLATE NOCASE \
-         ORDER BY USE_COUNT DESC, LAST_USED_AT DESC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![pattern, limit], |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    TermsLike { pattern, limit }.scalars(conn)
 }
 
 #[cfg(test)]

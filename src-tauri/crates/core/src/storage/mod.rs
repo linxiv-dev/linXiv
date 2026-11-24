@@ -16,14 +16,46 @@ pub use queries::*;
 
 use std::fs::File;
 
+use junc_opt::{Insert, Select};
+use query::DbStatement;
 use rusqlite::Connection;
 
 use crate::error::Result;
 
+#[derive(Select)]
+#[table("DB_VERSION")]
+#[columns("VERSION")]
+#[order_by("VERSION_FK DESC")]
+struct Versions;
+
+/// Any user table besides the bookkeeping ones — distinguishes a fresh install
+/// (nothing to back up) from an existing DB about to be migrated.
+#[derive(Select)]
+#[table("sqlite_master")]
+#[columns("name")]
+#[filter("type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'SCHEMA_MIGRATION_EVENTS'")]
+struct UserTables;
+
+#[derive(Insert)]
+#[table("SCHEMA_MIGRATION_EVENTS")]
+struct NewEvent<'a> {
+    from_version: Option<&'a str>,
+    target_version: &'a str,
+    status: &'a str,
+    report_path: Option<&'a str>,
+}
+
+#[derive(Insert)]
+#[table("DB_VERSION")]
+#[or_ignore]
+struct NewVersion<'a> {
+    version: &'a str,
+}
+
 /// Exclusive advisory lock on a `<db>.init.lock` sidecar, serializing `init_db`
 /// across processes (app/CLI/MCP cold-start one file) — `busy_timeout` covers
 /// row writes, not a racer mid-DDL. An flock, NOT `BEGIN IMMEDIATE`: migrations
-/// can't nest inside one transaction (some carry their own BEGIN/COMMIT).
+/// can't nest inside one transaction (some open their own).
 /// `None` for in-memory/temp DBs; released when the returned `File` drops.
 fn init_lock(conn: &Connection) -> Result<Option<File>> {
     let Some(db_path) = conn.path().filter(|p| !p.is_empty()) else {
@@ -37,25 +69,8 @@ fn init_lock(conn: &Connection) -> Result<Option<File>> {
 }
 
 /// Last DB_VERSION row; `None` on a fresh DB or one predating the table.
-fn last_db_version(conn: &Connection) -> Option<String> {
-    conn.query_row(
-        "SELECT VERSION FROM DB_VERSION ORDER BY VERSION_FK DESC LIMIT 1",
-        [],
-        |r| r.get(0),
-    )
-    .ok()
-}
-
-/// Any user table besides the bookkeeping ones — distinguishes a fresh install
-/// (nothing to back up) from an existing DB about to be migrated.
-fn has_user_tables(conn: &Connection) -> Result<bool> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
-         AND name NOT LIKE 'sqlite_%' AND name != 'SCHEMA_MIGRATION_EVENTS'",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
+pub fn last_db_version(conn: &Connection) -> Option<String> {
+    Versions.scalar(conn).ok().flatten()
 }
 
 /// Full startup init, FK-safe order: pre-schema dedup → tables → idempotent
@@ -80,7 +95,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     let pending = from.as_deref() != Some(target);
     // Backup failure aborts the run: migrating without the recovery point is
     // the exact failure mode this exists to prevent.
-    let report_path = match (pending && has_user_tables(conn)?)
+    let report_path = match (pending && UserTables.scalar::<String>(conn)?.is_some())
         .then(|| conn.path().filter(|p| !p.is_empty()))
         .flatten()
     {
@@ -100,29 +115,21 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     })();
 
     if pending {
-        let insert = conn.execute(
-            "INSERT INTO SCHEMA_MIGRATION_EVENTS \
-             (FROM_VERSION, TARGET_VERSION, STATUS, REPORT_PATH) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                from,
-                target,
-                // failed-restored is reserved for a future auto-restore flow.
-                if result.is_ok() {
-                    "succeeded"
-                } else {
-                    "failed-unrestored"
-                },
-                report_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
-            ],
-        );
+        let report_path = report_path.as_ref().map(|p| p.to_string_lossy());
+        let insert = NewEvent {
+            from_version: from.as_deref(),
+            target_version: target,
+            // failed-restored is reserved for a future auto-restore flow.
+            status: match result {
+                Ok(()) => "succeeded",
+                Err(_) => "failed-unrestored",
+            },
+            report_path: report_path.as_deref(),
+        }
+        .execute(conn);
         if result.is_ok() {
             insert?;
-            conn.execute(
-                "INSERT OR IGNORE INTO DB_VERSION (VERSION) VALUES (?1)",
-                [target],
-            )?;
+            NewVersion { version: target }.execute(conn)?;
         }
         // On failure the migration error wins; the row insert is best-effort.
     }

@@ -1,4 +1,4 @@
-use junc_opt::{FromRow, Insert, Select};
+use junc_opt::{Delete, FromRow, Insert, Select, Update};
 use rusqlite::Connection;
 
 use crate::error::Result;
@@ -99,12 +99,65 @@ struct TagsOfProjects {
     project_fks: String,
 }
 
+/// Every named tag but `hidden` with its active papers, by label.
+#[derive(Select)]
+#[table("TAG")]
+#[row(TagWithCount)]
+#[filter("TAG IS NOT NULL AND TAG <> :hidden COLLATE NOCASE")]
+#[order_by("TAG")]
+struct CountedTags<'a> {
+    hidden: &'a str,
+}
+
+#[derive(Insert)]
+#[table("PROJECT_TO_TAG")]
+#[or_ignore]
+struct NewProjectTag {
+    project_fk: i64,
+    tag_fk: i64,
+}
+
 /// The tag lists of every paper linked to a tag.
 #[derive(Select)]
 #[table("PAPER_META")]
 #[row(PaperTags)]
 struct MetaOfTag {
     #[column("PAPER_TO_TAG.TAG_FK")]
+    tag_fk: i64,
+}
+
+/// Of these papers' versions.
+#[derive(Update)]
+#[table("PAPER_META")]
+#[filter("PAPER_ID IN (SELECT value FROM json_each(:paper_ids))")]
+pub(super) struct NewTags {
+    pub paper_ids: String,
+    pub tags: String,
+}
+
+/// Migration 04 runs this and the next two on the tags it folds.
+#[derive(Delete)]
+#[table("PAPER_TO_TAG")]
+pub(in crate::storage) struct UntaggedPapers {
+    pub tag_fk: i64,
+}
+
+#[derive(Delete)]
+#[table("PROJECT_TO_TAG")]
+pub(in crate::storage) struct UntaggedProjects {
+    pub tag_fk: i64,
+}
+
+#[derive(Delete)]
+#[table("TAG")]
+pub(in crate::storage) struct DeletedTag {
+    pub tag_fk: i64,
+}
+
+#[derive(Delete)]
+#[table("PROJECT_TO_TAG")]
+struct Untagged {
+    project_fk: i64,
     tag_fk: i64,
 }
 
@@ -126,20 +179,10 @@ pub fn list_tags(conn: &Connection) -> Result<Vec<TagDetails>> {
 /// excluded, matching `author_paper_counts`), ordered by label. Null-label rows
 /// are dropped. Drives the Tags index table's count column / count sort.
 pub fn list_tags_with_count(conn: &Connection) -> Result<Vec<TagWithCount>> {
-    let mut stmt = conn.prepare(
-        "SELECT t.TAG AS label, \
-                COUNT(DISTINCT CASE WHEN pr.STATUS = 'active' THEN p.SOURCE_FK END) AS paper_count \
-         FROM TAG t \
-         LEFT JOIN PAPER_TO_TAG ptt ON ptt.TAG_FK = t.TAG_FK \
-         LEFT JOIN PAPER p          ON p.PAPER_ID = ptt.PAPER_ID \
-         LEFT JOIN PAPER_ROOTS pr   ON pr.SOURCE_FK = p.SOURCE_FK \
-         WHERE t.TAG IS NOT NULL AND t.TAG <> ? COLLATE NOCASE \
-         GROUP BY t.TAG_FK \
-         ORDER BY t.TAG",
-    )?;
-    let rows = stmt.query_map([READING_LIST_TAG], |r| r.try_into())?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
+    CountedTags {
+        hidden: READING_LIST_TAG,
+    }
+    .rows(conn)
 }
 
 /// DISTINCT tags linked to a paper via PAPER_TO_TAG (on PAPER_ID), ordered by label.
@@ -188,29 +231,30 @@ pub fn create_tag(conn: &mut Connection, label: &str) -> Result<i64> {
 /// so a bare delete fails on a tag in use. Both halves of dual tag storage
 /// (PAPER_TO_TAG and the `PAPER_META.TAGS` JSON) are cleared, in one IMMEDIATE
 /// `db::transaction`.
-pub fn delete_tag(conn: &mut Connection, tag_id: i64) -> Result<()> {
+pub fn delete_tag(conn: &mut Connection, tag_fk: i64) -> Result<()> {
     db::transaction(conn, |tx| {
-        let label: Option<String> = LabelById { tag_fk: tag_id }.scalar(tx)?.flatten();
+        let label: Option<String> = LabelById { tag_fk }.scalar(tx)?.flatten();
 
         if let Some(label) = label {
             // Strip the label from PAPER_META.TAGS directly rather than via
             // `remove_paper_tags`, whose `latest_papers` read skips trashed papers —
             // a tag on a soft-deleted paper would otherwise be undeletable.
-            for mut meta in (MetaOfTag { tag_fk: tag_id }).rows(tx)? {
+            for mut meta in (MetaOfTag { tag_fk }).rows(tx)? {
                 // NULL tags stay NULL.
                 if meta.tags.is_empty() {
                     continue;
                 }
                 meta.tags.retain(|t| !t.eq_ignore_ascii_case(&label));
-                tx.execute(
-                    "UPDATE PAPER_META SET TAGS = ? WHERE PAPER_ID = ?",
-                    rusqlite::params![db::list_to_sql(&meta.tags), meta.paper_id],
-                )?;
+                NewTags {
+                    paper_ids: db::list_to_sql(&[meta.paper_id]),
+                    tags: db::list_to_sql(&meta.tags),
+                }
+                .execute(tx)?;
             }
         }
-        tx.execute("DELETE FROM PAPER_TO_TAG WHERE TAG_FK = ?", [tag_id])?;
-        tx.execute("DELETE FROM PROJECT_TO_TAG WHERE TAG_FK = ?", [tag_id])?;
-        tx.execute("DELETE FROM TAG WHERE TAG_FK = ?", [tag_id])?;
+        UntaggedPapers { tag_fk }.execute(tx)?;
+        UntaggedProjects { tag_fk }.execute(tx)?;
+        DeletedTag { tag_fk }.execute(tx)?;
         Ok(())
     })
 }
@@ -256,11 +300,11 @@ pub fn add_project_tags(
             if label.is_empty() || !seen.insert(label.to_lowercase()) {
                 continue;
             }
-            let fk = tag_fk_for_label(tx, label)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO PROJECT_TO_TAG (PROJECT_FK, TAG_FK) VALUES (?, ?)",
-                [project_id, fk],
-            )?;
+            NewProjectTag {
+                project_fk: project_id,
+                tag_fk: tag_fk_for_label(tx, label)?,
+            }
+            .execute(tx)?;
         }
         Ok(())
     })?;
@@ -276,11 +320,12 @@ pub fn remove_project_tags(
 ) -> Result<Vec<String>> {
     db::transaction(conn, |tx| {
         for label in tags {
-            if let Some(fk) = (TagFkByLabel { label }).scalar::<i64>(tx)? {
-                tx.execute(
-                    "DELETE FROM PROJECT_TO_TAG WHERE PROJECT_FK = ? AND TAG_FK = ?",
-                    [project_id, fk],
-                )?;
+            if let Some(tag_fk) = (TagFkByLabel { label }).scalar(tx)? {
+                Untagged {
+                    project_fk: project_id,
+                    tag_fk,
+                }
+                .execute(tx)?;
             }
         }
         Ok(())

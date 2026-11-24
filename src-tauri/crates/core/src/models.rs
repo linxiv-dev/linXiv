@@ -320,8 +320,16 @@ pub struct AuthorWithCount {
 
 /// A tag label with its distinct *active*-paper count, for the Tags index table.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
+#[table("TAG")]
 pub struct TagWithCount {
+    #[column("TAG")]
     pub label: String,
+    #[expr(
+        "(SELECT COUNT(DISTINCT p.SOURCE_FK) FROM PAPER_TO_TAG ptt \
+         JOIN PAPER p ON p.PAPER_ID = ptt.PAPER_ID \
+         JOIN PAPER_ROOTS r ON r.SOURCE_FK = p.SOURCE_FK \
+         WHERE ptt.TAG_FK = TAG.TAG_FK AND r.STATUS = 'active')"
+    )]
     pub paper_count: i64,
 }
 
