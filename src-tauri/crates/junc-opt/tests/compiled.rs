@@ -7,6 +7,7 @@ use rusqlite::{Connection, Row};
 
 trait DbStatement {
     const SQL: &'static str;
+    type Row;
     fn params(&self) -> Vec<&dyn rusqlite::ToSql>;
 }
 

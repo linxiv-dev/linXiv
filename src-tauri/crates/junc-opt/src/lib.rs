@@ -590,11 +590,14 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 //
 //   #[derive(Select)]  each field becomes `WHERE column = value`
 //   #[derive(Insert)]  each field becomes a column in `INSERT INTO ... VALUES`
+//   #[derive(FromRow)] each field is read from one column of a result row
 //
-// Both need `#[table("name")]` on the struct. By default they compile to
+// The first two need `#[table("name")]` on the struct. By default they compile to
 // fixed SQL (see "compiled statements" below); `#[dynamic]` on the struct
 // builds it per call with sea-query instead. Select also understands:
 //   #[columns("users.id", ...)]   on the struct: what to return
+//   #[row(T)]                     instead: the columns of a FromRow struct
+//                                 (compiled statements only)
 //   #[column("roles.name")]       on a field: what it filters
 // and, with #[dynamic] only:
 //   #[like]                       on a field: partial match
@@ -630,7 +633,7 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 #[proc_macro_derive(
     Select,
     attributes(
-        schema, table, dynamic, public, join, columns, column, like, nocase, not, order_by
+        schema, table, dynamic, public, join, columns, row, column, like, nocase, not, order_by
     )
 )]
 pub fn derive_select(input: TokenStream) -> TokenStream {
@@ -648,17 +651,27 @@ pub fn derive_insert(input: TokenStream) -> TokenStream {
         .into()
 }
 
+#[proc_macro_derive(FromRow, attributes(schema, table, column, from_sql, skip, serde))]
+pub fn derive_from_row(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    from_row_impl(&input)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
 fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let name = &input.ident;
     let schema = Schema::load(input)?;
     if !has_attr(&input.attrs, "dynamic") {
         return select_compiled(input, &schema);
     }
-    refuse_attr(
-        &input.attrs,
-        "order_by",
-        "is for compiled statements; drop #[dynamic]",
-    )?;
+    for word in ["order_by", "row"] {
+        refuse_attr(
+            &input.attrs,
+            word,
+            "is for compiled statements; drop #[dynamic]",
+        )?;
+    }
     for field in named_fields(input)? {
         for word in ["nocase", "not"] {
             refuse_attr(
@@ -730,13 +743,7 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     for field in named_fields(input)? {
         let ident = field.ident.as_ref().unwrap();
 
-        // `#[column("roles.name")]` says which column the field is compared
-        // with. Without it, the column has the field's own name.
-        let column_lit = match field.attrs.iter().find(|a| a.path().is_ident("column")) {
-            Some(attr) => attr.parse_args()?,
-            None => LitStr::new(&ident.to_string(), ident.span()),
-        };
-        let column = schema.column(&table, &column_lit)?;
+        let column = schema.column(&table, &column_name(field)?)?;
         column.check_type(&field.ty)?;
         must_be_public(&column, "filter on")?;
         let expr = column.tokens();
@@ -1035,7 +1042,7 @@ fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 marks.join(", ")
             )
         };
-        return compiled(input, &schema, &sql, &idents);
+        return compiled(input, &schema, &sql, quote! { #sql }, None, &idents);
     }
 
     Ok(quote! {
@@ -1058,9 +1065,10 @@ fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
 //
 // Without `#[dynamic]`, Select and Insert write their SQL once, while
 // compiling: a `const SQL` with numbered `?N` placeholders, one per field in
-// order, and `params()` handing over the fields. SQLite itself checks the
-// whole statement against the schema before the code compiles. The crate
-// using them needs a `DbStatement` trait with that shape in scope.
+// order, and `params()` handing over the fields. `Row` is the type `#[row(T)]`
+// names; no value has it without one. SQLite itself checks the whole statement
+// against the schema before the code compiles. The crate using them needs a
+// `DbStatement` trait with that shape in scope.
 //
 // Select's filters are all applied, every call. On a field:
 //   #[nocase]   compare text ignoring case (`COLLATE NOCASE`)
@@ -1096,11 +1104,7 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
                 format!("a Vec field {fixed}"),
             ));
         }
-        let column_lit = match field.attrs.iter().find(|a| a.path().is_ident("column")) {
-            Some(attr) => attr.parse_args()?,
-            None => LitStr::new(&ident.to_string(), ident.span()),
-        };
-        let column = schema.column(&table, &column_lit)?;
+        let column = schema.column(&table, &column_name(field)?)?;
         column.check_type(&field.ty)?;
         let nocase = has_attr(&field.attrs, "nocase");
         if nocase && column.affinity != Affinity::Text {
@@ -1141,6 +1145,7 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
         // a row can match once per joined row, so ask for each result only once
         sql.push_str("DISTINCT ");
     }
+    let head = sql.len();
     let list: Vec<String> = if returned.is_empty() {
         vec![format!("{}.*", quote_ident(&table))]
     } else {
@@ -1153,6 +1158,7 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
             .collect()
     };
     sql.push_str(&list.join(", "));
+    let tail = sql.len();
     sql.push_str(&format!(" FROM {}", quote_ident(&table)));
     for (index, step) in plan.steps.iter().enumerate() {
         let kind = if inner.contains(&index) {
@@ -1175,35 +1181,206 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
         let order: Vec<String> = order.iter().map(ColumnRef::sql).collect();
         sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
     }
-    compiled(input, schema, &sql, &idents)
+    let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("row")) else {
+        return compiled(input, schema, &sql, quote! { #sql }, None, &idents);
+    };
+    refuse_attr(&input.attrs, "columns", "repeats the columns of #[row]")?;
+    let row: Type = attr.parse_args()?;
+    let text = spliced(&row, &table, &sql[..head], &sql[tail..]);
+    compiled(input, schema, &sql, text, Some(row), &idents)
 }
 
-// `impl DbStatement`, once SQLite has accepted `sql` against the schema.
+// The constant strings `parts`, joined while compiling.
+fn joined(parts: &[proc_macro2::TokenStream]) -> proc_macro2::TokenStream {
+    quote! {{
+        const PARTS: &[&str] = &[ #( #parts ),* ];
+        const BYTES: [u8; 0 #( + #parts.len() )*] = {
+            let mut out = [0; 0 #( + #parts.len() )*];
+            let (mut part, mut to) = (0, 0);
+            while part < PARTS.len() {
+                let (from, mut at) = (PARTS[part].as_bytes(), 0);
+                while at < from.len() {
+                    out[to] = from[at];
+                    at += 1;
+                    to += 1;
+                }
+                part += 1;
+            }
+            out
+        };
+        match ::core::str::from_utf8(&BYTES) {
+            Ok(text) => text,
+            Err(_) => panic!("strings joined whole are UTF-8"),
+        }
+    }}
+}
+
+// `head`, the columns `row` derives, `tail`. `row` checked its own columns;
+// here it must be of the same table.
+fn spliced(row: &Type, table: &str, head: &str, tail: &str) -> proc_macro2::TokenStream {
+    let wrong = format!("#[row] needs a row of `{table}`");
+    let text = joined(&[
+        quote! { #head },
+        quote! { <#row>::COLUMNS },
+        quote! { #tail },
+    ]);
+    quote! {{
+        const fn same(a: &[u8], b: &[u8]) -> bool {
+            let mut at = 0;
+            while at < a.len() && at < b.len() && a[at] == b[at] {
+                at += 1;
+            }
+            at == a.len() && at == b.len()
+        }
+        const _: () = assert!(same(<#row>::TABLE.as_bytes(), #table.as_bytes()), #wrong);
+        #text
+    }}
+}
+
+// `impl DbStatement` with the SQL `text`, once SQLite has accepted `sql`
+// against the schema.
 fn compiled(
     input: &DeriveInput,
     schema: &Schema,
     sql: &str,
+    text: proc_macro2::TokenStream,
+    row: Option<Type>,
     fields: &[&syn::Ident],
 ) -> Result<proc_macro2::TokenStream> {
     let name = &input.ident;
-    if let Err(e) = schema.db.prepare(sql) {
-        return Err(syn::Error::new_spanned(
-            name,
-            format!("SQLite refuses `{sql}`: {e}"),
-        ));
-    }
+    schema.accepts(sql, name)?;
     let tracked = schema.tracked();
+    let row = match row {
+        Some(row) => quote! { #row },
+        None => quote! { ::core::convert::Infallible },
+    };
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     Ok(quote! {
         #tracked
 
         impl #impl_generics DbStatement for #name #ty_generics #where_clause {
-            const SQL: &'static str = #sql;
+            const SQL: &'static str = #text;
+            type Row = #row;
             fn params(&self) -> ::std::vec::Vec<&dyn ::rusqlite::ToSql> {
                 ::std::vec![ #( &self.#fields as &dyn ::rusqlite::ToSql ),* ]
             }
         }
     })
+}
+
+// ---- rows ------------------------------------------------------------------
+//
+// FromRow reads a struct out of a result row: `|r| r.try_into()`, as rusqlite
+// does for tuples. A field's column has the field's name, or `#[column("X")]`.
+// On a field:
+//   #[from_sql(path)]   read it with `fn(ValueRef) -> FromSqlResult<Field>`
+//   #[skip]             not in the row: `Default::default()`
+//   #[serde(flatten)]   another FromRow struct, read from the same row
+// `COLUMNS` is the select list. With `#[table]` each column is checked against
+// the schema as Select's are; without it nothing is, the row may be of any query.
+
+fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
+    let (name, vis) = (&input.ident, &input.vis);
+    let own = match has_attr(&input.attrs, "table") {
+        true => {
+            let (schema, table_lit) = (Schema::load(input)?, table_name(input)?);
+            let table = schema.table(&table_lit.value(), &table_lit)?.name.clone();
+            Some((schema, table))
+        }
+        false => None,
+    };
+
+    let mut list = Vec::new();
+    let mut parts = Vec::new();
+    let mut reads = Vec::new();
+    for field in named_fields(input)? {
+        let (ident, ty) = (&field.ident, &field.ty);
+        if has_attr(&field.attrs, "skip") {
+            reads.push(quote! { #ident: ::core::default::Default::default() });
+            continue;
+        }
+        if serde_flatten(field) {
+            refuse_attr(
+                &input.attrs,
+                "table",
+                "can't check a flattened field's columns",
+            )?;
+            parts.push(quote! { <#ty>::COLUMNS });
+            reads.push(quote! { #ident: row.try_into()? });
+            continue;
+        }
+        let hook = field.attrs.iter().find(|a| a.path().is_ident("from_sql"));
+        let mut column = column_name(field)?.value();
+        let mut item = column.clone();
+        if let Some((schema, table)) = &own {
+            let found = schema.column(table, &column_name(field)?)?;
+            if hook.is_none() {
+                found.check_type(ty)?;
+            }
+            item = found.sql();
+            column = found.column;
+        }
+        parts.push(quote! { #item });
+        list.push(item);
+        reads.push(match hook {
+            // a FromSql of its own, so `get` words the hook's errors
+            Some(hook) => {
+                let hook: syn::Path = hook.parse_args()?;
+                quote! {
+                    #ident: {
+                        struct Hooked(#ty);
+                        impl ::rusqlite::types::FromSql for Hooked {
+                            fn column_result(
+                                value: ::rusqlite::types::ValueRef<'_>,
+                            ) -> ::rusqlite::types::FromSqlResult<Self> {
+                                #hook(value).map(Hooked)
+                            }
+                        }
+                        row.get::<_, Hooked>(#column)?.0
+                    }
+                }
+            }
+            None => quote! { #ident: row.get(#column)? },
+        });
+    }
+    let checked = match &own {
+        Some((schema, table)) => {
+            let (list, from) = (list.join(", "), quote_ident(table));
+            schema.accepts(&format!("SELECT {list} FROM {from}"), name)?;
+            let tracked = schema.tracked();
+            quote! {
+                #tracked
+                #[allow(dead_code)]
+                impl #name { #vis const TABLE: &'static str = #table; }
+            }
+        }
+        None => quote! {},
+    };
+    let columns = parts.iter().flat_map(|p| [quote! { ", " }, quote! { #p }]);
+    let columns = joined(&columns.skip(1).collect::<Vec<_>>());
+
+    Ok(quote! {
+        #checked
+
+        #[allow(dead_code)]
+        impl #name { #vis const COLUMNS: &'static str = #columns; }
+
+        impl ::core::convert::TryFrom<&::rusqlite::Row<'_>> for #name {
+            type Error = ::rusqlite::Error;
+            fn try_from(row: &::rusqlite::Row<'_>) -> ::rusqlite::Result<Self> {
+                Ok(Self { #( #reads ),* })
+            }
+        }
+    })
+}
+
+// the column a field is about: `#[column("roles.name")]`, or its own name
+fn column_name(field: &Field) -> Result<LitStr> {
+    let ident = field.ident.as_ref().unwrap();
+    match field.attrs.iter().find(|a| a.path().is_ident("column")) {
+        Some(attr) => attr.parse_args(),
+        None => Ok(LitStr::new(&ident.to_string(), ident.span())),
+    }
 }
 
 // `"name"`, with any `"` inside doubled, as SQL quotes an identifier
@@ -1472,10 +1649,7 @@ impl Schema {
             // (name, declared type, not null, has a default, position in the primary key)
             let rows: Vec<(String, String, bool, bool, i64)> = db
                 .prepare("SELECT name, type, \"notnull\", dflt_value IS NOT NULL, pk FROM pragma_table_info(?1)")
-                .and_then(|mut s| {
-                    s.query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-                        .collect()
-                })
+                .and_then(|mut s| s.query_map([&name], |r| r.try_into())?.collect())
                 .map_err(bad)?;
             let key_columns = rows.iter().filter(|row| row.4 > 0).count();
 
@@ -1502,10 +1676,7 @@ impl Schema {
                      WHERE id IN (SELECT id FROM pragma_foreign_key_list(?1) \
                                   GROUP BY id HAVING COUNT(*) = 1)",
                 )
-                .and_then(|mut s| {
-                    s.query_map([&name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                        .collect()
-                })
+                .and_then(|mut s| s.query_map([&name], |r| r.try_into())?.collect())
                 .map_err(bad)?;
             let mut foreign_keys = Vec::new();
             for (from, table, to) in keys {
@@ -1563,7 +1734,7 @@ impl Schema {
                 "SELECT lower(table_name), lower(column_name) FROM column_visibility \
                  WHERE visibility = 'public'",
             )
-            .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .and_then(|mut s| s.query_map([], |r| r.try_into())?.collect())
             .map_err(bad)?
         } else {
             Default::default()
@@ -1586,6 +1757,17 @@ impl Schema {
     fn tracked(&self) -> proc_macro2::TokenStream {
         let files = &self.files;
         quote! { #( const _: &[u8] = include_bytes!(#files); )* }
+    }
+
+    // a compile error at `at`, unless SQLite can prepare `sql`
+    fn accepts(&self, sql: &str, at: &syn::Ident) -> Result<()> {
+        match self.db.prepare(sql) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(syn::Error::new_spanned(
+                at,
+                format!("SQLite refuses `{sql}`: {e}"),
+            )),
+        }
     }
 
     fn get(&self, name: &str) -> Option<&TableInfo> {
