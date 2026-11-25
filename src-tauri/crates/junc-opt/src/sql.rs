@@ -2,7 +2,8 @@ use quote::quote;
 use syn::{DeriveInput, Field, LitStr, Token, Type, parse::Result, punctuated::Punctuated};
 
 use crate::attrs::{
-    column_name, has_attr, is_type, is_vec, named_fields, refuse_attr, string_list_attr, table_name,
+    attrs_named, column_name, find_attr, has_attr, is_type, is_vec, named_fields, refuse_attr,
+    string_list_attr, table_name,
 };
 use crate::compiled::{compiled, select_compiled, spliced};
 use crate::schema::{Affinity, ColumnRef, JoinPlan, Schema, Step, quote_ident, quote_table};
@@ -135,9 +136,9 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     let at_table = LitStr::new(&table, name.span());
 
     // `#[public]`: an endpoint anyone may call. It can't touch a private column.
-    let public_endpoint = input.attrs.iter().any(|a| a.path().is_ident("public"));
+    let public_endpoint = has_attr(&input.attrs, "public");
     let must_be_public = |column: &ColumnRef, doing: &str| -> Result<()> {
-        if public_endpoint && !schema.is_public(column) {
+        if public_endpoint && !schema.is_public(&column.table, &column.column) {
             return Err(syn::Error::new_spanned(
                 &column.at,
                 format!("{column} is private, so a #[public] endpoint can't {doing} it"),
@@ -145,6 +146,9 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         }
         Ok(())
     };
+
+    let names = info.columns.iter().map(|c| c.name.as_str());
+    let public_columns: Vec<&str> = names.filter(|c| schema.is_public(&table, c)).collect();
 
     // What the endpoint returns when the caller doesn't ask for particular
     // columns: `#[columns(...)]` if given; otherwise the main table's public
@@ -161,12 +165,9 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         }
         None if public_endpoint => {
             let mut list = Vec::new();
-            for column in &info.columns {
-                let name = LitStr::new(&format!("{table}.{}", column.name), name.span());
-                let column = schema.column(&table, &name)?;
-                if schema.is_public(&column) {
-                    list.push(column);
-                }
+            for column in &public_columns {
+                let name = LitStr::new(&format!("{table}.{column}"), name.span());
+                list.push(schema.column(&table, &name)?);
             }
             if list.is_empty() {
                 return Err(syn::Error::new_spanned(
@@ -208,7 +209,7 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         must_be_public(&column, "filter on")?;
         let expr = column.tokens();
 
-        let fuzzy = field.attrs.iter().any(|a| a.path().is_ident("like"));
+        let fuzzy = has_attr(&field.attrs, "like");
         let list = is_vec(&field.ty) && !first_of;
         if fuzzy && list {
             return Err(syn::Error::new_spanned(
@@ -333,7 +334,7 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
 
     let mut available = tables.clone();
     available.extend(by_hand.iter().map(|(joined, ..)| joined.clone()));
-    let row = match input.attrs.iter().find(|a| a.path().is_ident("row")) {
+    let row = match find_attr(&input.attrs, "row") {
         Some(attr) => {
             for word in ["columns", "public"] {
                 refuse_attr(&input.attrs, word, "doesn't go with #[row]")?;
@@ -369,16 +370,7 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     // A #[public] endpoint drops any requested column that isn't public, so
     // it never fetches one, whatever the caller asks for.
     let allowed = if public_endpoint {
-        let public: Vec<&str> = info
-            .columns
-            .iter()
-            .filter(|c| {
-                let key = (table.to_lowercase(), c.name.to_lowercase());
-                schema.public.contains(&key)
-            })
-            .map(|c| c.name.as_str())
-            .collect();
-        quote! { [#(#public),*].contains(&column.as_str()) }
+        quote! { [#(#public_columns),*].contains(&column.as_str()) }
     } else {
         quote! { true }
     };
@@ -588,7 +580,7 @@ type PerCall<'a> = (Vec<&'a Field>, Vec<Arm>);
 fn per_call<'a>(fields: &[&'a Field], name: &str) -> Result<Option<PerCall<'a>>> {
     let mut found: PerCall = Default::default();
     for field in fields {
-        if let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident(name)) {
+        if let Some(attr) = find_attr(&field.attrs, name) {
             found.0.push(field);
             if !matches!(attr.meta, syn::Meta::Path(_)) {
                 let arms = attr.parse_args_with(Punctuated::<Arm, Token![,]>::parse_terminated)?;
@@ -604,6 +596,11 @@ fn chosen(fields: &[&Field], arms: &[Arm], texts: &[String]) -> proc_macro2::Tok
     let idents = fields.iter().map(|f| &f.ident);
     let patterns = arms.iter().map(|arm| &arm.pattern);
     quote! { match ( #( &self.#idents ),* ) { #( #patterns => #texts, )* } }
+}
+
+// a compiled statement's placeholder for field `index`
+pub(crate) fn mark(index: usize) -> String {
+    format!("?{}", index + 1)
 }
 
 // SQL from an attribute, with a `:field` wherever that field's value goes.
@@ -671,7 +668,7 @@ impl Written {
 
 // the `#[filter]`s
 pub(crate) fn predicates(input: &DeriveInput, fields: &[&Field]) -> Result<Vec<Written>> {
-    let attrs = input.attrs.iter().filter(|a| a.path().is_ident("filter"));
+    let attrs = attrs_named(&input.attrs, "filter");
     attrs
         .map(|attr| Written::parse(&attr.parse_args()?, fields))
         .collect()
@@ -686,7 +683,7 @@ pub(crate) fn equals(
     mark: &str,
 ) -> Result<String> {
     let sql = column.sql();
-    let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident("first_of")) else {
+    let Some(attr) = find_attr(&field.attrs, "first_of") else {
         column.check_type(&field.ty)?;
         return Ok(match is_vec(&field.ty) {
             true => format!("{sql} IN (SELECT value FROM json_each({mark}))"),
@@ -717,7 +714,7 @@ pub(crate) fn named_sql(
     fields: &[&Field],
 ) -> Result<Vec<(String, Written)>> {
     let mut found = Vec::new();
-    for attr in input.attrs.iter().filter(|a| a.path().is_ident(word)) {
+    for attr in attrs_named(&input.attrs, word) {
         let args = attr.parse_args_with(Punctuated::<LitStr, Token![,]>::parse_terminated)?;
         let args: Vec<&LitStr> = args.iter().collect();
         let [name, sql] = args[..] else {
@@ -786,7 +783,7 @@ pub(crate) fn written_joins(
     main: &str,
 ) -> Result<Vec<WrittenJoin>> {
     let mut joins = Vec::new();
-    for attr in input.attrs.iter().filter(|a| a.path().is_ident("join")) {
+    for attr in attrs_named(&input.attrs, "join") {
         let args = attr.parse_args_with(Punctuated::<LitStr, Token![,]>::parse_terminated)?;
         let args: Vec<&LitStr> = args.iter().collect();
         let [joined, left, right] = args[..] else {
@@ -830,7 +827,6 @@ pub(crate) fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         }
     }
 
-    let mark = |index: usize| format!("?{}", index + 1);
     let predicates = predicates(input, &fields)?;
     let sets = named_sql(input, "set", &fields)?;
     let mut idents = Vec::new();
@@ -970,7 +966,7 @@ fn compiled_change(
     sql: &str,
     fields: &[&syn::Ident],
 ) -> Result<proc_macro2::TokenStream> {
-    let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("row")) else {
+    let Some(attr) = find_attr(&input.attrs, "row") else {
         return compiled(input, schema, sql, quote! { #sql }, None, fields);
     };
     let row: Type = attr.parse_args()?;
@@ -997,7 +993,6 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
         }
     }
 
-    let mark = |index: usize| format!("?{}", index + 1);
     let predicates = predicates(input, &fields)?;
     let sets = match update {
         true => named_sql(input, "set", &fields)?,
@@ -1097,4 +1092,43 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
     }
 
     compiled_change(input, &schema, table, &sql, &idents)
+}
+
+// `#[derive(Attach)]` with `#[attach("name")]`: `ATTACH DATABASE ?1 AS name`,
+// the one field being the file, or with no field a new in-memory database. The
+// schema must attach `name` too, so the statements on its tables are checked.
+// `Self::detach(conn)` detaches it.
+pub(crate) fn attach_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    let schema = Schema::load(input)?;
+    let names = string_list_attr(input, "attach")?.unwrap_or_default();
+    let [at] = names.as_slice() else {
+        return Err(syn::Error::new_spanned(
+            name,
+            "expected #[attach(\"name\")]",
+        ));
+    };
+    schema.attaches(at)?;
+    let db = quote_ident(&at.value());
+    let fields = named_fields(input)?;
+    let (sql, idents) = match fields.as_slice() {
+        [] => (format!("ATTACH ':memory:' AS {db}"), Vec::new()),
+        [file] => (
+            format!("ATTACH DATABASE ?1 AS {db}"),
+            Vec::from([file.ident.as_ref().unwrap()]),
+        ),
+        _ => return Err(syn::Error::new_spanned(name, "one field at most: the file")),
+    };
+    let statement = compiled(input, &schema, &sql, quote! { #sql }, None, &idents)?;
+    let detach = format!("DETACH {db}");
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        #statement
+
+        impl #impl_generics #name #ty_generics #where_clause {
+            fn detach(conn: &::rusqlite::Connection) -> ::rusqlite::Result<()> {
+                conn.execute_batch(#detach)
+            }
+        }
+    })
 }

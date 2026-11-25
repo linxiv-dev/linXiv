@@ -2,14 +2,14 @@ use quote::quote;
 use syn::{DeriveInput, Type, parse::Result};
 
 use crate::attrs::{
-    column_name, has_attr, is_optional_vec, is_vec, named_fields, refuse_attr, string_list_attr,
-    table_name,
+    column_name, find_attr, has_attr, is_optional_vec, is_vec, named_fields, refuse_attr,
+    string_list_attr, table_name,
 };
 use crate::op::fields_are_row;
 use crate::row::from_row_impl;
 use crate::schema::{Affinity, ColumnRef, JoinPlan, Schema, quote_ident};
 use crate::sql::{
-    Written, conditions, equals, filters_column, join_sql, limits, named_sql, predicates,
+    Written, conditions, equals, filters_column, join_sql, limits, mark, named_sql, predicates,
     written_joins,
 };
 
@@ -54,7 +54,6 @@ pub(crate) fn select_compiled(
             fields.filter(|f| !has_attr(&f.attrs, "skip")).collect()
         }
     };
-    let mark = |index: usize| format!("?{}", index + 1);
     let terms = |name: &str| -> Result<Vec<Term>> {
         let list = string_list_attr(input, name)?.unwrap_or_default();
         list.iter()
@@ -180,7 +179,7 @@ pub(crate) fn select_compiled(
             sql.push_str(&format!(" {word} BY {}", terms.join(", ")));
         }
     }
-    if let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("limit")) {
+    if let Some(attr) = find_attr(&input.attrs, "limit") {
         let most: syn::LitInt = attr.parse_args()?;
         sql.push_str(&format!(" LIMIT {}", most.base10_digits()));
     }
@@ -194,7 +193,7 @@ pub(crate) fn select_compiled(
         let read = from_row_impl(input)?;
         return Ok(quote! { #read #statement });
     }
-    let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("row")) else {
+    let Some(attr) = find_attr(&input.attrs, "row") else {
         return compiled(input, schema, &sql, quote! { #sql }, None, &idents);
     };
     let row: Type = attr.parse_args()?;

@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use junc_opt::{Insert, Select, Update};
+use junc_opt::{Attach, Insert, Select, Update};
 use rusqlite::{Connection, Transaction};
 use serde::Serialize;
 
@@ -44,16 +44,27 @@ pub fn import_merge(conn: &mut Connection, src: &Path) -> Result<ImportReport> {
     let src_str = src
         .to_str()
         .ok_or_else(|| CoreError::Validation("source path is not valid UTF-8".into()))?;
-    let result = conn
-        .execute("ATTACH DATABASE ?1 AS src", [src_str])
-        .and_then(|_| conn.execute_batch("ATTACH ':memory:' AS map"))
-        .map_err(CoreError::from)
-        .and_then(|()| transaction(conn, merge_attached));
+    let result = Src { file: src_str }
+        .execute(conn)
+        .and_then(|_| Maps.execute(conn))
+        .and_then(|_| transaction(conn, merge_attached));
     // One at a time: a DETACH that fails must not skip the other.
-    let _ = conn.execute_batch("DETACH map");
-    let _ = conn.execute_batch("DETACH src");
+    let _ = Maps::detach(conn);
+    let _ = Src::detach(conn);
     result
 }
+
+/// The DB merged from.
+#[derive(Attach)]
+#[attach("src")]
+struct Src<'a> {
+    file: &'a str,
+}
+
+/// The id maps.
+#[derive(Attach)]
+#[attach("map")]
+struct Maps;
 
 /// Roots the live DB lacks.
 #[derive(Insert)]

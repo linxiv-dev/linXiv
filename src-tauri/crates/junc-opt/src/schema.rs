@@ -13,7 +13,7 @@ pub(crate) struct Schema {
     /// keyed by lowercased name: SQLite identifiers ignore case
     pub(crate) tables: std::collections::BTreeMap<String, TableInfo>,
     /// lowercased (table, column) pairs the column_visibility rows mark public
-    pub(crate) public: std::collections::BTreeSet<(String, String)>,
+    public: std::collections::BTreeSet<(String, String)>,
     /// the loaded schema, kept so whole statements can be checked against it
     db: rusqlite::Connection,
 }
@@ -54,6 +54,7 @@ struct ForeignKey {
 }
 
 /// One join: bring in `table` where its `column` equals `parent.parent_column`.
+#[derive(Clone)]
 pub(crate) struct Step {
     pub(crate) table: String,
     pub(crate) column: String,
@@ -379,9 +380,9 @@ impl Schema {
         })
     }
 
-    pub(crate) fn is_public(&self, column: &ColumnRef) -> bool {
-        self.public
-            .contains(&(column.table.to_lowercase(), column.column.to_lowercase()))
+    pub(crate) fn is_public(&self, table: &str, column: &str) -> bool {
+        let key = (table.to_lowercase(), column.to_lowercase());
+        self.public.contains(&key)
     }
 
     // Makes cargo recompile the endpoint when a schema file changes.
@@ -394,6 +395,21 @@ impl Schema {
     pub(crate) fn accepts(&self, sql: &str, at: &syn::Ident) -> Result<()> {
         let refused = |e| syn::Error::new_spanned(at, format!("SQLite refuses `{sql}`: {e}"));
         self.db.prepare(sql).map(drop).map_err(refused)
+    }
+
+    // a compile error at `at`, unless the schema attaches a database of that name
+    pub(crate) fn attaches(&self, at: &LitStr) -> Result<()> {
+        let sql = "SELECT count(*) FROM pragma_database_list WHERE seq > 1 AND name = ?1";
+        match self
+            .db
+            .query_row(sql, [at.value()], |row| row.get::<_, i64>(0))
+        {
+            Ok(1) => Ok(()),
+            _ => Err(syn::Error::new_spanned(
+                at,
+                "the schema attaches no database of this name",
+            )),
+        }
     }
 
     fn get(&self, name: &str) -> Option<&TableInfo> {
@@ -531,12 +547,7 @@ impl Schema {
                 let position = match plan.steps.iter().position(|s| s.table == step.table) {
                     Some(position) => position,
                     None => {
-                        plan.steps.push(Step {
-                            table: step.table.clone(),
-                            column: step.column.clone(),
-                            parent: step.parent.clone(),
-                            parent_column: step.parent_column.clone(),
-                        });
+                        plan.steps.push(step.clone());
                         plan.steps.len() - 1
                     }
                 };

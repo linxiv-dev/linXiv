@@ -4,6 +4,7 @@
 //! - `Op`: the server side: what runs it, and the names it is served under.
 //! - `Select` / `Insert`: the database statement it runs, checked against the
 //!   schema (and its public/private columns) while compiling.
+//! - `Attach`: `ATTACH` (and `DETACH`) of a database the schema attaches too.
 
 extern crate proc_macro;
 
@@ -19,21 +20,21 @@ use proc_macro::TokenStream;
 use syn::{DeriveInput, parse::Result, parse_macro_input};
 
 use attrs::fields_impl;
-use endpoint::{Method, derive_api};
+use endpoint::derive_api;
 use op::op_impl;
 use row::from_row_impl;
-use sql::{change_impl, insert_impl, select_impl};
+use sql::{attach_impl, change_impl, insert_impl, select_impl};
 
 // `attributes(...)` tells the compiler that `#[endpoint(...)]` and the field
 // attributes belong to this derive, so it doesn't reject them as unknown.
 #[proc_macro_derive(GET, attributes(endpoint, header, serde))]
 pub fn derive_get(input: TokenStream) -> TokenStream {
-    expand(input, |input| derive_api(input, Method::Get))
+    expand(input, |input| derive_api(input, "GET"))
 }
 
 #[proc_macro_derive(POST, attributes(endpoint, header, serde))]
 pub fn derive_post(input: TokenStream) -> TokenStream {
-    expand(input, |input| derive_api(input, Method::Post))
+    expand(input, |input| derive_api(input, "POST"))
 }
 
 // What every derive comes to: its output, or the compile error instead of it.
@@ -112,4 +113,9 @@ pub fn derive_update(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(Delete, attributes(column, row, schema, table, filter))]
 pub fn derive_delete(input: TokenStream) -> TokenStream {
     expand(input, |input| change_impl(input, false))
+}
+
+#[proc_macro_derive(Attach, attributes(schema, attach))]
+pub fn derive_attach(input: TokenStream) -> TokenStream {
+    expand(input, attach_impl)
 }

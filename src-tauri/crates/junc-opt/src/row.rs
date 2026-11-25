@@ -1,7 +1,9 @@
 use quote::quote;
 use syn::{DeriveInput, parse::Result};
 
-use crate::attrs::{column_name, has_attr, named_fields, serde_flatten, string_list_attr};
+use crate::attrs::{
+    column_name, find_attr, has_attr, named_fields, serde_flatten, string_list_attr,
+};
 use crate::compiled::{joined, name_list};
 use crate::schema::{Schema, quote_ident};
 use crate::sql::Written;
@@ -52,10 +54,10 @@ pub(crate) fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStr
             reads.push(quote! { #ident: row.try_into()? });
             continue;
         }
-        let hook = field.attrs.iter().find(|a| a.path().is_ident("from_sql"));
+        let hook = find_attr(&field.attrs, "from_sql");
         let mut column = column_name(field)?.value();
         let mut item = column.clone();
-        if let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident("expr")) {
+        if let Some(attr) = find_attr(&field.attrs, "expr") {
             let expr = Written::parse(&attr.parse_args()?, &[])?.parts.concat();
             item = format!("{expr} AS {}", quote_ident(&column));
         } else if let Some((schema, tables)) = &own {
