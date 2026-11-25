@@ -19,8 +19,8 @@ use crate::endpoint::Endpoint;
 // `alias(mcp = name)`, an MCP tool name. `alias(mcp = name, without(field, ...))` is one that lacks
 // those fields; their JSON keys are handed on with it.
 // Fields: `{name}` / `{name..}` (one or more segments) bind path params;
-// the rest come from the query string on GET, the body otherwise. The types
-// of `#[serde(flatten)]` fields are handed on too, as `flattened`.
+// the rest come from the query string on GET, the body otherwise; ANY (any method)
+// has no rest. The types of `#[serde(flatten)]` fields are handed on too, as `flattened`.
 //
 // `run` is a path to a function, or any other expression over the params `p` and
 // `conn`, or `host` (if it names that, or no `conn`). It is handed on as a closure,
@@ -136,7 +136,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                     ));
                 }
                 let alias_method = alias.method.as_ref().unwrap_or(&method);
-                if (alias_method == "GET") != (method == "GET") {
+                if fields_from(alias_method) != fields_from(&method) {
                     let why = "its fields come from the query string or the body, not from both";
                     return Err(syn::Error::new_spanned(alias_method, why));
                 }
@@ -257,7 +257,11 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         .filter(|f| !path_fields.iter().any(|p| p.ident == f.ident))
         .copied()
         .collect();
-    let from = if method == "GET" { "query" } else { "body" };
+    let from = fields_from(&method);
+    if let ("none", Some(field)) = (from, body.first()) {
+        let why = "an ANY op reads its request itself: its fields are its path params";
+        return Err(syn::Error::new_spanned(field, why));
+    }
     let from = syn::Ident::new(from, proc_macro2::Span::call_site());
 
     // The non-path fields are read into their own struct, keeping each
@@ -308,6 +312,15 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             }
         };
     })
+}
+
+// Where an op's fields that aren't path params come from.
+fn fields_from(method: &syn::Ident) -> &'static str {
+    match method.to_string().as_str() {
+        "GET" => "query",
+        "ANY" => "none",
+        _ => "body",
+    }
 }
 
 // A `run` expression as a closure over what it names.
@@ -596,6 +609,11 @@ mod op_tests {
                 parse_quote! { /// x
                 #[op(GET "/a")] struct X {} },
                 "run =",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(ANY "/a/{x}", verb = b, run = f)] struct X { x: String, y: i64 } },
+                "its path params",
             ),
             (
                 parse_quote! { /// x

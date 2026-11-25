@@ -30,6 +30,25 @@ pub static OPS: [OpEntry];
 #[linkme::distributed_slice]
 pub static STATES: [(&'static str, fn(&Host) -> bool)];
 
+/// The method of a route that serves every method. Its op has path params only and reads the
+/// rest of its [`Request`] itself: a door does not parse the body.
+pub const ANY: &str = "ANY";
+
+/// Header names and values, in order.
+pub type Headers = Vec<(String, Vec<u8>)>;
+
+/// The HTTP request an op answers, for what its fields don't hold. Never the Authorization.
+#[derive(Default)]
+pub struct Request {
+    pub method: String,
+    pub uri: String,
+    pub headers: Headers,
+    /// Empty unless the route is [`ANY`].
+    pub body: Vec<u8>,
+}
+
+op_state!(Request);
+
 /// A type [`Host::state`] gives, declared by `op_state!`.
 pub trait State: Any + Send + Sync {}
 
@@ -369,14 +388,14 @@ impl Matched {
     }
 }
 
-/// The op serving `method` on these segments: literals beat params (the leftmost
-/// first), then declared beats alias.
+/// The op serving `method` on these segments: the method itself beats [`ANY`], literals beat
+/// params (the leftmost first), then declared beats alias.
 pub fn find(method: &str, segs: &[&str]) -> Option<Matched> {
     OPS.iter()
         .flat_map(|op| op.routes().map(move |route| (op, route)))
-        .filter(|(_, (m, path))| *m == method && matches(path, segs))
+        .filter(|(_, (m, path))| [method, ANY].contains(m) && matches(path, segs))
+        .max_by_key(|(op, (m, path))| (*m == method, specificity(path), *path == op.path))
         .map(|(op, (_, path))| Matched { op, path })
-        .max_by_key(|m| (specificity(m.path), m.path == m.op.path))
 }
 
 /// A route, CLI leaf or MCP tool that two ops of this binary claim, so one is hidden. For tests.
@@ -579,6 +598,11 @@ pub mod input {
     }
 
     /// The JSON body as `T`; no body reads as `{}`.
+    /// No fields: an [`ANY`] route's op has none.
+    pub fn none<T: DeserializeOwned>(_: &str, _: Option<&Value>) -> Result<T> {
+        body("", None)
+    }
+
     pub fn body<T: DeserializeOwned>(_: &str, body: Option<&Value>) -> Result<T> {
         match body {
             Some(v) => T::deserialize(v),
@@ -659,20 +683,27 @@ impl FileIn {
     }
 }
 
-/// A reply that is bytes, of a content type; a browser saves one with a name.
+/// Bytes, not JSON.
+// As a reply, with a status and headers of its own.
 #[derive(JsonSchema, TS)]
-#[schemars(with = "Binary")]
+#[schemars(inline, with = "String", extend("format" = BINARY))]
 #[ts(type = "never")]
 pub struct FileOut {
-    pub content_type: &'static str,
-    pub name: Option<String>,
+    pub status: u16,
+    pub headers: Headers,
     pub bytes: Vec<u8>,
 }
 
-#[derive(JsonSchema)]
-#[schemars(transparent, extend("format" = BINARY))]
-#[allow(dead_code)]
-struct Binary(String);
+impl FileOut {
+    /// A 200 of this content type.
+    pub fn new(content_type: &str, bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: 200,
+            headers: vec![("content-type".into(), content_type.into())],
+            bytes: bytes.into(),
+        }
+    }
+}
 
 /// The schema format of a [`FileOut`].
 pub(crate) const BINARY: &str = "binary";

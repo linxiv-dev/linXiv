@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::Response,
     routing::any,
     Router,
@@ -31,7 +31,7 @@ use tracing_subscriber::EnvFilter;
 use ts_rs::TS;
 
 use linxiv_core::error::{CoreError, Result};
-use linxiv_core::op::{op_state, register_op, FileOut, Host, Op};
+use linxiv_core::op::{self, op_state, register_op, FileOut, Host, Op};
 use linxiv_core::service::{db_admin, feed};
 use linxiv_core::storage::ImportReport;
 use linxiv_server::http::{self, detail, MAX_BODY};
@@ -50,10 +50,8 @@ const ADMIN_HTML: &str = include_str!("../headless_admin.html");
 
 #[derive(Clone)]
 struct Ctx {
-    /// Its host has the [`ShareState`] and the [`Node`].
+    /// Its host has the [`ShareState`], the [`Node`] and the [`Mcp`].
     state: AppState,
-    /// The op tools over MCP, at `/mcp`.
-    mcp: linxiv_mcp::http::Service,
     /// Bearer token; `None` only on loopback. `GET /admin` is exempt.
     token: Option<Arc<str>>,
 }
@@ -66,21 +64,11 @@ impl Ctx {
         token: Option<Arc<str>>,
     ) -> Self {
         let state = library.with(share).with(node);
+        let mcp = linxiv_mcp::http::service(state.host(), share_sync::nudge_write);
         Self {
-            mcp: linxiv_mcp::http::service(state.host(), share_sync::nudge_write),
-            state,
+            state: state.with(Arc::new(Mcp(mcp))),
             token,
         }
-    }
-
-    /// What the op of a request with these headers runs on.
-    fn request_state(&self, headers: &HeaderMap) -> AppState {
-        let id = headers
-            .get("x-iroh-nodeid")
-            .or_else(|| headers.get("x-iroh-endpoint-id"))
-            .and_then(|v| v.to_str().ok());
-        let peer = RelayPeer(id.map(str::to_owned));
-        self.state.clone().with(Arc::new(peer))
     }
 }
 
@@ -515,11 +503,6 @@ impl RelayLog {
     }
 }
 
-/// The endpoint a relay asks about: the request's `X-Iroh-NodeId` header, or `X-Iroh-Endpoint-Id`.
-struct RelayPeer(Option<String>);
-
-op_state!(RelayPeer);
-
 /// Whether iroh-relay may admit the endpoint its `X-Iroh-NodeId` or `X-Iroh-Endpoint-Id`
 /// header names.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
@@ -528,15 +511,15 @@ struct RelayAccess {}
 
 // text/plain `true`/`false`, never JSON: the relay string-matches the body.
 async fn relay_access(host: Host, _: RelayAccess) -> Result<FileOut> {
-    let (node, peer) = (host.state::<Node>()?, host.state::<RelayPeer>()?);
-    let id = peer.0.as_deref();
+    let (node, req) = (host.state::<Node>()?, host.state::<op::Request>()?);
+    let headers = http::header_map(&req.headers);
+    let id = headers
+        .get("x-iroh-nodeid")
+        .or_else(|| headers.get("x-iroh-endpoint-id"))
+        .and_then(|v| v.to_str().ok());
     let allowed = relay_allow(&load_members().unwrap_or_default(), id);
     node.relay.lock().unwrap().push(id, allowed, "relay");
-    Ok(FileOut {
-        content_type: "text/plain",
-        name: None,
-        bytes: allowed.to_string().into_bytes(),
-    })
+    Ok(FileOut::new("text/plain", allowed.to_string()))
 }
 
 /// The node's admin page.
@@ -545,10 +528,35 @@ async fn relay_access(host: Host, _: RelayAccess) -> Result<FileOut> {
 struct AdminPage {}
 
 async fn admin_page(_: Host, _: AdminPage) -> Result<FileOut> {
+    Ok(FileOut::new("text/html; charset=utf-8", ADMIN_HTML))
+}
+
+/// The service behind [`McpCall`].
+struct Mcp(linxiv_mcp::http::Service);
+
+op_state!(Mcp);
+
+/// The op tools over MCP.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(ANY "/mcp", noun = mcp, verb = call, mutates = Nothing, run = mcp)]
+struct McpCall {}
+
+// rmcp's own statuses and headers. The service is stateless and replies in JSON, so its body ends.
+async fn mcp(host: Host, _: McpCall) -> Result<FileOut> {
+    let (service, req) = (host.state::<Mcp>()?, host.state::<op::Request>()?);
+    let call = Request::builder().method(&*req.method).uri(&*req.uri);
+    let mut call = call
+        .body(Body::from(req.body.clone()))
+        .map_err(|e| CoreError::Internal(e.to_string()))?;
+    *call.headers_mut() = http::header_map(&req.headers);
+    let (parts, body) = service.0.handle(call).await.into_parts();
+    let bytes = axum::body::to_bytes(Body::new(body), usize::MAX)
+        .await
+        .map_err(|e| CoreError::Internal(e.to_string()))?;
     Ok(FileOut {
-        content_type: "text/html; charset=utf-8",
-        name: None,
-        bytes: ADMIN_HTML.into(),
+        status: parts.status.as_u16(),
+        headers: http::op_headers(&parts.headers),
+        bytes: bytes.into(),
     })
 }
 
@@ -868,11 +876,11 @@ async fn db_backup(host: Host, _: DbBackup) -> Result<FileOut> {
     })
     .await
     .map_err(|e| CoreError::Internal(format!("backup task: {e}")))??;
-    Ok(FileOut {
-        content_type: "application/octet-stream",
-        name: Some(backup_filename()),
-        bytes,
-    })
+    let saved = format!("attachment; filename=\"{}\"", backup_filename());
+    let mut file = FileOut::new("application/octet-stream", bytes);
+    file.headers
+        .push(("content-disposition".into(), saved.into()));
+    Ok(file)
 }
 
 /// Merge a snapshot into the library, or replace the library with it.
@@ -927,32 +935,11 @@ async fn dispatch(State(ctx): State<Ctx>, mut req: Request) -> Response {
     } else if let Some(rejection) = check_auth(&ctx, &req) {
         return rejection;
     }
-    if req.uri().path() == MCP {
-        return mcp(&ctx, req).await;
-    }
-    let state = ctx.request_state(req.headers());
-    let result = match http::read_request(req).await {
-        Ok(api_req) => reply(&state, api_req).await,
+    let result = match http::read_request(&ctx.state, req).await {
+        Ok((state, api_req)) => reply(&state, api_req).await,
         Err(e) => Err(e),
     };
     http::api_response(result)
-}
-
-const MCP: &str = "/mcp";
-
-/// MCP over HTTP. Not an op: rmcp answers every method with a status and headers of its own
-/// (202, 403, 405, 406, 415), an op with JSON or a file.
-/// The body is read here because rmcp reads it without a limit.
-async fn mcp(ctx: &Ctx, req: Request) -> Response {
-    let (parts, body) = req.into_parts();
-    let bytes = match http::read_bytes(body, MAX_BODY).await {
-        Ok(b) => b,
-        Err(e) => return http::api_response(Err(e)),
-    };
-    ctx.mcp
-        .handle(Request::from_parts(parts, Body::from(bytes)))
-        .await
-        .map(Body::new)
 }
 
 /// Most recent `synced_at` across share listings. All values come from one
@@ -1288,7 +1275,7 @@ mod tests {
         params: serde_json::Value,
     ) -> (super::StatusCode, serde_json::Value) {
         use tower::ServiceExt;
-        let mut req = super::Request::post(super::MCP)
+        let mut req = super::Request::post("/mcp")
             .header("host", "node.example")
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream");
@@ -1373,6 +1360,54 @@ mod tests {
         .await;
         assert_eq!(blocked["error"]["code"], -32602, "{blocked}");
         assert!(blocked["result"].is_null());
+    }
+
+    /// rmcp's own refusals reach the client, and a body it can't read is not the door's 400.
+    #[tokio::test]
+    async fn mcp_answers_every_method_itself() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), Some("t"));
+        let json = "application/json";
+        let both = "application/json, text/event-stream";
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        for (method, accept, kind, body, status) in [
+            ("GET", both, json, "", 405),
+            ("DELETE", both, json, "", 405),
+            ("POST", json, json, "{}", 406),
+            ("POST", both, "text/plain", "{}", 415),
+            ("POST", both, json, "not json", 415),
+            ("POST", both, json, note, 202),
+        ] {
+            let req = super::Request::builder().method(method).uri("/mcp");
+            let req = req.header("host", "node.example").header("accept", accept);
+            let req = req.header("content-type", kind).header(BEARER.0, BEARER.1);
+            let req = req.body(super::Body::from(body)).unwrap();
+            let resp = super::app(ctx.clone()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status().as_u16(), status, "{method} {body}");
+            assert_eq!(resp.headers().contains_key("allow"), status == 405);
+            assert!(!resp.headers().contains_key("content-type"));
+        }
+    }
+
+    #[tokio::test]
+    async fn openapi_lists_bodies_that_are_not_json() {
+        let req = linxiv_server::route::ApiRequest {
+            method: "GET".into(),
+            path: "/api/openapi.json".into(),
+            body: None,
+        };
+        let doc = linxiv_server::route::route(&library(&[]), req).await;
+        let paths = &doc.unwrap()["paths"];
+        let mcp = &paths["/mcp"]["post"];
+        let backup = &paths["/api/admin/db/backup"]["get"];
+        for at in [
+            &mcp["requestBody"],
+            &mcp["responses"]["200"],
+            &backup["responses"]["200"],
+        ] {
+            assert_eq!(at["content"]["*/*"]["schema"]["format"], "binary", "{at}");
+        }
     }
 
     fn paper_count(st: &super::AppState) -> i64 {
@@ -1487,11 +1522,13 @@ mod tests {
     }
 
     /// This bin's ops share no name, and a request's state has all they ask it for.
-    #[test]
-    fn ops_have_their_own_names_and_their_state() {
+    #[tokio::test]
+    async fn ops_have_their_own_names_and_their_state() {
         assert_eq!(linxiv_core::op::claimed_twice(), None);
         let dir = tempfile::tempdir().unwrap();
-        let state = ctx(dir.path(), None).request_state(&super::HeaderMap::new());
+        let ctx = ctx(dir.path(), None);
+        let read = super::http::read_request(&ctx.state, super::Request::default()).await;
+        let (state, _) = read.ok().unwrap();
         for (name, has) in linxiv_core::op::STATES {
             assert!(has(&state), "no {name}");
         }
@@ -1502,7 +1539,8 @@ mod tests {
     #[test]
     fn admin_ops_are_closed_to_remote_callers() {
         use super::Role;
-        for op in admin_ops() {
+        let mcp = linxiv_core::op::find("POST", &["mcp"]).unwrap().op;
+        for op in admin_ops().chain([mcp]) {
             for role in [Role::None, Role::Read, Role::ReadWrite, Role::Admin] {
                 let denied = super::remote_query::deny_reason(role, op.method, op.path);
                 assert!(denied.is_some(), "{op:?} for {role:?}");
