@@ -12,7 +12,6 @@ use chrono::NaiveDate;
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParserFactory};
 use rusqlite::Connection;
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
-use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -434,7 +433,8 @@ pub struct QueryWord {
 }
 
 /// A source's bare id; on the wire `{kind: "<source>_id", value: id}`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "FoundIdOut")]
 pub struct FoundId {
     pub source: SourceName,
     pub id: String,
@@ -455,12 +455,19 @@ impl FoundId {
     }
 }
 
-impl Serialize for FoundId {
-    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut out = ser.serialize_struct("FoundId", 2)?;
-        out.serialize_field("kind", &self.source.id_kind())?;
-        out.serialize_field("value", &self.id)?;
-        out.end()
+#[derive(Serialize)]
+struct FoundIdOut {
+    kind: String,
+    value: String,
+}
+
+impl From<FoundId> for FoundIdOut {
+    fn from(found: FoundId) -> Self {
+        let kind = found.source.id_kind();
+        FoundIdOut {
+            kind,
+            value: found.id,
+        }
     }
 }
 
@@ -496,7 +503,8 @@ impl TS for FoundId {
 }
 
 /// A registered source, by name.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(try_from = "String")]
 pub struct SourceName(&'static dyn Source);
 
 impl SourceName {
@@ -553,11 +561,10 @@ impl FromStr for SourceName {
     }
 }
 
-impl<'de> Deserialize<'de> for SourceName {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
-        String::deserialize(de)?
-            .parse()
-            .map_err(serde::de::Error::custom)
+impl TryFrom<String> for SourceName {
+    type Error = CoreError;
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
     }
 }
 

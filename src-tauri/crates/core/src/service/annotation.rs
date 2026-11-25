@@ -3,8 +3,10 @@
 //! object is the one lookup seam.
 
 use crate::error::{CoreError, Result};
-use crate::models::{validate_anchor, AnnotationDetails, AnnotationIn, AnnotationUpdateIn};
+use crate::models::{validate_anchor, AnnotationDetails, AnnotationIn};
+use crate::service::annotation_ops::{AnnotationUpdate, UpdatedAnnotation};
 use crate::storage::queries::annotation as q;
+use crate::storage::query::DbStatement;
 use rusqlite::Connection;
 
 /// Multi-annotation filter. Valid combos: `source_fk` (+ optional
@@ -14,11 +16,6 @@ pub struct Annotations {
     pub source_fk: Option<i64>,
     pub project_fk: Option<i64>,
     pub all_projects: bool,
-}
-
-/// Fetch a single annotation by id. `Ok(None)` if absent.
-pub fn get(conn: &Connection, id: i64) -> Result<Option<AnnotationDetails>> {
-    q::get_annotation(conn, id)
 }
 
 /// Every annotation, CREATED_AT ASC.
@@ -49,26 +46,6 @@ pub fn get_many(conn: &Connection, anns: &Annotations) -> Result<Vec<AnnotationD
     }
 }
 
-/// Annotations for an optional paper and/or project — same scoping rule as
-/// [`crate::service::note::list_filtered`].
-pub fn list_filtered(
-    conn: &Connection,
-    source_fk: Option<i64>,
-    project_fk: Option<i64>,
-) -> Result<Vec<AnnotationDetails>> {
-    if source_fk.is_none() && project_fk.is_none() {
-        return list_all(conn);
-    }
-    get_many(
-        conn,
-        &Annotations {
-            source_fk,
-            project_fk,
-            all_projects: source_fk.is_some() && project_fk.is_none(),
-        },
-    )
-}
-
 /// Insert a new annotation. Returns ANNOTATION_SK. `Validation` if the anchor
 /// is invalid, `ProjectNotFound` if `project_fk` is set and does not exist.
 pub fn create(conn: &Connection, ann: &AnnotationIn) -> Result<i64> {
@@ -96,23 +73,24 @@ pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
     q::uuid_taken(conn, uuid)
 }
 
-/// Delete an annotation by id. `false` if absent.
-pub fn delete(conn: &Connection, id: i64) -> Result<bool> {
-    q::delete_annotation(conn, id)
-}
-
-/// Update the comment, and the anchor when given (validated). `false` if no row matched.
-pub fn update(conn: &Connection, ann: &AnnotationUpdateIn) -> Result<bool> {
+/// Update the comment, and the anchor when given (validated). `None` if no row matched.
+pub fn update(conn: &Connection, ann: &AnnotationUpdate) -> Result<Option<UpdatedAnnotation>> {
     if let Some(anchor) = &ann.anchor {
         validate_anchor(anchor).map_err(|m| CoreError::Validation(m.into()))?;
     }
-    q::patch_annotation(conn, ann.annotation_id, &ann.comment, ann.anchor.as_deref())
+    ann.row(conn)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::annotation_ops::{AnnotationDelete, AnnotationGet};
+    use crate::storage::db::Now;
     use crate::test_support::db;
+
+    fn get(conn: &Connection, annotation_id: i64) -> Result<Option<AnnotationDetails>> {
+        AnnotationGet { annotation_id }.row(conn)
+    }
 
     const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
 
@@ -152,16 +130,19 @@ mod tests {
 
         assert!(update(
             &conn,
-            &AnnotationUpdateIn {
+            &AnnotationUpdate {
+                now: Now,
                 annotation_id: id,
                 comment: "hello".into(),
                 anchor: None,
             },
         )
-        .unwrap());
+        .unwrap()
+        .is_some());
         assert_eq!(get(&conn, id).unwrap().unwrap().comment, "hello");
 
-        assert!(delete(&conn, id).unwrap());
+        let gone = AnnotationDelete { annotation_id: id };
+        assert!(gone.row(&conn).unwrap().is_some());
         assert!(get(&conn, id).unwrap().is_none());
     }
 

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::Args;
+use junc_opt::Select;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -12,19 +13,29 @@ use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::models::{PaperDetails, PaperDetailsAll};
+use crate::models::PaperDetails;
 use crate::op::{register_op, Host, Op};
 use crate::service::db_admin::Db;
 use crate::service::paper::{
-    self, DeletedPaperReceipt, DoiCandidates, FullTextPending, FullTextReceipt, PaperRef,
-    PaperSort, PaperVersionsResponse, RepairFields, SavedSourceIds,
+    self, DeletedPaperReceipt, DoiCandidates, FullTextPending, FullTextReceipt, GivenId, PaperRef,
+    PaperSort, RepairFields, SavedSourceIds,
 };
-use crate::service::paper_merge::{self, MergeReceipt};
+use crate::service::paper_merge::{self};
 use crate::service::project::{self, RemovedFromProjects};
+use crate::storage::query::DbStatement;
 
 /// A paper on the wire: its source id (a bare id resolves) or, all digits, its source_fk.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(from = "RawKey")]
+#[schemars(with = "String")]
 pub struct PaperKey(pub String);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawKey {
+    Id(String),
+    Fk(i64),
+}
 
 impl FromStr for PaperKey {
     type Err = Infallible;
@@ -33,18 +44,12 @@ impl FromStr for PaperKey {
     }
 }
 
-impl<'de> Deserialize<'de> for PaperKey {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            Id(String),
-            Fk(i64),
-        }
-        Ok(PaperKey(match Raw::deserialize(d)? {
-            Raw::Id(s) => s,
-            Raw::Fk(n) => n.to_string(),
-        }))
+impl From<RawKey> for PaperKey {
+    fn from(raw: RawKey) -> Self {
+        PaperKey(match raw {
+            RawKey::Id(s) => s,
+            RawKey::Fk(n) => n.to_string(),
+        })
     }
 }
 
@@ -84,24 +89,14 @@ pub struct PaperList {
     #[arg(long)]
     pub project: Option<i64>,
     /// Sort metric.
-    #[arg(long, value_enum, default_value_t = SortBy::Published)]
+    #[arg(long, value_enum, default_value_t = PaperSort::Published)]
     #[serde(default)]
-    #[ts(as = "Option<SortBy>", optional)]
-    pub sort: SortBy,
+    #[ts(as = "Option<PaperSort>", optional)]
+    pub sort: PaperSort,
     /// Sort direction; newest first for dates, A to Z for titles when absent.
     #[arg(long, value_enum)]
     #[serde(default, alias = "desc", deserialize_with = "dir_or_desc")]
     pub dir: Option<SortDir>,
-}
-
-/// [`PaperList`] sort metric.
-#[derive(Clone, Copy, Default, clap::ValueEnum, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum SortBy {
-    #[default]
-    Published,
-    Added,
-    Title,
 }
 
 /// [`PaperList`] sort direction.
@@ -128,11 +123,7 @@ fn dir_or_desc<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<So
 }
 
 pub fn list(conn: &Connection, p: &PaperList) -> Result<Vec<PaperDetails>> {
-    let sort = match p.sort {
-        SortBy::Published => PaperSort::Published,
-        SortBy::Added => PaperSort::Added,
-        SortBy::Title => PaperSort::Title,
-    };
+    let sort = p.sort;
     let desc = match p.dir {
         Some(d) => matches!(d, SortDir::Desc),
         None => sort.default_desc(),
@@ -142,14 +133,24 @@ pub fn list(conn: &Connection, p: &PaperList) -> Result<Vec<PaperDetails>> {
 }
 
 /// Sorted distinct primary categories across the library.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/categories", run = paper::get_categories, remote = Read, alias(categories),
-     alias(mcp = list_categories))]
-pub struct CategoryList {}
+#[derive(Op, Select, Serialize, JsonSchema, TS)]
+#[op(GET "/api/categories", remote = Read, alias(categories), alias(mcp = list_categories))]
+#[table("latest_papers")]
+#[filter("category IS NOT NULL")]
+#[group_by("category")]
+#[order_by("category")]
+#[serde(transparent)]
+#[schemars(inline, description = "")]
+#[ts(type = "string", rename = "string")]
+pub struct Category {
+    pub category: String,
+}
 
 /// Which of the given stored ids the library holds active, echoed verbatim.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/saved", verb = saved, run = saved, remote = Read)]
+#[op(GET "/api/papers/saved", verb = saved, run = Ok(SavedSourceIds {
+         saved_source_ids: paper::existing_source_ids(conn, &p.source_ids)?,
+     }), remote = Read)]
 pub struct PaperSaved {
     /// Stored ids, e.g. "arxiv:2204.12985"; comma-separated in a query string.
     #[arg(required = true, num_args = 1..)]
@@ -158,15 +159,13 @@ pub struct PaperSaved {
     pub source_ids: Vec<String>,
 }
 
-pub fn saved(conn: &Connection, p: &PaperSaved) -> Result<SavedSourceIds> {
-    Ok(SavedSourceIds {
-        saved_source_ids: paper::existing_source_ids(conn, &p.source_ids)?,
-    })
-}
-
 /// Every stored version of a paper, with full details.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/{source_id}/versions", verb = versions, run = versions, remote = Read,
+#[op(GET "/api/papers/{source_id}/versions", verb = versions, run = {
+         let source_id = paper::canonical_source_id(conn, &p.source_id);
+         paper::get_all(conn, &PaperRef::source(source_id.clone()))?
+             .ok_or(CoreError::PaperNotFound(source_id))
+     }, remote = Read,
      alias(mcp = get_paper_versions))]
 pub struct PaperVersions {
     /// Paper source id; a bare id resolves.
@@ -174,38 +173,32 @@ pub struct PaperVersions {
     pub source_id: String,
 }
 
-pub fn versions(conn: &Connection, p: &PaperVersions) -> Result<PaperDetailsAll> {
-    let source_id = paper::canonical_source_id(conn, &p.source_id);
-    paper::get_all(conn, &PaperRef::source(source_id.clone()))?
-        .ok_or(CoreError::PaperNotFound(source_id))
-}
-
 /// A paper's stored versions as scalars, oldest first.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/sfk/{paper}/versions", verb = version_list, run = version_list,
+#[op(GET "/api/papers/sfk/{paper}/versions", verb = version_list, run = {
+         let source_fk = p.paper.source_fk(conn)?;
+         paper::version_listing(conn, &PaperRef::SourceFk(source_fk))?
+             .ok_or_else(|| CoreError::PaperNotFound(p.paper.0.clone()))
+     },
      remote = Read)]
 pub struct PaperVersionList {
     /// Source id or numeric source_fk.
     pub paper: PaperKey,
 }
 
-pub fn version_list(conn: &Connection, p: &PaperVersionList) -> Result<PaperVersionsResponse> {
-    let source_fk = p.paper.source_fk(conn)?;
-    paper::version_listing(conn, &PaperRef::SourceFk(source_fk))?
-        .ok_or_else(|| CoreError::PaperNotFound(p.paper.0.clone()))
-}
-
 /// A paper's details, latest version.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/{source_id}", run = get, remote = Read, alias(mcp = get_paper))]
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/papers/{source_id}", remote = Read, alias(mcp = get_paper))]
+#[table("latest_papers")]
+#[row(PaperDetails)]
+#[filter(
+    "source_id = (SELECT c.value FROM json_each(:source_id) c \
+     JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
+)]
 pub struct PaperGet {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
     #[serde(alias = "paper_id")]
-    pub source_id: String,
-}
-
-pub fn get(conn: &Connection, p: &PaperGet) -> Result<PaperDetails> {
-    paper::get_required(conn, &paper::canonical_source_id(conn, &p.source_id))
+    pub source_id: GivenId,
 }
 
 /// A paper by key, at `version` or its latest.
@@ -273,18 +266,16 @@ pub fn search(conn: &Connection, p: &PaperSearch) -> Result<Vec<PaperDetails>> {
 
 /// Soft-delete a paper into the trash.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/papers/{source_id}", run = delete, remote = Write, alias(mcp = delete_paper))]
+#[op(DELETE "/api/papers/{source_id}", run = {
+         let source_id = paper::canonical_source_id(conn, &p.source_id);
+         paper::get_required(conn, &source_id)?;
+         paper::delete(conn, &PaperRef::source(source_id.clone()))?;
+         Ok(DeletedPaperReceipt { deleted: source_id })
+     }, remote = Write, alias(mcp = delete_paper))]
 pub struct PaperDelete {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
     pub source_id: String,
-}
-
-pub fn delete(conn: &mut Connection, p: &PaperDelete) -> Result<DeletedPaperReceipt> {
-    let source_id = paper::canonical_source_id(conn, &p.source_id);
-    paper::get_required(conn, &source_id)?;
-    paper::delete(conn, &PaperRef::source(source_id.clone()))?;
-    Ok(DeletedPaperReceipt { deleted: source_id })
 }
 
 /// Overwrite a paper's metadata in place; its identity stays.
@@ -317,7 +308,11 @@ pub fn repair(conn: &mut Connection, p: &PaperRepair) -> Result<PaperDetails> {
 /// Merge a duplicate into this paper: its notes, annotations, memberships, tags,
 /// missing versions and PDFs move over, then the duplicate is deleted.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/papers/sfk/{paper}/merge", verb = merge, run = merge, remote = Write,
+#[op(POST "/api/papers/sfk/{paper}/merge", verb = merge, run = host.db.with(|conn| {
+         let winner = PaperRef::SourceFk(p.paper.source_fk(conn)?);
+         let loser = PaperRef::SourceFk(p.loser.source_fk(conn)?);
+         paper_merge::merge_papers(conn, &host.pdf_dir, &winner, &loser)
+     }), remote = Write,
      alias(mcp = merge_papers))]
 pub struct PaperMerge {
     /// The paper that survives (source id or numeric source_fk).
@@ -328,52 +323,34 @@ pub struct PaperMerge {
     pub loser: PaperKey,
 }
 
-pub async fn merge(host: Host, p: PaperMerge) -> Result<MergeReceipt> {
-    host.db.with(|conn| {
-        let winner = PaperRef::SourceFk(p.paper.source_fk(conn)?);
-        let loser = PaperRef::SourceFk(p.loser.source_fk(conn)?);
-        paper_merge::merge_papers(conn, &host.pdf_dir, &winner, &loser)
-    })
-}
-
 /// Remove a paper from every project it is in.
 // By design one key: the GUI passes a source_fk, the CLI a source id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/papers/sfk/{paper}/projects", verb = remove_from_all_projects,
-     run = remove_from_all_projects, remote = Write, alias(mcp = remove_paper_from_all_projects))]
+     run = {
+         let source_fk = p.paper.source_fk(conn)?;
+         Ok(RemovedFromProjects {
+             ok: true,
+             removed_from_projects: project::remove_paper_from_all_projects(conn, source_fk)?,
+         })
+     }, remote = Write, alias(mcp = remove_paper_from_all_projects))]
 pub struct PaperRemoveFromAllProjects {
     /// Source id or numeric source_fk.
     #[serde(alias = "paper_id")]
     pub paper: PaperKey,
 }
 
-pub fn remove_from_all_projects(
-    conn: &mut Connection,
-    p: &PaperRemoveFromAllProjects,
-) -> Result<RemovedFromProjects> {
-    let source_fk = p.paper.source_fk(conn)?;
-    Ok(RemovedFromProjects {
-        ok: true,
-        removed_from_projects: project::remove_paper_from_all_projects(conn, source_fk)?,
-    })
-}
-
 /// Other papers sharing this paper's DOI: merge candidates.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/sfk/{paper}/doi-candidates", verb = doi_candidates,
-     run = doi_candidates, remote = Read, alias(mcp = find_doi_candidates))]
+     run = Ok(DoiCandidates {
+         candidates: paper::find_doi_version_candidates(conn, p.paper.source_fk(conn)?)?,
+         paper_id: p.paper.0.clone(),
+     }), remote = Read, alias(mcp = find_doi_candidates))]
 pub struct PaperDoiCandidates {
     /// Source id or numeric source_fk.
     #[serde(alias = "paper_id")]
     pub paper: PaperKey,
-}
-
-pub fn doi_candidates(conn: &Connection, p: &PaperDoiCandidates) -> Result<DoiCandidates> {
-    let source_fk = p.paper.source_fk(conn)?;
-    Ok(DoiCandidates {
-        candidates: paper::find_doi_version_candidates(conn, source_fk)?,
-        paper_id: p.paper.0.clone(),
-    })
 }
 
 /// Fetch a paper's full text from its source and index it for full-text search.
@@ -506,25 +483,33 @@ pub async fn index_sources(host: Host, p: PaperIndexSources) -> Result<IndexSour
 }
 
 /// The stored papers whose source serves full text that is not indexed yet.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+// Latest-version active papers with no full text whose id prefix and URL marker match
+// one `served` pair, oldest first. GLOB, not LIKE: LIKE is ASCII-case-insensitive.
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/papers/full-text-pending", verb = full_text_pending, run = full_text_pending,
-     remote = Read, alias(mcp = full_text_pending))]
+#[op(GET "/api/papers/full-text-pending", verb = full_text_pending, run = {
+         let mut candidates: Vec<String> = p.scalars(conn)?;
+         let pending = candidates.len() as i64;
+         candidates.truncate(p.limit.map_or(usize::MAX, |n| n.max(0) as usize));
+         Ok(FullTextPending { pending, candidates })
+     }, remote = Read, alias(mcp = full_text_pending))]
+#[table("latest_papers")]
+#[columns("source_id")]
+#[order_by("+published", "source_id")]
+#[filter("COALESCE(downloaded_source, 0) = 0")]
+#[filter(
+    "EXISTS (WITH pair AS MATERIALIZED (SELECT (value ->> 0) || '*' AS ids, \
+     '*' || (value ->> 1) || '*' AS urls FROM json_each(:served)) \
+     SELECT 1 FROM pair WHERE source_id GLOB ids AND url GLOB urls)"
+)]
 pub struct PaperFullTextPending {
     /// Most candidate ids to return; all when absent. `pending` counts the whole backlog.
+    #[skip]
     #[arg(long)]
     pub limit: Option<i64>,
-}
-
-pub fn full_text_pending(conn: &Connection, p: &PaperFullTextPending) -> Result<FullTextPending> {
-    let mut candidates = paper::full_text_backfill_candidates(conn)?;
-    if let Some(n) = p.limit {
-        candidates.truncate(n.max(0) as usize);
-    }
-    Ok(FullTextPending {
-        pending: paper::full_text_backfill_count(conn)?,
-        candidates,
-    })
+    #[arg(skip = paper::full_text_served())]
+    #[serde(skip, default = "paper::full_text_served")]
+    pub served: String,
 }
 
 /// Splice hunks turning one stored version's TeX into another's.

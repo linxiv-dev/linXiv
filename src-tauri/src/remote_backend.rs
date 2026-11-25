@@ -287,8 +287,12 @@ fn pct_encode(s: &str) -> String {
 /// Byte-lane read deadline: the header's `eta_seconds` doubled plus slack, so a
 /// hung node can't pin the UI forever; a missing or absurd eta gets a flat 10 min.
 fn read_deadline(header: &Value) -> std::time::Duration {
-    match header.get("eta_seconds").and_then(Value::as_f64) {
-        Some(eta) if eta.is_finite() && (0.0..86_400.0).contains(&eta) => {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        eta_seconds: f64,
+    }
+    match <Header as serde::Deserialize>::deserialize(header).map(|h| h.eta_seconds) {
+        Ok(eta) if eta.is_finite() && (0.0..86_400.0).contains(&eta) => {
             std::time::Duration::from_secs_f64(eta * 2.0 + 30.0)
         }
         _ => std::time::Duration::from_secs(600),

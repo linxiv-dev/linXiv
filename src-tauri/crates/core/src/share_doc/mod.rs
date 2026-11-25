@@ -17,13 +17,16 @@ use rusqlite::Connection;
 
 use crate::error::CoreError;
 use crate::models::{
-    validate_anchor, AnnotationIn, AnnotationUpdateIn, NoteIn, NoteUpdateIn, PaperMetadata,
-    ProjectIn, ProjectUpdateIn,
+    validate_anchor, AnnotationIn, NoteIn, PaperMetadata, ProjectIn, ProjectUpdateIn,
 };
+use crate::service::annotation_ops::{AnnotationDelete, AnnotationUpdate};
+use crate::service::note_ops::NoteUpdate;
 use crate::service::{
     annotation as annotation_svc, author as author_svc, note as note_svc, paper as paper_svc,
     project as project_svc,
 };
+use crate::storage::db::Now;
+use crate::storage::query::DbStatement;
 
 pub use model::{
     MemberMeta, PresenceMeta, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
@@ -472,7 +475,8 @@ pub fn apply_content(
             if e.title != title || e.content != content {
                 note_svc::update(
                     conn,
-                    &NoteUpdateIn {
+                    &NoteUpdate {
+                        now: Now,
                         note_id: e.note_id,
                         title: Some(title),
                         content: Some(content),
@@ -535,7 +539,8 @@ pub fn apply_content(
             if e.comment != comment {
                 annotation_svc::update(
                     conn,
-                    &AnnotationUpdateIn {
+                    &AnnotationUpdate {
+                        now: Now,
                         annotation_id: e.annotation_id,
                         comment,
                         anchor: None,
@@ -772,7 +777,8 @@ pub fn apply_removals(
     for e in &existing_anns {
         let in_prior = prior.annotations.iter().any(|a| a.uuid == e.uuid);
         if in_prior && !fresh_anns.contains(e.uuid.as_str()) {
-            annotation_svc::delete(conn, e.annotation_id)?;
+            let annotation_id = e.annotation_id;
+            AnnotationDelete { annotation_id }.row(conn)?;
             out.annotations += 1;
         }
     }

@@ -515,9 +515,10 @@ fn commit_rolls_back_project_when_a_paper_cannot_be_linked() {
         "failed import leaves no active project"
     );
     // It IS present in trash.
-    let trashed = project::list_deleted(&conn).unwrap();
+    use crate::storage::query::DbStatement;
+    let trashed = crate::service::trash::TrashedProjects.rows(&conn).unwrap();
     assert!(
-        trashed.iter().any(|p| p.name == "Doomed"),
+        trashed.iter().any(|p| p.project.name == "Doomed"),
         "rolled-back project is in trash"
     );
 }

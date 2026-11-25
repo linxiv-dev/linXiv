@@ -12,10 +12,10 @@ use crate::error::{CoreError, Result};
 use crate::formats::{self, with_default_ext};
 use crate::models::{OkReceipt, PaperDetails};
 use crate::op::{register_op, FileIn, Host, Op};
-use crate::recognize::{recognize, RecognizedInput};
+use crate::recognize::recognize;
 use crate::service::export_import::{self, ImportPreview, ImportedProject, OnConflict};
 use crate::service::paper::{self, pdf_on_disk_name, PaperRef};
-use crate::service::paper_import::{self, BibtexImportReceipt, PaperImportResult};
+use crate::service::paper_import::{self, PaperImportResult};
 use crate::service::{files, project};
 
 /// The per-upload ceiling, under the user's total-storage cap.
@@ -175,21 +175,20 @@ async fn import_pdf_bytes(
 
 /// Classify a pasted string (a source's id or link, DOI, direct PDF URL); no network.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/import/recognize", noun = paper, verb = recognize, run = recognize_input,
+#[op(GET "/api/papers/import/recognize", noun = paper, verb = recognize, run = Ok(recognize(&p.input)),
      remote = Read)]
 pub struct PaperRecognize {
     /// The pasted text.
     pub input: String,
 }
 
-async fn recognize_input(_: Host, p: PaperRecognize) -> Result<RecognizedInput> {
-    Ok(recognize(&p.input))
-}
-
 /// Import papers from a BibTeX file.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/papers/import/bibtex", noun = bibtex, verb = import, run = import_bibtex,
+#[op(POST "/api/papers/import/bibtex", noun = bibtex, verb = import, run = {
+         let text = String::from_utf8_lossy(&p.file.read(&host)?).into_owned();
+         host.blocking(move |c| paper_import::import_bibtex(c, &text, p.project_id)).await
+     },
      remote = Write)]
 pub struct BibtexImport {
     #[command(flatten)]
@@ -202,16 +201,13 @@ pub struct BibtexImport {
     pub project_id: Option<i64>,
 }
 
-async fn import_bibtex(host: Host, p: BibtexImport) -> Result<BibtexImportReceipt> {
-    let text = String::from_utf8_lossy(&p.file.read(&host)?).into_owned();
-    host.blocking(move |c| paper_import::import_bibtex(c, &text, p.project_id))
-        .await
-}
-
 /// Import papers from a Zotero CSL JSON export.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/papers/import/zotero", noun = zotero, verb = import, run = import_zotero,
+#[op(POST "/api/papers/import/zotero", noun = zotero, verb = import, run = {
+         let text = String::from_utf8_lossy(&p.file.read(&host)?).into_owned();
+         host.blocking(move |c| paper_import::import_zotero(c, &text, p.project_id)).await
+     },
      remote = Write)]
 pub struct ZoteroImport {
     #[command(flatten)]
@@ -222,12 +218,6 @@ pub struct ZoteroImport {
     #[arg(long)]
     #[serde(default)]
     pub project_id: Option<i64>,
-}
-
-async fn import_zotero(host: Host, p: ZoteroImport) -> Result<BibtexImportReceipt> {
-    let text = String::from_utf8_lossy(&p.file.read(&host)?).into_owned();
-    host.blocking(move |c| paper_import::import_zotero(c, &text, p.project_id))
-        .await
 }
 
 /// [`ProjectImport`] reply: the preview, or the imported project.
@@ -242,7 +232,16 @@ pub enum ProjectImportReply {
 // One op for preview and commit: `preview` only reads the archive.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/projects/import", verb = import, run = import_project, remote = Write)]
+#[op(POST "/api/projects/import", verb = import, run = {
+         let bytes = p.file.read(&host)?;
+         if p.preview {
+             return export_import::preview_import(&bytes).map(ProjectImportReply::Preview);
+         }
+         let pdf_dir = host.pdf_dir.clone();
+         host.blocking(move |c| export_import::commit_import(c, &bytes, p.on_conflict, &pdf_dir))
+             .await
+             .map(ProjectImportReply::Imported)
+     }, remote = Write)]
 pub struct ProjectImport {
     #[command(flatten)]
     #[serde(flatten)]
@@ -260,21 +259,18 @@ pub struct ProjectImport {
     pub on_conflict: OnConflict,
 }
 
-async fn import_project(host: Host, p: ProjectImport) -> Result<ProjectImportReply> {
-    let bytes = p.file.read(&host)?;
-    if p.preview {
-        return export_import::preview_import(&bytes).map(ProjectImportReply::Preview);
-    }
-    let pdf_dir = host.pdf_dir.clone();
-    host.blocking(move |c| export_import::commit_import(c, &bytes, p.on_conflict, &pdf_dir))
-        .await
-        .map(ProjectImportReply::Imported)
-}
-
 /// Export a project to a .lxproj archive at a path on this machine.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/projects/{project_id}/export", verb = export, run = export_project)]
+#[op(POST "/api/projects/{project_id}/export", verb = export, run = {
+         let dest = required_dest(&p.dest_path)?;
+         let (pdf_dir, project_id) = (host.pdf_dir.clone(), p.project_id);
+         let export = move |c: &mut rusqlite::Connection| {
+             export_import::export_project(c, project_id, &dest, p.include_pdfs, &pdf_dir)
+         };
+         let path = host.blocking(export).await?;
+         Ok(ExportedFile { path, project_id })
+     })]
 pub struct ProjectExport {
     /// Numeric project id.
     pub project_id: i64,
@@ -287,24 +283,10 @@ pub struct ProjectExport {
     pub include_pdfs: bool,
 }
 
-async fn export_project(host: Host, p: ProjectExport) -> Result<ExportedFile> {
-    let dest = required_dest(&p.dest_path)?;
-    let pdf_dir = host.pdf_dir.clone();
-    let path = host
-        .blocking(move |c| {
-            export_import::export_project(c, p.project_id, &dest, p.include_pdfs, &pdf_dir)
-        })
-        .await?;
-    Ok(ExportedFile {
-        path,
-        project_id: p.project_id,
-    })
-}
-
 /// Export a project's papers to a BibTeX file.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/export/bibtex", verb = export_bibtex,
-     run = export_bibtex)]
+     run = export_text(host, p.project_id, &p.dest_path, "bib", formats::bibtex_export).await)]
 pub struct ProjectExportBibtex {
     /// Numeric project id.
     pub project_id: i64,
@@ -312,21 +294,10 @@ pub struct ProjectExportBibtex {
     pub dest_path: PathBuf,
 }
 
-async fn export_bibtex(host: Host, p: ProjectExportBibtex) -> Result<ExportedFile> {
-    export_text(
-        host,
-        p.project_id,
-        &p.dest_path,
-        "bib",
-        formats::bibtex_export,
-    )
-    .await
-}
-
 /// Export a project's papers as Obsidian markdown.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/export/obsidian", verb = export_obsidian,
-     run = export_obsidian)]
+     run = export_text(host, p.project_id, &p.dest_path, "md", formats::obsidian_export).await)]
 pub struct ProjectExportObsidian {
     /// Numeric project id.
     pub project_id: i64,
@@ -334,37 +305,15 @@ pub struct ProjectExportObsidian {
     pub dest_path: PathBuf,
 }
 
-async fn export_obsidian(host: Host, p: ProjectExportObsidian) -> Result<ExportedFile> {
-    export_text(
-        host,
-        p.project_id,
-        &p.dest_path,
-        "md",
-        formats::obsidian_export,
-    )
-    .await
-}
-
 /// Export a project's papers as CSL JSON for Zotero's importer.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/export/zotero", verb = export_zotero,
-     run = export_zotero)]
+     run = export_text(host, p.project_id, &p.dest_path, "json", crate::zotero::csl_export).await)]
 pub struct ProjectExportZotero {
     /// Numeric project id.
     pub project_id: i64,
     /// Output path (.json added when it has no extension).
     pub dest_path: PathBuf,
-}
-
-async fn export_zotero(host: Host, p: ProjectExportZotero) -> Result<ExportedFile> {
-    export_text(
-        host,
-        p.project_id,
-        &p.dest_path,
-        "json",
-        crate::zotero::csl_export,
-    )
-    .await
 }
 
 fn required_dest(dest: &Path) -> Result<PathBuf> {

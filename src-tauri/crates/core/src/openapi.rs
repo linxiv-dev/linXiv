@@ -11,18 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use ts_rs::TS;
 
-use crate::error::{Detail, Result};
-use crate::op::{register_op, Host, Op, OpEntry, Remote, OPS};
+use crate::error::Detail;
+use crate::op::{register_op, Op, OpEntry, Remote, OPS};
 
 /// This API as an OpenAPI 3.1 document.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/openapi.json", noun = openapi, verb = get, run = openapi)]
+#[op(GET "/api/openapi.json", noun = openapi, verb = get, run = {
+         static DOC: LazyLock<OpenApi> = LazyLock::new(|| document(OPS.iter()));
+         Ok(&*DOC)
+     })]
 pub struct OpenApiGet {}
-
-async fn openapi(_: Host, _: OpenApiGet) -> Result<&'static OpenApi> {
-    static DOC: LazyLock<OpenApi> = LazyLock::new(|| document(OPS.iter()));
-    Ok(&DOC)
-}
 
 const DEFS: &str = "#/components/schemas/";
 const JSON: &str = "application/json";

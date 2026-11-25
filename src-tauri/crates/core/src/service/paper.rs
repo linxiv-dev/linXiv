@@ -11,12 +11,16 @@ use crate::error::{CoreError, Result};
 use crate::formats::pyrepr;
 use crate::models::{PaperDetails, PaperDetailsAll, PaperIn, PaperMetadata};
 use crate::service::files;
+use crate::service::paper_ops::PaperFullTextPending;
 use crate::sources::{self, Ctx, FullText, SourceName};
+use crate::storage::db::list_to_sql;
 pub use crate::storage::queries::paper::PaperSort;
 use crate::storage::queries::{
     note as note_store, paper as store, project as proj_store, search as search_store,
 };
+use crate::storage::query::DbStatement;
 use chrono::NaiveDate;
+use rusqlite::types::{ToSql, ToSqlOutput};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -517,16 +521,6 @@ pub fn list_papers_sorted(
     )
 }
 
-/// Latest papers with a local PDF flag set, filtered in SQL (`GET /api/pdfs`).
-pub fn list_pdf_papers(conn: &Connection) -> Result<Vec<PaperDetails>> {
-    store::list_pdf_papers(conn)
-}
-
-/// Sorted distinct primary categories across latest papers.
-pub fn get_categories(conn: &Connection) -> Result<Vec<String>> {
-    store::get_categories(conn)
-}
-
 /// Latest papers whose JSON tags include `label`, case-insensitively. Order:
 /// published DESC (undated last), then paper_id DESC for determinism.
 pub fn get_papers_by_tag(conn: &Connection, label: &str) -> Result<Vec<PaperDetails>> {
@@ -549,14 +543,53 @@ fn id_prefixes() -> impl Iterator<Item = &'static str> {
         .chain([crate::models::LOCAL_ID_PREFIX])
 }
 
-/// Map a user-supplied paper id onto the `source_id` actually stored: a verbatim
-/// match wins, then each provider namespace; unresolvable ids come back unchanged.
-pub fn canonical_source_id(conn: &Connection, raw: &str) -> String {
-    let raw = raw.trim();
+/// The stored ids a user-supplied one may mean, best first: verbatim, then each
+/// provider namespace.
+fn id_candidates(raw: &str) -> Vec<String> {
     let mut candidates = vec![raw.to_string()];
     if !raw.contains(':') {
         candidates.extend(id_prefixes().map(|p| format!("{p}{raw}")));
     }
+    candidates
+}
+
+// A user-supplied paper id; a statement binds it as the JSON list of `id_candidates`.
+// No doc comment: schemars would then not show it as the string it is.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(transparent)]
+#[ts(type = "string", rename = "string")]
+pub struct GivenId(pub String);
+
+impl std::str::FromStr for GivenId {
+    type Err = std::convert::Infallible;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Ok(GivenId(s.to_string()))
+    }
+}
+
+impl std::fmt::Display for GivenId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.trim())
+    }
+}
+
+impl From<GivenId> for sea_query::Value {
+    fn from(id: GivenId) -> Self {
+        list_to_sql(&id_candidates(id.0.trim())).into()
+    }
+}
+
+impl ToSql for GivenId {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(list_to_sql(&id_candidates(self.0.trim())).into())
+    }
+}
+
+/// Map a user-supplied paper id onto the `source_id` actually stored: a verbatim
+/// match wins, then each provider namespace; unresolvable ids come back unchanged.
+pub fn canonical_source_id(conn: &Connection, raw: &str) -> String {
+    let raw = raw.trim();
+    let candidates = id_candidates(raw);
     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
     // A query error degrades to unresolved rather than propagating.
     let existing = store::source_fks_by_id(conn, &refs).unwrap_or_default();
@@ -736,10 +769,11 @@ fn full_text_sources() -> impl Iterator<Item = (SourceName, &'static dyn FullTex
 }
 
 /// Id prefix and URL marker of every source with full text.
-fn full_text_served() -> Vec<(&'static str, &'static str)> {
-    full_text_sources()
+pub(crate) fn full_text_served() -> String {
+    let served: Vec<_> = full_text_sources()
         .map(|(s, t)| (s.id_prefix(), t.url_marker()))
-        .collect()
+        .collect();
+    list_to_sql(&served)
 }
 
 /// Receipt for one full-text ingest attempt — the wire shape route, CLI and MCP
@@ -849,12 +883,11 @@ pub fn set_supplied_full_text(
 /// Backfill work list: SOURCE_IDs of papers whose source's full text isn't indexed,
 /// oldest-published first. Same rules `source_fetch_url` uses.
 pub fn full_text_backfill_candidates(conn: &Connection) -> Result<Vec<String>> {
-    store::full_text_backfill_candidates(conn, &full_text_served())
-}
-
-/// Length of `full_text_backfill_candidates` without building the ids.
-pub fn full_text_backfill_count(conn: &Connection) -> Result<i64> {
-    store::full_text_backfill_count(conn, &full_text_served())
+    PaperFullTextPending {
+        limit: None,
+        served: full_text_served(),
+    }
+    .scalars(conn)
 }
 
 // ── route envelopes ──────────────────────────────────────────────────────────
@@ -909,6 +942,11 @@ pub struct DeletedPaperReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn categories(conn: &Connection) -> Vec<String> {
+        let rows = crate::storage::query::fetch::<crate::service::paper_ops::Category>(conn, &[]);
+        rows.unwrap().into_iter().map(|c| c.category).collect()
+    }
     use crate::test_support::db;
 
     fn meta(source_id: &str, version: i64, category: &str, tags: &[&str]) -> PaperMetadata {
@@ -1195,7 +1233,7 @@ mod tests {
         save_paper_metadata(&mut conn, &meta("arxiv:Z", 1, "cs.LG", &["other"]), None).unwrap();
         // categories: sorted distinct.
         assert_eq!(
-            get_categories(&conn).unwrap(),
+            categories(&conn),
             vec!["cs.AI".to_string(), "cs.LG".to_string()]
         );
         // by_tag case-insensitive.
@@ -1222,10 +1260,10 @@ mod tests {
         assert!(get(&conn, &PaperRef::Id(424242)).unwrap().is_none());
     }
 
-    /// Pins get_categories: distinct, NULLs excluded, latest versions only,
+    /// Pins `Category`: distinct, NULLs excluded, latest versions only,
     /// ascending under SQL's default BINARY collation (byte order).
     #[test]
-    fn get_categories_distinct_sorted_null_free_latest_only() {
+    fn categories_distinct_sorted_null_free_latest_only() {
         let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:1", 1, "cs.LG", &[]), None).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:2", 1, "cs.LG", &[]), None).unwrap(); // dup
@@ -1241,7 +1279,7 @@ mod tests {
         save_paper_metadata(&mut conn, &no_cat, None).unwrap();
 
         assert_eq!(
-            get_categories(&conn).unwrap(),
+            categories(&conn),
             vec![
                 "CS.AI".to_string(),
                 "cs.LG".to_string(),
@@ -1494,7 +1532,6 @@ mod tests {
         save_paper_metadata(&mut conn, &fetchable("arxiv:b1"), None).unwrap();
         save_paper_metadata(&mut conn, &fetchable("arxiv:b2"), None).unwrap();
         assert_eq!(full_text_backfill_candidates(&conn).unwrap().len(), 2);
-        assert_eq!(full_text_backfill_count(&conn).unwrap(), 2);
 
         // set_full_text flips DOWNLOADED_SOURCE, so b1 drops off the work list.
         set_full_text(&mut conn, "arxiv:b1", 1, "indexed already").unwrap();
@@ -1507,7 +1544,6 @@ mod tests {
         // instead of handing the same paper back on every run.
         set_full_text(&mut conn, "arxiv:b2", 1, "").unwrap();
         assert!(full_text_backfill_candidates(&conn).unwrap().is_empty());
-        assert_eq!(full_text_backfill_count(&conn).unwrap(), 0);
     }
 
     #[test]
@@ -1533,7 +1569,6 @@ mod tests {
             assert!(source_fetch_url(&paper).is_err());
         }
         assert!(full_text_backfill_candidates(&conn).unwrap().is_empty());
-        assert_eq!(full_text_backfill_count(&conn).unwrap(), 0);
     }
 
     #[test]
@@ -1570,10 +1605,6 @@ mod tests {
         }
 
         let work_list = full_text_backfill_candidates(&conn).unwrap();
-        assert_eq!(
-            work_list.len() as i64,
-            full_text_backfill_count(&conn).unwrap()
-        );
         for (m, fetchable) in &cases {
             let key = PaperRef::source(m.source_id.clone());
             let paper = get(&conn, &key).unwrap().unwrap();

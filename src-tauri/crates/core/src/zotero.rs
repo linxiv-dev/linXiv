@@ -9,7 +9,8 @@
 //! when there is neither), so a re-imported library upserts the same roots
 //! instead of doubling.
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{doi_source_id, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX};
@@ -62,11 +63,34 @@ pub struct CslName {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CslDate {
     #[serde(rename = "date-parts", default)]
-    pub date_parts: Vec<Vec<serde_json::Value>>,
+    pub date_parts: Vec<Vec<DatePart>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal: Option<String>,
+}
+
+/// A year, month or day; `None` when it isn't a number.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(from = "RawPart")]
+pub struct DatePart(Option<u32>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPart {
+    Number(u32),
+    Text(String),
+    Other(IgnoredAny),
+}
+
+impl From<RawPart> for DatePart {
+    fn from(raw: RawPart) -> Self {
+        DatePart(match raw {
+            RawPart::Number(n) => Some(n),
+            RawPart::Text(s) => s.trim().parse().ok(),
+            RawPart::Other(_) => None,
+        })
+    }
 }
 
 impl CslName {
@@ -84,12 +108,6 @@ impl CslName {
     }
 }
 
-fn date_part(v: &serde_json::Value) -> Option<u32> {
-    v.as_u64()
-        .map(|n| n as u32)
-        .or_else(|| v.as_str()?.trim().parse().ok())
-}
-
 /// First plausible 4-digit year in free text: "Spring 2020" → 2020.
 fn year_in(s: &str) -> Option<i32> {
     s.as_bytes().windows(4).find_map(|w| {
@@ -104,15 +122,9 @@ fn year_in(s: &str) -> Option<i32> {
 /// dropping the item on 1900 and sorting it under every date-ordered view.
 fn parse_issued(issued: Option<&CslDate>) -> NaiveDate {
     let parts = issued.and_then(|d| d.date_parts.first());
-    let get = |i: usize, dflt: u32| {
-        parts
-            .and_then(|p| p.get(i))
-            .and_then(date_part)
-            .unwrap_or(dflt)
-    };
+    let get = |i: usize, dflt: u32| parts.and_then(|p| p.get(i)?.0).unwrap_or(dflt);
     let year = parts
-        .and_then(|p| p.first())
-        .and_then(date_part)
+        .and_then(|p| p.first()?.0)
         .map(|y| y as i32)
         .or_else(|| {
             issued
@@ -230,13 +242,9 @@ pub fn csl_export(papers: &[PaperDetails]) -> String {
             issued: p.published.map(|d| CslDate {
                 raw: None,
                 literal: None,
-                date_parts: vec![vec![
-                    serde_json::Value::from(
-                        d.format("%Y").to_string().parse::<u32>().unwrap_or(1900),
-                    ),
-                    serde_json::Value::from(d.format("%m").to_string().parse::<u32>().unwrap_or(1)),
-                    serde_json::Value::from(d.format("%d").to_string().parse::<u32>().unwrap_or(1)),
-                ]],
+                date_parts: vec![[d.year().try_into().unwrap_or(1900), d.month(), d.day()]
+                    .map(|part| DatePart(Some(part)))
+                    .into()],
             }),
             doi: p.doi.clone().filter(|s| !s.is_empty()),
             url: p.url.clone().filter(|s| !s.is_empty()),

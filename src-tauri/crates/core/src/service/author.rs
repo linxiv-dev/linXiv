@@ -3,10 +3,10 @@
 //! are the ONE lookup seam; no narrower forwarding wrappers.
 
 use crate::error::{CoreError, Result};
-use crate::models::{
-    AuthorIn, AuthorPaperPreview, AuthorWithCount, AuthorWithPapers, BasicAuthorDetails,
-};
+use crate::models::{AuthorIn, AuthorWithPapers, BasicAuthorDetails};
+use crate::service::author_ops::{AuthorDelete, DeletedAuthor};
 use crate::storage::queries::author as store;
+use crate::storage::query::DbStatement;
 use rusqlite::Connection;
 
 // ── query objects ───────────────────────────────────────────────────────────
@@ -106,41 +106,6 @@ pub fn create(conn: &Connection, author: &AuthorIn) -> Result<i64> {
     )
 }
 
-/// The partial-update primitive shared by CLI/MCP/API: `None` leaves a field
-/// unchanged (storage also skips empty strings). Errors if the author is absent
-/// or every field is `None`, so all consumers get the same answer.
-pub fn update_fields(
-    conn: &Connection,
-    author_id: i64,
-    full_name: Option<&str>,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    orcid: Option<&str>,
-) -> Result<()> {
-    if store::get_author(conn, author_id)?.is_none() {
-        return Err(CoreError::NotFound(format!("Author {author_id} not found")));
-    }
-    if full_name.is_none() && first_name.is_none() && last_name.is_none() && orcid.is_none() {
-        return Err(CoreError::Validation(
-            "at least one of full_name, first_name, last_name, or orcid must be provided".into(),
-        ));
-    }
-    store::update_author(conn, author_id, full_name, first_name, last_name, orcid)
-}
-
-/// Full-record wrapper over `update_fields` (always sets full_name, which is
-/// required on the DTO).
-pub fn update(conn: &Connection, author_id: i64, author: &AuthorIn) -> Result<()> {
-    update_fields(
-        conn,
-        author_id,
-        Some(&author.full_name),
-        author.first_name.as_deref(),
-        author.last_name.as_deref(),
-        author.orcid.as_deref(),
-    )
-}
-
 /// Merge one or more duplicate authors into `canonical_id`, re-pointing their
 /// papers (deduped) and deleting the duplicate rows. Returns the ids actually
 /// merged (excludes `canonical_id` itself). See `store::merge_authors`.
@@ -148,21 +113,16 @@ pub fn merge(conn: &mut Connection, canonical_id: i64, duplicate_ids: &[i64]) ->
     store::merge_authors(conn, canonical_id, duplicate_ids)
 }
 
-/// Delete by lookup key. Errors if the key resolves to no author (404) or if the
-/// author is still linked to a paper (409) — callers must unlink (or merge) first.
-/// The link count is the whole safety check: `PAPER_META.AUTHORS` is a free-text
-/// read cache that holds names, not AUTHOR_FKs, so it cannot dangle on a delete.
-pub fn delete(conn: &Connection, author: &Author) -> Result<()> {
-    let id = get(conn, author)?
-        .ok_or_else(|| CoreError::NotFound("Author not found".into()))?
-        .author_id;
-    let links = store::count_paper_links(conn, id)?;
+/// Delete an author; `Conflict` while it is linked to papers.
+pub fn delete(conn: &Connection, author: &AuthorDelete) -> Result<DeletedAuthor> {
+    let links = store::count_paper_links(conn, author.author_id)?;
     if links > 0 {
         return Err(CoreError::Conflict(format!(
             "Author is linked to {links} paper(s); unlink before deleting."
         )));
     }
-    store::delete_author(conn, id)
+    let deleted = author.row(conn)?;
+    deleted.ok_or_else(|| CoreError::NotFound(format!("Author {} not found", author.author_id)))
 }
 
 // ── PAPER_TO_AUTHOR links ───────────────────────────────────────────────────
@@ -178,24 +138,7 @@ pub fn link_author_to_paper(
     store::link_author_to_paper(conn, author_id, paper_id, author_index)
 }
 
-/// Drop the paper↔author link for every stored version of the paper's root
-/// (link rows are per-version; any version's id addresses the root). No-op if
-/// the pair is not linked; `false` if `paper_id` is no active paper (→ 404).
-pub fn unlink_author_from_paper(conn: &Connection, author_id: i64, paper_id: i64) -> Result<bool> {
-    store::unlink_author_from_paper(conn, author_id, paper_id)
-}
-
 // ── derived reads ───────────────────────────────────────────────────────────
-
-/// Authors with their active-paper count, `>= min_papers`.
-pub fn list_with_paper_count(conn: &Connection, min_papers: i64) -> Result<Vec<AuthorWithCount>> {
-    store::list_with_paper_count(conn, min_papers)
-}
-
-/// Authors of a paper version, ordered by AUTHOR_INDEX.
-pub fn get_paper_authors(conn: &Connection, paper_id: i64) -> Result<Vec<BasicAuthorDetails>> {
-    store::get_paper_authors(conn, paper_id)
-}
 
 /// Batched `get_paper_authors` projected to ORCIDs: each paper's author ORCIDs
 /// in AUTHOR_INDEX order, keyed by PAPER_ID (papers without author links absent).
@@ -215,11 +158,6 @@ pub fn orcid_merge_candidates(
     store::orcid_merge_candidates(conn, author_id)
 }
 
-/// Latest-version display rows for active papers linked to an author.
-pub fn get_paper_previews(conn: &Connection, author_id: i64) -> Result<Vec<AuthorPaperPreview>> {
-    store::get_paper_previews(conn, author_id)
-}
-
 /// The author-detail composite (`AuthorWithPapers`) all three surfaces emit:
 /// base fields + `paper_count` + `papers` previews. `Ok(None)` if absent.
 pub fn get_with_papers(conn: &Connection, author_id: i64) -> Result<Option<AuthorWithPapers>> {
@@ -234,16 +172,21 @@ pub fn get_with_papers(conn: &Connection, author_id: i64) -> Result<Option<Autho
     }))
 }
 
-/// Total distinct paper roots linked to this author, regardless of status.
-pub fn count_paper_links(conn: &Connection, author_id: i64) -> Result<i64> {
-    store::count_paper_links(conn, author_id)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::store::{count_paper_links, get_paper_authors, get_paper_previews};
     use super::*;
+    use crate::service::author_ops::{update, AuthorList, AuthorUnlinkPaper, AuthorUpdate};
     use crate::test_support::db;
     use rusqlite::params;
+
+    fn unlink(conn: &Connection, author_id: i64, paper_id: i64) {
+        let link = AuthorUnlinkPaper {
+            author_id,
+            paper_id,
+        };
+        link.execute(conn).unwrap();
+    }
 
     // One active paper root, two linked authors. Returns (paper_id, bob, alice).
     fn seed(conn: &Connection) -> (i64, i64, i64) {
@@ -425,17 +368,14 @@ mod tests {
         .unwrap();
         assert!(id > 0);
 
-        update(
-            &conn,
-            id,
-            &AuthorIn {
-                full_name: "Jane Q Doe".into(),
-                first_name: None,
-                last_name: Some("Doe".into()),
-                orcid: Some("0000-2".into()),
-            },
-        )
-        .unwrap();
+        let mut patch = AuthorUpdate {
+            author_id: id,
+            full_name: Some("Jane Q Doe".into()),
+            first_name: None,
+            last_name: Some("Doe".into()),
+            orcid: Some("0000-2".into()),
+        };
+        update(&conn, &patch).unwrap();
         let a = get(
             &conn,
             &Author {
@@ -449,8 +389,10 @@ mod tests {
         assert_eq!(a.last_name.as_deref(), Some("Doe"));
         assert_eq!(a.orcid.as_deref(), Some("0000-2"));
 
-        // partial update_fields: change only orcid, leave full_name/last untouched
-        update_fields(&conn, id, None, None, None, Some("0000-9")).unwrap();
+        // partial update: change only orcid, leave full_name/last untouched
+        (patch.full_name, patch.last_name) = (None, None);
+        patch.orcid = Some("0000-9".into());
+        update(&conn, &patch).unwrap();
         let a = get(
             &conn,
             &Author {
@@ -468,7 +410,7 @@ mod tests {
         assert_eq!(a.orcid.as_deref(), Some("0000-9"));
 
         // a key that resolves to no author errors; with id it removes the row
-        assert!(delete(&conn, &Author::default()).is_err());
+        assert!(delete(&conn, &AuthorDelete { author_id: 0 }).is_err());
         assert!(get(
             &conn,
             &Author {
@@ -478,14 +420,7 @@ mod tests {
         )
         .unwrap()
         .is_some());
-        delete(
-            &conn,
-            &Author {
-                author_id: Some(id),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        delete(&conn, &AuthorDelete { author_id: id }).unwrap();
         assert!(get(
             &conn,
             &Author {
@@ -566,12 +501,12 @@ mod tests {
         assert_eq!(prev[0].source_id, "arxiv:1");
         assert_eq!(prev[0].title.as_deref(), Some("T1"));
 
-        let withc = list_with_paper_count(&conn, 1).unwrap();
+        let withc = AuthorList { min_papers: 1 }.rows(&conn).unwrap();
         assert_eq!(withc.len(), 2);
         assert_eq!(withc[0].base.last_name.as_deref(), Some("Cole")); // ordered by last name
 
         // unlink drops the link + one paper author
-        unlink_author_from_paper(&conn, bob, pid).unwrap();
+        unlink(&conn, bob, pid);
         assert_eq!(count_paper_links(&conn, bob).unwrap(), 0);
         assert_eq!(get_paper_authors(&conn, pid).unwrap().len(), 1);
     }
@@ -613,25 +548,40 @@ mod tests {
         let (pid, bob, _alice) = seed(&conn);
 
         assert_eq!(
-            delete(&conn, &by_id(99_999)).unwrap_err().http_status(),
+            delete(&conn, &AuthorDelete { author_id: 99_999 })
+                .unwrap_err()
+                .http_status(),
             404
         );
-        assert_eq!(delete(&conn, &by_id(bob)).unwrap_err().http_status(), 409);
+        assert_eq!(
+            delete(&conn, &AuthorDelete { author_id: bob })
+                .unwrap_err()
+                .http_status(),
+            409
+        );
         assert!(get(&conn, &by_id(bob)).unwrap().is_some());
 
-        unlink_author_from_paper(&conn, bob, pid).unwrap();
-        delete(&conn, &by_id(bob)).unwrap();
+        unlink(&conn, bob, pid);
+        delete(&conn, &AuthorDelete { author_id: bob }).unwrap();
         assert!(get(&conn, &by_id(bob)).unwrap().is_none());
     }
 
     #[test]
-    fn update_fields_rejects_missing_author_and_empty_patch() {
+    fn update_rejects_missing_author_and_empty_patch() {
         let conn = db();
         let (_pid, bob, _alice) = seed(&conn);
+        let mut patch = AuthorUpdate {
+            author_id: 99_999,
+            full_name: Some("X".into()),
+            first_name: None,
+            last_name: None,
+            orcid: None,
+        };
 
-        let e = update_fields(&conn, 99_999, Some("X"), None, None, None).unwrap_err();
+        let e = update(&conn, &patch).err().unwrap();
         assert_eq!(e.http_status(), 404);
-        let e = update_fields(&conn, bob, None, None, None, None).unwrap_err();
+        (patch.author_id, patch.full_name) = (bob, None);
+        let e = update(&conn, &patch).err().unwrap();
         assert_eq!(e.http_status(), 422);
     }
 }

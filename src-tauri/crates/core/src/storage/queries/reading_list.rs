@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::storage::db::{enum_from_sql, EnumSql};
+use crate::storage::db::enum_from_sql;
 use crate::storage::queries::tag::READING_LIST_TAG;
 use crate::storage::query::DbStatement;
 
@@ -87,18 +87,6 @@ struct TaggedWith<'a> {
     tag: &'a str,
 }
 
-/// Each paper's most recent status: a bare column comes from the MAX row
-/// (SQLite's documented MIN/MAX behavior).
-#[derive(Select)]
-#[table("PAPER_TO_READING")]
-#[row(PaperStatus)]
-#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "PAPER_TO_READING.SOURCE_FK")]
-#[join("PROJECT", "PROJECT.PROJECT_FK", "PAPER_TO_READING.PROJECT_FK")]
-#[filter("PROJECT.STATUS != 'deleted'")]
-#[group_by("SOURCE_FK")]
-#[order_by("SOURCE_FK", "MAX(PAPER_TO_READING.UPDATED_AT)")]
-struct LatestStatuses;
-
 #[derive(Insert)]
 #[table("PAPER_TO_READING")]
 #[set("UPDATED_AT", "datetime('now')")]
@@ -106,7 +94,7 @@ struct LatestStatuses;
 struct SetStatus {
     project_fk: i64,
     source_fk: i64,
-    status: EnumSql<ReadingStatus>,
+    status: ReadingStatus,
 }
 
 #[derive(Delete)]
@@ -154,12 +142,6 @@ pub fn reading_list_fks_for_paper(conn: &Connection, source_fk: i64) -> Result<V
     .scalars(conn)
 }
 
-/// One aggregated status per paper across all non-trashed reading lists, keyed
-/// by SOURCE_ID. Where rows disagree, the most recently updated wins.
-pub fn statuses_by_source_id(conn: &Connection) -> Result<Vec<PaperStatus>> {
-    LatestStatuses.rows(conn)
-}
-
 /// Set this paper's reading status. `Unread` deletes the row (back to default);
 /// any other status upserts.
 pub fn set_reading_status(
@@ -177,7 +159,6 @@ pub fn set_reading_status(
             .execute(conn)?;
         }
         ReadingStatus::Reading | ReadingStatus::Read => {
-            let status = EnumSql(status);
             SetStatus {
                 project_fk,
                 source_fk,
@@ -192,6 +173,7 @@ pub fn set_reading_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::reading_list::ReadingStatusList;
     use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
 
@@ -336,7 +318,7 @@ mod tests {
         let conn = setup();
         set_reading_status(&conn, 10, 1, ReadingStatus::Reading).unwrap();
         assert_eq!(
-            statuses_by_source_id(&conn).unwrap(),
+            ReadingStatusList {}.rows(&conn).unwrap(),
             [paper_status("arxiv:1", ReadingStatus::Reading)]
         );
 
@@ -363,7 +345,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            statuses_by_source_id(&conn).unwrap(),
+            ReadingStatusList {}.rows(&conn).unwrap(),
             [paper_status("arxiv:1", ReadingStatus::Read)]
         );
 
@@ -374,7 +356,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            statuses_by_source_id(&conn).unwrap(),
+            ReadingStatusList {}.rows(&conn).unwrap(),
             [paper_status("arxiv:1", ReadingStatus::Reading)]
         );
     }

@@ -5,25 +5,40 @@
 
 use chrono::NaiveDateTime;
 use clap::Args;
+use junc_opt::{FromRow, Select};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::models::ProjectOut;
 use crate::op::{register_op, Host, Op};
 use crate::service::paper::{self as svc_paper, DeletedPaperDetails, PaperRef};
 use crate::service::project::{self as svc_project, Project};
+use crate::service::project_ops::ProjectRestore;
+use crate::storage::db::{timestamp_from_sql, Now};
+use crate::storage::query::DbStatement;
 
 /// One soft-deleted project: the canonical `ProjectOut` fields (flattened)
 /// plus the deletion time (`delete()` overwrites `archived_at` with it).
-#[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS, FromRow)]
+#[table("PROJECT")]
 pub struct TrashedProjectRow {
     #[serde(flatten)]
     pub project: ProjectOut,
+    #[column("ARCHIVED_AT")]
+    #[from_sql(timestamp_from_sql)]
     pub deleted_at: Option<NaiveDateTime>,
 }
+
+/// Newest-trashed first; rows with no timestamp last. The column has both 'T' and space forms.
+#[derive(Select)]
+#[table("PROJECT")]
+#[row(TrashedProjectRow)]
+#[filter("STATUS = 'deleted'")]
+#[order_by("replace(ARCHIVED_AT, 'T', ' ') DESC", "PROJECT_FK")]
+pub(crate) struct TrashedProjects;
 
 /// `{"papers": [...], "projects": [...]}`, newest-trashed first on both.
 #[derive(Debug, Serialize, JsonSchema, TS)]
@@ -34,27 +49,11 @@ pub struct TrashListing {
 
 /// List soft-deleted papers and projects.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/trash", run = list_trash, remote = Read, alias(mcp = list_trash))]
+#[op(GET "/api/trash", run = Ok(TrashListing {
+         papers: svc_paper::list_deleted(conn)?,
+         projects: TrashedProjects.rows(conn)?,
+     }), remote = Read, alias(mcp = list_trash))]
 pub struct TrashList {}
-
-/// Everything currently in the trash, in the canonical listing shape.
-pub fn list_trash(conn: &Connection) -> Result<TrashListing> {
-    Ok(TrashListing {
-        papers: svc_paper::list_deleted(conn)?,
-        projects: {
-            let deleted = svc_project::list_deleted(conn)?;
-            let deleted_ats: Vec<_> = deleted.iter().map(|p| p.archived_at).collect();
-            svc_project::to_out_many(conn, deleted)?
-                .into_iter()
-                .zip(deleted_ats)
-                .map(|(project, deleted_at)| TrashedProjectRow {
-                    project,
-                    deleted_at,
-                })
-                .collect()
-        },
-    })
-}
 
 /// [`TrashRestore`] reply.
 #[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]
@@ -67,24 +66,17 @@ pub struct RestoredPaper {
 
 /// Restore a soft-deleted paper; 404 unless it is in the trash.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/trash/{source_id..}/restore", verb = restore, run = restore, remote = Write,
-     alias(paper, restore), alias(mcp = restore_paper))]
+#[op(POST "/api/trash/{source_id..}/restore", verb = restore, run = {
+         let source_id = svc_paper::canonical_source_id(conn, &p.source_id);
+         svc_paper::require_trashed(conn, &source_id)?;
+         let key = PaperRef::source(source_id.clone());
+         let (pdf_path, project_fks) = svc_paper::restore(conn, &key)?;
+         Ok(RestoredPaper { ok: true, restored: source_id, pdf_path, project_fks })
+     }, remote = Write, alias(paper, restore), alias(mcp = restore_paper))]
 pub struct TrashRestore {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
     pub source_id: String,
-}
-
-pub fn restore(conn: &mut Connection, p: &TrashRestore) -> Result<RestoredPaper> {
-    let source_id = svc_paper::canonical_source_id(conn, &p.source_id);
-    svc_paper::require_trashed(conn, &source_id)?;
-    let (pdf_path, project_fks) = svc_paper::restore(conn, &PaperRef::source(source_id.clone()))?;
-    Ok(RestoredPaper {
-        ok: true,
-        restored: source_id,
-        pdf_path,
-        project_fks,
-    })
 }
 
 /// [`TrashHardDelete`] reply.
@@ -133,33 +125,27 @@ pub async fn hard_delete(host: Host, p: TrashHardDelete) -> Result<HardDeletedPa
 }
 
 /// [`TrashRestoreProject`] reply.
-#[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS, FromRow)]
+#[table("PROJECT")]
 pub struct RestoredProject {
+    #[expr("1")]
     pub ok: bool,
+    #[column("PROJECT_FK")]
     pub restored_project_id: i64,
 }
 
 /// Restore a soft-deleted project; 400 unless it is in the trash.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/trash/projects/{project_id}/restore", verb = restore_project,
-     run = restore_project, remote = Write, alias(mcp = restore_project_from_trash))]
+     run = {
+         svc_project::require_trashed(conn, p.project_id)?;
+         let project_id = p.project_id;
+         let restored = ProjectRestore { project_id, now: Now }.row(conn)?;
+         restored.ok_or(CoreError::ProjectNotFound(project_id))
+     }, remote = Write, alias(mcp = restore_project_from_trash))]
 pub struct TrashRestoreProject {
     /// Numeric project id.
     pub project_id: i64,
-}
-
-pub fn restore_project(conn: &Connection, p: &TrashRestoreProject) -> Result<RestoredProject> {
-    svc_project::require_trashed(conn, p.project_id)?;
-    svc_project::restore(
-        conn,
-        &Project {
-            project_fk: Some(p.project_id),
-        },
-    )?;
-    Ok(RestoredProject {
-        ok: true,
-        restored_project_id: p.project_id,
-    })
 }
 
 /// [`TrashHardDeleteProject`] reply.

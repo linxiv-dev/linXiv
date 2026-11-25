@@ -1,5 +1,7 @@
 //! The runner for derived statements.
 
+use std::convert::Infallible;
+
 use rusqlite::types::{FromSql, ToSql, Value};
 use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
 use sea_query::Values;
@@ -17,9 +19,7 @@ pub trait DbStatement {
     where
         for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
     {
-        let mut stmt = conn.prepare_cached(Self::SQL)?;
-        let rows = stmt.query_map(self.params().as_slice(), |r| r.try_into())?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        fetch::<Self>(conn, &self.params())
     }
 
     /// The first row, or `None`.
@@ -54,11 +54,27 @@ pub trait DbStatement {
         Ok(row.optional()?)
     }
 
-    /// Runs it; the number of rows changed.
-    fn execute(&self, conn: &Connection) -> Result<usize> {
+    /// Runs it; the number of rows changed. Not for a statement that returns rows.
+    fn execute(&self, conn: &Connection) -> Result<usize>
+    where
+        Self: DbStatement<Row = Infallible>,
+    {
         let mut stmt = conn.prepare_cached(Self::SQL)?;
         Ok(stmt.execute(self.params().as_slice())?)
     }
+}
+
+/// Every row of `S` with these parameters.
+pub fn fetch<S: DbStatement + ?Sized>(
+    conn: &Connection,
+    params: &[&dyn ToSql],
+) -> Result<Vec<S::Row>>
+where
+    for<'r> S::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
+{
+    let mut stmt = conn.prepare_cached(S::SQL)?;
+    let rows = stmt.query_map(params, |r| r.try_into())?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// A statement whose text varies per call, as junc-opt's `#[dynamic]` writes it.

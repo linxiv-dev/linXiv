@@ -7,7 +7,7 @@ use junc_opt::{Delete, FromRow, Insert, Select, Update};
 use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
-use crate::models::{AuthorPaperPreview, AuthorWithCount, BasicAuthorDetails};
+use crate::models::{AuthorPaperPreview, BasicAuthorDetails};
 use crate::storage::db::{self, list_from_sql, list_to_sql};
 use crate::storage::query::{DbCommand, DbStatement};
 
@@ -55,25 +55,6 @@ struct AuthorsOfPaper {
 #[order_by("PAPER_ID", "AUTHOR_INDEX IS NULL", "AUTHOR_INDEX")]
 struct OrcidsOfPapers {
     paper_ids: String,
-}
-
-#[derive(Select)]
-#[table("AUTHOR")]
-#[row(AuthorWithCount)]
-#[join(
-    "author_paper_counts",
-    "author_paper_counts.author_fk",
-    "AUTHOR.AUTHOR_FK"
-)]
-#[filter("paper_count >= :min_papers")]
-#[order_by(
-    "AUTHOR_LAST IS NULL",
-    "AUTHOR_LAST",
-    "AUTHOR_FIRST IS NULL",
-    "AUTHOR_FIRST"
-)]
-struct AuthorsWithCount {
-    min_papers: i64,
 }
 
 #[derive(Select)]
@@ -162,13 +143,6 @@ struct AuthorLink {
     author_index: Option<i64>,
 }
 
-#[derive(Select)]
-#[table("papers")]
-#[columns("source_id")]
-struct SourceIdOf {
-    paper_id: i64,
-}
-
 #[derive(Update)]
 #[table("AUTHOR")]
 #[filter("AUTHOR_ORCID IS NULL")]
@@ -178,31 +152,11 @@ struct FoundOrcid<'a> {
     author_orcid: &'a str,
 }
 
-#[derive(Update)]
-#[dynamic]
-#[table("AUTHOR")]
-struct ChangedAuthor<'a> {
-    #[key]
-    author_fk: i64,
-    author_full_name: Option<&'a str>,
-    author_first: Option<&'a str>,
-    author_last: Option<&'a str>,
-    author_orcid: Option<&'a str>,
-}
-
 #[derive(Delete)]
 #[table("AUTHOR")]
 #[filter("AUTHOR_FK IN (SELECT value FROM json_each(:author_fks))")]
 struct DeletedAuthors<'a> {
     author_fks: &'a str,
-}
-
-#[derive(Delete)]
-#[table("PAPER_TO_AUTHOR")]
-#[filter("PAPER_ID IN (SELECT paper_id FROM papers WHERE source_id = :source_id)")]
-struct Unlinked<'a> {
-    author_fk: i64,
-    source_id: &'a str,
 }
 
 #[derive(Update)]
@@ -293,13 +247,6 @@ pub fn paper_author_orcids(
     Ok(by_paper)
 }
 
-/// Authors with their distinct
-/// active-paper count (from the `author_paper_counts` view), `>= min_papers`,
-/// ordered last-then-first with NULLs last.
-pub fn list_with_paper_count(conn: &Connection, min_papers: i64) -> Result<Vec<AuthorWithCount>> {
-    AuthorsWithCount { min_papers }.rows(conn)
-}
-
 /// Latest-version active papers linked
 /// to an author, resolved via PAPER_ROOTS so a stale PAPER_TO_AUTHOR version does
 /// not hide a newer version. Ordered by title with NULLs last.
@@ -378,35 +325,6 @@ pub fn create_author(
     Ok(conn.last_insert_rowid())
 }
 
-/// Set only the provided fields; an empty string is treated as "not given" and
-/// skipped. No provided field -> no-op.
-pub fn update_author(
-    conn: &Connection,
-    author_fk: i64,
-    full_name: Option<&str>,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    orcid: Option<&str>,
-) -> Result<()> {
-    ChangedAuthor {
-        author_fk,
-        author_full_name: full_name.filter(|s| !s.is_empty()),
-        author_first: first_name.filter(|s| !s.is_empty()),
-        author_last: last_name.filter(|s| !s.is_empty()),
-        author_orcid: orcid.filter(|s| !s.is_empty()),
-    }
-    .execute(conn)?;
-    Ok(())
-}
-
-/// Delete the AUTHOR row by FK. Fails on the FK constraint while the author is
-/// still linked via PAPER_TO_AUTHOR, so callers unlink (or merge) first.
-pub fn delete_author(conn: &Connection, author_id: i64) -> Result<()> {
-    let author_fks = &list_to_sql(&[author_id]);
-    DeletedAuthors { author_fks }.execute(conn)?;
-    Ok(())
-}
-
 /// Link row + optional author_index (order within the paper). Idempotent:
 /// the (PAPER_ID, AUTHOR_FK) unique index makes a re-link a silent no-op.
 pub fn link_author_to_paper(
@@ -422,22 +340,6 @@ pub fn link_author_to_paper(
     }
     .execute(conn)?;
     Ok(())
-}
-
-/// Delete the author's link rows for
-/// every stored version of the paper's root (link rows are per-version, the
-/// caller addresses any one version's id). Returns `false` when `paper_id`
-/// doesn't resolve to an active paper, so the route can 404.
-pub fn unlink_author_from_paper(conn: &Connection, author_fk: i64, paper_id: i64) -> Result<bool> {
-    let Some(source_id) = SourceIdOf { paper_id }.scalar::<String>(conn)? else {
-        return Ok(false);
-    };
-    Unlinked {
-        author_fk,
-        source_id: &source_id,
-    }
-    .execute(conn)?;
-    Ok(true)
 }
 
 /// Merge `dup_ids` into `canonical_id` in one transaction: resync
@@ -522,6 +424,22 @@ pub fn merge_authors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::author_ops::{
+        AuthorDelete, AuthorUnlinkPaper, AuthorUpdate, DeletedAuthor,
+    };
+
+    fn unlink_author_from_paper(conn: &Connection, author_id: i64, paper_id: i64) -> Result<bool> {
+        let link = AuthorUnlinkPaper {
+            author_id,
+            paper_id,
+        };
+        Ok(link.execute(conn)? > 0)
+    }
+
+    fn delete_author(conn: &Connection, author_id: i64) -> Result<Option<DeletedAuthor>> {
+        AuthorDelete { author_id }.row(conn)
+    }
+    use crate::service::author_ops::AuthorList;
     use crate::storage::{db::open_in_memory, init_db};
     use rusqlite::params;
 
@@ -567,14 +485,22 @@ mod tests {
         assert_eq!(a.first_name, None);
 
         // empty string skipped; only orcid + last applied.
-        update_author(&conn, id, Some(""), None, Some("Doe"), Some("0000-2")).unwrap();
+        let mut patch = AuthorUpdate {
+            author_id: id,
+            full_name: Some("".into()),
+            first_name: None,
+            last_name: Some("Doe".into()),
+            orcid: Some("0000-2".into()),
+        };
+        patch.execute(&conn).unwrap();
         let a = get_author(&conn, id).unwrap().unwrap();
         assert_eq!(a.full_name.as_deref(), Some("Jane Doe")); // unchanged
         assert_eq!(a.last_name.as_deref(), Some("Doe"));
         assert_eq!(a.orcid.as_deref(), Some("0000-2"));
 
         // no-op update leaves the row intact.
-        update_author(&conn, id, None, None, None, None).unwrap();
+        (patch.full_name, patch.last_name, patch.orcid) = (None, None, None);
+        patch.execute(&conn).unwrap();
         assert_eq!(
             get_author(&conn, id).unwrap().unwrap().last_name.as_deref(),
             Some("Doe")
@@ -642,12 +568,12 @@ mod tests {
         assert_eq!(count_paper_links(&conn, 9999).unwrap(), 0);
 
         // list_with_paper_count: both have 1 active paper; ordered by last name.
-        let withc = list_with_paper_count(&conn, 1).unwrap();
+        let withc = AuthorList { min_papers: 1 }.rows(&conn).unwrap();
         assert_eq!(withc.len(), 2);
         assert_eq!(withc[0].base.last_name.as_deref(), Some("Cole")); // Cole < Stone
         assert_eq!(withc[0].paper_count, 1);
         // min_papers above the max drops everyone.
-        assert!(list_with_paper_count(&conn, 2).unwrap().is_empty());
+        assert!(AuthorList { min_papers: 2 }.rows(&conn).unwrap().is_empty());
 
         let _ = a2;
     }
@@ -664,9 +590,9 @@ mod tests {
         let ghost = create_author(&conn, "Ghost Author", None, None, None).unwrap();
 
         // min_papers=1 (the UI default) hides all of them...
-        assert!(list_with_paper_count(&conn, 1).unwrap().is_empty());
+        assert!(AuthorList { min_papers: 1 }.rows(&conn).unwrap().is_empty());
         // ...min_papers=0 (CLI) still surfaces every author, count 0.
-        let all = list_with_paper_count(&conn, 0).unwrap();
+        let all = AuthorList { min_papers: 0 }.rows(&conn).unwrap();
         let ids: HashSet<i64> = all.iter().map(|a| a.base.author_id).collect();
         assert_eq!(ids, HashSet::from([a1, a2, ghost]));
         assert!(all.iter().all(|a| a.paper_count == 0));

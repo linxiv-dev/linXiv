@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Transaction};
 use serde::de::value::Error as NameError;
@@ -12,6 +12,8 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::models::Status;
+use crate::storage::queries::reading_list::ReadingStatus;
+use crate::storage::queries::rss::{FilterAction, FilterField};
 
 /// Open a connection with `PRAGMA foreign_keys = ON`.
 /// NON-NEGOTIABLE: the PRAGMA is per-connection, and only our bundled SQLite
@@ -88,6 +90,16 @@ pub fn timestamp_to_sql(dt: NaiveDateTime) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
 }
 
+/// Binds as the current time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Now;
+
+impl ToSql for Now {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(timestamp_to_sql(Utc::now().naive_utc()).into())
+    }
+}
+
 pub fn timestamp_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDateTime>> {
     v.as_str_or_null()?
         .map(|s| {
@@ -107,32 +119,38 @@ pub fn color_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<i32>> {
     Ok(Option::<i64>::column_result(v)?.map(|c| c as i32))
 }
 
+pub fn count_from_sql(v: ValueRef<'_>) -> FromSqlResult<usize> {
+    u32::column_result(v).map(|n| n as usize)
+}
+
 /// An enum column: the variant with that serde name.
 pub fn enum_from_sql<T: DeserializeOwned>(v: ValueRef<'_>) -> FromSqlResult<T> {
     let name: serde::de::value::StrDeserializer<NameError> = v.as_str()?.into_deserializer();
     T::deserialize(name).map_err(FromSqlError::other)
 }
 
-/// Binds an enum by its serde name.
-pub struct EnumSql<T>(pub T);
-
-impl<T: Serialize> EnumSql<T> {
-    fn name(&self) -> serde_json::Result<String> {
-        serde_json::to_value(&self.0).and_then(serde_json::from_value)
-    }
+/// An enum's serde name.
+fn name_of<T: Serialize>(v: &T) -> rusqlite::Result<String> {
+    serde_json::to_value(v)
+        .and_then(serde_json::from_value)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
 }
 
-impl<T: Serialize> ToSql for EnumSql<T> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        self.name()
-            .map(ToSqlOutput::from)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
-    }
+/// Binds each enum by its serde name.
+macro_rules! bind_by_name {
+    ($($enum:ty),*) => {$(
+        impl ToSql for $enum {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+                name_of(self).map(ToSqlOutput::from)
+            }
+        }
+    )*};
 }
+bind_by_name!(Status, ReadingStatus, FilterField, FilterAction);
 
 impl From<Status> for sea_query::Value {
     fn from(status: Status) -> Self {
-        EnumSql(status).name().ok().into()
+        name_of(&status).ok().into()
     }
 }
 

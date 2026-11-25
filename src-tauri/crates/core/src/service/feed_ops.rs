@@ -1,7 +1,7 @@
 //! Feed ops: the home RSS/Atom window (fetch + filtered page), dismissals, filter rules.
 
 use clap::Args;
-use junc_opt::{Delete, Select};
+use junc_opt::{Delete, Insert, Select};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ts_rs::TS;
@@ -100,12 +100,11 @@ pub struct FeedUndismiss {
 pub struct FeedRuleList {}
 
 /// Add a feed auto-filter rule: keywords matched against a field, DENY (default) or ALLOW.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/feed/rules", noun = feed_rule, remote = Write,
-     run = Ok(CreatedFeedRule {
-         rule_id: feed::create_rule(conn, p.field, &p.keywords, p.action)?,
-     }),
+#[derive(Op, Insert, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/feed/rules", noun = feed_rule, remote = Write, run = feed::create_rule(conn, p),
      alias(feed, rules, add), alias(mcp = create_feed_rule))]
+#[table("RSS_FILTER_RULE")]
+#[row(CreatedFeedRule)]
 pub struct FeedRuleCreate {
     /// Entry field the keywords match against.
     #[arg(long, value_enum)]
@@ -123,6 +122,10 @@ pub struct FeedRuleCreate {
 /// Delete a feed auto-filter rule by id.
 #[derive(Op, Delete, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/feed/rules/{rule_id}", noun = feed_rule, remote = Write,
+     run = match p.execute(conn)? {
+         0 => Err(CoreError::NotFound("no such rule".into())),
+         _ => Ok(OkReceipt { ok: true }),
+     },
      alias(feed, rules, delete), alias(mcp = delete_feed_rule))]
 #[table("RSS_FILTER_RULE")]
 pub struct FeedRuleDelete {

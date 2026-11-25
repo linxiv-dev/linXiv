@@ -15,4 +15,8 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 proc-macro = true
 
 [dev-dependencies]
+# What an op's derives name, as linxiv-core has them.
+schemars = "1.2"
+serde = { version = "1.0.228", features = ["derive"] }
+ts-rs = { version = "12", features = ["no-serde-warnings"] }
 sea-query = { version = "1.0.2", default-features = false, features = ["backend-sqlite"] }

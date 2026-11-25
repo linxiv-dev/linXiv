@@ -8,15 +8,13 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
-use quick_xml::Reader;
 use reqwest::Url;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{CoreError, Result};
 use crate::recognize::{recognize, RecognizedInput};
-use crate::sources::{self, http};
+use crate::sources::{self, http, reply};
 
 /// Body ceiling — arXiv daily feeds run ~1 MB; anything bigger is not a feed.
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
@@ -47,21 +45,6 @@ pub(crate) fn arxiv_alias(source_id: &str) -> Option<String> {
 pub struct Feed {
     pub title: String,
     pub entries: Vec<FeedEntry>,
-}
-
-/// Local part of a (possibly prefixed) qualified name.
-pub(crate) fn local(name: &[u8]) -> &[u8] {
-    match name.iter().position(|&b| b == b':') {
-        Some(i) => &name[i + 1..],
-        None => name,
-    }
-}
-
-pub(crate) fn attr(e: &BytesStart, key: &[u8]) -> Option<String> {
-    e.attributes()
-        .flatten()
-        .find(|a| a.key.as_ref() == key)
-        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
 }
 
 /// The base letter following a LaTeX accent command at `at`: `{X}` or, when
@@ -192,220 +175,150 @@ fn finalize(mut e: FeedEntry) -> FeedEntry {
     e
 }
 
-/// Mutable state threaded through the feed parse loop — one entry in progress,
-/// accumulated leaf text, and per-entry link/guid/author bookkeeping.
-#[derive(Default)]
-struct ParseState {
-    feed_title: String,
-    entries: Vec<FeedEntry>,
-    cur: Option<FeedEntry>,
-    in_author: bool,
-    author_name_found: bool,
+/// What a feed is read for, at any depth.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Node {
+    Title(String),
+    #[serde(alias = "entry")]
+    Item(Item),
+}
+
+#[derive(Deserialize)]
+struct Item {
+    #[serde(rename = "$value", default)]
+    parts: Vec<Part>,
+}
+
+/// An RSS or Atom element of an entry, in document order.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Part {
+    Title(String),
+    Link(Link),
+    Guid(Guid),
+    #[serde(alias = "summary")]
+    Description(String),
+    Content(String),
+    Author(Author),
+    Creator(String),
+    #[serde(alias = "published")]
+    PubDate(String),
+    Updated(String),
+    /// `<media:group>`.
+    Group(Item),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    #[serde(rename = "@href")]
+    href: Option<String>,
+    #[serde(rename = "@rel")]
+    rel: Option<String>,
+    #[serde(rename = "$text", default)]
     text: String,
-    guid_is_permalink: bool,
-    explicit_link: Option<String>,
-    guid_permalink: Option<String>,
 }
 
-impl ParseState {
-    /// Opens a new entry on `<item>`/`<entry>`, else records the link/guid/author
-    /// state for it and clears `text` ahead of every leaf parsed on End.
-    fn handle_start_event(&mut self, e: &BytesStart<'_>) {
-        let name = e.name();
-        let l = local(name.as_ref());
-        if l == b"item" || l == b"entry" {
-            self.cur = Some(FeedEntry::default());
-            self.guid_is_permalink = true;
-            self.explicit_link = None;
-            self.guid_permalink = None;
-        } else if self.cur.is_some() {
-            match l {
-                // Atom link carries its target in @href (prefer the
+#[derive(Deserialize)]
+struct Guid {
+    #[serde(rename = "@isPermaLink")]
+    is_permalink: Option<String>,
+    #[serde(rename = "$text", default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    #[serde(rename = "$value", default)]
+    parts: Vec<AuthorPart>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AuthorPart {
+    Name(String),
+    #[serde(rename = "$text")]
+    Text(String),
+    #[serde(other)]
+    Other,
+}
+
+impl Item {
+    /// Put its parts into `e`, and its links into `link` and, of `<guid>`, `guid`.
+    fn fill(self, e: &mut FeedEntry, link: &mut String, guid: &mut String) {
+        for part in self.parts {
+            match part {
+                Part::Title(t) => e.title = t,
+                // RSS `<link>` is element text; Atom's is @href (prefer the
                 // alternate/plain link over enclosure/self rels).
-                b"link" => {
-                    if let Some(href) = attr(e, b"href") {
-                        if matches!(attr(e, b"rel").as_deref(), None | Some("alternate")) {
-                            self.explicit_link = Some(href);
-                        }
-                    }
-                    self.text.clear();
+                Part::Link(l) if !l.text.is_empty() => *link = l.text,
+                Part::Link(Link {
+                    href: Some(href),
+                    rel,
+                    ..
+                }) if matches!(rel.as_deref(), None | Some("alternate")) => *link = href,
+                Part::Guid(g)
+                    if g.is_permalink.as_deref() != Some("false") && !g.text.is_empty() =>
+                {
+                    *guid = g.text
                 }
-                b"guid" => {
-                    self.guid_is_permalink = attr(e, b"isPermaLink")
-                        .map(|v| v != "false")
-                        .unwrap_or(true);
-                    self.text.clear();
+                Part::Description(t) => e.summary = t,
+                Part::Content(t) if e.summary.is_empty() => e.summary = t,
+                Part::Author(a) => e.authors.extend(a.names()),
+                // `<dc:creator>` holds a comma-separated author list.
+                Part::Creator(t) => {
+                    let names = t.split(',').map(str::trim).filter(|s| !s.is_empty());
+                    e.authors.extend(names.map(str::to_string));
                 }
-                b"author" => {
-                    self.in_author = true;
-                    self.author_name_found = false;
-                    self.text.clear();
-                }
-                // Only clear text buffer for leaf elements we actually parse on End.
-                b"title" | b"description" | b"summary" | b"content" | b"name" | b"creator"
-                | b"pubDate" | b"published" | b"updated" => {
-                    self.text.clear();
-                }
+                Part::PubDate(t) => e.published = t,
+                Part::Updated(t) if e.published.is_empty() => e.published = t,
+                Part::Group(group) => group.fill(e, link, guid),
                 _ => {}
             }
-        } else if l == b"title" {
-            // Top-level title: clear any accumulated text from preceding sibling elements
-            // (e.g., <id> before <title> in real-world Atom feeds).
-            self.text.clear();
         }
     }
 }
 
-/// quick-xml emits entities as their own events: resolve a numeric char ref
-/// directly; a named entity checks XML predefined, then common HTML entities.
-pub(crate) fn handle_general_ref_event(e: &BytesRef<'_>, text: &mut String) {
-    match e.resolve_char_ref() {
-        Ok(Some(c)) => text.push(c),
-        Ok(None) => {
-            // Named entity.
-            if let Ok(name) = e.decode() {
-                if let Some(s) = quick_xml::escape::resolve_predefined_entity(&name) {
-                    text.push_str(s);
-                } else {
-                    // Common HTML entities.
-                    let expanded = match name.as_ref() {
-                        "nbsp" => Some("\u{00A0}"),
-                        "mdash" => Some("\u{2014}"),
-                        "ndash" => Some("\u{2013}"),
-                        "hellip" => Some("\u{2026}"),
-                        "rsquo" => Some("\u{2019}"),
-                        "lsquo" => Some("\u{2018}"),
-                        "ldquo" => Some("\u{201C}"),
-                        "rdquo" => Some("\u{201D}"),
-                        _ => None,
-                    };
-                    if let Some(s) = expanded {
-                        text.push_str(s);
-                    }
-                }
+impl Author {
+    /// Atom `<name>`s, or else RSS's plain text.
+    fn names(self) -> Vec<String> {
+        let (mut names, mut plain) = (Vec::new(), String::new());
+        for part in self.parts {
+            match part {
+                AuthorPart::Name(name) => names.push(name),
+                AuthorPart::Text(text) => plain += &text,
+                AuthorPart::Other => {}
             }
         }
-        Err(_) => {
-            // Invalid numeric reference: drop it and continue.
+        if names.is_empty() && !plain.is_empty() {
+            names.push(plain);
         }
+        names
     }
 }
 
-impl ParseState {
-    /// Closes and finalizes the entry on `</item>`/`</entry>`, else assigns the
-    /// just-closed leaf's trimmed text into it (or the feed title when none is open).
-    fn handle_end_event(&mut self, e: &BytesEnd<'_>) {
-        let name = e.name();
-        let l = local(name.as_ref());
-        if l == b"item" || l == b"entry" {
-            if let Some(mut b) = self.cur.take() {
-                // Explicit <link>/Atom @href wins; <guid isPermaLink> is the fallback.
-                b.link = self
-                    .explicit_link
-                    .take()
-                    .filter(|l| !l.is_empty())
-                    .or_else(|| self.guid_permalink.take().filter(|l| !l.is_empty()))
-                    .unwrap_or_default();
-                self.entries.push(finalize(b));
-            }
-        } else if let Some(b) = self.cur.as_mut() {
-            let t = self.text.trim();
-            match l {
-                b"title" => b.title = t.to_string(),
-                // RSS `<link>` is element text; Atom's @href was taken above.
-                b"link" if !t.is_empty() => self.explicit_link = Some(t.to_string()),
-                // RSS `<guid isPermaLink>` fallback when <link> is absent.
-                b"guid" if self.guid_is_permalink && !t.is_empty() => {
-                    self.guid_permalink = Some(t.to_string())
-                }
-                // RSS description / Atom summary; Atom content as fallback.
-                b"description" | b"summary" => b.summary = t.to_string(),
-                b"content" if b.summary.is_empty() => b.summary = t.to_string(),
-                // Atom `<author><name>`.
-                b"name" if self.in_author => {
-                    b.authors.push(t.to_string());
-                    self.author_name_found = true;
-                }
-                b"author" => {
-                    // Capture RSS 2.0 plain-text `<author>` if no `<name>` child was found.
-                    if !self.author_name_found && !t.is_empty() {
-                        b.authors.push(t.to_string());
-                    }
-                    self.in_author = false;
-                }
-                // RSS `<dc:creator>` holds a comma-separated author list.
-                b"creator" => {
-                    b.authors.extend(
-                        t.split(',')
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                    );
-                }
-                b"pubDate" | b"published" => b.published = t.to_string(),
-                b"updated" if b.published.is_empty() => b.published = t.to_string(),
-                _ => {}
-            }
-        } else if l == b"title" && self.feed_title.is_empty() {
-            // First title outside any item/entry: the channel/feed title.
-            self.feed_title = self.text.trim().to_string();
-        }
-    }
-}
-
-/// Parse RSS 2.0 or Atom bytes into a `Feed`. Pure + sync, fixture-tested below.
+/// Parse RSS 2.0 or Atom bytes into a `Feed`; a malformed entry is dropped
+/// (`arxiv::parse_atom` aborts).
 pub fn parse_feed(xml: &[u8]) -> Result<Feed> {
-    let mut reader = Reader::from_reader(xml);
-    let mut buf = Vec::new();
-    let mut st = ParseState {
-        guid_is_permalink: true,
-        ..Default::default()
-    };
-    let mut last_err_pos: Option<u64> = None;
-
-    loop {
-        let ev = match reader.read_event_into(&mut buf) {
-            Ok(event) => event,
-            Err(_e) => {
-                // Malformed fragment: drop the in-progress entry and keep parsing
-                // (arxiv::parse_atom aborts); bail if the reader stalls.
-                let pos = reader.buffer_position();
-                if last_err_pos == Some(pos) {
-                    break;
-                }
-                last_err_pos = Some(pos);
-                st.cur = None;
-                st.in_author = false;
-                st.text.clear();
-                buf.clear();
-                continue;
+    let (mut title, mut entries) = (String::new(), Vec::new());
+    let leaves = ["title", "description", "summary", "content"];
+    for node in reply::elements(xml, &["item", "entry", "title"], &leaves) {
+        match node {
+            // First title outside any item/entry: the channel/feed title.
+            Ok(Node::Title(t)) if title.is_empty() => title = t,
+            Ok(Node::Item(item)) => {
+                let (mut e, mut link, mut guid) = Default::default();
+                item.fill(&mut e, &mut link, &mut guid);
+                // Explicit <link>/Atom @href wins; <guid isPermaLink> is the fallback.
+                e.link = if link.is_empty() { guid } else { link };
+                entries.push(finalize(e));
             }
-        };
-        match ev {
-            Event::Start(e) | Event::Empty(e) => st.handle_start_event(&e),
-            Event::Text(e) => {
-                if let Ok(t) = e.decode() {
-                    st.text.push_str(&t);
-                }
-                // Decode errors on individual text elements are skipped; only hard
-                // read_event_into errors abort the entire parse.
-            }
-            Event::CData(e) => {
-                st.text.push_str(&String::from_utf8_lossy(e.as_ref()));
-            }
-            Event::GeneralRef(e) => {
-                handle_general_ref_event(&e, &mut st.text);
-            }
-            Event::End(e) => st.handle_end_event(&e),
-            Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
-    Ok(Feed {
-        title: st.feed_title,
-        entries: st.entries,
-    })
+    Ok(Feed { title, entries })
 }
 
 /// Reject anything but http(s) — this endpoint fetches arbitrary user URLs.

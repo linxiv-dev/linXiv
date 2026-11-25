@@ -273,8 +273,6 @@ export type BibtexImportReceipt = {
   source_ids: Array<string>,
 };
 
-export type CategoryList = Record<symbol, never>;
-
 export type ChangeRow = {
   hash: string,
   actor: string,
@@ -1032,6 +1030,8 @@ export type NewVersionsResponse = {
   new_versions: Array<NewVersion>,
 };
 
+export type NoParams = Record<symbol, never>;
+
 export type NoteCreate = {
   /**
    * Paper source id; a bare id resolves.
@@ -1766,7 +1766,7 @@ export type ProjectList = {
 export type ProjectOut = {
   /**
    * Never null: `ProjectDetails.id` is optional only because that struct
-   * doubles as the pre-insert shape; `to_out` refuses a row without an id.
+   * doubles as the pre-insert shape.
    */
   id: number,
   name: string,
@@ -2314,8 +2314,6 @@ export type SyncedReceipt = {
   undecryptable?: number,
 };
 
-export type TagCounts = Record<symbol, never>;
-
 export type TagCreate = {
   /**
    * Tag label.
@@ -2342,8 +2340,6 @@ export type TagGet = {
    */
   label: string,
 };
-
-export type TagLabels = Record<symbol, never>;
 
 export type TagWithCount = {
   label: string,
@@ -2411,7 +2407,7 @@ export type TrashedProjectRow = {
   deleted_at: string | null,
   /**
    * Never null: `ProjectDetails.id` is optional only because that struct
-   * doubles as the pre-insert shape; `to_out` refuses a row without an id.
+   * doubles as the pre-insert shape.
    */
   id: number,
   name: string,

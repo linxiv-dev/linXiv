@@ -32,7 +32,8 @@ impl Role {
 /// One Member List entry: an admitted device (p2p endpoint id) + its role,
 /// plus attribution — an optional display name and the journal actor ids the
 /// operator paired with it in the admin panel.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "MemberEntry")]
 pub struct Member {
     pub id: String,
     pub role: Role,
@@ -60,9 +61,9 @@ enum MemberEntry {
     },
 }
 
-impl<'de> Deserialize<'de> for Member {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(match MemberEntry::deserialize(d)? {
+impl From<MemberEntry> for Member {
+    fn from(entry: MemberEntry) -> Self {
+        match entry {
             MemberEntry::Legacy(id) => Member {
                 id,
                 ..Default::default()
@@ -78,7 +79,7 @@ impl<'de> Deserialize<'de> for Member {
                 name,
                 actors,
             },
-        })
+        }
     }
 }
 

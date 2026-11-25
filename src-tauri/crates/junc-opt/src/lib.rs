@@ -242,8 +242,8 @@ impl Endpoint {
 // derived, to a `register_op!` macro the using crate has in scope. That macro
 // decides what an operation becomes, so this crate names none of it.
 //
-// Keys: `run = path` (required), `remote = Ident` (default `Closed`),
-// `noun = ident`, `verb = ident`, and three repeatable back-compat aliases:
+// Keys: `run`, `remote = Ident` (default `Closed`), `noun = ident`, `verb = ident`,
+// `reply = Name { key }`, and three repeatable back-compat aliases:
 // `alias(word, ...)`, a CLI path of one or more words, `alias("/path")`,
 // a route with the op's own method and path params, and `alias(mcp = name)`,
 // an MCP tool name. `alias(mcp = name, without(field, ...))` is one that lacks
@@ -251,6 +251,17 @@ impl Endpoint {
 // Fields: `{name}` / `{name..}` (one or more segments) bind path params;
 // the rest come from the query string on GET, the body otherwise. The types
 // of `#[serde(flatten)]` fields are handed on too, as `flattened`.
+//
+// `run` is a path to a function, or any other expression over the params `p` and
+// `conn`, or `host` (if it names that, or no `conn`). It is handed on as a closure,
+// `conn |conn, p| expr` or `host |host, p| expr`, for the macro to type.
+//
+// Without `run`, the struct is a statement too (it has a #[table]) and that is
+// what runs. `run` is then handed on as `every` (a Select whose fields are the
+// row: no #[row] or #[columns], and no params), `rows` (a GET), `row(noun, param)`
+// (a GET ending in `{param}`, or a change by its last one) or `row` (a change
+// without params). A change has a #[row]: its reply. `reply` names the object
+// that `every` or `rows` come in.
 // ---------------------------------------------------------------------------
 
 enum OpArg {
@@ -337,7 +348,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         ));
     }
 
-    let (mut noun, mut verb, mut run, mut remote) = (None, None, None, None);
+    let (mut noun, mut verb, mut run, mut remote, mut reply) = (None, None, None, None, None);
     let mut aliases = Vec::new();
     let mut route_aliases = Vec::new();
     let mut mcp_aliases = Vec::new();
@@ -367,6 +378,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                     "verb" => &mut verb,
                     "run" => &mut run,
                     "remote" => &mut remote,
+                    "reply" => &mut reply,
                     _ => return Err(syn::Error::new_spanned(key, "unknown #[op] key")),
                 };
                 if slot.replace(value).is_some() {
@@ -375,7 +387,6 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             }
         }
     }
-    let run = run.ok_or_else(|| syn::Error::new_spanned(&endpoint.path, "missing `run = path`"))?;
     let ident_of = |e: &syn::Expr| -> Result<syn::Ident> {
         match e {
             syn::Expr::Path(p) if p.path.get_ident().is_some() => {
@@ -401,11 +412,53 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         None => syn::Ident::new("Closed", proc_macro2::Span::call_site()),
     };
     let mcp = mcp_name(&noun, &verb);
+    let is_row = fields_are_row(input);
+    let run = match run {
+        Some(syn::Expr::Path(path)) => quote! { fn #path },
+        Some(expr) => run_expr(expr),
+        None if !has_attr(&input.attrs, "table") => {
+            return Err(syn::Error::new_spanned(
+                &endpoint.path,
+                "missing `run =`, or a statement (a #[table]) to run",
+            ));
+        }
+        None => {
+            let last = endpoint.params.last();
+            let ends = last.is_some_and(|(_, seg)| path.ends_with(seg.as_str()));
+            let param = last.map(|(param, _)| syn::Ident::new(param, endpoint.path.span()));
+            match (method == "GET", param) {
+                (true, _) if is_row => quote! { every },
+                (true, Some(param)) if ends => quote! { row(#noun, #param) },
+                (true, _) => quote! { rows },
+                _ if !has_attr(&input.attrs, "row") => {
+                    let why = "a change needs `run =`, or a #[row] to reply with";
+                    return Err(syn::Error::new_spanned(&endpoint.path, why));
+                }
+                (_, Some(param)) => quote! { row(#noun, #param) },
+                (_, None) => quote! { row },
+            }
+        }
+    };
+    let listed = ["every", "rows"].contains(&run.to_string().as_str());
+    let reply = match reply {
+        None => quote! {},
+        Some(reply) if !listed => {
+            let why = "`reply` is for a list: a GET without `run` that doesn't end in a param";
+            return Err(syn::Error::new_spanned(reply, why));
+        }
+        Some(syn::Expr::Struct(s)) if s.fields.len() == 1 && s.rest.is_none() => quote! { #s },
+        Some(other) => {
+            return Err(syn::Error::new_spanned(other, "expected `Name { key }`"));
+        }
+    };
     let aliases = aliases.iter().map(|words| quote! { [#(#words),*] });
 
     // path params bind to fields by name; every other field comes from the
     // query string on GET, the JSON body otherwise
-    let fields = named_fields(input)?;
+    let fields = match is_row {
+        true => Vec::new(),
+        false => named_fields(input)?,
+    };
     let path_fields = endpoint.bind(&fields)?;
     let path_idents = path_fields.iter().map(|f| f.ident.as_ref().unwrap());
     let body: Vec<&Field> = fields
@@ -427,7 +480,15 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
 
     let flattened = fields.iter().filter(|f| serde_flatten(f)).map(|f| &f.ty);
 
-    let container_serde = input.attrs.iter().filter(|a| a.path().is_ident("serde"));
+    let params = match is_row {
+        true => quote! { none },
+        false => quote! { own },
+    };
+    // a row's are about what it returns
+    let container_serde = input
+        .attrs
+        .iter()
+        .filter(|a| !is_row && a.path().is_ident("serde"));
     Ok(quote! {
         const _: () = {
             #[allow(dead_code)]
@@ -436,6 +497,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             struct Fields { #(#body_defs),* }
             register_op! {
                 ty: #name,
+                params: #params,
                 method: #method,
                 path: #path,
                 noun: #noun,
@@ -446,13 +508,42 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 aliases: [#(#aliases),*],
                 route_aliases: [#(#route_aliases),*],
                 mcp_aliases: [#(#mcp_aliases),*],
-                run: #run,
+                run: { #run },
+                reply: { #reply },
                 path_fields: [#(#path_idents),*],
                 fields: #from Fields { #(#body_idents),* },
                 flattened: [#(#flattened),*],
             }
         };
     })
+}
+
+// A `run` expression as a closure over what it names.
+fn run_expr(expr: &syn::Expr) -> proc_macro2::TokenStream {
+    fn names(tokens: proc_macro2::TokenStream, name: &str) -> bool {
+        tokens.into_iter().any(|t| match t {
+            proc_macro2::TokenTree::Ident(i) => i == name,
+            proc_macro2::TokenTree::Group(g) => names(g.stream(), name),
+            _ => false,
+        })
+    }
+    let tokens = || quote! { #expr };
+    let held = match names(tokens(), "conn") && !names(tokens(), "host") {
+        true => quote! { conn },
+        false => quote! { host },
+    };
+    quote! { #held |#held, p| #expr }
+}
+
+// An op that is a Select with nothing else to run or return: its fields are the row.
+fn fields_are_row(input: &DeriveInput) -> bool {
+    let runs_itself = |e: Endpoint| {
+        let run = |arg: &OpArg| matches!(arg, OpArg::Key(key, _) if key == "run");
+        e.method.is_some_and(|m| m == "GET") && !e.args.iter().any(run)
+    };
+    has_attr(&input.attrs, "table")
+        && !["row", "columns"].iter().any(|a| has_attr(&input.attrs, a))
+        && Endpoint::find(input, "op").is_ok_and(runs_itself)
 }
 
 fn serde_flatten(field: &Field) -> bool {
@@ -599,7 +690,9 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 // fixed SQL (see "compiled statements" below); `#[dynamic]` on the struct
 // builds it per call with sea-query instead. Select also understands:
 //   #[columns("users.id", ...)]   on the struct: what to return
-//   #[row(T)]                     instead: the columns of a FromRow struct
+//   #[row(T)]                     instead: the columns of a FromRow struct. With
+//                                 neither, an #[op]'s fields are the row, as in
+//                                 FromRow, and filter nothing
 //   #[column("roles.name")]       on a field: what it filters
 //   #[filter("age > :min")]       on the struct, any number of times: SQL to
 //                                 filter by, with a field's value at each `:field`
@@ -629,8 +722,10 @@ fn mcp_name(noun: &str, verb: &str) -> String {
 //   #[row(T)]                     the inserted row comes back as a T
 // A field that a #[set] or #[filter] uses is not a column itself.
 //
+// A compiled Select leaves a #[skip] field out of the statement.
+//
 // A compiled Update takes #[set], #[filter], #[or_ignore] and #[row] too, and a
-// Delete #[filter]. An Update's field that they use sets a column only if
+// Delete #[filter] and #[row]. An Update's field that they use sets a column only if
 // #[column] names it. Both need a key (a Delete's fields are its keys) or a
 // filter, and no key is an `Option`. A #[dynamic] Update leaves a field's column
 // alone when the field is `None`; with nothing to set, the statement is empty.
@@ -668,7 +763,7 @@ fn mcp_name(noun: &str, verb: &str) -> String {
     Select,
     attributes(
         schema, table, dynamic, public, join, columns, row, column, like, nocase, not, order_by,
-        group_by, filter, limit, offset
+        group_by, filter, limit, offset, expr, from_sql, skip
     )
 )]
 pub fn derive_select(input: TokenStream) -> TokenStream {
@@ -722,7 +817,7 @@ pub fn derive_update(input: TokenStream) -> TokenStream {
         .into()
 }
 
-#[proc_macro_derive(Delete, attributes(schema, table, filter))]
+#[proc_macro_derive(Delete, attributes(column, row, schema, table, filter))]
 pub fn derive_delete(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     change_impl(&input, false)
@@ -742,7 +837,7 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     }
     let fields = named_fields(input)?;
     for field in &fields {
-        for word in ["nocase", "not"] {
+        for word in ["nocase", "not", "skip"] {
             refuse_attr(&field.attrs, word, compiled_only)?;
         }
     }
@@ -1680,18 +1775,26 @@ fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macro2::TokenSt
 //   #[not]      keep rows that DON'T equal the value (`IS NOT`, NULL-safe)
 // and on the struct, `#[order_by("column", "column DESC", ...)]` and
 // `#[group_by("column", ...)]`. They and #[columns] take any SQL expression
-// too. `#[row((i64, String))]` reads the #[columns] as a tuple. Joins come from
-// the foreign keys: INNER for a filter's table, LEFT for one only returned.
-// #[join] replaces them, INNER as written, and unlike them doesn't make the
-// rows DISTINCT.
+// too. `#[row((i64, String))]`
+// reads the #[columns] as a tuple. Joins come from the foreign keys: INNER for
+// a filter's table, LEFT for one only returned. #[join] replaces them, INNER as
+// written, and unlike them doesn't make the rows DISTINCT.
 
 fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
     let table_lit = table_name(input)?;
     let table = schema.table(&table_lit.value(), &table_lit)?.name.clone();
     let fixed = "needs #[dynamic]: a compiled statement's text can't change per call";
     refuse_attr(&input.attrs, "public", fixed)?;
 
-    let fields = named_fields(input)?;
+    let is_row = fields_are_row(input);
+    let fields = match is_row {
+        true => Vec::new(),
+        false => {
+            let fields = named_fields(input)?.into_iter();
+            fields.filter(|f| !has_attr(&f.attrs, "skip")).collect()
+        }
+    };
     let mark = |index: usize| format!("?{}", index + 1);
     let terms = |name: &str| -> Result<Vec<Term>> {
         let list = string_list_attr(input, name)?.unwrap_or_default();
@@ -1810,6 +1913,13 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
     }
     for (word, index) in limits(&fields) {
         sql.push_str(&format!(" {word} {}", mark(index)));
+    }
+    if is_row {
+        let row: Type = syn::parse_quote!(#name);
+        let text = spliced(&row, &[table], &available, &sql[..head], &sql[tail..]);
+        let statement = compiled(input, schema, &sql, text, Some(row), &idents)?;
+        let read = from_row_impl(input)?;
+        return Ok(quote! { #read #statement });
     }
     let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("row")) else {
         return compiled(input, schema, &sql, quote! { #sql }, None, &idents);
@@ -2765,6 +2875,60 @@ mod op_tests {
             "path_fields : [source_id]",
             "fields : body Fields { tags , r#in }",
         ] {
+            assert!(out.contains(part), "{part} missing from {out}");
+        }
+    }
+
+    #[test]
+    fn runs_are_handed_on() {
+        for (input, part) in [
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = g::f)] struct X {} },
+                "run : { fn g :: f } , reply : { }",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = Ok(R { b: f(conn, p.c)? }))] struct X { c: i64 } },
+                "params : own , method",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f(conn, p.c))] struct X { c: i64 } },
+                "run : { conn | conn , p | f (conn , p . c) }",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = host.with(|conn| f(conn)))] struct X {} },
+                "run : { host | host , p |",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f(p.c).await)] struct X { c: i64 } },
+                "run : { host | host , p |",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a/{id}")] #[table("t")] #[row(R)] struct X { id: i64 } },
+                r#"run : { row ("a" , id) }"#,
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", reply = R { b })] #[table("t")] #[row(S)] struct X { c: i64 } },
+                "run : { rows } , reply : { R { b } }",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(DELETE "/a/{id}")] #[table("t")] struct X { id: i64 } },
+                r#"run : { changes ("a" , [id]) }"#,
+            ),
+            (
+                parse_quote! { /// x
+                #[op(POST "/a/{id}/b")] #[table("t")] struct X { id: i64 } },
+                r#"run : { changes ("a" , []) }"#,
+            ),
+        ] {
+            let out = op(input).unwrap();
             assert!(out.contains(part), "{part} missing from {out}");
         }
     }

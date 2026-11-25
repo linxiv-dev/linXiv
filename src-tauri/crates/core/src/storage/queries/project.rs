@@ -6,7 +6,7 @@ use rusqlite::{Connection, Transaction};
 
 use crate::error::Result;
 use crate::models::{ProjectDetails, Status};
-use crate::storage::db::{list_to_sql, timestamp_to_sql, transaction, EnumSql};
+use crate::storage::db::{list_to_sql, timestamp_to_sql, transaction, Now};
 use crate::storage::query::{DbCommand, DbStatement};
 
 /// Multi-project filter (any combination of fields).
@@ -81,7 +81,7 @@ struct NewProject<'a> {
     name: &'a str,
     description: &'a str,
     color: Option<i32>,
-    status: EnumSql<Status>,
+    status: Status,
     created_at: &'a str,
     updated_at: &'a str,
     archived_at: Option<&'a str>,
@@ -130,8 +130,8 @@ struct ChangedProject<'a> {
     name: &'a str,
     description: &'a str,
     color: Option<i32>,
-    status: EnumSql<Status>,
-    updated_at: String,
+    status: Status,
+    updated_at: Now,
     archived_at: Option<String>,
 }
 
@@ -319,7 +319,7 @@ pub fn insert_project(
         name,
         description,
         color,
-        status: EnumSql(status),
+        status,
         created_at: &now,
         updated_at: &now,
         archived_at: archived_at.map(timestamp_to_sql).as_deref(),
@@ -346,8 +346,8 @@ pub fn update_project_fields(
         name,
         description,
         color,
-        status: EnumSql(status),
-        updated_at: timestamp_to_sql(Utc::now().naive_utc()),
+        status,
+        updated_at: Now,
         archived_at: archived_at.map(timestamp_to_sql),
     };
     Ok(changed.execute(conn)? > 0)

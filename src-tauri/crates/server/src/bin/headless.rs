@@ -73,7 +73,7 @@ fn seed_relay_from_env() {
         return;
     };
     let blank = |s: &linxiv_core::config::UserSettings, k: &str| {
-        s.get(k).and_then(|v| v.as_str()).is_none_or(str::is_empty)
+        s.read(k).is_none_or(|v: String| v.is_empty())
     };
     if !blank(&settings, "p2p_relay_url") {
         return;
@@ -331,15 +331,9 @@ fn spawn_feed_poll(state: Arc<AppState>) {
             let mut period = FEED_POLL_DEFAULT;
             match linxiv_core::config::UserSettings::load() {
                 Ok(s) => {
-                    period = feed_poll_period(
-                        s.get("headless_feed_poll_minutes").and_then(|v| v.as_i64()),
-                    );
-                    let url = s
-                        .get("home_feed_url")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|u| !u.is_empty())
-                        .map(String::from);
+                    period = feed_poll_period(s.read("headless_feed_poll_minutes"));
+                    let url: String = s.read("home_feed_url").unwrap_or_default();
+                    let url = Some(url.trim().to_string()).filter(|u| !u.is_empty());
                     if let Some(url) = url {
                         let p = feed_ops::FeedGet { url: url.clone() };
                         if let Err(e) = feed_ops::get(state.host(), p).await {
@@ -1047,13 +1041,8 @@ async fn mcp(ctx: &Ctx, req: Request) -> Response {
 
 /// Most recent `synced_at` across share listings. All values come from one
 /// `to_rfc3339` (UTC, fixed offset), so lexicographic max is chronological.
-fn latest_synced_at<'a>(
-    entries: impl IntoIterator<Item = &'a serde_json::Value>,
-) -> Option<&'a str> {
-    entries
-        .into_iter()
-        .filter_map(|e| e["synced_at"].as_str())
-        .max()
+fn latest_synced_at<'a>(stamps: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
+    stamps.into_iter().flatten().max()
 }
 
 /// `GET /api/status` — one-call health/config aggregate for a headless node.
@@ -1074,7 +1063,7 @@ struct StatusResponse<'a> {
 async fn status(ctx: &Ctx) -> Response {
     let endpoint_id = ctx.share.endpoint_id().await;
     let settings = linxiv_core::config::UserSettings::load().ok();
-    let get = |k: &str| settings.as_ref().and_then(|s| s.get(k));
+    let text = |k: &str| settings.as_ref().and_then(|s| s.read::<String>(k));
     let relay = match p2p_config::relay_setting() {
         // Named, not bare "default": the admin page renders this verbatim and
         // "default" alone reads as "unset" rather than "iroh's public relays".
@@ -1082,18 +1071,14 @@ async fn status(ctx: &Ctx) -> Response {
         p2p_config::RelaySetting::RequireCustomButMissing => "require-custom-missing".into(),
         // `CustomRelay` also carries the auth token, so report the URL setting
         // it was parsed from — never the relay struct itself.
-        p2p_config::RelaySetting::Custom(_) => get("p2p_relay_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("default")
-            .into(),
+        p2p_config::RelaySetting::Custom(_) => {
+            text("p2p_relay_url").unwrap_or_else(|| "default".into())
+        }
     };
     // Reuse the share listings; a failed listing degrades to null counts.
-    let hosted = share::list_shared(&ctx.state, &ctx.share)
-        .ok()
-        .and_then(|v| v["shared_projects"].as_array().cloned());
-    let received = share::list_received(&ctx.state, &ctx.share)
-        .ok()
-        .and_then(|v| v["received"].as_array().cloned());
+    let hosted = share::shared_rows(&ctx.state, &ctx.share).ok();
+    let received = share::received_rows(&ctx.state, &ctx.share).ok();
+    let listed = hosted.iter().flatten().chain(received.iter().flatten());
     json(
         StatusCode::OK,
         &StatusResponse {
@@ -1102,15 +1087,12 @@ async fn status(ctx: &Ctx) -> Response {
             relay,
             hosted_shares: hosted.as_ref().map(Vec::len),
             received_shares: received.as_ref().map(Vec::len),
-            last_synced_at: latest_synced_at(
-                hosted.iter().flatten().chain(received.iter().flatten()),
-            ),
-            full_text_worker_enabled: get("full_text_worker_enabled")
-                .and_then(|v| v.as_bool())
+            last_synced_at: latest_synced_at(listed.map(|r| r.synced_at.as_deref())),
+            full_text_worker_enabled: settings
+                .as_ref()
+                .and_then(|s| s.read("full_text_worker_enabled"))
                 .unwrap_or(false),
-            home_feed_url_set: get("home_feed_url")
-                .and_then(|v| v.as_str())
-                .is_some_and(|u| !u.trim().is_empty()),
+            home_feed_url_set: text("home_feed_url").is_some_and(|u| !u.trim().is_empty()),
             uptime_secs: ctx.started.elapsed().as_secs(),
             version: env!("CARGO_PKG_VERSION"),
         },
@@ -1593,15 +1575,12 @@ mod tests {
 
     #[test]
     fn latest_synced_at_picks_max_and_skips_nulls() {
-        let entries = [
-            json!({ "synced_at": "2026-08-01T00:00:00+00:00" }),
-            json!({ "synced_at": serde_json::Value::Null }), // pending mirror
-            json!({ "synced_at": "2026-09-01T12:30:00+00:00" }),
+        let stamps = [
+            Some("2026-08-01T00:00:00+00:00"),
+            None, // pending mirror
+            Some("2026-09-01T12:30:00+00:00"),
         ];
-        assert_eq!(
-            latest_synced_at(&entries),
-            Some("2026-09-01T12:30:00+00:00")
-        );
-        assert_eq!(latest_synced_at(&[]), None);
+        assert_eq!(latest_synced_at(stamps), Some("2026-09-01T12:30:00+00:00"));
+        assert_eq!(latest_synced_at([]), None);
     }
 }

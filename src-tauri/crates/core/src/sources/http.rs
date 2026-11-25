@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use reqwest::header::LOCATION;
 use reqwest::Url;
+use serde::de::DeserializeOwned;
 
 use crate::error::{CoreError, Result};
-use crate::sources::reply::Decode;
 use crate::sources::{self, HostPolicy};
 
 /// Retries on a failed [`source_get`].
@@ -321,7 +321,7 @@ fn claim_slot(
 
 /// A request `#[derive(GET)]` declares, and what its reply reads into.
 pub trait ApiCommand {
-    type Reply: Decode;
+    type Reply: DeserializeOwned;
     fn method(&self) -> &'static str;
     fn url(&self) -> String;
     fn headers(&self) -> Vec<(&'static str, String)>;
@@ -370,8 +370,8 @@ pub(crate) async fn fetch<C: ApiCommand>(cmd: &C, data_dir: &Path, what: &str) -
 }
 
 /// The reply a response holds; any status but a success is an error.
-pub(crate) async fn reply<T: Decode>(resp: reqwest::Response, what: &str) -> Result<T> {
-    T::decode(&body(resp, what).await?)
+pub(crate) async fn reply<T: DeserializeOwned>(resp: reqwest::Response, what: &str) -> Result<T> {
+    serde_json::from_slice(&body(resp, what).await?)
         .map_err(|e| CoreError::Upstream(format!("{what} failed: {e}")))
 }
 

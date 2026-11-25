@@ -5,6 +5,7 @@
 //! by `search_history_max` (ADR 0010: shared by every surface, not the route).
 
 use clap::Args;
+use junc_opt::Select;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -17,11 +18,22 @@ use crate::models::OkReceipt;
 use crate::op::{json_arg, register_op, Op};
 use crate::sources::SourceName;
 use crate::storage::queries::{search_history, search_state as q};
+use crate::storage::query::DbStatement;
 
 /// Past search terms starting with a prefix, newest first
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 // Noun `search_state`: bare `search` is the source-search alias.
-#[op(GET "/api/search/history", noun = search_state, verb = history, run = history, remote = Read)]
+#[op(GET "/api/search/history", noun = search_state, verb = history, run = {
+         if !(1..=50).contains(&p.limit) {
+             let message = "limit must be an integer between 1 and 50";
+             return Err(CoreError::Validation(message.into()));
+         }
+         Ok(SearchHistoryResponse { suggestions: suggestions(conn, &p.prefix, p.limit)? })
+     }, remote = Read)]
+#[table("SEARCH_HISTORY")]
+#[columns("TERM")]
+#[filter(":prefix <> '' AND TERM LIKE :prefix || '%' COLLATE NOCASE")]
+#[order_by("USE_COUNT DESC", "LAST_USED_AT DESC")]
 pub struct SearchHistory {
     /// Term prefix; empty matches every term.
     #[arg(long, default_value = "")]
@@ -32,6 +44,7 @@ pub struct SearchHistory {
     #[arg(long, default_value_t = default_history_limit())]
     #[serde(default = "default_history_limit")]
     #[ts(as = "Option<i64>", optional)]
+    #[limit]
     pub limit: i64,
 }
 
@@ -39,30 +52,18 @@ fn default_history_limit() -> i64 {
     10
 }
 
-pub fn history(conn: &Connection, p: &SearchHistory) -> Result<SearchHistoryResponse> {
-    if !(1..=50).contains(&p.limit) {
-        return Err(CoreError::Validation(
-            "limit must be an integer between 1 and 50".into(),
-        ));
-    }
-    Ok(SearchHistoryResponse {
-        suggestions: suggestions(conn, &p.prefix, p.limit)?,
-    })
-}
-
 /// The saved Search page state, or null
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/search/state", noun = search_state, verb = get, run = get_state, remote = Read)]
+#[op(GET "/api/search/state", noun = search_state, verb = get, run = Ok(SearchStateResponse { state: q::load_state(conn)? }), remote = Read)]
 pub struct SearchGetState {}
-
-pub fn get_state(conn: &Connection) -> Result<SearchStateResponse> {
-    Ok(SearchStateResponse { state: load(conn)? })
-}
 
 /// Save the Search page working set (one row, overwritten) and record its terms
 #[derive(Op, Args, Deserialize, JsonSchema, Debug, Default, Clone, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/search/state", noun = search_state, verb = save, run = save_state,
+#[op(POST "/api/search/state", noun = search_state, verb = save, run = {
+         save(conn, p)?;
+         Ok(OkReceipt { ok: true })
+     },
      remote = Write)]
 pub struct SearchSaveState {
     /// Search clauses, each a JSON object.
@@ -101,11 +102,6 @@ fn default_max_results() -> i64 {
     25
 }
 
-pub fn save_state(conn: &Connection, p: &SearchSaveState) -> Result<OkReceipt> {
-    save(conn, p)?;
-    Ok(OkReceipt { ok: true })
-}
-
 #[derive(Debug, Clone, serde::Serialize, JsonSchema, ts_rs::TS)]
 pub struct SearchHistoryResponse {
     pub suggestions: Vec<String>,
@@ -117,14 +113,16 @@ pub struct SearchStateResponse {
     pub state: Option<q::SearchState>,
 }
 
-/// Past search terms starting with `prefix`, newest first.
+/// Up to `limit` terms starting with `prefix` (any case), most used first; none for a blank one.
 pub fn suggestions(conn: &Connection, prefix: &str, limit: i64) -> Result<Vec<String>> {
-    search_history::get_suggestions(conn, prefix, limit)
+    let prefix = prefix.trim().to_owned();
+    SearchHistory { prefix, limit }.scalars(conn)
 }
 
-/// The saved state, or `None` when nothing has been saved yet.
-pub fn load(conn: &Connection) -> Result<Option<q::SearchState>> {
-    q::load_state(conn)
+/// What the history reads of a clause.
+#[derive(Deserialize)]
+struct Clause {
+    value: String,
 }
 
 /// Record each non-empty clause term to history (when enabled), then overwrite the
@@ -132,20 +130,12 @@ pub fn load(conn: &Connection) -> Result<Option<q::SearchState>> {
 /// fault, not a cosmetic one.
 pub fn save(conn: &Connection, s: &SearchSaveState) -> Result<()> {
     let settings = UserSettings::load()?;
-    let enabled = settings
-        .get("search_history_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let enabled = settings.read("search_history_enabled").unwrap_or(true);
     if enabled {
-        let max_history = settings
-            .get("search_history_max")
-            .and_then(Value::as_i64)
-            .unwrap_or(200);
-        for clause in &s.clauses {
-            if let Some(term) = clause.get("value").and_then(Value::as_str) {
-                if !term.trim().is_empty() {
-                    search_history::add_term(conn, term, max_history)?;
-                }
+        let max_history = settings.read("search_history_max").unwrap_or(200);
+        for clause in s.clauses.iter().map(Clause::deserialize) {
+            if let Some(Clause { value }) = clause.ok().filter(|c| !c.value.trim().is_empty()) {
+                search_history::add_term(conn, &value, max_history)?;
             }
         }
     }
@@ -162,6 +152,7 @@ pub fn save(conn: &Connection, s: &SearchSaveState) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::q::load_state as load;
     use super::*;
     use crate::storage;
 

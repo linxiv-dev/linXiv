@@ -60,13 +60,6 @@ struct PaperList<'a> {
 #[derive(Select)]
 #[table("latest_papers")]
 #[row(PaperDetails)]
-struct PapersWithPdf {
-    has_pdf: bool,
-}
-
-#[derive(Select)]
-#[table("latest_papers")]
-#[row(PaperDetails)]
 #[filter("source_fk IN (SELECT value FROM json_each(:source_fks))")]
 #[order_by("+published DESC", "paper_id DESC")]
 struct PapersOfRoots {
@@ -124,14 +117,6 @@ struct SharingDoi {
 
 #[derive(Select)]
 #[table("latest_papers")]
-#[columns("category")]
-#[filter("category IS NOT NULL")]
-#[group_by("category")]
-#[order_by("category")]
-struct Categories;
-
-#[derive(Select)]
-#[table("latest_papers")]
 #[columns("COUNT(*)", "COUNT(*) FILTER (WHERE has_pdf <> 0)")]
 #[row((i64, i64))]
 struct PaperCounts;
@@ -155,19 +140,33 @@ pub fn get_paper_by_id(conn: &Connection, paper_id: i64) -> Result<Option<PaperD
     PaperById { paper_id }.row(conn)
 }
 
-/// What the library list is ordered by. Each arm's column is indexed (migration
-/// 18), so the ORDER BY drives its scan off the index instead of sorting the
-/// whole library in a temp b-tree.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// [`PaperList`] sort metric.
+// On the wire too, so `//` keeps these out of its schema. Each arm's column is indexed (migration 18), so the ORDER BY
+// drives its scan off the index instead of sorting the whole library.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Deserialize,
+    schemars::JsonSchema,
+    ts_rs::TS,
+)]
+#[serde(rename_all = "lowercase")]
+#[schemars(rename = "SortBy")]
+#[ts(rename = "SortBy")]
 pub enum PaperSort {
-    /// Publication date — the historical default.
+    // The historical default.
     #[default]
     Published,
-    /// When the paper entered the library — keyed on `source_fk` (AUTOINCREMENT
-    /// = insertion order, no one-second ties), NOT the per-version `created_at`,
-    /// which jumps on every new version. A re-added paper keeps its old position.
+    // Keyed on `source_fk` (AUTOINCREMENT = insertion order, no one-second ties),
+    // NOT the per-version `created_at`, which jumps on every new version. A
+    // re-added paper keeps its old position.
     Added,
-    /// Title, case-insensitively.
+    // Case-insensitive.
     Title,
 }
 
@@ -223,12 +222,6 @@ pub fn list_papers_sorted(
     .rows(conn)
 }
 
-/// Latest-version papers whose PDF flag is set — the source rows for every
-/// saved-PDF listing. Filters in SQL so the whole library is never scanned.
-pub fn list_pdf_papers(conn: &Connection) -> Result<Vec<PaperDetails>> {
-    PapersWithPdf { has_pdf: true }.rows(conn)
-}
-
 /// Latest-version rows for the given roots, filtered in SQL so export/share
 /// never materializes the whole library, in the `list_papers` default order.
 pub fn get_papers_by_source_fks(
@@ -237,12 +230,6 @@ pub fn get_papers_by_source_fks(
 ) -> Result<Vec<PaperDetails>> {
     let source_fks = list_to_sql(source_fks);
     PapersOfRoots { source_fks }.rows(conn)
-}
-
-/// Distinct primary categories across latest active papers, NULLs excluded,
-/// ascending in BINARY (byte-order) collation.
-pub fn get_categories(conn: &Connection) -> Result<Vec<String>> {
-    Categories.scalars(conn)
 }
 
 /// How many latest papers there are, and how many of them have a PDF.
@@ -478,10 +465,10 @@ mod tests {
         .is_empty());
     }
 
-    /// Pins `list_pdf_papers` ≡ `list_papers(latest_only)` filtered on has_pdf —
+    /// Pins `PdfList` ≡ `list_papers(latest_only)` filtered on has_pdf —
     /// the SQL-side filter must not change what the old scan-then-filter saw.
     #[test]
-    fn list_pdf_papers_matches_filtered_full_list() {
+    fn pdf_list_matches_filtered_full_list() {
         let conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();
         seed(&conn); // arxiv:2204.12985, HAS_PDF=1, latest version 2
@@ -508,7 +495,8 @@ mod tests {
             .filter(|p| p.has_pdf)
             .map(|p| (p.source_id, p.version))
             .collect();
-        let mut got: Vec<(String, i64)> = list_pdf_papers(&conn)
+        let mut got: Vec<(String, i64)> = crate::service::pdf_ops::PdfList { limit: None }
+            .rows(&conn)
             .unwrap()
             .into_iter()
             .map(|p| (p.source_id, p.version))

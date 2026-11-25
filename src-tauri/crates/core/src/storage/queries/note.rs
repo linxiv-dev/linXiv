@@ -1,10 +1,9 @@
-use chrono::Utc;
-use junc_opt::{Delete, Insert, Select, Update};
+use junc_opt::{Delete, Insert, Select};
 use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::NoteDetails;
-use crate::storage::db::{list_to_sql, timestamp_to_sql};
+use crate::storage::db::{list_to_sql, Now};
 use crate::storage::query::DbStatement;
 
 #[derive(Select)]
@@ -18,15 +17,10 @@ struct NotesOfPaper {
     project_fk: Option<i64>,
 }
 
-#[derive(Select)]
-#[table("NOTE")]
-#[row(NoteDetails)]
-struct NoteById {
-    note_sk: i64,
-}
-
 #[derive(Insert)]
 #[table("NOTE")]
+#[set("CREATED_AT", ":now")]
+#[set("UPDATED_AT", ":now")]
 #[row(NoteDetails)]
 struct NewNote<'a> {
     source_fk: i64,
@@ -35,21 +29,7 @@ struct NewNote<'a> {
     title: &'a str,
     note: &'a str,
     note_uuid: &'a str,
-    created_at: &'a str,
-    updated_at: &'a str,
-}
-
-#[derive(Update)]
-#[table("NOTE")]
-#[row(NoteDetails)]
-#[set("TITLE", "COALESCE(:title, TITLE)")]
-#[set("NOTE", "COALESCE(:content, NOTE)")]
-struct PatchedNote<'a> {
-    #[key]
-    note_sk: i64,
-    title: Option<&'a str>,
-    content: Option<&'a str>,
-    updated_at: &'a str,
+    now: Now,
 }
 
 #[derive(Delete)]
@@ -111,30 +91,6 @@ struct ContentOfNote {
 
 #[derive(Select)]
 #[table("NOTE")]
-#[columns("COUNT(*)")]
-#[filter(":project_fk IS NULL OR PROJECT_FK = :project_fk")]
-struct NoteCount {
-    source_fk: i64,
-    project_fk: Option<i64>,
-}
-
-#[derive(Select)]
-#[table("PROJECT_TO_PAPER")]
-#[columns(
-    "SOURCE_FK",
-    "(SELECT COUNT(*) FROM NOTE WHERE NOTE.SOURCE_FK = PROJECT_TO_PAPER.SOURCE_FK \
-      AND NOTE.PROJECT_FK = PROJECT_TO_PAPER.PROJECT_FK)"
-)]
-#[row((i64, i64))]
-#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "PROJECT_TO_PAPER.SOURCE_FK")]
-#[filter("STATUS = 'active'")]
-#[order_by("PROJECT_TO_PAPER_FK")]
-struct NoteCountsOfProject {
-    project_fk: i64,
-}
-
-#[derive(Select)]
-#[table("NOTE")]
 #[columns("SOURCE_FK")]
 #[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "NOTE.SOURCE_FK")]
 #[filter("STATUS = 'active'")]
@@ -166,11 +122,6 @@ pub fn get_notes(
     .rows(conn)
 }
 
-/// Single note by NOTE_SK, `None` if absent.
-pub fn get_note(conn: &Connection, note_id: i64) -> Result<Option<NoteDetails>> {
-    NoteById { note_sk: note_id }.row(conn)
-}
-
 /// Just one note's content — for frontmatter checks that never need the hydrated
 /// row. `None` if the note is absent; NULL content coalesces to "".
 pub fn get_note_content(conn: &Connection, note_id: i64) -> Result<Option<String>> {
@@ -189,7 +140,6 @@ pub fn create_note(
     content: &str,
     uuid: Option<&str>,
 ) -> Result<NoteDetails> {
-    let now = timestamp_to_sql(Utc::now().naive_utc());
     let uuid = uuid
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -200,42 +150,15 @@ pub fn create_note(
         title,
         note: content,
         note_uuid: &uuid,
-        created_at: &now,
-        updated_at: &now,
+        now: Now,
     }
     .row(conn)?;
     Ok(created.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
 }
 
-/// Partial update via COALESCE: a None arg leaves the column unchanged.
-/// RETURNING the updated row; None if no row matched NOTE_SK.
-pub fn patch_note(
-    conn: &Connection,
-    note_sk: i64,
-    title: Option<&str>,
-    content: Option<&str>,
-) -> Result<Option<NoteDetails>> {
-    PatchedNote {
-        note_sk,
-        title,
-        content,
-        updated_at: &timestamp_to_sql(Utc::now().naive_utc()),
-    }
-    .row(conn)
-}
-
 /// Hard-delete one note row; false if absent.
 pub fn delete_note(conn: &Connection, note_sk: i64) -> Result<bool> {
     Ok(DeletedNote { note_sk }.execute(conn)? > 0)
-}
-
-/// Count notes on a paper, optionally narrowed to a project.
-pub fn count_notes(conn: &Connection, source_fk: i64, project_id: Option<i64>) -> Result<i64> {
-    let count = NoteCount {
-        source_fk,
-        project_fk: project_id,
-    };
-    Ok(count.scalar(conn)?.unwrap_or(0))
 }
 
 /// NOTE_UUID -> NOTE_SK for many uuids in one pass.
@@ -280,15 +203,6 @@ pub fn get_project_notes(conn: &Connection, project_fk: i64) -> Result<Vec<NoteD
     NotesOfProject { project_fk }.rows(conn)
 }
 
-/// (SOURCE_FK, count) for each active paper in the project; papers with no
-/// notes get 0, in PROJECT_TO_PAPER_FK order.
-pub fn note_counts_by_paper_for_project(
-    conn: &Connection,
-    project_fk: i64,
-) -> Result<Vec<(i64, i64)>> {
-    NoteCountsOfProject { project_fk }.rows(conn)
-}
-
 /// Escape LIKE wildcards so a literal query matches literally
 /// (`\` is the ESCAPE char).
 fn escape_like(s: &str) -> String {
@@ -310,6 +224,28 @@ pub fn search_notes_source_fks(conn: &Connection, query: &str, limit: i64) -> Re
 
 #[cfg(test)]
 mod tests {
+    use crate::service::note_ops::{NoteGet, NoteUpdate};
+
+    fn get_note(conn: &Connection, note_id: i64) -> Result<Option<NoteDetails>> {
+        NoteGet { note_id }.row(conn)
+    }
+
+    fn patch_note(
+        conn: &Connection,
+        note_id: i64,
+        title: Option<&str>,
+        content: Option<&str>,
+    ) -> Result<Option<NoteDetails>> {
+        let (title, content) = (title.map(Into::into), content.map(Into::into));
+        let patch = NoteUpdate {
+            note_id,
+            title,
+            content,
+            now: Now,
+        };
+        patch.row(conn)
+    }
+
     use super::*;
     use crate::storage::db::{open_in_memory, timestamp_to_sql};
     use crate::storage::init_db;
@@ -455,10 +391,6 @@ mod tests {
         create_note(&conn, src, Some(100), None, "b", "y", None).unwrap();
         create_note(&conn, src2, None, Some(proj), "c", "z", None).unwrap();
 
-        // count_notes: by paper, and narrowed to a project.
-        assert_eq!(count_notes(&conn, src, None).unwrap(), 2);
-        assert_eq!(count_notes(&conn, src, Some(proj)).unwrap(), 1);
-
         assert_eq!(list_all_notes(&conn).unwrap().len(), 3);
 
         let pinned = get_notes_by_paper_id(&conn, 100).unwrap();
@@ -470,28 +402,6 @@ mod tests {
         assert_eq!(pn.len(), 2);
         assert_eq!(pn[0].source_fk, src);
         assert_eq!(pn[1].source_fk, src2);
-    }
-
-    #[test]
-    fn counts_by_paper_includes_zero_and_only_active() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (src, src2, proj) = seed(&conn);
-        // trashed paper must be excluded.
-        conn.execute(
-            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID, STATUS) VALUES (3, 'arxiv:3', 'trashed')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT_TO_PAPER (PROJECT_FK, SOURCE_FK) VALUES (10, 1), (10, 2), (10, 3)",
-            [],
-        )
-        .unwrap();
-        create_note(&conn, src, None, Some(proj), "a", "x", None).unwrap();
-
-        let counts = note_counts_by_paper_for_project(&conn, proj).unwrap();
-        assert_eq!(counts, vec![(src, 1), (src2, 0)]); // src=1 has one, src2=2 has zero, trashed absent
     }
 
     #[test]

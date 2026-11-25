@@ -13,8 +13,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
 use linxiv_core::config::UserSettings;
 use linxiv_core::models::PaperDetails;
 use linxiv_core::service::paper as svc_paper;
@@ -185,7 +183,7 @@ pub async fn run(state: &AppState) {
 /// rather than starting network activity on a guess.
 fn enabled() -> bool {
     match UserSettings::load() {
-        Ok(s) => s.get(SETTING).and_then(Value::as_bool).unwrap_or(false),
+        Ok(s) => s.read(SETTING).unwrap_or(false),
         Err(e) => {
             eprintln!("[full-text] settings unreadable, staying idle: {e}");
             false

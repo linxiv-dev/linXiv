@@ -2,7 +2,7 @@ use junc_opt::{Delete, FromRow, Insert, Select, Update};
 use rusqlite::Connection;
 
 use crate::error::Result;
-use crate::models::{TagDetails, TagWithCount};
+use crate::models::TagDetails;
 use crate::storage::db;
 use crate::storage::query::DbStatement;
 
@@ -36,39 +36,13 @@ struct LabelById {
     tag_fk: i64,
 }
 
-/// Every tag but `hidden` (COLLATE NOCASE; NULL labels kept), by label.
+/// The stored label matching `label` (COLLATE NOCASE).
 #[derive(Select)]
-#[table("TAG")]
-#[row(TagDetails)]
-#[order_by("TAG")]
-struct TagsExcept<'a> {
-    #[column("TAG")]
-    #[nocase]
-    #[not]
-    hidden: &'a str,
-}
-
-#[derive(Select)]
-#[table("TAG")]
-#[row(TagDetails)]
-#[order_by("TAG")]
-struct TagsOfPaper {
-    #[column("PAPER_TO_TAG.PAPER_ID")]
-    paper_id: i64,
-}
-
-/// The stored label matching `label` (COLLATE NOCASE), unless it is `hidden`.
-#[derive(Select)]
-#[table("TAG")]
-#[columns("TAG")]
+#[table("visible_tags")]
+#[columns("label")]
 struct VisibleLabel<'a> {
-    #[column("TAG")]
     #[nocase]
     label: &'a str,
-    #[column("TAG")]
-    #[nocase]
-    #[not]
-    hidden: &'a str,
 }
 
 #[derive(Select)]
@@ -97,16 +71,6 @@ struct PaperTags {
 #[order_by("TAG.TAG")]
 struct TagsOfProjects {
     project_fks: String,
-}
-
-/// Every named tag but `hidden` with its active papers, by label.
-#[derive(Select)]
-#[table("TAG")]
-#[row(TagWithCount)]
-#[filter("TAG IS NOT NULL AND TAG <> :hidden COLLATE NOCASE")]
-#[order_by("TAG")]
-struct CountedTags<'a> {
-    hidden: &'a str,
 }
 
 #[derive(Insert)]
@@ -165,44 +129,15 @@ struct Untagged {
 /// `src/lib/readingStatus.ts::READING_LIST_TAG`). Hidden from index listings.
 pub const READING_LIST_TAG: &str = "reading-list";
 
-/// Every tag, ordered by label. TAG.TAG is UNIQUE NOCASE (rows already distinct)
-/// and nullable (`label` is `Option`); the internal `READING_LIST_TAG` marker is
-/// excluded (get/delete by id still work).
-pub fn list_tags(conn: &Connection) -> Result<Vec<TagDetails>> {
-    TagsExcept {
-        hidden: READING_LIST_TAG,
-    }
-    .rows(conn)
-}
-
-/// Every named tag with its distinct *active*-paper count (trashed/deleted roots
-/// excluded, matching `author_paper_counts`), ordered by label. Null-label rows
-/// are dropped. Drives the Tags index table's count column / count sort.
-pub fn list_tags_with_count(conn: &Connection) -> Result<Vec<TagWithCount>> {
-    CountedTags {
-        hidden: READING_LIST_TAG,
-    }
-    .rows(conn)
-}
-
-/// DISTINCT tags linked to a paper via PAPER_TO_TAG (on PAPER_ID), ordered by label.
-pub fn list_tags_by_paper(conn: &Connection, paper_id: i64) -> Result<Vec<TagDetails>> {
-    TagsOfPaper { paper_id }.rows(conn)
-}
-
 /// Single tag by id, or `None` if absent.
 pub fn get_tag(conn: &Connection, tag_id: i64) -> Result<Option<TagDetails>> {
     TagById { tag_fk: tag_id }.row(conn)
 }
 
 /// Stored-case label for a COLLATE NOCASE match, or `None`. Excludes the
-/// internal `READING_LIST_TAG` marker, matching `list_tags`' visibility.
+/// internal `READING_LIST_TAG` marker, as the tag listings do.
 pub fn canonical_tag_label(conn: &Connection, label: &str) -> Result<Option<String>> {
-    VisibleLabel {
-        label,
-        hidden: READING_LIST_TAG,
-    }
-    .scalar(conn)
+    VisibleLabel { label }.scalar(conn)
 }
 
 /// PROJECT_FKs of every project linked (PROJECT_TO_TAG) to a COLLATE NOCASE
@@ -231,7 +166,7 @@ pub fn create_tag(conn: &mut Connection, label: &str) -> Result<i64> {
 /// so a bare delete fails on a tag in use. Both halves of dual tag storage
 /// (PAPER_TO_TAG and the `PAPER_META.TAGS` JSON) are cleared, in one IMMEDIATE
 /// `db::transaction`.
-pub fn delete_tag(conn: &mut Connection, tag_fk: i64) -> Result<()> {
+pub fn delete_tag(conn: &mut Connection, tag_fk: i64) -> Result<bool> {
     db::transaction(conn, |tx| {
         let label: Option<String> = LabelById { tag_fk }.scalar(tx)?.flatten();
 
@@ -254,8 +189,7 @@ pub fn delete_tag(conn: &mut Connection, tag_fk: i64) -> Result<()> {
         }
         UntaggedPapers { tag_fk }.execute(tx)?;
         UntaggedProjects { tag_fk }.execute(tx)?;
-        DeletedTag { tag_fk }.execute(tx)?;
-        Ok(())
+        Ok(DeletedTag { tag_fk }.execute(tx)? > 0)
     })
 }
 
@@ -336,10 +270,20 @@ pub fn remove_project_tags(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{self, db};
+    use crate::service::tag::{TagLabel, TagWithCount};
+    use crate::storage::{self, db, query};
+
+    fn labels(conn: &Connection) -> Vec<String> {
+        let rows = query::fetch::<TagLabel>(conn, &[]).unwrap();
+        rows.into_iter().map(|t| t.label).collect()
+    }
+
+    fn counted(conn: &Connection) -> Vec<TagWithCount> {
+        query::fetch::<TagWithCount>(conn, &[]).unwrap()
+    }
 
     #[test]
-    fn list_tags_returns_all_ordered_by_label() {
+    fn labels_are_all_listed_in_order() {
         let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         conn.execute("INSERT INTO TAG (TAG) VALUES ('zeta')", [])
@@ -347,11 +291,7 @@ mod tests {
         conn.execute("INSERT INTO TAG (TAG) VALUES ('alpha')", [])
             .unwrap();
 
-        let tags = list_tags(&conn).unwrap();
-        assert_eq!(tags.len(), 2);
-        assert_eq!(tags[0].label.as_deref(), Some("alpha"));
-        assert_eq!(tags[1].label.as_deref(), Some("zeta"));
-        assert!(tags[0].tag_id > 0);
+        assert_eq!(labels(&conn), ["alpha", "zeta"]);
     }
 
     #[test]
@@ -371,7 +311,7 @@ mod tests {
             canonical_tag_label(&conn, READING_LIST_TAG)
                 .unwrap()
                 .is_none(),
-            "internal marker stays hidden, matching list_tags"
+            "internal marker stays hidden, matching the tag list"
         );
     }
 
@@ -426,7 +366,7 @@ mod tests {
             .unwrap();
         }
 
-        let counts = list_tags_with_count(&conn).unwrap();
+        let counts = counted(&conn);
         // ordered by label: Empty, Used.
         assert_eq!(counts.len(), 2);
         assert_eq!(counts[0].label, "Empty");
@@ -683,13 +623,8 @@ mod tests {
         add_project_tags(&mut conn, 1, &[READING_LIST_TAG.into(), "ml".into()]).unwrap();
 
         // hidden from both index listings (NOCASE-safe by the unique index)
-        let labels: Vec<_> = list_tags(&conn)
-            .unwrap()
-            .into_iter()
-            .map(|t| t.label)
-            .collect();
-        assert_eq!(labels, vec![Some("ml".to_string())]);
-        let counts = list_tags_with_count(&conn).unwrap();
+        assert_eq!(labels(&conn), ["ml"]);
+        let counts = counted(&conn);
         assert_eq!(counts.len(), 1);
         assert_eq!(counts[0].label, "ml");
 

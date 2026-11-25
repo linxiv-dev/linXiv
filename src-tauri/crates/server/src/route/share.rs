@@ -226,7 +226,7 @@ pub struct SummaryRow {
     paper_count: usize,
     note_count: usize,
     tag_count: usize,
-    synced_at: Option<String>,
+    pub synced_at: Option<String>,
     paused: bool,
     // Always serialized, but optional in the TS contract so partial rows
     // (tests, optimistic caches) can omit it.
@@ -611,7 +611,14 @@ fn summary_row(
 
 /// `GET /api/share/projects` — summaries of every published shared project.
 /// `pub` so the headless bin's status aggregate reuses it.
-pub fn list_shared(state: &AppState, share: &ShareState) -> Result<Value, ApiError> {
+fn list_shared(state: &AppState, share: &ShareState) -> Result<Value, ApiError> {
+    to_value(&SharedProjectsListing {
+        shared_projects: shared_rows(state, share)?,
+    })
+}
+
+/// The `shared_projects` rows; `pub` for the headless bin.
+pub fn shared_rows(state: &AppState, share: &ShareState) -> Result<Vec<SummaryRow>, ApiError> {
     let dir = share.store.share_dir();
     let mut out = Vec::new();
     for s in share.store.list_shared()? {
@@ -625,13 +632,12 @@ pub fn list_shared(state: &AppState, share: &ShareState) -> Result<Value, ApiErr
         row.member_count = Some(live_member_count(dir, &s.share_id));
         out.push(row);
     }
-    to_value(&SharedProjectsListing {
-        shared_projects: out,
-    })
+    Ok(out)
 }
 
-/// The `received` rows: every `join`-materialized mirror plus the pending placeholders.
-fn received_rows(state: &AppState, share: &ShareState) -> Result<Vec<SummaryRow>, ApiError> {
+/// The `received` rows: every `join`-materialized mirror plus the pending placeholders;
+/// `pub` for the headless bin.
+pub fn received_rows(state: &AppState, share: &ShareState) -> Result<Vec<SummaryRow>, ApiError> {
     let dir = share.store.share_dir();
     let rec = received_dir(dir);
     let mut out = Vec::new();
@@ -650,8 +656,8 @@ fn received_rows(state: &AppState, share: &ShareState) -> Result<Vec<SummaryRow>
     Ok(out)
 }
 
-/// `GET /api/share/received` — every mirror's summary; `pub` for the headless bin.
-pub fn list_received(state: &AppState, share: &ShareState) -> Result<Value, ApiError> {
+/// `GET /api/share/received` — every mirror's summary.
+fn list_received(state: &AppState, share: &ShareState) -> Result<Value, ApiError> {
     to_value(&ReceivedListing {
         received: received_rows(state, share)?,
     })

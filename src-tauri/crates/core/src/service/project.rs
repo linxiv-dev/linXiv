@@ -10,14 +10,16 @@
 
 use std::collections::HashSet;
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
-use crate::models::{PaperDetails, ProjectDetails, ProjectIn, ProjectOut, ProjectUpdateIn, Status};
-use crate::storage::db::transaction;
+use crate::models::{PaperDetails, ProjectDetails, ProjectIn, ProjectUpdateIn, Status};
+use crate::service::project_ops::ProjectDelete;
+use crate::storage::db::{transaction, Now};
 pub use crate::storage::queries::project::Projects;
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
+use crate::storage::query::DbStatement;
 
 /// Single-project lookup key; an unset `project_fk` short-circuits to a None/no-op result.
 #[derive(Debug, Clone, Default)]
@@ -142,52 +144,6 @@ pub fn remove_project_tags(
 ) -> Result<Vec<String>> {
     require(conn, project_fk)?;
     tq::remove_project_tags(conn, project_fk, tags)
-}
-
-/// The single mapping point to the canonical wire shape (`models::ProjectOut`):
-/// resolves `source_fks` to source ids, renders `color` as `#rrggbb`. All three surfaces use it.
-pub fn to_out(conn: &Connection, p: ProjectDetails) -> Result<ProjectOut> {
-    let mut out = to_out_many(conn, vec![p])?;
-    out.pop()
-        .ok_or_else(|| CoreError::Internal("to_out_many dropped its input".into()))
-}
-
-/// Batched [`to_out`] for list paths: one lookup for all `source_fks`.
-/// Order and per-project semantics (input-order source_ids, dropped unknown fks) match `to_out`.
-pub fn to_out_many(conn: &Connection, projects: Vec<ProjectDetails>) -> Result<Vec<ProjectOut>> {
-    let mut seen = HashSet::new();
-    let all_fks: Vec<i64> = projects
-        .iter()
-        .flat_map(|p| p.source_fks.iter().copied())
-        .filter(|fk| seen.insert(*fk))
-        .collect();
-    let by_fk = crate::service::paper::source_ids_by_fk(conn, &all_fks)?;
-    projects
-        .into_iter()
-        .map(|p| {
-            let source_ids: Vec<String> = p
-                .source_fks
-                .iter()
-                .filter_map(|fk| by_fk.get(fk).cloned())
-                .collect();
-            Ok(ProjectOut {
-                id: p
-                    .id
-                    .ok_or_else(|| CoreError::Internal("Project has no id".into()))?,
-                name: p.name,
-                description: p.description,
-                color_hex: p.color.map(color_to_hex),
-                project_tags: p.project_tags,
-                paper_count: source_ids.len(),
-                source_ids,
-                status: p.status,
-                created_at: p.created_at,
-                updated_at: p.updated_at,
-                archived_at: p.archived_at,
-                share_id: p.share_id,
-            })
-        })
-        .collect()
 }
 
 /// Projects matching any combination of the `Projects` filter fields (with tags).
@@ -495,56 +451,18 @@ pub struct RemovedFromProjects {
     pub removed_from_projects: Vec<i64>,
 }
 
-/// Resolve a paper id (stripped) then delete its membership everywhere.
-/// `None` if the id is unknown.
-pub fn remove_paper_from_all_projects_by_id(
-    conn: &mut Connection,
-    source_id: &str,
-) -> Result<Option<Vec<i64>>> {
-    paperq::get_paper_root(conn, source_id.trim())?
-        .map(|root| pq::remove_paper_from_all_projects(conn, root.source_fk))
-        .transpose()
-}
-
 // ── Status transitions / trash ──────────────────────────────────────────────────
 
-/// Load fields and write the target status (+archived_at). Silent no-op if the
-/// project is absent or project_fk is unset.
-fn set_status(conn: &Connection, project: &Project, target: Status) -> Result<()> {
-    let Some(fk) = project.project_fk else {
-        return Ok(());
-    };
-    let Some(p) = pq::get_project(conn, fk, false)? else {
-        return Ok(());
-    };
-    let archived_at = match target {
-        Status::Archived | Status::Deleted => Some(Utc::now().naive_utc()),
-        Status::Active => None,
-    };
-    pq::update_project_fields(
-        conn,
-        fk,
-        &p.name,
-        &p.description,
-        p.color,
-        target,
-        archived_at,
-    )?;
-    Ok(())
-}
-
-/// Soft-delete (trash).
+/// Moves a project to the trash; a no-op if it is absent or `project_fk` is unset.
 pub fn delete(conn: &Connection, project: &Project) -> Result<()> {
-    set_status(conn, project, Status::Deleted)
-}
-
-/// Un-trash / un-archive.
-pub fn restore(conn: &Connection, project: &Project) -> Result<()> {
-    set_status(conn, project, Status::Active)
-}
-
-pub fn archive(conn: &Connection, project: &Project) -> Result<()> {
-    set_status(conn, project, Status::Archived)
+    if let Some(project_id) = project.project_fk {
+        ProjectDelete {
+            project_id,
+            now: Now,
+        }
+        .row(conn)?;
+    }
+    Ok(())
 }
 
 /// Guard for trash-only operations: the project must exist and be soft-deleted.
@@ -576,43 +494,6 @@ pub fn hard_delete(conn: &mut Connection, project: &Project) -> Result<()> {
     Ok(())
 }
 
-fn trashed() -> Projects {
-    Projects {
-        status: Some(Status::Deleted),
-        ..Default::default()
-    }
-}
-
-/// Soft-deleted projects, newest-trashed first (archived_at desc; rows with no
-/// timestamp sort last).
-pub fn list_deleted(conn: &Connection) -> Result<Vec<ProjectDetails>> {
-    let mut projects = pq::list_projects(conn, &trashed(), true)?;
-    projects.sort_by_key(|p| std::cmp::Reverse(p.archived_at));
-    fill_tags_bulk(conn, &mut projects)?;
-    Ok(projects)
-}
-
-/// Hard-delete projects trashed more than `days` days ago. Returns the count purged.
-pub fn purge_old(conn: &mut Connection, days: i64) -> Result<usize> {
-    let cutoff = Utc::now().naive_utc() - Duration::days(days);
-    let deleted = pq::list_projects(conn, &trashed(), false)?;
-    let old: Vec<i64> = deleted
-        .iter()
-        .filter(|p| p.archived_at.is_some_and(|a| a < cutoff))
-        .filter_map(|p| p.id)
-        .collect();
-    for fk in &old {
-        pq::hard_delete_project(conn, *fk)?;
-    }
-    Ok(old.len())
-}
-
-// ── Colour helpers ──────────────────────────────────────────────────────────────
-
-pub fn color_to_hex(color: i32) -> String {
-    format!("#{color:06x}")
-}
-
 pub fn color_from_hex(hex: &str) -> Result<i32> {
     i32::from_str_radix(hex.trim_start_matches('#'), 16)
         .map_err(|e| CoreError::Internal(format!("bad colour hex {hex:?}: {e}")))
@@ -621,6 +502,8 @@ pub fn color_from_hex(hex: &str) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::project_ops::{ProjectArchive, ProjectGet, ProjectList, ProjectRestore};
+    use crate::service::trash::TrashedProjects;
     use crate::test_support::db;
 
     fn setup() -> Connection {
@@ -706,10 +589,30 @@ mod tests {
         ));
     }
 
-    /// Pins the batched list path (bulk membership, bulk tags, to_out_many)
+    fn archive(conn: &Connection, project: &Project) -> Result<()> {
+        let project_id = project.project_fk.unwrap();
+        ProjectArchive {
+            project_id,
+            now: Now,
+        }
+        .row(conn)?;
+        Ok(())
+    }
+
+    fn restore(conn: &Connection, project: &Project) -> Result<()> {
+        let project_id = project.project_fk.unwrap();
+        ProjectRestore {
+            project_id,
+            now: Now,
+        }
+        .row(conn)?;
+        Ok(())
+    }
+
+    /// Pins the batched list path (bulk membership, bulk tags, the list op)
     /// against the single-project path for every field, per project.
     #[test]
-    fn get_many_and_to_out_many_match_single_paths() {
+    fn get_many_and_list_match_single_paths() {
         let mut conn = setup();
         let a = create(&mut conn, &pin("A", vec![11, 10], vec!["RL", "Vision"])).unwrap();
         let b = create(&mut conn, &pin("B", vec![10], vec![])).unwrap();
@@ -725,11 +628,11 @@ mod tests {
         assert_eq!(by_id(a).source_fks, vec![11, 10]); // insertion order kept
         assert_eq!(by_id(b).project_tags, Vec::<String>::new());
 
-        let singles: Vec<_> = many
-            .iter()
-            .map(|p| to_out(&conn, p.clone()).unwrap())
-            .collect();
-        let bulk = to_out_many(&conn, many).unwrap();
+        let single = |project_id| ProjectGet { project_id }.row(&conn).unwrap().unwrap();
+        let singles = [single(a), single(b)];
+        let bulk = ProjectList { status: None }.rows(&conn).unwrap();
+        assert_eq!(bulk[0].source_ids.len(), 2);
+        assert_eq!(bulk[0].project_tags, by_id(a).project_tags);
         assert_eq!(
             serde_json::to_value(&bulk).unwrap(),
             serde_json::to_value(&singles).unwrap()
@@ -1083,21 +986,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_paper_from_all_projects_by_id_resolves_or_none() {
-        let mut conn = setup();
-        let a = create(&mut conn, &pin("A", vec![10], vec![])).unwrap();
-        let b = create(&mut conn, &pin("B", vec![10], vec![])).unwrap();
-        let mut fks = remove_paper_from_all_projects_by_id(&mut conn, " arxiv:1 ")
-            .unwrap()
-            .unwrap();
-        fks.sort();
-        assert_eq!(fks, vec![a, b]);
-        assert!(remove_paper_from_all_projects_by_id(&mut conn, "unknown")
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
     fn list_deleted_orders_newest_first_and_purge_old() {
         let mut conn = setup();
         let p1 = create(&mut conn, &pin("Old", vec![], vec![])).unwrap();
@@ -1123,29 +1011,10 @@ mod tests {
         )
         .unwrap();
 
-        let deleted = list_deleted(&conn).unwrap();
+        let deleted = TrashedProjects.rows(&conn).unwrap();
         assert_eq!(deleted.len(), 2);
-        assert_eq!(deleted[0].id, Some(p2), "newest trashed first");
-        assert_eq!(deleted[1].id, Some(p1));
-
-        // purge_old removes only the backdated one.
-        assert_eq!(purge_old(&mut conn, 30).unwrap(), 1);
-        assert!(get(
-            &conn,
-            &Project {
-                project_fk: Some(p1)
-            }
-        )
-        .unwrap()
-        .is_none());
-        assert!(get(
-            &conn,
-            &Project {
-                project_fk: Some(p2)
-            }
-        )
-        .unwrap()
-        .is_some());
+        assert_eq!(deleted[0].project.id, p2, "newest trashed first");
+        assert_eq!(deleted[1].project.id, p1);
     }
 
     #[test]
@@ -1198,8 +1067,7 @@ mod tests {
         let conn = setup();
         assert!(get(&conn, &Project { project_fk: None }).unwrap().is_none());
         delete(&conn, &Project { project_fk: None }).unwrap();
-        restore(&conn, &Project { project_fk: None }).unwrap();
-        assert_eq!(color_to_hex(0x00ff00), "#00ff00");
+        assert_eq!(crate::models::color_to_hex(0x00ff00), "#00ff00");
         assert_eq!(color_from_hex("#00ff00").unwrap(), 0x00ff00);
     }
 

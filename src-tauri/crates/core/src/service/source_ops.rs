@@ -261,15 +261,11 @@ fn fetched(meta: PaperMetadata, stored: Option<String>) -> FetchedPaper {
 
 /// Resolve a DOI to paper metadata without saving it.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/doi/resolve", verb = resolve, run = resolve, remote = Provider,
+#[op(GET "/api/doi/resolve", verb = resolve, run = source::resolve_doi(required("doi", &p.doi)?).await, remote = Provider,
      alias(mcp = resolve_doi))]
 pub struct DoiResolve {
     /// The DOI, e.g. 10.1000/xyz.
     pub doi: String,
-}
-
-pub async fn resolve(_: Host, p: DoiResolve) -> Result<PaperMetadata> {
-    source::resolve_doi(required("doi", &p.doi)?).await
 }
 
 /// Resolve a DOI and save the paper; with `pdf_url`, also try that PDF (a miss never fails).

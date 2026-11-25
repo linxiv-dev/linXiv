@@ -11,7 +11,7 @@ use super::dto::{
     FORMAT_VERSION,
 };
 use crate::error::{CoreError, Result};
-use crate::models::PaperDetails;
+use crate::models::{color_to_hex, PaperDetails};
 use crate::service::{annotation, author, note, paper, project};
 
 /// Build the in-memory manifest for a project plus the list of
@@ -43,7 +43,7 @@ pub fn build_manifest(
         Vec::new()
     };
     // color 0 is treated as unset.
-    let color_hex = details.color.filter(|&c| c != 0).map(project::color_to_hex);
+    let color_hex = details.color.filter(|&c| c != 0).map(color_to_hex);
 
     let manifest = Manifest {
         format_version: FORMAT_VERSION,

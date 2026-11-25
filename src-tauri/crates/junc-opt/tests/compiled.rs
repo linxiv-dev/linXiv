@@ -83,6 +83,8 @@ struct ItemsOf {
 #[filter("instr(label, :part) > 0 AND label <> ':part'")]
 #[order_by("label COLLATE NOCASE DESC")]
 struct Holding<'a> {
+    #[skip]
+    _unused: bool,
     part: &'a str,
     #[limit]
     most: i64,
@@ -287,7 +289,15 @@ fn compiled_statements_run() {
     assert_eq!(labels, ["Ink", "pen"]);
 
     let holding = |part, most| -> Vec<<Holding as DbStatement>::Row> {
-        rows(&db, &Holding { part, most }, |r| r.try_into())
+        rows(
+            &db,
+            &Holding {
+                _unused: true,
+                part,
+                most,
+            },
+            |r| r.try_into(),
+        )
     };
     let row = |label: &str| (label.to_string(), "A".to_string());
     assert_eq!(holding("n", 9), [row("pen"), row("Ink")]);
