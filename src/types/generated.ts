@@ -762,7 +762,7 @@ export type GraphTag = {
    */
   key: string,
   /**
-   * `TAG.TAG`, the spelling the Tags page shows; a tag `list_all_tags` omits
+   * `TAG.TAG`, the spelling the Tags page shows; a tag `TagLabel` omits
    * (the reading-list marker) keeps the paper's own casing.
    */
   label: string,
@@ -2008,7 +2008,7 @@ export type SavedPdf = {
   source_fk: number,
   title: string,
   /**
-   * The paper's latest version, from `list_pdf_papers`.
+   * The paper's latest version, from `PdfList`.
    */
   version: number,
   size_bytes: number,
