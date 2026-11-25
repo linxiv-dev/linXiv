@@ -18,6 +18,8 @@ linxiv-core = { path = "../core" }
 # version pins the submodule's crate version: a submodule bump that changes
 # the p2p version without updating this spec fails resolution loudly.
 linxiv-p2p = { path = "../p2p", version = "0.2.0" }
+# As core pins it: one `Connection` type.
+rusqlite = "0.40"
 # CRDT engine, as core pins it.
 automerge = "0.11.0"
 autosurgeon = "0.13.0"

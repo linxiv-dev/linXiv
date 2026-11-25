@@ -634,7 +634,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let edit = crate::service::author_ops::AuthorUpdate {
+        let edit = crate::service::author::AuthorUpdate {
             author_id: alice_fk,
             full_name: None,
             first_name: None,

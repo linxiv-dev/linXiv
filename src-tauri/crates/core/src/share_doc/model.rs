@@ -3,6 +3,9 @@
 //! `NaiveDateTime` strings — automerge has no i32/date scalar.
 
 use autosurgeon::{Hydrate, Reconcile};
+use schemars::JsonSchema;
+use serde::Serialize;
+use ts_rs::TS;
 
 #[derive(Debug, Clone, PartialEq, Reconcile, Hydrate)]
 pub struct SharedProject {
@@ -37,19 +40,29 @@ pub struct SharedPaper {
     pub author_orcids: Vec<Option<String>>,
 }
 
-impl SharedPaper {
-    /// The per-paper wire summary `GET /api/share/received/{id}` sends: display
-    /// fields plus `has_pdf` in place of the blob ticket.
-    pub fn to_summary_value(&self) -> serde_json::Value {
-        serde_json::json!({
-            "source_id": self.source_id,
-            "version": self.version,
-            "title": self.title,
-            "summary": self.summary,
-            "authors": self.authors,
-            "tags": self.tags,
-            "has_pdf": self.pdf_blob.is_some(),
-        })
+/// A paper of a received share: display fields, and whether its PDF was shared.
+#[derive(Debug, Serialize, JsonSchema, TS)]
+pub struct ReceivedPaper {
+    pub source_id: String,
+    pub version: i64,
+    pub title: String,
+    pub summary: String,
+    pub authors: Vec<String>,
+    pub tags: Vec<String>,
+    pub has_pdf: bool,
+}
+
+impl From<SharedPaper> for ReceivedPaper {
+    fn from(p: SharedPaper) -> Self {
+        Self {
+            source_id: p.source_id,
+            version: p.version,
+            title: p.title,
+            summary: p.summary,
+            authors: p.authors,
+            tags: p.tags,
+            has_pdf: p.pdf_blob.is_some(),
+        }
     }
 }
 
@@ -148,7 +161,7 @@ mod tests {
             author_orcids: vec![None],
         };
         assert_eq!(
-            serde_json::to_string(&p.to_summary_value()).unwrap(),
+            serde_json::to_string(&ReceivedPaper::from(p)).unwrap(),
             r#"{"source_id":"arxiv:2401.00001","version":2,"title":"T","summary":"S","authors":["A"],"tags":["t"],"has_pdf":true}"#
         );
     }

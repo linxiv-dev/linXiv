@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use tar::Archive;
-use tokio::io::AsyncWriteExt;
 
 use crate::error::{CoreError, Result};
 use crate::sources::{arxiv, http};
@@ -284,80 +283,27 @@ fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result
 /// Matches `sources::download::MAX_PDF_BYTES` (200 MiB).
 const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 
-/// Stream `arxiv::get(url)` to `dest_dir/<filename>` atomically (tmp -> rename),
-/// refusing a body past `max_bytes`; the partial file is best-effort removed.
-async fn stream_to(
-    url: &str,
-    dest_dir: &Path,
-    filename: &str,
-    data_dir: &Path,
-    max_bytes: u64,
-) -> Result<PathBuf> {
+/// Save `arxiv::get(url)` as `dest_dir/<filename>`, whole or not at all.
+async fn stream_to(url: &str, dest_dir: &Path, filename: &str, data_dir: &Path) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dest_dir)
         .await
         .map_err(|e| CoreError::Internal(format!("mkdir {dest_dir:?}: {e}")))?;
-
-    let dest = dest_dir.join(filename);
-    let tmp = dest_dir.join(format!(".{filename}.{}.part", uuid::Uuid::new_v4()));
-    let out = stream_to_tmp(url, &tmp, &dest, data_dir, max_bytes).await;
-    if out.is_err() {
-        if let Err(e) = tokio::fs::remove_file(&tmp).await {
-            tracing::warn!("failed to remove partial download {tmp:?}: {e}");
-        }
-    }
-    out
-}
-
-async fn stream_to_tmp(
-    url: &str,
-    tmp: &Path,
-    dest: &Path,
-    data_dir: &Path,
-    max_bytes: u64,
-) -> Result<PathBuf> {
-    let mut resp = arxiv::get(url, data_dir).await?;
-    if !resp.status().is_success() {
-        return Err(CoreError::Upstream(format!(
-            "GET {url:?} -> HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
-
-    let mut file = tokio::fs::File::create(tmp)
-        .await
-        .map_err(|e| CoreError::Internal(format!("create {tmp:?}: {e}")))?;
-    // chunk() streams the body without pulling in a `futures` Stream dependency.
-    let mut written: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("stream {url:?}: {e}")))?
-    {
-        written += chunk.len() as u64;
-        if written > max_bytes {
-            return Err(CoreError::Upstream(format!(
-                "{url:?} exceeds the {max_bytes} byte download limit"
-            )));
-        }
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| CoreError::Internal(format!("write {tmp:?}: {e}")))?;
-    }
-    file.flush()
-        .await
-        .map_err(|e| CoreError::Internal(format!("flush {tmp:?}: {e}")))?;
-    drop(file);
-    tokio::fs::rename(tmp, dest)
-        .await
-        .map_err(|e| CoreError::Internal(format!("rename -> {dest:?}: {e}")))?;
-    Ok(dest.to_path_buf())
+    let resp = http::ok(arxiv::get(url, data_dir).await?, |r| {
+        format!("GET {url:?} -> HTTP {}", r.status().as_u16())
+    })?;
+    let over = CoreError::Upstream(format!(
+        "{url:?} exceeds the {MAX_DOWNLOAD_BYTES} byte download limit"
+    ));
+    let (dest, reading) = (dest_dir.join(filename), format!("stream {url:?}"));
+    http::save_body(resp, &dest, MAX_DOWNLOAD_BYTES, over, &reading).await?;
+    Ok(dest)
 }
 
 /// Download a paper's PDF into `dest_dir`. `pdf_url` is the arXiv PDF URL
 /// (`arxiv::get` rewrites the host to `export.arxiv.org`). Returns the path.
 pub async fn download_pdf(pdf_url: &str, dest_dir: &Path, data_dir: &Path) -> Result<PathBuf> {
     let filename = default_filename(pdf_url, "pdf");
-    stream_to(pdf_url, dest_dir, &filename, data_dir, MAX_DOWNLOAD_BYTES).await
+    stream_to(pdf_url, dest_dir, &filename, data_dir).await
 }
 
 /// Download a paper's TeX-source tarball into `dest_dir`. Derived from the PDF
@@ -365,7 +311,7 @@ pub async fn download_pdf(pdf_url: &str, dest_dir: &Path, data_dir: &Path) -> Re
 pub async fn download_source(pdf_url: &str, dest_dir: &Path, data_dir: &Path) -> Result<PathBuf> {
     let src_url = pdf_to_src(pdf_url);
     let filename = default_filename(pdf_url, "tar.gz");
-    stream_to(&src_url, dest_dir, &filename, data_dir, MAX_DOWNLOAD_BYTES).await
+    stream_to(&src_url, dest_dir, &filename, data_dir).await
 }
 
 /// Fetch a paper's arXiv TeX source and return the extracted, noise-stripped

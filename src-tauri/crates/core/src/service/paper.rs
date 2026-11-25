@@ -9,12 +9,11 @@
 
 use crate::error::{CoreError, Result};
 use crate::formats::pyrepr;
-use crate::models::{PaperDetails, PaperDetailsAll, PaperIn, PaperMetadata};
+use crate::models::{parse_date, PaperDetails, PaperDetailsAll, PaperIn, PaperMetadata};
 use crate::service::files;
 use crate::service::paper_ops::PaperFullTextPending;
 use crate::sources::{self, Ctx, FullText, SourceName};
 use crate::storage::db::list_to_sql;
-pub use crate::storage::queries::paper::PaperSort;
 use crate::storage::queries::{
     note as note_store, paper as store, project as proj_store, search as search_store,
 };
@@ -26,7 +25,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub use store::{DeletedPaperDetails, DoiVersionCandidate};
+pub use store::{
+    active_source_fks, deleted_source_ids, ensure_paper_root, existing_source_ids,
+    find_doi_version_candidates, get_full_text, get_paper_root,
+    get_papers_by_json_tag as get_papers_by_tag, get_papers_by_source_fks as get_by_source_fks,
+    get_source_id, list_papers, list_papers_sorted, mark_pdf_saved,
+    repair_paper as repair_paper_unvalidated, save_paper_metadata, set_has_pdf, set_pdf_path,
+    source_ids_by_fk, DeletedPaperDetails, DoiVersionCandidate, PaperSort,
+};
 
 // ── lookup query objects ─────────────────────────────────────────────────────
 
@@ -77,11 +83,6 @@ pub fn pdf_on_disk_name(source_id: &str, version: i64) -> String {
 
 // ── composed reads (no dedicated storage fn exists yet) ──────────────────────
 
-/// Exact PAPER version by PK.
-fn paper_by_id(conn: &Connection, paper_id: i64) -> Result<Option<PaperDetails>> {
-    store::get_paper_by_id(conn, paper_id)
-}
-
 /// Latest version for a root, composed: SOURCE_FK → SOURCE_ID → latest paper.
 fn paper_by_source_fk(conn: &Connection, source_fk: i64) -> Result<Option<PaperDetails>> {
     match store::get_source_id(conn, source_fk)? {
@@ -96,7 +97,7 @@ fn paper_by_source_fk(conn: &Connection, source_fk: i64) -> Result<Option<PaperD
 /// `Source` resolve to the latest version.
 pub fn get(conn: &Connection, paper: &PaperRef) -> Result<Option<PaperDetails>> {
     match paper {
-        PaperRef::Id(pid) => paper_by_id(conn, *pid),
+        PaperRef::Id(pid) => store::get_paper_by_id(conn, *pid),
         PaperRef::SourceFk(sfk) => paper_by_source_fk(conn, *sfk),
         PaperRef::Source { source_id, version } => {
             store::get_paper(conn, &canonical_source_id(conn, source_id), *version)
@@ -159,12 +160,6 @@ pub fn list_version_meta(
     Ok(Some((source_id, rows)))
 }
 
-/// Latest-version rows for the given paper roots (project export/share),
-/// filtered in SQL. Empty input → empty output.
-pub fn get_by_source_fks(conn: &Connection, source_fks: &[i64]) -> Result<Vec<PaperDetails>> {
-    store::get_papers_by_source_fks(conn, source_fks)
-}
-
 // ── writes ───────────────────────────────────────────────────────────────────
 
 /// Insert/update from the `PaperIn` DTO. Returns (source_id, version).
@@ -174,34 +169,22 @@ pub fn upsert(
     tags: Option<&[String]>,
 ) -> Result<(String, i64)> {
     let meta = PaperMetadata {
-        source_id: paper.source_id.clone().unwrap_or_default(),
         // version None or 0 → 1.
         version: paper.version.filter(|v| *v != 0).unwrap_or(1),
-        title: paper.title.clone(),
-        authors: paper.authors.clone().unwrap_or_default(),
-        published: paper.published,
-        updated: None,
-        summary: paper.summary.clone().unwrap_or_default(),
         category: paper.category.clone(),
-        categories: None,
         doi: paper.doi.clone(),
-        journal_ref: None,
-        comment: None,
         url: paper.url.clone(),
         tags: paper.tags.clone(),
         source: paper.source.clone(),
-        author_orcids: None,
+        ..PaperMetadata::new(
+            paper.source_id.clone().unwrap_or_default(),
+            &paper.title,
+            paper.authors.clone().unwrap_or_default(),
+            paper.published,
+            paper.summary.clone().unwrap_or_default(),
+        )
     };
     store::save_paper_metadata(conn, &meta, tags)
-}
-
-/// Persist one normalized record. Returns (source_id, version).
-pub fn save_paper_metadata(
-    conn: &mut Connection,
-    meta: &PaperMetadata,
-    tags: Option<&[String]>,
-) -> Result<(String, i64)> {
-    store::save_paper_metadata(conn, meta, tags)
 }
 
 /// Persist many normalized records in one transaction (all-or-nothing).
@@ -250,20 +233,9 @@ pub fn repair_paper(conn: &mut Connection, source_fk: i64, meta: &PaperMetadata)
     store::repair_paper(conn, source_fk, &validate_repair(meta)?, Some("repair"))
 }
 
-/// [`repair_paper`] minus normalization/validation — archive import replays
-/// already-stored metadata not held to the front-door input rules. No
-/// PAPER_REPAIRS trail: a row per imported paper would drown the ledger.
-pub fn repair_paper_unvalidated(
-    conn: &mut Connection,
-    source_fk: i64,
-    meta: &PaperMetadata,
-) -> Result<()> {
-    store::repair_paper(conn, source_fk, meta, None)
-}
-
 /// Parse a user-supplied `published` date for Paper Repair.
 pub fn parse_published(s: &str) -> Result<NaiveDate> {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+    parse_date(s)
         .map_err(|_| CoreError::Validation(format!("Invalid date {}; use YYYY-MM-DD", pyrepr(s))))
 }
 
@@ -308,22 +280,19 @@ impl RepairFields {
         source: Option<String>,
     ) -> Result<PaperMetadata> {
         Ok(PaperMetadata {
-            source_id,
             version,
-            title: self.title,
-            authors: self.authors,
-            published: parse_published(&self.published)?,
-            updated: None,
-            summary: self.summary,
             category: self.category,
-            categories: None,
             doi: self.doi,
-            journal_ref: None,
-            comment: None,
             url: self.url,
             tags: self.tags,
             source,
-            author_orcids: None,
+            ..PaperMetadata::new(
+                source_id,
+                self.title,
+                self.authors,
+                parse_published(&self.published)?,
+                self.summary,
+            )
         })
     }
 }
@@ -411,7 +380,7 @@ pub(crate) fn resolve_source_id(conn: &Connection, paper: &PaperRef) -> Result<O
     match paper {
         PaperRef::Source { source_id, .. } => Ok(Some(canonical_source_id(conn, source_id))),
         PaperRef::SourceFk(sfk) => store::get_source_id(conn, *sfk),
-        PaperRef::Id(pid) => Ok(paper_by_id(conn, *pid)?.map(|p| p.source_id)),
+        PaperRef::Id(pid) => Ok(store::get_paper_by_id(conn, *pid)?.map(|p| p.source_id)),
     }
 }
 
@@ -469,77 +438,16 @@ pub fn list_deleted(conn: &Connection) -> Result<Vec<DeletedPaperDetails>> {
     Ok(papers)
 }
 
-/// Which of `source_ids` (namespaced) are already in the library.
-pub fn existing_source_ids(conn: &Connection, source_ids: &[String]) -> Result<Vec<String>> {
-    store::existing_source_ids(conn, source_ids)
-}
-
-/// Which of `source_ids` are soft-deleted — the batched sibling of the
-/// single-id `store::is_paper_deleted` check.
-pub fn deleted_source_ids(
-    conn: &Connection,
-    source_ids: &[String],
-) -> Result<std::collections::HashSet<String>> {
-    store::deleted_source_ids(conn, source_ids)
-}
-
 // ── multi-paper reads ────────────────────────────────────────────────────────
 
-/// Latest-version (default) paper rows, with optional exact-category filter and
-/// limit/offset.
-pub fn list_papers(
-    conn: &Connection,
-    latest_only: bool,
-    limit: Option<i64>,
-    offset: i64,
-    category: Option<&str>,
-) -> Result<Vec<PaperDetails>> {
-    store::list_papers(conn, latest_only, limit, offset, category)
-}
-
-/// `list_papers` under a caller-chosen ordering (the Library page's sort).
-/// `project` narrows to that project's papers, filtered in SQL.
-pub fn list_papers_sorted(
-    conn: &Connection,
-    latest_only: bool,
-    limit: Option<i64>,
-    offset: i64,
-    category: Option<&str>,
-    project: Option<i64>,
-    sort: PaperSort,
-    desc: bool,
-) -> Result<Vec<PaperDetails>> {
-    store::list_papers_sorted(
-        conn,
-        latest_only,
-        limit,
-        offset,
-        category,
-        project,
-        sort,
-        desc,
-    )
-}
-
-/// Latest papers whose JSON tags include `label`, case-insensitively. Order:
-/// published DESC (undated last), then paper_id DESC for determinism.
-pub fn get_papers_by_tag(conn: &Connection, label: &str) -> Result<Vec<PaperDetails>> {
-    store::get_papers_by_json_tag(conn, label)
-}
-
 // ── root / id helpers ────────────────────────────────────────────────────────
-
-/// Insert PAPER_ROOTS row if absent (reactivating if soft-deleted). Returns SOURCE_FK.
-pub fn ensure_paper_root(conn: &mut Connection, source_id: &str) -> Result<i64> {
-    store::ensure_paper_root(conn, source_id)
-}
 
 /// Namespaces a user-typed bare id could belong to, tried in order: each source's
 /// by rank, then local.
 fn id_prefixes() -> impl Iterator<Item = &'static str> {
     sources::all()
         .iter()
-        .map(|s| s.id_prefix())
+        .map(|s| s.id_prefix)
         .chain([crate::models::LOCAL_ID_PREFIX])
 }
 
@@ -608,20 +516,6 @@ pub fn resolve_source_fk(conn: &Connection, source_id: &str) -> Result<i64> {
         .ok_or(CoreError::PaperNotFound(sid))
 }
 
-/// PAPER_ROOTS row for a source_id, or None — the Option-returning sibling of
-/// [`resolve_source_fk`] for callers that treat an unknown paper as empty, not 404.
-pub fn get_paper_root(conn: &Connection, source_id: &str) -> Result<Option<store::PaperRoot>> {
-    store::get_paper_root(conn, source_id)
-}
-
-/// SOURCE_ID -> SOURCE_FK for many ids in one pass; soft-deleted roots absent.
-pub fn active_source_fks(
-    conn: &Connection,
-    source_ids: &[String],
-) -> Result<std::collections::HashMap<String, i64>> {
-    store::active_source_fks(conn, source_ids)
-}
-
 /// (canonical source_id, concrete version, stored custom PDF_PATH) for one
 /// (source_id, version) — key resolution and `None` as in `get`'s `Source` arm.
 pub fn pdf_ref(
@@ -643,45 +537,7 @@ pub fn pdf_custom_path(
     Ok(pdf_ref(conn, source_id, version)?.and_then(|(_, _, path)| path))
 }
 
-/// SOURCE_ID for a SOURCE_FK, or None.
-pub fn get_source_id(conn: &Connection, source_fk: i64) -> Result<Option<String>> {
-    store::get_source_id(conn, source_fk)
-}
-
-/// SOURCE_FK → SOURCE_ID map (nonexistent fks absent) — the batched sibling of
-/// `get_source_id` for callers resolving many rows in one pass.
-pub fn source_ids_by_fk(
-    conn: &Connection,
-    source_fks: &[i64],
-) -> Result<std::collections::HashMap<i64, String>> {
-    store::source_ids_by_fk(conn, source_fks)
-}
-
-/// Other paper roots sharing this one's DOI — likely the same work resolved by
-/// a different source, for a "these look like the same paper" suggestion.
-pub fn find_doi_version_candidates(
-    conn: &Connection,
-    source_fk: i64,
-) -> Result<Vec<DoiVersionCandidate>> {
-    store::find_doi_version_candidates(conn, source_fk)
-}
-
 // ── PDF / full-text setters ──────────────────────────────────────────────────
-
-/// Set HAS_PDF for one version.
-pub fn set_has_pdf(conn: &Connection, source_id: &str, version: i64, has: bool) -> Result<()> {
-    store::set_has_pdf(conn, source_id, version, has)
-}
-
-/// Set PDF_PATH for one version, or every version when `version` is None/0.
-pub fn set_pdf_path(
-    conn: &Connection,
-    source_id: &str,
-    path: &str,
-    version: Option<i64>,
-) -> Result<()> {
-    store::set_pdf_path(conn, source_id, path, version)
-}
 
 /// Delete every version's local PDF, clearing HAS_PDF/PDF_PATH as it goes;
 /// `Ok(false)` stops at the first file outside the managed dir, earlier flags
@@ -705,16 +561,6 @@ pub fn delete_saved_pdfs(conn: &Connection, pdf_dir: &Path, source_id: &str) -> 
     Ok(true)
 }
 
-/// Atomically record PDF_PATH and set HAS_PDF=1 for one version.
-pub fn mark_pdf_saved(
-    conn: &mut Connection,
-    source_id: &str,
-    path: &str,
-    version: i64,
-) -> Result<()> {
-    store::mark_pdf_saved(conn, source_id, path, version)
-}
-
 /// Store extracted full text + refresh the FTS index for one version.
 /// `PaperNotFound` if the version no longer resolves (deleted mid-fetch).
 pub fn set_full_text(
@@ -729,12 +575,6 @@ pub fn set_full_text(
     store::set_full_text(conn, source_id, version, Some(full_text))
 }
 
-/// One active version's stored TeX body, `None` when the version isn't stored
-/// (or the root is trashed). The full-text-diff endpoint is the caller.
-pub fn get_full_text(conn: &Connection, source_id: &str, version: i64) -> Result<Option<String>> {
-    store::get_full_text(conn, source_id, version)
-}
-
 /// The URL a full-text fetch starts from, or an error naming why there is none.
 /// Pure. The source is judged by the `source_id` namespace, not
 /// `PAPER_META.PROVIDER` (blank on some import paths).
@@ -742,36 +582,36 @@ pub fn source_fetch_url(paper: &PaperDetails) -> Result<&str> {
     full_text_source(paper).map(|(_, _, url)| url)
 }
 
-fn full_text_source(paper: &PaperDetails) -> Result<(SourceName, &'static dyn FullText, &str)> {
+fn full_text_source(paper: &PaperDetails) -> Result<(SourceName, &'static FullText, &str)> {
     let id = &paper.source_id;
     let own = sources::of_id(id);
     let Some((source, text)) = full_text_sources().find(|(s, _)| own == Some(*s)) else {
-        let labels: Vec<&str> = full_text_sources().map(|(s, _)| s.label()).collect();
+        let labels: Vec<&str> = full_text_sources().map(|(s, _)| s.label).collect();
         return Err(CoreError::BadRequest(format!(
             "Full text is only published by {}; {id} is not from there",
             labels.join(", ")
         )));
     };
     let url = paper.url.as_deref().unwrap_or_default();
-    if !url.contains(text.url_marker()) {
+    if !url.contains(text.url_marker) {
         return Err(CoreError::BadRequest(format!(
             "{id} has no {} PDF URL to fetch full text from",
-            source.label()
+            source.label
         )));
     }
     Ok((source, text, url))
 }
 
-fn full_text_sources() -> impl Iterator<Item = (SourceName, &'static dyn FullText)> {
+fn full_text_sources() -> impl Iterator<Item = (SourceName, &'static FullText)> {
     sources::all()
         .iter()
-        .filter_map(|s| Some((*s, s.full_text()?)))
+        .filter_map(|s| Some((*s, s.full_text.as_ref()?)))
 }
 
 /// Id prefix and URL marker of every source with full text.
 pub(crate) fn full_text_served() -> String {
     let served: Vec<_> = full_text_sources()
-        .map(|(s, t)| (s.id_prefix(), t.url_marker()))
+        .map(|(s, t)| (s.id_prefix, t.url_marker))
         .collect();
     list_to_sql(&served)
 }
@@ -816,7 +656,7 @@ pub async fn fetch_full_text(
         data_dir: data_dir.to_path_buf(),
         ..crate::service::source::ctx(source)
     };
-    let text = text.fetch(cx, url.to_string()).await?;
+    let text = (text.fetch)(cx, url.to_string()).await?;
     Ok(FetchedFullText {
         source_id: paper.source_id.clone(),
         version: paper.version,
@@ -951,22 +791,20 @@ mod tests {
 
     fn meta(source_id: &str, version: i64, category: &str, tags: &[&str]) -> PaperMetadata {
         PaperMetadata {
-            source_id: source_id.into(),
             version,
-            title: format!("T{version}"),
-            authors: vec!["Alice".into(), "Bob".into()],
-            published: NaiveDate::from_ymd_opt(2024, 1, version as u32).unwrap(),
-            updated: None,
-            summary: "sum".into(),
             category: Some(category.into()),
             categories: Some(vec![category.into()]),
             doi: Some("10.1/x".into()),
-            journal_ref: None,
-            comment: None,
             url: Some("http://x".into()),
             tags: Some(tags.iter().map(|t| t.to_string()).collect()),
             source: Some("arxiv".into()),
-            author_orcids: None,
+            ..PaperMetadata::new(
+                source_id,
+                format!("T{version}"),
+                vec!["Alice".into(), "Bob".into()],
+                NaiveDate::from_ymd_opt(2024, 1, version as u32).unwrap(),
+                "sum",
+            )
         }
     }
 

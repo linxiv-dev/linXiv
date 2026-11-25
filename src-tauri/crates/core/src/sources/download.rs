@@ -2,26 +2,14 @@
 //! redirect re-check per hop, content-type + size cap, atomic tmp→dest rename.
 //! Plan §5.4. DI: the caller passes the managed dest path — nothing reads config.
 
-use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use reqwest::header::{CONTENT_TYPE, LOCATION};
 use reqwest::Url;
 
 use crate::error::{CoreError, Result};
-
-/// Deletes its path on drop unless disarmed (`guard.0 = None`) — so any error
-/// after the temp file is created removes it.
-struct TmpGuard(Option<PathBuf>);
-impl Drop for TmpGuard {
-    fn drop(&mut self) {
-        if let Some(p) = &self.0 {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
+use crate::sources::http;
 
 /// Fixed SSRF/memory ceiling on one download.
 const MAX_PDF_BYTES: u64 = 200 * 1024 * 1024;
@@ -51,7 +39,7 @@ pub async fn download_pdf(dest: &Path, url: &str, configured_max_bytes: u64) -> 
 fn build_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(crate::sources::http::USER_AGENT)
+        .user_agent(http::USER_AGENT)
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| CoreError::Internal(format!("http client build failed: {e}")))
@@ -73,7 +61,7 @@ async fn fetch_to_dest(
         Url::parse(url).map_err(|e| CoreError::BadRequest(format!("Invalid URL: {e}")))?;
     let mut hops = 0u32;
 
-    let mut resp = loop {
+    let resp = loop {
         let scheme = current.scheme();
         if scheme != "http" && scheme != "https" {
             return Err(CoreError::Validation(format!(
@@ -112,12 +100,7 @@ async fn fetch_to_dest(
 
     // Non-2xx is an error, not a body: a 4xx/5xx error page served with a
     // pdf/octet content-type must not be saved as a corrupt "PDF".
-    if !resp.status().is_success() {
-        return Err(CoreError::Upstream(format!(
-            "download failed: HTTP {}",
-            resp.status()
-        )));
-    }
+    let resp = http::ok(resp, |r| format!("download failed: HTTP {}", r.status()))?;
 
     // Content-Type: reject a present type that isn't a PDF/octet-stream (empty → allowed).
     let ct_main = resp
@@ -135,63 +118,17 @@ async fn fetch_to_dest(
     }
 
     // Declared Content-Length over the cap → reject before streaming a byte.
-    if let Some(declared) = resp
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        if declared > max_bytes {
-            return Err(CoreError::Validation(format!(
-                "File too large ({declared} bytes; {max_bytes} byte allowance left)."
-            )));
-        }
+    if let Some(declared) = resp.content_length().filter(|n| *n > max_bytes) {
+        return Err(CoreError::Validation(format!(
+            "File too large ({declared} bytes; {max_bytes} byte allowance left)."
+        )));
     }
 
-    // Stream into a sibling temp file under dest's dir, then atomically rename.
-    // Any error after creation drops the guard → temp removed.
-    let parent = dest
-        .parent()
-        .ok_or_else(|| CoreError::Internal("dest has no parent dir".into()))?;
-    let tmp_path = parent.join(tmp_name());
-    let mut file = std::fs::File::create(&tmp_path)
-        .map_err(|e| CoreError::Internal(format!("tmp create failed: {e}")))?;
-    let mut guard = TmpGuard(Some(tmp_path.clone()));
-
-    let mut total: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("download read failed: {e}")))?
-    {
-        total += chunk.len() as u64;
-        if total > max_bytes {
-            return Err(CoreError::Validation(format!(
-                "Download exceeded the {max_bytes} byte allowance left under the size limits."
-            )));
-        }
-        file.write_all(&chunk)
-            .map_err(|e| CoreError::Internal(format!("write failed: {e}")))?;
-    }
-    file.flush()
-        .map_err(|e| CoreError::Internal(format!("flush failed: {e}")))?;
-    drop(file); // close before rename (matters on Windows; harmless on unix)
-    std::fs::rename(&tmp_path, dest)
-        .map_err(|e| CoreError::Internal(format!("atomic rename failed: {e}")))?;
-    guard.0 = None;
+    let over = CoreError::Validation(format!(
+        "Download exceeded the {max_bytes} byte allowance left under the size limits."
+    ));
+    http::save_body(resp, dest, max_bytes, over, "download read failed").await?;
     Ok(dest.to_path_buf())
-}
-
-/// Unique sibling temp filename. pid + monotonic-ish nanos + a process-local counter — no rng
-/// crate needed, collision-proof for one process's downloads.
-fn tmp_name() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!(".dl-{}-{}-{}.tmp", std::process::id(), nanos, n)
 }
 
 /// True iff `url`'s host resolves *only* to public addresses. IP-literal hosts are checked

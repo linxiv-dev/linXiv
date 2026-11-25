@@ -6,17 +6,6 @@ use crate::models::NoteDetails;
 use crate::storage::db::{list_to_sql, Now};
 use crate::storage::query::DbStatement;
 
-#[derive(Select)]
-#[table("NOTE")]
-#[row(NoteDetails)]
-#[filter(":all_projects OR PROJECT_FK IS :project_fk")]
-#[order_by("CREATED_AT")]
-struct NotesOfPaper {
-    source_fk: i64,
-    all_projects: bool,
-    project_fk: Option<i64>,
-}
-
 #[derive(Insert)]
 #[table("NOTE")]
 #[set("CREATED_AT", ":now")]
@@ -47,12 +36,6 @@ struct IdsOfUuids {
     uuids: String,
 }
 
-#[derive(Select)]
-#[table("NOTE")]
-#[row(NoteDetails)]
-#[order_by("CREATED_AT")]
-struct AllNotes;
-
 /// `instr`, not LIKE: NOTE has BLOB affinity, and instr searches blob and text
 /// rows alike.
 #[derive(Select)]
@@ -66,20 +49,14 @@ struct NotesContaining<'a> {
     project_fk: Option<i64>,
 }
 
+/// A project's notes by paper, or (None) the library's project-less ones by age.
 #[derive(Select)]
 #[table("NOTE")]
 #[row(NoteDetails)]
-#[order_by("CREATED_AT")]
-struct NotesOfVersion {
-    paper_id_fk: i64,
-}
-
-#[derive(Select)]
-#[table("NOTE")]
-#[row(NoteDetails)]
-#[order_by("SOURCE_FK", "CREATED_AT")]
-struct NotesOfProject {
-    project_fk: i64,
+#[filter("PROJECT_FK IS :project_fk")]
+#[order_by("CASE WHEN :project_fk IS NOT NULL THEN SOURCE_FK END", "CREATED_AT")]
+pub struct NotesOfProject {
+    pub project_fk: Option<i64>,
 }
 
 #[derive(Select)]
@@ -101,25 +78,6 @@ struct PapersWithNotesLike<'a> {
     pattern: &'a str,
     #[limit]
     limit: i64,
-}
-
-/// Notes for a paper, 3-way scoped:
-///   * `all_projects` true    → SOURCE_FK only (library + all projects)
-///   * `project_id` Some(id)  → `PROJECT_FK = id`
-///   * `project_id` None      → `PROJECT_FK IS NULL` (library notes only)
-/// `all_projects` is a DISTINCT branch, not `project_id = None`. CREATED_AT ASC.
-pub fn get_notes(
-    conn: &Connection,
-    source_fk: i64,
-    project_id: Option<i64>,
-    all_projects: bool,
-) -> Result<Vec<NoteDetails>> {
-    NotesOfPaper {
-        source_fk,
-        all_projects,
-        project_fk: project_id,
-    }
-    .rows(conn)
 }
 
 /// Just one note's content — for frontmatter checks that never need the hydrated
@@ -174,11 +132,6 @@ pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
     Ok(!ids_by_uuid(conn, &[uuid.to_owned()])?.is_empty())
 }
 
-/// Every note, CREATED_AT ASC.
-pub fn list_all_notes(conn: &Connection) -> Result<Vec<NoteDetails>> {
-    AllNotes.rows(conn)
-}
-
 /// Notes whose body contains `needle` (optionally project-scoped), CREATED_AT ASC.
 /// A prefilter — callers must still verify the match exactly.
 pub fn list_notes_containing(
@@ -191,16 +144,6 @@ pub fn list_notes_containing(
         project_fk: project_id,
     }
     .rows(conn)
-}
-
-/// Notes pinned to a specific paper version (PAPER_ID_FK), CREATED_AT ASC.
-pub fn get_notes_by_paper_id(conn: &Connection, paper_id_fk: i64) -> Result<Vec<NoteDetails>> {
-    NotesOfVersion { paper_id_fk }.rows(conn)
-}
-
-/// All notes in a project, SOURCE_FK ASC then CREATED_AT ASC.
-pub fn get_project_notes(conn: &Connection, project_fk: i64) -> Result<Vec<NoteDetails>> {
-    NotesOfProject { project_fk }.rows(conn)
 }
 
 /// Escape LIKE wildcards so a literal query matches literally
@@ -224,7 +167,8 @@ pub fn search_notes_source_fks(conn: &Connection, query: &str, limit: i64) -> Re
 
 #[cfg(test)]
 mod tests {
-    use crate::service::note_ops::{NoteGet, NoteUpdate};
+    use crate::service::note::{NoteGet, NoteList, NoteUpdate};
+    use crate::storage::query::DbCommand;
 
     fn get_note(conn: &Connection, note_id: i64) -> Result<Option<NoteDetails>> {
         NoteGet { note_id }.row(conn)
@@ -252,7 +196,7 @@ mod tests {
     use chrono::NaiveDate;
 
     #[test]
-    fn get_notes_scopes_by_project_and_maps_fields() {
+    fn notes_scope_by_project_and_map_fields() {
         let conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();
 
@@ -288,18 +232,18 @@ mod tests {
         )
         .unwrap();
 
-        // Unscoped: only the PROJECT_FK IS NULL note.
-        let lib = get_notes(&conn, 1, None, false).unwrap();
+        // Library: only the PROJECT_FK IS NULL note.
+        let lib = NotesOfProject { project_fk: None }.rows(&conn).unwrap();
         assert_eq!(lib.len(), 1);
         assert_eq!(lib[0].title, "lib");
         assert_eq!(lib[0].project_id, None);
 
-        // all_projects: both the library and the project note (SOURCE_FK only).
-        let all = get_notes(&conn, 1, None, true).unwrap();
-        assert_eq!(all.len(), 2);
-
         // Project-scoped: only the matching project's note, fields mapped through.
-        let proj = get_notes(&conn, 1, Some(10), false).unwrap();
+        let proj = NotesOfProject {
+            project_fk: Some(10),
+        }
+        .rows(&conn)
+        .unwrap();
         assert_eq!(proj.len(), 1);
         let n = &proj[0];
         assert_eq!(n.source_fk, 1);
@@ -391,14 +335,21 @@ mod tests {
         create_note(&conn, src, Some(100), None, "b", "y", None).unwrap();
         create_note(&conn, src2, None, Some(proj), "c", "z", None).unwrap();
 
-        assert_eq!(list_all_notes(&conn).unwrap().len(), 3);
+        let all = NoteList {
+            source_id: None,
+            project_id: None,
+        }
+        .rows(&conn)
+        .unwrap();
+        assert_eq!(all.len(), 3);
 
-        let pinned = get_notes_by_paper_id(&conn, 100).unwrap();
+        let pinned: Vec<_> = all.iter().filter(|n| n.paper_id_fk == Some(100)).collect();
         assert_eq!(pinned.len(), 1);
         assert_eq!(pinned[0].title, "b");
 
         // project notes ordered SOURCE_FK ASC then CREATED_AT ASC.
-        let pn = get_project_notes(&conn, proj).unwrap();
+        let project_fk = Some(proj);
+        let pn = NotesOfProject { project_fk }.rows(&conn).unwrap();
         assert_eq!(pn.len(), 2);
         assert_eq!(pn[0].source_fk, src);
         assert_eq!(pn[1].source_fk, src2);

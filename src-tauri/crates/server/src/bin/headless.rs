@@ -1,6 +1,6 @@
 //! Headless linXiv node (containerized / self-hosted): the full `/api/*` router
-//! over HTTP — share routes included — plus the iroh share node, the background
-//! sync, and `/api/status`, `/api/relay-access`, `/api/admin/*`, `/admin`, `/mcp`.
+//! over HTTP, plus the iroh share node, the background sync, `/mcp`, and the ops
+//! only this bin has (status, the admin page and its routes, the relay's check).
 //!
 //! Auth: `LINXIV_API_TOKEN` gates every request but `GET /admin` behind
 //! `Authorization: Bearer <token>`. Fail-closed: a non-loopback
@@ -17,46 +17,93 @@ use std::time::{Duration, Instant};
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
+    http::{HeaderMap, StatusCode},
+    response::Response,
     routing::any,
     Router,
 };
 
 use base64::Engine;
+use clap::Args;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
+use ts_rs::TS;
 
-use linxiv_core::service::{db_admin, feed_ops};
+use linxiv_core::error::{CoreError, Result};
+use linxiv_core::op::{op_state, register_op, FileOut, Host, Op};
+use linxiv_core::service::{db_admin, feed};
 use linxiv_core::storage::ImportReport;
-use linxiv_server::http::{self, detail, json, MAX_BODY};
+use linxiv_server::http::{self, detail, MAX_BODY};
 use linxiv_server::remote_query::{
-    self, load_members, relay_allow, save_members, valid_endpoint_id, Member, Role, TransferLog,
+    self, load_members, relay_allow, save_members, valid_endpoint_id, Member, Role, TransferEntry,
+    TransferLog,
 };
 use linxiv_server::route::share::ShareState;
-use linxiv_server::route::{route, share, ApiRequest};
+use linxiv_server::route::{reply, share};
 use linxiv_server::state::AppState;
 use linxiv_server::{full_text_worker, journal, p2p_config, share_sync};
 
-/// Static admin page. Secretless, so served without auth at `GET /admin`;
-/// its calls carry the token from sessionStorage.
+/// Static admin page. Secretless, so served without auth; its calls carry the token
+/// from sessionStorage.
 const ADMIN_HTML: &str = include_str!("../headless_admin.html");
 
 #[derive(Clone)]
 struct Ctx {
-    state: Arc<AppState>,
-    share: Arc<ShareState>,
+    /// Its host has the [`ShareState`] and the [`Node`].
+    state: AppState,
     /// The op tools over MCP, at `/mcp`.
     mcp: linxiv_mcp::http::Service,
     /// Bearer token; `None` only on loopback. `GET /admin` is exempt.
     token: Option<Arc<str>>,
-    /// Process start, for `uptime_secs` in `GET /api/status`.
+}
+
+impl Ctx {
+    fn new(
+        library: AppState,
+        share: Arc<ShareState>,
+        node: Arc<Node>,
+        token: Option<Arc<str>>,
+    ) -> Self {
+        let state = library.with(share).with(node);
+        Self {
+            mcp: linxiv_mcp::http::service(state.host(), share_sync::nudge_write),
+            state,
+            token,
+        }
+    }
+
+    /// What the op of a request with these headers runs on.
+    fn request_state(&self, headers: &HeaderMap) -> AppState {
+        let id = headers
+            .get("x-iroh-nodeid")
+            .or_else(|| headers.get("x-iroh-endpoint-id"))
+            .and_then(|v| v.to_str().ok());
+        let peer = RelayPeer(id.map(str::to_owned));
+        self.state.clone().with(Arc::new(peer))
+    }
+}
+
+/// What this bin's ops reach, besides the library and the share node.
+struct Node {
     started: Instant,
     /// Relay access log + serialization of member-list file writes.
     /// ponytail: one Mutex around list+log; split if relay checks ever contend.
-    relay: Arc<Mutex<RelayLog>>,
+    relay: Mutex<RelayLog>,
     /// Byte-lane transfer outcomes (Remote Query Mode PDF lane).
-    transfers: Arc<Mutex<TransferLog>>,
+    transfers: Mutex<TransferLog>,
+}
+
+op_state!(Node);
+
+impl Node {
+    fn new(relay_log: std::path::PathBuf) -> Self {
+        Self {
+            started: Instant::now(),
+            relay: Mutex::new(RelayLog::open(relay_log)),
+            transfers: Mutex::new(TransferLog::default()),
+        }
+    }
 }
 
 /// Seed `p2p_relay_url` / `p2p_relay_auth_token` from `LINXIV_P2P_RELAY_URL` /
@@ -78,7 +125,7 @@ fn seed_relay_from_env() {
     if !blank(&settings, "p2p_relay_url") {
         return;
     }
-    let mut apply = || -> linxiv_core::error::Result<()> {
+    let mut apply = || -> Result<()> {
         settings.set("p2p_relay_url", url.clone().into())?;
         let token = std::env::var("LINXIV_P2P_RELAY_TOKEN").unwrap_or_default();
         if !token.is_empty() && blank(&settings, "p2p_relay_auth_token") {
@@ -100,11 +147,13 @@ async fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    let started = Instant::now();
     let data_dir = linxiv_core::config::init_data_dir().expect("init data dir");
     eprintln!("linxiv headless: data dir {}", data_dir.display());
     seed_relay_from_env();
-    let state = Arc::new(AppState::new().expect("init app state"));
+    let node = Arc::new(Node::new(data_dir.join("relay_access_log.jsonl")));
+    // For the loops and the API installed on the share node: without the share state, which
+    // holds that API and so would hold itself.
+    let library = AppState::new().expect("init app state");
     // Keychain access is sync (and absent in containers, where the
     // LINXIV_P2P_PASSPHRASE fallback applies) — keep it off the async runtime.
     let dek = tokio::task::spawn_blocking(p2p_config::p2p_dek)
@@ -113,6 +162,7 @@ async fn main() {
     let (share_state, node_bound) = share::startup_share_state(dek)
         .await
         .expect("init share state");
+    let share = Arc::new(share_state);
     let addr = std::env::var("LINXIV_HTTP_ADDR").unwrap_or_else(|_| "127.0.0.1:8000".into());
     let token: Option<Arc<str>> = std::env::var("LINXIV_API_TOKEN")
         .ok()
@@ -131,32 +181,22 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let ctx = Ctx {
-        mcp: linxiv_mcp::http::service(state.host(), share_sync::nudge_write),
-        state,
-        share: Arc::new(share_state),
-        token,
-        started,
-        relay: Arc::new(Mutex::new(RelayLog::open(
-            data_dir.join("relay_access_log.jsonl"),
-        ))),
-        transfers: Arc::new(Mutex::new(TransferLog::default())),
-    };
-    if node_bound && ctx.share.mark_sync_started() {
-        spawn_interval_sync(&ctx);
+    let ctx = Ctx::new(library.clone(), share.clone(), node.clone(), token);
+    if node_bound && share.mark_sync_started() {
+        tokio::spawn(share_sync::interval_sync(library.host(), share.clone()));
     }
+    let library = Arc::new(library);
     // Unconditional: history/undo must journal even with the p2p node unbound.
-    linxiv_server::journal::spawn_journal_loop(ctx.state.clone());
-    install_remote_query(&ctx).await;
+    journal::spawn_journal_loop(library.clone());
+    install_remote_query(library.clone(), &share, node).await;
     // Idles until `full_text_worker_enabled` is switched on, same as the app.
-    full_text_worker::spawn_headless(ctx.state.clone());
-    spawn_feed_poll(ctx.state.clone());
+    full_text_worker::spawn_headless(library.clone());
+    spawn_feed_poll(library);
     // An always-on node on a laptop/desktop must not suspend out from under
     // its peers.
     #[cfg(target_os = "linux")]
     let _sleep_inhibitor = inhibit_sleep().await;
 
-    let share = ctx.share.clone();
     let auth = if ctx.token.is_some() {
         "bearer auth"
     } else {
@@ -276,38 +316,26 @@ fn check_auth(ctx: &Ctx, req: &Request) -> Option<Response> {
 /// Remote Query Mode: serve `linxiv-api/1` on the share node's endpoint.
 /// Registered through `install_api` so a relay-reconnect rebind re-applies
 /// the handler; refused knocks log with `source: "api"`.
-async fn install_remote_query(ctx: &Ctx) {
-    let relay_log = ctx.relay.clone();
+async fn install_remote_query(state: Arc<AppState>, share: &ShareState, node: Arc<Node>) {
+    let log = node.clone();
     let knock: linxiv_p2p::KnockLogFn = Arc::new(move |peer: &str| {
-        relay_log.lock().unwrap().push(Some(peer), false, "api");
+        log.relay.lock().unwrap().push(Some(peer), false, "api");
     });
-    let transfers = ctx.transfers.clone();
     let transfer: linxiv_p2p::TransferLogFn = Arc::new(move |peer: &str, outcome| {
-        transfers.lock().unwrap().push(peer, outcome);
+        node.transfers.lock().unwrap().push(peer, outcome);
     });
     let proto = remote_query::build_api_proto(
-        ctx.state.clone(),
+        state,
         remote_query::file_member_check(),
         knock,
         transfer,
         remote_query::pdf_rate_bps(),
     );
-    ctx.share
+    share
         .install_api(Arc::new(move |node| {
             node.set_api_protocol(Box::new(proto.clone()));
         }))
         .await;
-}
-
-/// Same sync loop the app spawns, minus the `AppHandle`.
-fn spawn_interval_sync(ctx: &Ctx) {
-    let (state, share) = (ctx.state.clone(), ctx.share.clone());
-    tokio::spawn(async move {
-        loop {
-            share_sync::sync_all(&state, &share).await;
-            share_sync::next_sync_due(&state, &share).await;
-        }
-    });
 }
 
 /// Feed poll default. Cadence comes from `headless_feed_poll_minutes` (default
@@ -335,8 +363,8 @@ fn spawn_feed_poll(state: Arc<AppState>) {
                     let url: String = s.read("home_feed_url").unwrap_or_default();
                     let url = Some(url.trim().to_string()).filter(|u| !u.is_empty());
                     if let Some(url) = url {
-                        let p = feed_ops::FeedGet { url: url.clone() };
-                        if let Err(e) = feed_ops::get(state.host(), p).await {
+                        let p = feed::FeedGet { url: url.clone() };
+                        if let Err(e) = feed::get(state.host(), p).await {
                             eprintln!("feed poll {url}: {e}");
                         }
                     }
@@ -364,9 +392,9 @@ const RELAY_LOG_CAP: usize = 200;
 /// so a hammered public node can't grow it without bound.
 const RELAY_LOG_FILE_CAP: u64 = 5 * 1024 * 1024;
 
-/// `GET /api/admin/relay/log` entry — one access decision, also the JSONL
-/// line persisted on disk. Loads default missing fields.
-#[derive(Default, Serialize, Deserialize)]
+/// One access decision, also the JSONL line persisted on disk. Loads default
+/// missing fields.
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(default)]
 struct RelayLogEntry {
     seq: u64,
@@ -487,231 +515,169 @@ impl RelayLog {
     }
 }
 
-/// `POST /api/relay-access` — iroh-relay's access check. text/plain
-/// `true`/`false`, never the JSON envelope: the relay string-matches the body.
-fn relay_access(ctx: &Ctx, req: &Request) -> Response {
-    let id = req
-        .headers()
-        .get("x-iroh-nodeid")
-        .or_else(|| req.headers().get("x-iroh-endpoint-id"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let allowed = relay_allow(&load_members().unwrap_or_default(), id.as_deref());
-    ctx.relay
-        .lock()
-        .unwrap()
-        .push(id.as_deref(), allowed, "relay");
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "text/plain")],
-        if allowed { "true" } else { "false" },
-    )
-        .into_response()
+/// The endpoint a relay asks about: the request's `X-Iroh-NodeId` header, or `X-Iroh-Endpoint-Id`.
+struct RelayPeer(Option<String>);
+
+op_state!(RelayPeer);
+
+/// Whether iroh-relay may admit the endpoint its `X-Iroh-NodeId` or `X-Iroh-Endpoint-Id`
+/// header names.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/relay-access", noun = relay, verb = access, mutates = Nothing, run = relay_access)]
+struct RelayAccess {}
+
+// text/plain `true`/`false`, never JSON: the relay string-matches the body.
+async fn relay_access(host: Host, _: RelayAccess) -> Result<FileOut> {
+    let (node, peer) = (host.state::<Node>()?, host.state::<RelayPeer>()?);
+    let id = peer.0.as_deref();
+    let allowed = relay_allow(&load_members().unwrap_or_default(), id);
+    node.relay.lock().unwrap().push(id, allowed, "relay");
+    Ok(FileOut {
+        content_type: "text/plain",
+        name: None,
+        bytes: allowed.to_string().into_bytes(),
+    })
 }
 
-/// `/api/admin/relay/members` (GET/POST/DELETE) — the full Member List after
-/// the op.
-#[derive(Serialize)]
-struct MembersResponse<'a> {
-    members: &'a [Member],
+/// The node's admin page.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/admin", noun = admin, verb = page, run = admin_page)]
+struct AdminPage {}
+
+async fn admin_page(_: Host, _: AdminPage) -> Result<FileOut> {
+    Ok(FileOut {
+        content_type: "text/html; charset=utf-8",
+        name: None,
+        bytes: ADMIN_HTML.into(),
+    })
 }
 
-/// `GET /api/admin/relay/log` and `GET /api/admin/transfers` — newest-last
-/// tail of log entries.
-#[derive(Serialize)]
-struct EntriesResponse<'a, T: Serialize> {
-    entries: &'a VecDeque<T>,
+/// The whole Member List, after a change to it.
+#[derive(Serialize, JsonSchema, TS)]
+struct MembersResponse {
+    members: Vec<Member>,
 }
 
-/// `POST /api/admin/relay/members` request body. Absent or null fields
-/// preserve the member's existing values.
-#[derive(Deserialize)]
+/// Newest-last tail of log entries.
+#[derive(Serialize, JsonSchema, TS)]
+struct EntriesResponse<T> {
+    entries: Vec<T>,
+}
+
+/// Every member this node's relay and Remote Query admit.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/admin/relay/members", noun = member, verb = list, run = members)]
+struct MemberList {}
+
+async fn members(_: Host, _: MemberList) -> Result<MembersResponse> {
+    let members = load_members().map_err(CoreError::Conflict)?;
+    Ok(MembersResponse { members })
+}
+
+/// Change the Member List, one caller at a time. A corrupt list is an error and is
+/// refused, rather than clobbered.
+fn edit_members(host: &Host, edit: impl FnOnce(&mut Vec<Member>)) -> Result<MembersResponse> {
+    let node = host.state::<Node>()?;
+    let _guard = node.relay.lock().unwrap();
+    let mut members = load_members().map_err(CoreError::Conflict)?;
+    edit(&mut members);
+    save_members(&members).map_err(|e| CoreError::Internal(format!("persist member list: {e}")))?;
+    Ok(MembersResponse { members })
+}
+
+// `mutates = Nothing` here and on the removal: no share carries the Member List.
+/// Add a member, or change one. What isn't given stays.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/admin/relay/members", noun = member, verb = set, mutates = Nothing,
+     run = set_member)]
 struct MemberUpsertBody {
     endpoint_id: String,
+    #[arg(skip)]
     #[serde(default)]
     role: Option<Role>,
+    #[arg(long)]
     #[serde(default)]
     name: Option<String>,
+    /// Journal actors of this member; a list replaces the stored one.
+    #[arg(long)]
     #[serde(default)]
     actors: Option<Vec<String>>,
 }
 
-/// `GET /api/admin/node-address` response.
-#[derive(Serialize)]
-struct NodeAddressResponse {
-    node_address: String,
-}
-
-/// `POST /api/admin/db/import` mode — always explicit in the request, so a
-/// dropped field can never turn a merge into a destructive replace.
-#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug)]
-#[serde(rename_all = "lowercase")]
-enum DbImportMode {
-    Merge,
-    Replace,
-}
-
-/// `POST /api/admin/db/import` request body: the snapshot as base64, the same
-/// way the upload routes carry file bytes.
-#[derive(Deserialize)]
-struct DbImportBody {
-    file_b64: String,
-    mode: DbImportMode,
-}
-
-/// `POST /api/admin/db/import` response — `report` carries the merge counts,
-/// and is null after a replace, which has none to report.
-#[derive(Serialize, Debug)]
-struct DbImportResponse {
-    mode: DbImportMode,
-    report: Option<ImportReport>,
-}
-
-/// `/api/admin/*` — Member List, logs, Node Address, actors, database
-/// backup/import; JSON like the rest, bar the backup's snapshot bytes. `None`
-/// when the request is not an admin route.
-const MEMBERS: &str = "/api/admin/relay/members";
-const RELAY_LOG: &str = "/api/admin/relay/log";
-const TRANSFERS: &str = "/api/admin/transfers";
-const NODE_ADDRESS: &str = "/api/admin/node-address";
-const DB_BACKUP: &str = "/api/admin/db/backup";
-const DB_IMPORT: &str = "/api/admin/db/import";
-const ACTORS: &str = "/api/admin/actors";
-const STATUS: &str = "/api/status";
-const MCP: &str = "/mcp";
-/// Every path `relay_admin`/`dispatch` match on that the admin page must call.
-#[cfg(test)]
-const ADMIN_ROUTES: &[&str] = &[
-    STATUS,
-    MEMBERS,
-    RELAY_LOG,
-    TRANSFERS,
-    NODE_ADDRESS,
-    ACTORS,
-    DB_BACKUP,
-    DB_IMPORT,
-];
-
-async fn relay_admin(ctx: &Ctx, req: &ApiRequest) -> Option<Response> {
-    let path = req.path.split('?').next().unwrap_or("");
-    // Corrupt member list: surface it and refuse writes rather than clobbering.
-    let loaded = |r: Result<Vec<Member>, String>| r.map_err(|e| detail(StatusCode::CONFLICT, e));
-    match (req.method.as_str(), path) {
-        ("GET", MEMBERS) => Some(match loaded(load_members()) {
-            Ok(l) => json(StatusCode::OK, &MembersResponse { members: &l }),
-            Err(resp) => resp,
-        }),
-        ("GET", RELAY_LOG) => {
-            let log = ctx.relay.lock().unwrap();
-            Some(json(
-                StatusCode::OK,
-                &EntriesResponse {
-                    entries: &log.entries,
-                },
-            ))
-        }
-        ("GET", TRANSFERS) => {
-            let log = ctx.transfers.lock().unwrap();
-            Some(json(
-                StatusCode::OK,
-                &EntriesResponse {
-                    entries: log.entries(),
-                },
-            ))
-        }
-        ("GET", NODE_ADDRESS) => Some(node_address(ctx).await),
-        ("GET", DB_BACKUP) => Some(db_backup_download(&ctx.state).await),
-        ("POST", DB_IMPORT) => Some(match db_import(&ctx.state, req.body.as_ref()).await {
-            Ok(r) => json(StatusCode::OK, &r),
-            Err((status, msg)) => detail(status, msg),
-        }),
-        // Attribution discovery: every journal actor seen in this node's docs,
-        // for pairing with members. ponytail: full doc scan per request; cache
-        // per-dir mtimes if doc counts ever make this route noticeable.
-        ("GET", ACTORS) => {
-            let share_dir = ctx.share.share_dir().to_path_buf();
-            let dirs = [
-                journal::journal_dir(),
-                share_dir.clone(),
-                linxiv_share::received_dir(&share_dir),
-                linxiv_share::e2ee_dir(&share_dir),
-                linxiv_share::e2ee_received_dir(&share_dir),
-            ];
-            Some(json(
-                StatusCode::OK,
-                &ActorsList {
-                    actors: scan_actors(&dirs),
-                },
-            ))
-        }
-        // Upsert: add (role defaults to none), or edit an existing member
-        // by POSTing the same id again.
-        ("POST", MEMBERS) => {
-            let b = match MemberUpsertBody::deserialize(
-                req.body.as_ref().unwrap_or(&serde_json::Value::Null),
-            ) {
-                Ok(b) => b,
-                Err(e) => return Some(detail(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())),
-            };
-            let id = b.endpoint_id.to_ascii_lowercase();
-            if !valid_endpoint_id(&id) {
-                return Some(detail(
-                    StatusCode::BAD_REQUEST,
-                    "endpoint_id must be 64 hex chars",
-                ));
-            }
-            // `admin` deserializes but is reserved: no route grants it.
-            if b.role == Some(Role::Admin) {
-                return Some(detail(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "role must be none|read|read-write",
-                ));
-            }
-            // Absent/null preserves; a string sets (empty after cleanup clears).
-            let name = b.name.as_deref().map(clean_member_name);
-            // Absent/null preserves; an array replaces wholesale (empty clears).
-            let actors = match b.actors {
-                None => None,
-                Some(a) => {
-                    let mut out: Vec<String> = Vec::new();
-                    for s in a {
-                        let s = s.trim().to_ascii_lowercase();
-                        if !remote_query::valid_actor_hex(&s) {
-                            return Some(detail(
-                                StatusCode::BAD_REQUEST,
-                                format!(
-                                    "invalid actor id {:?}: must be non-empty even-length hex (max 128 chars)",
-                                    clean_log_id(&s)
-                                ),
-                            ));
-                        }
-                        if !out.contains(&s) {
-                            out.push(s);
-                        }
-                    }
-                    Some(out)
-                }
-            };
-            let _guard = ctx.relay.lock().unwrap(); // serialize read-modify-write
-            let mut members = match loaded(load_members()) {
-                Ok(l) => l,
-                Err(resp) => return Some(resp),
-            };
-            upsert_member(&mut members, id, b.role, name, actors);
-            Some(persist(members))
-        }
-        ("DELETE", p) if p.starts_with("/api/admin/relay/members/") => {
-            let id = &p["/api/admin/relay/members/".len()..];
-            let _guard = ctx.relay.lock().unwrap();
-            let mut members = match loaded(load_members()) {
-                Ok(l) => l,
-                Err(resp) => return Some(resp),
-            };
-            members.retain(|m| !m.id.eq_ignore_ascii_case(id));
-            Some(persist(members))
-        }
-        _ => None,
+async fn set_member(host: Host, p: MemberUpsertBody) -> Result<MembersResponse> {
+    let id = p.endpoint_id.to_ascii_lowercase();
+    if !valid_endpoint_id(&id) {
+        return Err(CoreError::BadRequest(
+            "endpoint_id must be 64 hex chars".into(),
+        ));
     }
+    // `admin` deserializes but is reserved: no route grants it.
+    if p.role == Some(Role::Admin) {
+        return Err(CoreError::Validation(
+            "role must be none|read|read-write".into(),
+        ));
+    }
+    // Absent/null preserves; a string sets (empty after cleanup clears).
+    let name = p.name.as_deref().map(clean_member_name);
+    // Absent/null preserves; an array replaces wholesale (empty clears).
+    let actors = match p.actors {
+        None => None,
+        Some(a) => {
+            let mut out: Vec<String> = Vec::new();
+            for s in a {
+                let s = s.trim().to_ascii_lowercase();
+                if !remote_query::valid_actor_hex(&s) {
+                    return Err(CoreError::BadRequest(format!(
+                        "invalid actor id {:?}: must be non-empty even-length hex (max 128 chars)",
+                        clean_log_id(&s)
+                    )));
+                }
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            Some(out)
+        }
+    };
+    edit_members(&host, |members| {
+        upsert_member(members, id, p.role, name, actors)
+    })
+}
+
+/// Remove a member.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/admin/relay/members/{id}", noun = member, verb = remove, mutates = Nothing,
+     run = remove_member)]
+struct MemberRemove {
+    id: String,
+}
+
+async fn remove_member(host: Host, p: MemberRemove) -> Result<MembersResponse> {
+    edit_members(&host, |members| {
+        members.retain(|m| !m.id.eq_ignore_ascii_case(&p.id))
+    })
+}
+
+/// Recent relay decisions and refused knocks.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/admin/relay/log", noun = relay, verb = log, run = relay_log)]
+struct RelayLogGet {}
+
+async fn relay_log(host: Host, _: RelayLogGet) -> Result<EntriesResponse<RelayLogEntry>> {
+    let node = host.state::<Node>()?;
+    let entries = node.relay.lock().unwrap().entries.clone().into();
+    Ok(EntriesResponse { entries })
+}
+
+/// Recent PDF transfers to members.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/admin/transfers", noun = transfer, verb = list, run = transfers)]
+struct TransferList {}
+
+async fn transfers(host: Host, _: TransferList) -> Result<EntriesResponse<TransferEntry>> {
+    let node = host.state::<Node>()?;
+    let entries = node.transfers.lock().unwrap().entries().clone().into();
+    Ok(EntriesResponse { entries })
 }
 
 /// Display names are operator input that history UIs render later: strip
@@ -754,18 +720,39 @@ fn upsert_member(
     }
 }
 
-/// `GET /api/admin/actors` row: one journal actor seen in this node's docs.
-#[derive(serde::Serialize)]
+/// One journal actor seen in this node's docs.
+#[derive(Serialize, JsonSchema, TS)]
 struct ActorRow {
     actor: String,
     changes: u64,
     last_time: i64,
 }
 
-/// `GET /api/admin/actors` envelope.
-#[derive(serde::Serialize)]
+#[derive(Serialize, JsonSchema, TS)]
 struct ActorsList {
     actors: Vec<ActorRow>,
+}
+
+/// Every journal actor seen in this node's docs, to pair with members.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/admin/actors", noun = actor, verb = list, run = actors)]
+struct ActorList {}
+
+// ponytail: full doc scan per request; cache per-dir mtimes if doc counts ever make
+// this route noticeable.
+async fn actors(host: Host, _: ActorList) -> Result<ActorsList> {
+    let share = host.state::<ShareState>()?;
+    let share_dir = share.share_dir();
+    let dirs = [
+        journal::journal_dir(),
+        share_dir.to_path_buf(),
+        linxiv_share::received_dir(share_dir),
+        linxiv_share::e2ee_dir(share_dir),
+        linxiv_share::e2ee_received_dir(share_dir),
+    ];
+    Ok(ActorsList {
+        actors: scan_actors(&dirs),
+    })
 }
 
 /// Per-actor change count and newest change time across every doc in `dirs`,
@@ -795,62 +782,43 @@ fn scan_actors(dirs: &[std::path::PathBuf]) -> Vec<ActorRow> {
         .collect()
 }
 
-fn persist(members: Vec<Member>) -> Response {
-    match save_members(&members) {
-        Ok(()) => json(StatusCode::OK, &MembersResponse { members: &members }),
-        Err(e) => detail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("persist member list: {e}"),
-        ),
-    }
+#[derive(Serialize, JsonSchema, TS)]
+struct NodeAddressResponse {
+    node_address: String,
 }
 
-/// `GET /api/admin/node-address` — the locator members dial (endpoint id +
-/// relay URL; not a capability). 409 until the node is bound to a configured
+/// The address members dial this node at.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/admin/node-address", noun = node, verb = address, run = node_address)]
+struct NodeAddressGet {}
+
+/// Endpoint id + relay URL; not a capability. 409 until the node is bound to a configured
 /// custom relay — n0's default relay set has no single URL to encode.
-async fn node_address(ctx: &Ctx) -> Response {
-    let Some(id) = ctx.share.endpoint_id().await else {
-        return detail(StatusCode::CONFLICT, "share node is not bound");
-    };
+async fn node_address(host: Host, _: NodeAddressGet) -> Result<NodeAddressResponse> {
+    let id = host
+        .state::<ShareState>()?
+        .endpoint_id()
+        .await
+        .ok_or_else(|| CoreError::Conflict("share node is not bound".into()))?;
     let p2p_config::RelaySetting::Custom(relay) = p2p_config::relay_setting() else {
-        return detail(
-            StatusCode::CONFLICT,
-            "node-address needs a configured relay (p2p_relay_url)",
-        );
+        return Err(CoreError::Conflict(
+            "node-address needs a configured relay (p2p_relay_url)".into(),
+        ));
     };
-    let id: linxiv_p2p::EndpointId = match id.parse() {
-        Ok(id) => id,
-        Err(e) => {
-            return detail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("endpoint id: {e}"),
-            )
-        }
-    };
+    let id: linxiv_p2p::EndpointId = id
+        .parse()
+        .map_err(|e| CoreError::Internal(format!("endpoint id: {e}")))?;
     let addr = linxiv_p2p::NodeAddress::new(id, relay.url().clone());
-    json(
-        StatusCode::OK,
-        &NodeAddressResponse {
-            node_address: addr.to_string(),
-        },
-    )
+    Ok(NodeAddressResponse {
+        node_address: addr.to_string(),
+    })
 }
 
 // --- database backup / import ----------------------------------------------
 // The operator of a container or Pi node usually cannot reach its filesystem,
 // so the whole data layer (`core::service::db_admin`) is driven over the
 // browser: a snapshot downloads, a `.db` file uploads. Both are blocking
-// multi-hundred-MB file operations, so both run on `spawn_blocking` — which
-// also keeps every `with_conn` lock inside a sync closure, never across an
-// `.await` (see `AppState::with_conn`).
-
-/// `CoreError` → the status this bin answers with, reusing core's own mapping.
-fn core_err(e: linxiv_core::error::CoreError) -> (StatusCode, String) {
-    (
-        StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-        e.to_string(),
-    )
-}
+// multi-hundred-MB file operations, so both run on a blocking thread.
 
 /// Would this base64 string decode to more than `limit` bytes? Checked BEFORE
 /// decoding (the `route/uploads.rs` idiom), so a doomed upload never
@@ -860,173 +828,121 @@ fn decoded_len_over(file_b64: &str, limit: usize) -> bool {
     file_b64.len() / 4 * 3 > limit
 }
 
-/// `GET /api/admin/db/backup` download name — UTC-stamped, so successive
+/// Download name of a snapshot: UTC-stamped, so successive
 /// snapshots don't collide in the operator's download folder.
 fn backup_filename() -> String {
     format!("linxiv-{}.db", chrono::Utc::now().format("%Y%m%d-%H%M%S"))
 }
 
-/// `GET /api/admin/db/backup` — snapshot the live DB into a temp dir and hand
-/// the bytes back. The `TempDir` drops at the end of the blocking closure, so
-/// the snapshot is removed on the error paths too.
-async fn db_backup(state: &Arc<AppState>) -> Result<Vec<u8>, (StatusCode, String)> {
-    let state = state.clone();
-    tokio::task::spawn_blocking(move || {
-        let dir = tempfile::tempdir()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("temp dir: {e}")))?;
+/// What an import does with the library; always explicit, so a dropped field can never
+/// turn a merge into a destructive replace.
+#[derive(
+    Deserialize, Serialize, Clone, Copy, PartialEq, Debug, clap::ValueEnum, JsonSchema, TS,
+)]
+#[serde(rename_all = "lowercase")]
+enum DbImportMode {
+    Merge,
+    Replace,
+}
+
+/// What an import did; a replace has no counts to report.
+#[derive(Serialize, Debug, JsonSchema, TS)]
+struct DbImportResponse {
+    mode: DbImportMode,
+    report: Option<ImportReport>,
+}
+
+/// A snapshot of the library database.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/admin/db/backup", noun = node_db, verb = backup, run = db_backup)]
+struct DbBackup {}
+
+async fn db_backup(host: Host, _: DbBackup) -> Result<FileOut> {
+    let bytes = tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().map_err(|e| CoreError::Internal(format!("temp dir: {e}")))?;
         // `db_admin::backup` VACUUMs INTO a path that must not exist yet, so
         // the destination is named but never created here.
         let dest = dir.path().join("snapshot.db");
-        state
-            .with_conn(|conn| db_admin::backup(conn, &dest))
-            .map_err(core_err)?;
-        std::fs::read(&dest).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("read snapshot: {e}"),
-            )
-        })
+        host.db.with(|conn| db_admin::backup(conn, &dest))?;
+        std::fs::read(&dest).map_err(|e| CoreError::Internal(format!("read snapshot: {e}")))
     })
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("backup task: {e}"),
-        )
-    })?
+    .map_err(|e| CoreError::Internal(format!("backup task: {e}")))??;
+    Ok(FileOut {
+        content_type: "application/octet-stream",
+        name: Some(backup_filename()),
+        bytes,
+    })
 }
 
-/// `GET /api/admin/db/backup` — the snapshot as an attachment, so the browser
-/// saves it instead of rendering it. Failures answer as the usual JSON detail.
-async fn db_backup_download(state: &Arc<AppState>) -> Response {
-    match db_backup(state).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (
-                    axum::http::header::CONTENT_TYPE,
-                    "application/octet-stream".to_string(),
-                ),
-                (
-                    axum::http::header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{}\"", backup_filename()),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err((status, msg)) => detail(status, msg),
-    }
+/// Merge a snapshot into the library, or replace the library with it.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/admin/db/import", noun = node_db, verb = import, run = db_import)]
+struct DbImportBody {
+    /// The snapshot's bytes, base64-encoded.
+    file_b64: String,
+    /// `merge` inserts what is missing; `replace` is destructive.
+    mode: DbImportMode,
 }
 
-/// `POST /api/admin/db/import` — spill the upload to a temp dir, validate it,
-/// then merge (insert-only) or replace (destructive) per `mode`.
-///
-/// `validate_backup_source` runs before any `with_conn`, so a junk upload is a
-/// 400 with the live library untouched.
-async fn db_import(
-    state: &Arc<AppState>,
-    body: Option<&serde_json::Value>,
-) -> Result<DbImportResponse, (StatusCode, String)> {
-    let b = DbImportBody::deserialize(body.unwrap_or(&serde_json::Value::Null)).map_err(|e| {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("body must be {{file_b64, mode: \"merge\"|\"replace\"}}: {e}"),
-        )
-    })?;
+/// `validate_backup_source` runs before the live library is touched, so a junk upload is
+/// a 400 that changes nothing.
+async fn db_import(host: Host, b: DbImportBody) -> Result<DbImportResponse> {
     if decoded_len_over(&b.file_b64, MAX_BODY) {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("snapshot exceeds the {} MB limit", MAX_BODY / 1024 / 1024),
-        ));
+        return Err(CoreError::TooLarge(format!(
+            "snapshot exceeds the {} MB limit",
+            MAX_BODY / 1024 / 1024
+        )));
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&b.file_b64)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))?;
+        .map_err(|e| CoreError::BadRequest(format!("invalid base64: {e}")))?;
     let mode = b.mode;
-    let state = state.clone();
     tokio::task::spawn_blocking(move || {
-        let dir = tempfile::tempdir()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("temp dir: {e}")))?;
+        let dir = tempfile::tempdir().map_err(|e| CoreError::Internal(format!("temp dir: {e}")))?;
         let src = dir.path().join("upload.db");
-        std::fs::write(&src, &bytes).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("spill upload: {e}"),
-            )
-        })?;
+        std::fs::write(&src, &bytes)
+            .map_err(|e| CoreError::Internal(format!("spill upload: {e}")))?;
         // Cheap refusal first: nothing below this line runs for a junk file.
-        db_admin::validate_backup_source(&src).map_err(core_err)?;
+        db_admin::validate_backup_source(&src)?;
         let report = match mode {
-            DbImportMode::Merge => Some(
-                state
-                    .with_conn(|conn| db_admin::import_merge(conn, &src))
-                    .map_err(core_err)?,
-            ),
+            DbImportMode::Merge => Some(host.db.with(|conn| db_admin::import_merge(conn, &src))?),
             DbImportMode::Replace => {
-                state
-                    .with_conn(|conn| db_admin::restore_in_place(conn, &src))
-                    .map_err(core_err)?;
+                host.db
+                    .with(|conn| db_admin::restore_in_place(conn, &src))?;
                 None
             }
         };
         Ok(DbImportResponse { mode, report })
     })
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("import task: {e}"),
-        )
-    })?
+    .map_err(|e| CoreError::Internal(format!("import task: {e}")))?
 }
 
-async fn dispatch(State(ctx): State<Ctx>, req: Request) -> Response {
-    // Static, secretless — the only route outside bearer auth.
-    if req.method() == axum::http::Method::GET && req.uri().path() == "/admin" {
-        return (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            ADMIN_HTML,
-        )
-            .into_response();
-    }
-    if let Some(rejection) = check_auth(&ctx, &req) {
+async fn dispatch(State(ctx): State<Ctx>, mut req: Request) -> Response {
+    // Static, secretless: the only route outside bearer auth, and its body isn't read.
+    let open = AdminPage::ROUTE == (req.method().as_str(), req.uri().path());
+    if open {
+        *req.body_mut() = Body::empty();
+    } else if let Some(rejection) = check_auth(&ctx, &req) {
         return rejection;
-    }
-    // Headless-only aggregate, answered here rather than in the shared router.
-    if req.method() == axum::http::Method::GET && req.uri().path() == STATUS {
-        return status(&ctx).await;
-    }
-    // iroh-relay access check: text/plain true/false, not the JSON envelope.
-    if req.method() == axum::http::Method::POST && req.uri().path() == "/api/relay-access" {
-        return relay_access(&ctx, &req);
     }
     if req.uri().path() == MCP {
         return mcp(&ctx, req).await;
     }
-    let api_req = match http::read_request(req).await {
-        Ok(r) => r,
-        Err(e) => return http::api_response(Err(e)),
-    };
-    if let Some(resp) = relay_admin(&ctx, &api_req).await {
-        return resp;
-    }
-
-    let result = if api_req
-        .path
-        .trim_start_matches('/')
-        .starts_with("api/share")
-    {
-        let spawn_sync = || spawn_interval_sync(&ctx);
-        share::dispatch(&ctx.state, &ctx.share, &spawn_sync, api_req).await
-    } else {
-        route(&ctx.state, api_req).await
+    let state = ctx.request_state(req.headers());
+    let result = match http::read_request(req, http::MAX_BODY).await {
+        Ok(api_req) => reply(&state, api_req).await,
+        Err(e) => Err(e),
     };
     http::api_response(result)
 }
 
-/// MCP over HTTP. The body is read here because rmcp reads it without a limit.
+const MCP: &str = "/mcp";
+
+/// MCP over HTTP. Not an op: rmcp answers every method with a status and headers of its own
+/// (202, 403, 405, 406, 415), an op with JSON or a file.
+/// The body is read here because rmcp reads it without a limit.
 async fn mcp(ctx: &Ctx, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let bytes = match http::read_bytes(body, MAX_BODY).await {
@@ -1045,23 +961,28 @@ fn latest_synced_at<'a>(stamps: impl IntoIterator<Item = Option<&'a str>>) -> Op
     stamps.into_iter().flatten().max()
 }
 
-/// `GET /api/status` — one-call health/config aggregate for a headless node.
-#[derive(Serialize)]
-struct StatusResponse<'a> {
+#[derive(Serialize, JsonSchema, TS)]
+struct StatusResponse {
     node_bound: bool,
     endpoint_id: Option<String>,
     relay: String,
     hosted_shares: Option<usize>,
     received_shares: Option<usize>,
-    last_synced_at: Option<&'a str>,
+    last_synced_at: Option<String>,
     full_text_worker_enabled: bool,
     home_feed_url_set: bool,
     uptime_secs: u64,
     version: &'static str,
 }
 
-async fn status(ctx: &Ctx) -> Response {
-    let endpoint_id = ctx.share.endpoint_id().await;
+/// Health and configuration of this node.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/status", noun = node, verb = status, run = status)]
+struct NodeStatus {}
+
+async fn status(host: Host, _: NodeStatus) -> Result<StatusResponse> {
+    let (node, share) = (host.state::<Node>()?, host.state::<ShareState>()?);
+    let endpoint_id = share.endpoint_id().await;
     let settings = linxiv_core::config::UserSettings::load().ok();
     let text = |k: &str| settings.as_ref().and_then(|s| s.read::<String>(k));
     let relay = match p2p_config::relay_setting() {
@@ -1076,33 +997,37 @@ async fn status(ctx: &Ctx) -> Response {
         }
     };
     // Reuse the share listings; a failed listing degrades to null counts.
-    let hosted = share::shared_rows(&ctx.state, &ctx.share).ok();
-    let received = share::received_rows(&ctx.state, &ctx.share).ok();
+    let hosted = share::shared_rows(&host, &share).ok();
+    let received = share::received_rows(&host, &share).ok();
     let listed = hosted.iter().flatten().chain(received.iter().flatten());
-    json(
-        StatusCode::OK,
-        &StatusResponse {
-            node_bound: endpoint_id.is_some(),
-            endpoint_id,
-            relay,
-            hosted_shares: hosted.as_ref().map(Vec::len),
-            received_shares: received.as_ref().map(Vec::len),
-            last_synced_at: latest_synced_at(listed.map(|r| r.synced_at.as_deref())),
-            full_text_worker_enabled: settings
-                .as_ref()
-                .and_then(|s| s.read("full_text_worker_enabled"))
-                .unwrap_or(false),
-            home_feed_url_set: text("home_feed_url").is_some_and(|u| !u.trim().is_empty()),
-            uptime_secs: ctx.started.elapsed().as_secs(),
-            version: env!("CARGO_PKG_VERSION"),
-        },
-    )
+    Ok(StatusResponse {
+        node_bound: endpoint_id.is_some(),
+        endpoint_id,
+        relay,
+        hosted_shares: hosted.as_ref().map(Vec::len),
+        received_shares: received.as_ref().map(Vec::len),
+        last_synced_at: latest_synced_at(listed.map(|r| r.synced_at.as_deref())).map(str::to_owned),
+        full_text_worker_enabled: settings
+            .as_ref()
+            .and_then(|s| s.read("full_text_worker_enabled"))
+            .unwrap_or(false),
+        home_feed_url_set: text("home_feed_url").is_some_and(|u| !u.trim().is_empty()),
+        uptime_secs: node.started.elapsed().as_secs(),
+        version: env!("CARGO_PKG_VERSION"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::latest_synced_at;
     use serde_json::json;
+
+    /// The ops behind the admin page.
+    fn admin_ops() -> impl Iterator<Item = &'static linxiv_core::op::OpEntry> {
+        linxiv_core::op::OPS
+            .iter()
+            .filter(|op| op.path.starts_with("/api/admin/") || op.path == "/api/status")
+    }
 
     // relay_allow / member-list parsing tests live with the code in
     // `linxiv_server::remote_query`.
@@ -1113,7 +1038,8 @@ mod tests {
     #[test]
     fn admin_html_matches_api_surface() {
         let shared = ["/api/settings", "/api/env", "/api/share/relay/reconnect"];
-        for needle in super::ADMIN_ROUTES.iter().chain(shared.iter()) {
+        let own = admin_ops().map(|op| op.path.split('{').next().unwrap());
+        for needle in own.chain(shared) {
             assert!(super::ADMIN_HTML.contains(needle), "missing {needle}");
         }
         assert!(super::ADMIN_HTML.contains("sessionStorage"));
@@ -1337,7 +1263,8 @@ mod tests {
                 "summary": "S",
             }))
             .unwrap();
-            st.with_conn(|c| linxiv_core::service::paper::save_paper_metadata(c, &meta, None))
+            st.db
+                .with(|c| linxiv_core::service::paper::save_paper_metadata(c, &meta, None))
                 .unwrap();
         }
         st
@@ -1345,18 +1272,12 @@ mod tests {
 
     /// A `Ctx` over an empty in-memory library, its files under `dir`.
     fn ctx(dir: &std::path::Path, token: Option<&str>) -> super::Ctx {
-        let state = library(&[]);
-        super::Ctx {
-            mcp: linxiv_mcp::http::service(state.host(), super::share_sync::nudge_write),
-            state,
-            share: super::Arc::new(super::ShareState::new(dir)),
-            token: token.map(Into::into),
-            started: super::Instant::now(),
-            relay: super::Arc::new(super::Mutex::new(super::RelayLog::open(
-                dir.join("relay.jsonl"),
-            ))),
-            transfers: super::Arc::new(super::Mutex::new(super::TransferLog::default())),
-        }
+        super::Ctx::new(
+            library(&[]).as_ref().clone(),
+            super::Arc::new(super::ShareState::new(dir)),
+            super::Arc::new(super::Node::new(dir.join("relay.jsonl"))),
+            token.map(Into::into),
+        )
     }
 
     /// One JSON-RPC call to `/mcp`: the status, and the reply (null when not JSON).
@@ -1455,8 +1376,21 @@ mod tests {
     }
 
     fn paper_count(st: &super::AppState) -> i64 {
-        st.with_conn(|c| c.query_row("SELECT count(*) FROM PAPER", [], |r| r.get(0)))
+        st.db
+            .with(|c| c.query_row("SELECT count(*) FROM PAPER", [], |r| r.get(0)))
             .unwrap()
+    }
+
+    async fn import(
+        st: &super::AppState,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, linxiv_server::route::ApiError> {
+        let req = linxiv_server::route::ApiRequest {
+            method: "POST".into(),
+            path: "/api/admin/db/import".into(),
+            body,
+        };
+        linxiv_server::route::route(st, req).await
     }
 
     fn b64(bytes: &[u8]) -> String {
@@ -1472,8 +1406,8 @@ mod tests {
         let st = library(&["arxiv:2204.11111"]);
         for mode in ["merge", "replace"] {
             let body = json!({ "file_b64": b64(b"this is not a database"), "mode": mode });
-            let (status, _) = super::db_import(&st, Some(&body)).await.unwrap_err();
-            assert_eq!(status, super::StatusCode::BAD_REQUEST, "{mode}");
+            let err = import(&st, Some(body)).await.unwrap_err();
+            assert_eq!(err.status, 400, "{mode}");
             assert_eq!(paper_count(&st), 1, "{mode}");
         }
     }
@@ -1486,7 +1420,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let snapshot = dir.path().join("snap.db");
         source
-            .with_conn(|c| super::db_admin::backup(c, &snapshot))
+            .db
+            .with(|c| super::db_admin::backup(c, &snapshot))
             .unwrap();
 
         let live = library(&["arxiv:2204.11111"]);
@@ -1494,9 +1429,12 @@ mod tests {
             "file_b64": b64(&std::fs::read(&snapshot).unwrap()),
             "mode": "merge",
         });
-        let out = super::db_import(&live, Some(&body)).await.unwrap();
-        let report = out.report.expect("a merge reports its counts");
-        assert_eq!((report.roots, report.papers), (1, 1));
+        let out = import(&live, Some(body)).await.unwrap();
+        let report = &out["report"];
+        assert_eq!(
+            (&report["roots"], &report["papers"]),
+            (&json!(1), &json!(1))
+        );
         assert_eq!(paper_count(&live), 2);
     }
 
@@ -1505,12 +1443,10 @@ mod tests {
     #[tokio::test]
     async fn db_import_requires_an_explicit_mode() {
         let st = library(&[]);
-        let (status, _) = super::db_import(&st, Some(&json!({ "file_b64": "" })))
-            .await
-            .unwrap_err();
-        assert_eq!(status, super::StatusCode::UNPROCESSABLE_ENTITY);
-        let (status, _) = super::db_import(&st, None).await.unwrap_err();
-        assert_eq!(status, super::StatusCode::UNPROCESSABLE_ENTITY);
+        for body in [Some(json!({ "file_b64": "" })), None] {
+            let err = import(&st, body).await.unwrap_err();
+            assert_eq!(err.status, 422);
+        }
     }
 
     /// A JSON route gzips when the client negotiates it and stays plain
@@ -1550,27 +1486,72 @@ mod tests {
         assert!(!super::decoded_len_over("AAAA", 3));
     }
 
-    /// Remote Query Mode only ever reaches `route()`, which does not route
-    /// `/api/admin/*` — the db front door lives in this bin's `relay_admin`,
-    /// behind the bearer token. (`remote_query::deny_reason` refuses the group
-    /// by name as well; that test lives with it.)
-    #[tokio::test]
-    async fn db_routes_are_not_on_the_remote_query_surface() {
-        let st = library(&["arxiv:2204.11111"]);
-        for (method, path) in [("GET", super::DB_BACKUP), ("POST", super::DB_IMPORT)] {
-            let err = super::route(
-                &st,
-                super::ApiRequest {
-                    method: method.into(),
-                    path: path.into(),
-                    body: None,
-                },
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(err.status, 404, "{path}");
+    /// This bin's ops share no name, and a request's state has all they ask it for.
+    #[test]
+    fn ops_have_their_own_names_and_their_state() {
+        assert_eq!(linxiv_core::op::claimed_twice(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let state = ctx(dir.path(), None).request_state(&super::HeaderMap::new());
+        for (name, has) in linxiv_core::op::STATES {
+            assert!(has(&state), "no {name}");
         }
-        assert_eq!(paper_count(&st), 1);
+    }
+
+    /// The admin ops are in this bin's registry, so the gate in front of `route()` is
+    /// what keeps members off them, and `local_only` keeps them off `/mcp`.
+    #[test]
+    fn admin_ops_are_closed_to_remote_callers() {
+        use super::Role;
+        for op in admin_ops() {
+            for role in [Role::None, Role::Read, Role::ReadWrite, Role::Admin] {
+                let denied = super::remote_query::deny_reason(role, op.method, op.path);
+                assert!(denied.is_some(), "{op:?} for {role:?}");
+            }
+            assert!(op.local_only(), "{op:?}");
+        }
+    }
+
+    /// Without a token only the admin page answers; with one, the replies that are not
+    /// JSON come as their own content.
+    #[tokio::test]
+    async fn only_the_admin_page_is_open() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), Some("t"));
+        let send = async |method: &str, path: &str, token: bool| {
+            let mut req = super::Request::builder().method(method).uri(path);
+            if token {
+                req = req.header(BEARER.0, BEARER.1);
+            }
+            let req = req.body(super::Body::empty()).unwrap();
+            let resp = super::app(ctx.clone()).oneshot(req).await.unwrap();
+            let kind = resp.headers()["content-type"].to_str().unwrap().to_owned();
+            let saved = resp.headers().contains_key("content-disposition");
+            let status = resp.status().as_u16();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 24).await;
+            (status, kind, saved, body.unwrap())
+        };
+        for op in linxiv_core::op::OPS.iter().filter(|op| op.path != "/admin") {
+            assert_eq!(send(op.method, op.path, false).await.0, 401, "{op:?}");
+        }
+        assert_eq!(send("GET", "/admin/", false).await.0, 401);
+        assert_eq!(send("POST", "/admin", false).await.0, 401);
+        let (status, kind, _, body) = send("GET", "/admin", false).await;
+        assert_eq!((status, &*kind), (200, "text/html; charset=utf-8"));
+        assert_eq!(body, super::ADMIN_HTML);
+        let (status, kind, _, body) = send("POST", "/api/relay-access", true).await;
+        assert_eq!(
+            (status, &*kind, &body[..]),
+            (200, "text/plain", &b"false"[..])
+        );
+        let (status, kind, saved, body) = send("GET", "/api/admin/db/backup", true).await;
+        assert_eq!(
+            (status, &*kind, saved),
+            (200, "application/octet-stream", true)
+        );
+        assert!(body.starts_with(b"SQLite format 3"));
+        let (status, kind, _, _) = send("GET", "/api/status", true).await;
+        assert_eq!((status, &*kind), (200, "application/json"));
     }
 
     #[test]

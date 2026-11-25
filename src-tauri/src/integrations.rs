@@ -1,4 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use linxiv_core::error::CoreError;
+use linxiv_core::sources::http;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -135,21 +140,12 @@ fn appimage_stable_copy(app: &AppHandle, name: &str, in_mount: &Path) -> Result<
 /// CLI shim path for is/install/uninstall_cli: `~/.local/bin/linxiv`, or
 /// `%LOCALAPPDATA%\Programs\linxiv\linxiv.bat` on Windows.
 fn cli_shim_path() -> Result<PathBuf, String> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let home = std::env::home_dir().ok_or("Could not determine home directory")?;
-        Ok(home.join(".local").join("bin").join("linxiv"))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let local_app_data =
-            std::env::var("LOCALAPPDATA").map_err(|_| "LOCALAPPDATA not set".to_string())?;
-        Ok(PathBuf::from(local_app_data)
-            .join("Programs")
-            .join("linxiv")
-            .join("linxiv.bat"))
-    }
+    let shim = match Os::current() {
+        Os::Windows => "%LOCALAPPDATA%/Programs/linxiv/linxiv.bat",
+        _ => "~/.local/bin/linxiv",
+    };
+    let shim = Roots::current()?.path(shim);
+    shim.ok_or("LOCALAPPDATA not set".to_string())
 }
 
 /// Check whether the shim from `install_cli` is present. Not a PATH lookup:
@@ -282,39 +278,72 @@ pub fn uninstall_cli() -> Result<(), String> {
 // user would see running `dpkg -i`/`rpm -U` by hand.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// "deb", "rpm", "pacman", or `None` (AppImage, dev build, or non-Linux) —
-/// asks the system package database whether it owns the running executable.
-fn linux_package_kind() -> Option<&'static str> {
-    if !cfg!(target_os = "linux") {
-        return None;
+/// A native package manager this app can be installed by and update itself through.
+struct Packager {
+    kind: &'static str,
+    /// The query that succeeds for a file it owns.
+    owns: [&'static str; 2],
+    install: &'static [&'static str],
+    /// A release asset's name starts and ends with these.
+    asset: (&'static str, &'static str),
+    /// Its names for Rust's arches, where they differ.
+    arches: &'static [(&'static str, &'static str)],
+}
+
+static PACKAGERS: [Packager; 3] = [
+    Packager {
+        kind: "deb",
+        owns: ["dpkg", "-S"],
+        install: &["dpkg", "-i"],
+        asset: ("", ".deb"),
+        arches: &[("x86_64", "amd64"), ("aarch64", "arm64")],
+    },
+    Packager {
+        kind: "rpm",
+        owns: ["rpm", "-qf"],
+        install: &["rpm", "-U"],
+        asset: ("", ".rpm"),
+        arches: &[],
+    },
+    Packager {
+        kind: "pacman",
+        owns: ["pacman", "-Qo"],
+        install: &["pacman", "-U", "--noconfirm"],
+        asset: ("linxiv-", ".pkg.tar.zst"),
+        arches: &[],
+    },
+];
+
+impl Packager {
+    /// The one that owns this executable.
+    fn current() -> Option<&'static Packager> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        PACKAGERS.iter().find(|p| {
+            let [cmd, arg] = p.owns;
+            let query = std::process::Command::new(cmd).arg(arg).arg(&exe).output();
+            query.is_ok_and(|o| o.status.success())
+        })
     }
-    let exe = std::env::current_exe().ok()?;
-    let owned_by = |cmd: &str, args: &[&str]| {
-        std::process::Command::new(cmd)
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    if owned_by("dpkg", &["-S", &exe.to_string_lossy()]) {
-        Some("deb")
-    } else if owned_by("rpm", &["-qf", &exe.to_string_lossy()]) {
-        Some("rpm")
-    } else if owned_by("pacman", &["-Qo", &exe.to_string_lossy()]) {
-        // Pacman installs aren't AppImages either; route them here too.
-        Some("pacman")
-    } else {
-        None
+
+    fn arch<'a>(&self, rust_arch: &'a str) -> &'a str {
+        let own = self.arches.iter().find(|(rust, _)| *rust == rust_arch);
+        own.map_or(rust_arch, |(_, own)| own)
+    }
+
+    fn is_asset(&self, name: &str, arch: &str) -> bool {
+        let (start, end) = self.asset;
+        name.starts_with(start) && name.ends_with(end) && name.contains(arch)
     }
 }
 
-/// Which package manager (if any) owns this install, so the UI picks
-/// native-package update vs. the Tauri updater. Blocking probe, off-thread.
+/// How this Linux install was packaged (`deb`, `rpm`, `pacman`); null for anything else.
 #[tauri::command]
-pub async fn get_linux_package_kind() -> Option<String> {
-    tokio::task::spawn_blocking(|| linux_package_kind().map(str::to_string))
-        .await
-        .ok()
-        .flatten()
+pub async fn get_linux_package_kind() -> Option<&'static str> {
+    let packager = tokio::task::spawn_blocking(Packager::current).await;
+    packager.ok().flatten().map(|p| p.kind)
 }
 
 /// Asset download hosts trusted for `apply_linux_package_update` — defense in
@@ -344,14 +373,14 @@ fn is_allowed_asset_url(url: &str) -> bool {
 /// Upper bound on a downloaded native package — refuses an absurd response.
 const MAX_UPDATE_PACKAGE_BYTES: u64 = 300 * 1024 * 1024;
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct GhReleaseAsset {
     name: String,
     browser_download_url: String,
     digest: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct GhRelease {
     assets: Vec<GhReleaseAsset>,
 }
@@ -363,42 +392,29 @@ struct GhRelease {
 /// GitHub-hosted asset installed as root.
 async fn resolve_release_asset(
     client: &reqwest::Client,
-    kind: &str,
+    packager: &Packager,
 ) -> Result<GhReleaseAsset, String> {
-    let release: GhRelease = client
+    let resp = client
         .get("https://api.github.com/repos/linxiv-dev/linXiv/releases/latest")
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "linXiv-updater")
         .send()
         .await
-        .map_err(|e| format!("Could not reach GitHub: {e}"))?
-        .json()
+        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+    let release: GhRelease = http::reply(resp, "GitHub release lookup")
         .await
-        .map_err(|e| format!("Unexpected response from GitHub: {e}"))?;
-    let arch = arch_token(std::env::consts::ARCH, kind);
+        .map_err(|e| e.to_string())?;
+    let arch = packager.arch(std::env::consts::ARCH);
     release
         .assets
         .into_iter()
-        .find(|a| package_asset_matches(&a.name, kind, arch))
-        .ok_or_else(|| format!("No {arch} {kind} asset found on the latest release"))
-}
-
-fn package_asset_matches(name: &str, kind: &str, arch: &str) -> bool {
-    let suffix = match kind {
-        "pacman" => ".pkg.tar.zst",
-        other => return name.ends_with(&format!(".{other}")) && name.contains(arch),
-    };
-    name.starts_with("linxiv-") && name.ends_with(suffix) && name.contains(arch)
-}
-
-/// Asset naming: deb uses Debian arch names ("amd64", "arm64"); rpm and
-/// pacman keep the raw arch ("x86_64", "aarch64").
-fn arch_token<'a>(rust_arch: &'a str, kind: &str) -> &'a str {
-    match (rust_arch, kind) {
-        ("x86_64", "deb") => "amd64",
-        ("aarch64", "deb") => "arm64",
-        (other, _) => other,
-    }
+        .find(|a| packager.is_asset(&a.name, arch))
+        .ok_or_else(|| {
+            format!(
+                "No {arch} {} asset found on the latest release",
+                packager.kind
+            )
+        })
 }
 
 /// `dpkg -i`/`rpm -U`/`pacman -U` verify no signature, and native packages sit
@@ -423,7 +439,7 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<(), String> {
 /// app via `pkexec`. Caller relaunches on success (`api/updates.ts`).
 #[tauri::command]
 pub async fn apply_linux_package_update() -> Result<(), String> {
-    let kind = tokio::task::spawn_blocking(linux_package_kind)
+    let packager = tokio::task::spawn_blocking(Packager::current)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("Not a supported native package install")?;
@@ -432,7 +448,7 @@ pub async fn apply_linux_package_update() -> Result<(), String> {
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|e| e.to_string())?;
-    let asset = resolve_release_asset(&client, kind).await?;
+    let asset = resolve_release_asset(&client, packager).await?;
     if !is_allowed_asset_url(&asset.browser_download_url) {
         return Err("Refusing to download from an untrusted host".to_string());
     }
@@ -441,23 +457,18 @@ pub async fn apply_linux_package_update() -> Result<(), String> {
         "[linxiv] apply_linux_package_update: downloading {}",
         asset.browser_download_url
     );
-    use futures_util::StreamExt;
-    let mut stream = client
+    let resp = client
         .get(&asset.browser_download_url)
         .send()
         .await
-        .map_err(|e| format!("Download failed: {e}"))?
-        .bytes_stream();
-    // Bounded by running total as chunks arrive: Content-Length is absent on
-    // a chunked response, and buffering first would defeat the bound.
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Download failed: {e}"))?;
-        if bytes.len() + chunk.len() > MAX_UPDATE_PACKAGE_BYTES as usize {
-            return Err("Release asset is larger than expected; refusing to install".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let text = |e: CoreError| e.to_string();
+    let resp = http::ok(resp, |r| format!("Download failed: HTTP {}", r.status())).map_err(text)?;
+    let over = "Release asset is larger than expected; refusing to install";
+    let over = CoreError::Validation(over.into());
+    let (mut bytes, max) = (Vec::new(), MAX_UPDATE_PACKAGE_BYTES);
+    let copied = http::copy_body(resp, &mut bytes, max, over, "Download failed").await;
+    copied.map_err(text)?;
 
     let expected_digest = asset
         .digest
@@ -472,26 +483,16 @@ pub async fn apply_linux_package_update() -> Result<(), String> {
         // O_EXCL unique temp path: a predictable shared-dir path could be
         // symlink-swapped by another local user between write and pkexec's
         // read; this one can't be pre-created or guessed.
-        let suffix = if kind == "pacman" {
-            "pkg.tar.zst"
-        } else {
-            kind
-        };
         let mut tmp = tempfile::Builder::new()
             .prefix("linxiv-update-")
-            .suffix(&format!(".{suffix}"))
+            .suffix(packager.asset.1)
             .tempfile()
             .map_err(|e| format!("Could not create temp file: {e}"))?;
         tmp.write_all(&bytes)
             .and_then(|_| tmp.flush())
             .map_err(|e| format!("Could not write update package: {e}"))?;
 
-        let (installer, install_args): (&str, &[&str]) = match kind {
-            "deb" => ("dpkg", &["-i"]),
-            "rpm" => ("rpm", &["-U"]),
-            "pacman" => ("pacman", &["-U", "--noconfirm"]),
-            _ => return Err(format!("Unsupported package manager: {kind}")),
-        };
+        let (installer, install_args) = packager.install.split_first().expect("a command");
         let path_str = tmp.path().to_string_lossy().to_string();
         eprintln!(
             "[linxiv] apply_linux_package_update: pkexec {installer} {} {path_str}",
@@ -524,8 +525,8 @@ pub async fn apply_linux_package_update() -> Result<(), String> {
 // `MpcClientStatus` (not `Mcp…`) is deliberate: it matches api/integrations.ts.
 #[derive(serde::Serialize)]
 pub struct MpcClientStatus {
-    pub id: String,
-    pub name: String,
+    pub id: &'static str,
+    pub name: &'static str,
     /// `true` when linxiv is registered in the client's current config file.
     pub installed: bool,
     /// `true` when the client application appears to be present on this machine.
@@ -537,15 +538,153 @@ pub struct MpcClientStatus {
     pub config_error: bool,
 }
 
-/// Supported clients: (id, display name). Paths and config shape live in
-/// `mcp_config_path_in` / `servers_key` / `client_app_markers`.
-const MCP_CLIENTS: &[(&str, &str)] = &[
-    ("claude", "Claude Desktop"),
-    ("claude-code", "Claude Code"),
-    ("cursor", "Cursor"),
-    ("antigravity", "Antigravity"),
-    ("windsurf", "Windsurf"),
-    ("vscode", "VS Code"),
+/// A list of paths per [`Os`], each read by [`Roots::path`].
+type ByOs = [&'static [&'static str]; 3];
+
+/// An MCP client `install_mcp` can register with.
+struct McpClient {
+    id: &'static str,
+    name: &'static str,
+    /// User-level config files, the preferred one first.
+    configs: ByOs,
+    /// Paths whose existence indicates the client *application* is installed.
+    markers: ByOs,
+    /// The config key it lists servers under.
+    servers: &'static str,
+    /// The `type` each of its entries carries.
+    entry_type: Option<&'static str>,
+}
+
+const CLIENT: McpClient = McpClient {
+    id: "",
+    name: "",
+    configs: [&[]; 3],
+    markers: [&[]; 3],
+    servers: "mcpServers",
+    entry_type: None,
+};
+
+const MCP_CLIENTS: &[McpClient] = &[
+    McpClient {
+        id: "claude",
+        name: "Claude Desktop",
+        configs: [
+            &["~/.config/Claude/claude_desktop_config.json"],
+            &["~/Library/Application Support/Claude/claude_desktop_config.json"],
+            &["%APPDATA%/Claude/claude_desktop_config.json"],
+        ],
+        markers: [
+            &["~/.config/Claude"],
+            &["/Applications/Claude.app", "~/Applications/Claude.app"],
+            &["%LOCALAPPDATA%/AnthropicClaude"],
+        ],
+        ..CLIENT
+    },
+    McpClient {
+        id: "claude-code",
+        name: "Claude Code",
+        configs: [&["~/.claude.json"]; 3],
+        markers: [&["~/.claude.json", "~/.claude"]; 3],
+        ..CLIENT
+    },
+    McpClient {
+        id: "cursor",
+        name: "Cursor",
+        configs: [&["~/.cursor/mcp.json"]; 3],
+        markers: [
+            &[
+                "/usr/bin/cursor",
+                "/usr/local/bin/cursor",
+                "/opt/Cursor",
+                "/usr/share/cursor",
+                "~/.local/bin/cursor",
+                "~/.local/share/applications/cursor.desktop",
+                "/usr/share/applications/cursor.desktop",
+            ],
+            &["/Applications/Cursor.app", "~/Applications/Cursor.app"],
+            &["%LOCALAPPDATA%/Programs/cursor"],
+        ],
+        ..CLIENT
+    },
+    McpClient {
+        id: "antigravity",
+        name: "Antigravity",
+        // 2.0 shares Gemini's config; the second is the legacy Codeium one.
+        configs: [
+            &[
+                "~/.gemini/config/mcp_config.json",
+                "~/.codeium/antigravity/mcp_config.json",
+            ],
+            &[
+                "~/.gemini/config/mcp_config.json",
+                "~/.codeium/antigravity/mcp_config.json",
+            ],
+            &[
+                "~/.gemini/config/mcp_config.json",
+                "%APPDATA%/Codeium/Antigravity/mcp_config.json",
+            ],
+        ],
+        markers: [
+            &[
+                "/usr/bin/antigravity",
+                "/usr/share/antigravity",
+                "/opt/antigravity",
+                "/usr/share/applications/antigravity.desktop",
+                "~/.local/share/applications/antigravity.desktop",
+            ],
+            &[
+                "/Applications/Antigravity.app",
+                "~/Applications/Antigravity.app",
+            ],
+            &["%LOCALAPPDATA%/Programs/Antigravity"],
+        ],
+        ..CLIENT
+    },
+    McpClient {
+        id: "windsurf",
+        name: "Windsurf",
+        configs: [&["~/.codeium/windsurf/mcp_config.json"]; 3],
+        markers: [
+            &[
+                "/usr/bin/windsurf",
+                "/usr/share/windsurf",
+                "/opt/windsurf",
+                "/usr/share/applications/windsurf.desktop",
+                "~/.local/share/applications/windsurf.desktop",
+            ],
+            &["/Applications/Windsurf.app", "~/Applications/Windsurf.app"],
+            &["%LOCALAPPDATA%/Programs/Windsurf"],
+        ],
+        ..CLIENT
+    },
+    McpClient {
+        id: "vscode",
+        name: "VS Code",
+        configs: [
+            &["~/.config/Code/User/mcp.json"],
+            &["~/Library/Application Support/Code/User/mcp.json"],
+            &["%APPDATA%/Code/User/mcp.json"],
+        ],
+        markers: [
+            &[
+                "/usr/share/code",
+                "/usr/bin/code",
+                "/opt/visual-studio-code",
+                "/snap/code",
+            ],
+            &[
+                "/Applications/Visual Studio Code.app",
+                "~/Applications/Visual Studio Code.app",
+            ],
+            &[
+                "C:\\Program Files\\Microsoft VS Code",
+                "%LOCALAPPDATA%/Programs/Microsoft VS Code",
+            ],
+        ],
+        servers: "servers",
+        entry_type: Some("stdio"),
+        ..CLIENT
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -587,203 +726,78 @@ impl Roots {
             local_appdata: std::env::var("LOCALAPPDATA").ok().map(PathBuf::from),
         })
     }
-}
 
-/// Key under which a client lists MCP servers: VS Code's `mcp.json` uses
-/// `servers` (with a per-entry `type`); the rest use `mcpServers`.
-fn servers_key(client_id: &str) -> &'static str {
-    match client_id {
-        "vscode" => "servers",
-        _ => "mcpServers",
+    /// `~/..`, `%APPDATA%/..` or `%LOCALAPPDATA%/..` under that root, anything else as it
+    /// is; None when the root is unset.
+    fn path(&self, path: &str) -> Option<PathBuf> {
+        let (root, rest) = path.split_once('/').unwrap_or((path, ""));
+        let mut full = match root {
+            "~" => self.home.clone(),
+            "%APPDATA%" => self.appdata.clone()?,
+            "%LOCALAPPDATA%" => self.local_appdata.clone()?,
+            _ => return Some(path.into()),
+        };
+        full.extend(rest.split('/'));
+        Some(full)
+    }
+
+    /// This OS's paths that have a root.
+    fn paths(&self, by_os: &ByOs) -> Vec<PathBuf> {
+        let paths = by_os[self.os as usize].iter();
+        paths.filter_map(|p| self.path(p)).collect()
     }
 }
 
-/// Path of the client's user-level MCP config file; Antigravity 2.0 shares
-/// Gemini's `~/.gemini/config/mcp_config.json`.
-fn mcp_config_path_in(client_id: &str, roots: &Roots) -> Result<PathBuf, String> {
-    let home = &roots.home;
-    let appdata = || -> Result<&PathBuf, String> {
-        roots
-            .appdata
-            .as_ref()
-            .ok_or_else(|| "APPDATA not set".to_string())
-    };
-    let path = match (client_id, roots.os) {
-        ("claude", Os::Linux) => home
-            .join(".config")
-            .join("Claude")
-            .join("claude_desktop_config.json"),
-        ("claude", Os::Mac) => home
-            .join("Library")
-            .join("Application Support")
-            .join("Claude")
-            .join("claude_desktop_config.json"),
-        ("claude", Os::Windows) => appdata()?.join("Claude").join("claude_desktop_config.json"),
-        ("claude-code", _) => home.join(".claude.json"),
-        ("cursor", _) => home.join(".cursor").join("mcp.json"),
-        ("antigravity", _) => home.join(".gemini").join("config").join("mcp_config.json"),
-        ("windsurf", _) => home
-            .join(".codeium")
-            .join("windsurf")
-            .join("mcp_config.json"),
-        ("vscode", Os::Linux) => home
-            .join(".config")
-            .join("Code")
-            .join("User")
-            .join("mcp.json"),
-        ("vscode", Os::Mac) => home
-            .join("Library")
-            .join("Application Support")
-            .join("Code")
-            .join("User")
-            .join("mcp.json"),
-        ("vscode", Os::Windows) => appdata()?.join("Code").join("User").join("mcp.json"),
-        _ => return Err(format!("Unknown MCP client: {}", client_id)),
-    };
-    Ok(path)
-}
-
-/// `mcp_config_path_in` for the current machine; Antigravity has two candidate
-/// paths (see `antigravity_target_path`), everyone else one.
-fn mcp_config_path(client_id: &str) -> Result<PathBuf, String> {
-    let roots = Roots::current()?;
-    if client_id == "antigravity" {
-        return Ok(antigravity_target_path(&roots));
+impl McpClient {
+    fn find(id: &str) -> Result<&'static McpClient, String> {
+        let found = MCP_CLIENTS.iter().find(|c| c.id == id);
+        found.ok_or_else(|| format!("Unknown MCP client: {id}"))
     }
-    mcp_config_path_in(client_id, &roots)
-}
 
-/// Antigravity config paths, new Gemini path before legacy Codeium.
-fn antigravity_config_paths(roots: &Roots) -> Vec<PathBuf> {
-    let home = &roots.home;
-    let mut paths = vec![home.join(".gemini").join("config").join("mcp_config.json")];
-    // Legacy Codeium-era Antigravity path.
-    let legacy = match roots.os {
-        Os::Linux | Os::Mac => home
-            .join(".codeium")
-            .join("antigravity")
-            .join("mcp_config.json"),
-        Os::Windows => {
-            if let Some(ad) = &roots.appdata {
-                ad.join("Codeium")
-                    .join("Antigravity")
-                    .join("mcp_config.json")
-            } else {
-                return paths;
-            }
-        }
-    };
-    paths.push(legacy);
-    paths
-}
-
-/// Which Antigravity config path install/uninstall targets: whichever has
-/// linxiv registered, else whichever config dir exists, else the new default.
-// ponytail: the dir-exists fallback can't tell "Antigravity 2.0 created this"
-// from "the Gemini CLI created this" — no signal distinguishes them. Fine
-// until a bug report shows that combination in the wild.
-fn antigravity_target_path(roots: &Roots) -> PathBuf {
-    let paths = antigravity_config_paths(roots);
-    let key = servers_key("antigravity");
-    paths
-        .iter()
-        .find(|p| registration_state(p, key).0)
-        .or_else(|| {
-            paths
-                .iter()
-                .find(|p| p.parent().is_some_and(|d| d.exists()))
-        })
-        .cloned()
-        .unwrap_or_else(|| paths[0].clone())
-}
-
-/// Paths whose existence indicates the client *application* is installed.
-fn client_app_markers(client_id: &str, roots: &Roots) -> Vec<PathBuf> {
-    let home = &roots.home;
-    let lad = roots.local_appdata.as_ref();
-    match (client_id, roots.os) {
-        ("claude", Os::Mac) => vec![
-            PathBuf::from("/Applications/Claude.app"),
-            home.join("Applications").join("Claude.app"),
-        ],
-        ("claude", Os::Windows) => lad
-            .map(|l| vec![l.join("AnthropicClaude")])
-            .unwrap_or_default(),
-        ("claude", Os::Linux) => vec![home.join(".config").join("Claude")],
-        ("claude-code", _) => vec![home.join(".claude.json"), home.join(".claude")],
-        ("cursor", Os::Mac) => vec![
-            PathBuf::from("/Applications/Cursor.app"),
-            home.join("Applications").join("Cursor.app"),
-        ],
-        ("cursor", Os::Windows) => lad
-            .map(|l| vec![l.join("Programs").join("cursor")])
-            .unwrap_or_default(),
-        // Fixed path list; an unintegrated AppImage is undetectable.
-        ("cursor", Os::Linux) => vec![
-            PathBuf::from("/usr/bin/cursor"),
-            PathBuf::from("/usr/local/bin/cursor"),
-            PathBuf::from("/opt/Cursor"),
-            PathBuf::from("/usr/share/cursor"),
-            home.join(".local").join("bin").join("cursor"),
-            home.join(".local")
-                .join("share")
-                .join("applications")
-                .join("cursor.desktop"),
-            PathBuf::from("/usr/share/applications/cursor.desktop"),
-        ],
-        ("antigravity", Os::Mac) => vec![
-            PathBuf::from("/Applications/Antigravity.app"),
-            home.join("Applications").join("Antigravity.app"),
-        ],
-        ("antigravity", Os::Windows) => lad
-            .map(|l| vec![l.join("Programs").join("Antigravity")])
-            .unwrap_or_default(),
-        ("antigravity", Os::Linux) => vec![
-            PathBuf::from("/usr/bin/antigravity"),
-            PathBuf::from("/usr/share/antigravity"),
-            PathBuf::from("/opt/antigravity"),
-            PathBuf::from("/usr/share/applications/antigravity.desktop"),
-            home.join(".local")
-                .join("share")
-                .join("applications")
-                .join("antigravity.desktop"),
-        ],
-        ("windsurf", Os::Mac) => vec![
-            PathBuf::from("/Applications/Windsurf.app"),
-            home.join("Applications").join("Windsurf.app"),
-        ],
-        ("windsurf", Os::Windows) => lad
-            .map(|l| vec![l.join("Programs").join("Windsurf")])
-            .unwrap_or_default(),
-        ("windsurf", Os::Linux) => vec![
-            PathBuf::from("/usr/bin/windsurf"),
-            PathBuf::from("/usr/share/windsurf"),
-            PathBuf::from("/opt/windsurf"),
-            PathBuf::from("/usr/share/applications/windsurf.desktop"),
-            home.join(".local")
-                .join("share")
-                .join("applications")
-                .join("windsurf.desktop"),
-        ],
-        ("vscode", Os::Mac) => vec![
-            PathBuf::from("/Applications/Visual Studio Code.app"),
-            home.join("Applications").join("Visual Studio Code.app"),
-        ],
-        ("vscode", Os::Windows) => {
-            let mut v = vec![PathBuf::from("C:\\Program Files\\Microsoft VS Code")];
-            if let Some(l) = lad {
-                v.push(l.join("Programs").join("Microsoft VS Code"));
-            }
-            v
-        }
-        ("vscode", Os::Linux) => vec![
-            PathBuf::from("/usr/share/code"),
-            PathBuf::from("/usr/bin/code"),
-            PathBuf::from("/opt/visual-studio-code"),
-            PathBuf::from("/snap/code"),
-        ],
-        _ => Vec::new(),
+    /// Which config install/uninstall targets: whichever has linxiv registered, else
+    /// whichever's dir exists, else the preferred one.
+    // ponytail: the dir-exists fallback can't tell "Antigravity 2.0 created this"
+    // from "the Gemini CLI created this" — no signal distinguishes them. Fine
+    // until a bug report shows that combination in the wild.
+    fn config(&self, roots: &Roots) -> Result<PathBuf, String> {
+        let paths = roots.paths(&self.configs);
+        let registered = |p: &&PathBuf| registration_state(p, self.servers).0;
+        let placed = |p: &&PathBuf| p.parent().is_some_and(Path::exists);
+        let found = paths.iter().find(registered);
+        let found = found.or_else(|| paths.iter().find(placed));
+        let found = found.or(paths.first()).cloned();
+        found.ok_or("APPDATA not set".to_string())
     }
+
+    /// [`registration_state`] of the config that has linxiv, else of all of them.
+    fn registration(&self, roots: &Roots) -> (bool, bool, bool) {
+        let paths = roots.paths(&self.configs);
+        let states = paths.iter().map(|p| registration_state(p, self.servers));
+        let states: Vec<_> = states.collect();
+        let registered = states.iter().find(|s| s.0).copied();
+        registered.unwrap_or((false, false, states.iter().any(|s| s.2)))
+    }
+}
+
+/// The client and the config of it to change on this machine.
+fn mcp_target(client_id: &str) -> Result<(&'static McpClient, PathBuf), String> {
+    let client = McpClient::find(client_id)?;
+    Ok((client, client.config(&Roots::current()?)?))
+}
+
+/// The key of linxiv's entry in a client's server map.
+const MCP_SERVER: &str = "linxiv";
+
+/// That entry; of one already there only the command is read.
+#[derive(Serialize, Deserialize)]
+struct McpEntry {
+    command: String,
+    #[serde(skip_deserializing)]
+    args: [String; 0],
+    #[serde(skip_deserializing)]
+    env: BTreeMap<&'static str, String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    r#type: Option<&'static str>,
 }
 
 /// Parse the MCP config file; an empty object when it doesn't exist.
@@ -819,13 +833,6 @@ fn write_mcp_config(path: &Path, value: &serde_json::Value) -> Result<(), String
     Ok(())
 }
 
-/// Return `true` when any app-presence marker for the client exists.
-fn is_client_available(client_id: &str, roots: &Roots) -> bool {
-    client_app_markers(client_id, roots)
-        .iter()
-        .any(|p| p.exists())
-}
-
 /// `(installed, stale, config_error)`: installed when the `linxiv` entry is in
 /// the config (read live, never cached); stale when its command is an absolute
 /// path missing on disk (deleted sidecar, dead AppImage mount, moved checkout)
@@ -846,19 +853,14 @@ fn registration_state(path: &Path, key: &str) -> (bool, bool, bool) {
             return (false, false, true);
         }
     };
-    let Some(entry) = config.get(key).and_then(|s| s.get("linxiv")) else {
+    let Some(entry) = config.get(key).and_then(|s| s.get(MCP_SERVER)) else {
         return (false, false, false);
     };
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        command: String,
-    }
-    let stale = match <Entry as serde::Deserialize>::deserialize(entry) {
-        Ok(Entry { command: cmd }) if cmd.trim().is_empty() => true,
-        Ok(Entry { command: cmd }) => Path::new(&cmd).is_absolute() && !Path::new(&cmd).exists(),
-        // An entry without a runnable command cannot work.
-        Err(_) => true,
-    };
+    // An entry without a runnable command cannot work.
+    let stale = McpEntry::deserialize(entry).map_or(true, |McpEntry { command, .. }| {
+        let path = Path::new(&command);
+        command.trim().is_empty() || path.is_absolute() && !path.exists()
+    });
     (true, stale, false)
 }
 
@@ -869,55 +871,26 @@ fn registration_state(path: &Path, key: &str) -> (bool, bool, bool) {
 /// Return all supported MCP clients with their current install/available status.
 #[tauri::command]
 pub fn list_mcp_clients() -> Vec<MpcClientStatus> {
-    let roots = match Roots::current() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("[linxiv] list_mcp_clients: {e}, marking all clients unavailable");
-            return MCP_CLIENTS
-                .iter()
-                .map(|(id, name)| MpcClientStatus {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    installed: false,
-                    available: false,
-                    stale: false,
-                    config_error: false,
-                })
-                .collect();
-        }
-    };
-
-    MCP_CLIENTS
-        .iter()
-        .map(|(id, name)| {
-            let (installed, stale, config_error) = if *id == "antigravity" {
-                // Prefer whichever path has a linxiv entry; if none does but
-                // one is unparseable, surface that over a flat "not installed".
-                let results: Vec<(bool, bool, bool)> = antigravity_config_paths(&roots)
-                    .iter()
-                    .map(|p| registration_state(p, servers_key(id)))
-                    .collect();
-                results
-                    .iter()
-                    .find(|(inst, _, _)| *inst)
-                    .copied()
-                    .unwrap_or_else(|| (false, false, results.iter().any(|(_, _, err)| *err)))
-            } else {
-                mcp_config_path_in(id, &roots)
-                    .map(|p| registration_state(&p, servers_key(id)))
-                    .unwrap_or((false, false, false))
-            };
-
-            MpcClientStatus {
-                id: id.to_string(),
-                name: name.to_string(),
-                installed,
-                available: is_client_available(id, &roots),
-                stale,
-                config_error,
-            }
+    let roots = Roots::current();
+    let roots = roots
+        .inspect_err(|e| {
+            eprintln!("[linxiv] list_mcp_clients: {e}, marking all clients unavailable")
         })
-        .collect()
+        .ok();
+    let clients = MCP_CLIENTS.iter().map(|c| {
+        let state = roots.as_ref().map(|r| c.registration(r));
+        let (installed, stale, config_error) = state.unwrap_or_default();
+        let markers = roots.as_ref().map(|r| r.paths(&c.markers));
+        MpcClientStatus {
+            id: c.id,
+            name: c.name,
+            installed,
+            available: markers.unwrap_or_default().iter().any(|p| p.exists()),
+            stale,
+            config_error,
+        }
+    });
+    clients.collect()
 }
 
 /// Register linxiv's MCP server in a client's config; only the `"linxiv"` key
@@ -929,10 +902,10 @@ pub fn install_mcp(app: AppHandle, client_id: String) -> Result<(), String> {
     let binary = resolve_install_sidecar(&app, "linxiv-mcp")?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
 
-    let config_path = mcp_config_path(&client_id)?;
+    let (client, config_path) = mcp_target(&client_id)?;
     let mut config = read_mcp_config(&config_path)?;
 
-    let key = servers_key(&client_id);
+    let key = client.servers;
     let servers = config
         .as_object_mut()
         .ok_or("Config root is not a JSON object")?
@@ -943,18 +916,15 @@ pub fn install_mcp(app: AppHandle, client_id: String) -> Result<(), String> {
         .as_object_mut()
         .ok_or_else(|| format!("{key} is not a JSON object"))?;
 
-    let mut entry = serde_json::json!({
-        "command": binary.to_string_lossy(),
-        "args": [],
-        "env": {
-            "LINXIV_DATA_DIR": data_dir.to_string_lossy()
-        }
-    });
-    // VS Code's mcp.json requires an explicit transport type per entry.
-    if client_id == "vscode" {
-        entry["type"] = serde_json::json!("stdio");
-    }
-    servers_obj.insert("linxiv".to_string(), entry);
+    let entry = McpEntry {
+        command: binary.to_string_lossy().into(),
+        args: [],
+        env: [("LINXIV_DATA_DIR", data_dir.to_string_lossy().into())].into(),
+        // VS Code's mcp.json requires an explicit transport type per entry.
+        r#type: client.entry_type,
+    };
+    let entry = serde_json::to_value(entry).map_err(|e| e.to_string())?;
+    servers_obj.insert(MCP_SERVER.to_string(), entry);
 
     write_mcp_config(&config_path, &config)
 }
@@ -978,7 +948,7 @@ fn dev_install_guard(override_value: Option<&str>) -> Result<(), String> {
 /// the file or key is missing.
 #[tauri::command]
 pub fn uninstall_mcp(client_id: String) -> Result<(), String> {
-    let config_path = mcp_config_path(&client_id)?;
+    let (client, config_path) = mcp_target(&client_id)?;
 
     if !config_path.exists() {
         return Ok(());
@@ -988,10 +958,10 @@ pub fn uninstall_mcp(client_id: String) -> Result<(), String> {
 
     if let Some(servers) = config
         .as_object_mut()
-        .and_then(|o| o.get_mut(servers_key(&client_id)))
+        .and_then(|o| o.get_mut(client.servers))
         .and_then(|s| s.as_object_mut())
     {
-        servers.remove("linxiv");
+        servers.remove(MCP_SERVER);
     }
 
     write_mcp_config(&config_path, &config)
@@ -1000,10 +970,7 @@ pub fn uninstall_mcp(client_id: String) -> Result<(), String> {
 /// Check whether the `"linxiv"` MCP entry exists in a client's config file.
 #[tauri::command]
 pub fn is_mcp_installed(client_id: String) -> bool {
-    match mcp_config_path(&client_id) {
-        Ok(p) => registration_state(&p, servers_key(&client_id)).0,
-        Err(_) => false,
-    }
+    mcp_target(&client_id).is_ok_and(|(client, p)| registration_state(&p, client.servers).0)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1170,7 +1137,7 @@ mod tests {
             ("vscode", Os::Windows, "/appdata/Code/User/mcp.json"),
         ];
         for (id, os, want) in cases {
-            let got = mcp_config_path_in(id, &roots(*os)).unwrap();
+            let got = McpClient::find(id).unwrap().config(&roots(*os)).unwrap();
             assert_eq!(got, PathBuf::from(want), "client={id} os={os:?}");
         }
     }
@@ -1183,32 +1150,35 @@ mod tests {
             appdata: None,
             local_appdata: None,
         };
-        assert!(mcp_config_path_in("claude", &bare).is_err());
-        assert!(mcp_config_path_in("vscode", &bare).is_err());
-        assert!(mcp_config_path_in("cursor", &bare).is_ok());
+        assert!(McpClient::find("claude").unwrap().config(&bare).is_err());
+        assert!(McpClient::find("vscode").unwrap().config(&bare).is_err());
+        assert!(McpClient::find("cursor").unwrap().config(&bare).is_ok());
         // Missing LOCALAPPDATA yields no markers, not a panic.
-        assert!(client_app_markers("cursor", &bare).is_empty());
+        assert!(bare
+            .paths(&McpClient::find("cursor").unwrap().markers)
+            .is_empty());
     }
 
     #[test]
     fn unknown_client_rejected() {
-        assert!(mcp_config_path_in("nope", &roots(Os::Linux)).is_err());
+        assert!(McpClient::find("nope").is_err());
     }
 
     #[test]
     fn vscode_uses_servers_key() {
-        assert_eq!(servers_key("vscode"), "servers");
-        assert_eq!(servers_key("cursor"), "mcpServers");
-        assert_eq!(servers_key("claude"), "mcpServers");
+        assert_eq!(McpClient::find("vscode").unwrap().servers, "servers");
+        assert_eq!(McpClient::find("cursor").unwrap().servers, "mcpServers");
+        assert_eq!(McpClient::find("claude").unwrap().servers, "mcpServers");
     }
 
     #[test]
     fn every_client_has_markers_on_every_os() {
-        for (id, _) in MCP_CLIENTS {
+        for c in MCP_CLIENTS {
             for os in [Os::Linux, Os::Mac, Os::Windows] {
                 assert!(
-                    !client_app_markers(id, &roots(os)).is_empty(),
-                    "client={id} os={os:?}"
+                    !roots(os).paths(&c.markers).is_empty(),
+                    "client={} os={os:?}",
+                    c.id
                 );
             }
         }
@@ -1269,15 +1239,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut roots = roots(Os::Linux);
         roots.home = dir.path().to_path_buf();
-        let paths = antigravity_config_paths(&roots);
+        let antigravity = McpClient::find("antigravity").unwrap();
+        let paths = roots.paths(&antigravity.configs);
         let (new_path, legacy_path) = (&paths[0], &paths[1]);
 
         // Neither path's dir exists yet: default to the new canonical path.
-        assert_eq!(antigravity_target_path(&roots), *new_path);
+        assert_eq!(antigravity.config(&roots).unwrap(), *new_path);
 
         // Only the legacy dir exists: install must target the path it reads.
         std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
-        assert_eq!(antigravity_target_path(&roots), *legacy_path);
+        assert_eq!(antigravity.config(&roots).unwrap(), *legacy_path);
 
         // Both dirs exist, only legacy registered: keep targeting the entry.
         std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
@@ -1287,7 +1258,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        assert_eq!(antigravity_target_path(&roots), *legacy_path);
+        assert_eq!(antigravity.config(&roots).unwrap(), *legacy_path);
 
         // Both registered: new path wins (checked first, matches list_mcp_clients).
         std::fs::write(
@@ -1296,7 +1267,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        assert_eq!(antigravity_target_path(&roots), *new_path);
+        assert_eq!(antigravity.config(&roots).unwrap(), *new_path);
     }
 
     #[test]
@@ -1363,6 +1334,10 @@ mod tests {
         assert!(verify_digest(bytes, "md5:abc").is_err());
     }
 
+    fn packager(kind: &str) -> &'static Packager {
+        PACKAGERS.iter().find(|p| p.kind == kind).unwrap()
+    }
+
     #[test]
     fn arch_token_mapping() {
         let cases: &[(&str, &str, &str)] = &[
@@ -1373,31 +1348,15 @@ mod tests {
             ("x86_64", "pacman", "x86_64"),
         ];
         for (rust_arch, kind, expected) in cases {
-            assert_eq!(arch_token(rust_arch, kind), *expected);
+            assert_eq!(packager(kind).arch(rust_arch), *expected);
         }
     }
 
     #[test]
     fn native_package_asset_matching() {
-        assert!(package_asset_matches(
-            "linxiv-0.4.1-1-x86_64.pkg.tar.zst",
-            "pacman",
-            "x86_64"
-        ));
-        assert!(!package_asset_matches(
-            "linxiv-0.4.1-1-aarch64.pkg.tar.zst",
-            "pacman",
-            "x86_64"
-        ));
-        assert!(package_asset_matches(
-            "linXiv_0.4.1_amd64.deb",
-            "deb",
-            "amd64"
-        ));
-        assert!(package_asset_matches(
-            "linXiv-0.4.1-1.x86_64.rpm",
-            "rpm",
-            "x86_64"
-        ));
+        assert!(packager("pacman").is_asset("linxiv-0.4.1-1-x86_64.pkg.tar.zst", "x86_64"));
+        assert!(!packager("pacman").is_asset("linxiv-0.4.1-1-aarch64.pkg.tar.zst", "x86_64"));
+        assert!(packager("deb").is_asset("linXiv_0.4.1_amd64.deb", "amd64"));
+        assert!(packager("rpm").is_asset("linXiv-0.4.1-1.x86_64.rpm", "x86_64"));
     }
 }

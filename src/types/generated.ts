@@ -687,34 +687,34 @@ export type GraphGet = {
 
 export type GraphPaper = {
   /**
-   * Node id — `PAPER_ROOTS.SOURCE_FK` as a string, so every id in the payload is
+   * Node id — `latest_papers.source_fk` as a string, so every id in the payload is
    * one comparable type; [`Self::source_fk`] is the `/library/:sfk` route param.
    */
   id: string,
   source_fk: number,
   /**
-   * `PAPER_ROOTS.SOURCE_ID` — the vocabulary the project picker speaks.
+   * `latest_papers.source_id` — the vocabulary the project picker speaks.
    */
   source_id: string,
   /**
-   * `PAPER.TITLE` (NOT NULL); an empty string stays empty so the title
+   * `latest_papers.title` (never NULL); an empty string stays empty so the title
    * filter can compare it unguarded.
    */
   label: string,
   category: string | null,
   /**
-   * Display spellings of this paper's tags, deduped on [`norm_tag`] and resolved
+   * Display spellings of this paper's tags, deduped on `norm_tag` and resolved
    * to the TAG table's casing — the canvas chips, in [`Self::tag_keys`] order.
    */
   tags: Array<string>,
   /**
-   * [`norm_tag`] of each entry in [`Self::tags`] — what a tag filter row is
+   * `norm_tag` of each entry in [`Self::tags`] — what a tag filter row is
    * compared against, so the client needs no normalization pass.
    */
   tag_keys: Array<string>,
   has_pdf: boolean,
   /**
-   * `PAPER_META.PUBLISHED`, with the [`NO_PUBLISHED_DATE`] sentinel folded to
+   * `latest_papers.published`, with the [`NO_PUBLISHED_DATE`] sentinel folded to
    * `None` so a Date-range filter cannot drop undated papers as year-1 "too old".
    */
   published: string | null,
@@ -912,6 +912,24 @@ export type InviteMinted = {
   invite: string,
 };
 
+export type JoinPending = {
+  share_id: string,
+  e2ee: true,
+  pending: true,
+  reason: string,
+};
+
+export type JoinReply = JoinedSummary | JoinPending;
+
+export type JoinedSummary = {
+  share_id: string,
+  name: string,
+  paper_count: number,
+  note_count: number,
+  tag_count: number,
+  e2ee?: boolean,
+};
+
 export type JsonValue = number | string | boolean | Array<JsonValue> | {
   [key in string]: JsonValue
 } | null;
@@ -926,6 +944,8 @@ export type LibraryStats = Record<symbol, never>;
 export type MemberCode = {
   code: string,
 };
+
+export type MemberRole = "admin" | "co-admin" | "editor" | "viewer";
 
 export type MemberRow = {
   member_id: string,
@@ -1620,9 +1640,9 @@ export type PresenceRow = {
 
 export type PresenceUpdate = {
   /**
-   * `source_id` of the paper being read; `None` clears the indicator.
+   * `source_id` of the paper being read; `null` clears the indicator.
    */
-  reading?: string | null,
+  reading: string | null,
 };
 
 export type ProjectAddPaper = {
@@ -1899,8 +1919,36 @@ export type ReadingStatusesResponse = {
   statuses: Record<string, "reading" | "read">,
 };
 
+export type ReceivedDetail = {
+  share_id: string,
+  name: string,
+  description: string,
+  color: number | null,
+  tags: Array<string>,
+  papers: Array<ReceivedPaper>,
+  notes: Array<ReceivedNote>,
+};
+
 export type ReceivedListing = {
   received: Array<SummaryRow>,
+};
+
+export type ReceivedNote = {
+  id: string,
+  title: string,
+  body: string,
+  created_at: string | null,
+  updated_at: string | null,
+};
+
+export type ReceivedPaper = {
+  source_id: string,
+  version: number,
+  title: string,
+  summary: string,
+  authors: Array<string>,
+  tags: Array<string>,
+  has_pdf: boolean,
 };
 
 export type RecognizedInput = {
@@ -2118,9 +2166,121 @@ export type SettingsUpdate = {
   value: string,
 };
 
+export type ShareGet = {
+  id: string,
+};
+
+export type ShareImport = {
+  id: string,
+};
+
+export type ShareInvite = {
+  id: string,
+  /**
+   * The invited device's member code.
+   */
+  member_code: string,
+  /**
+   * `editor` or `viewer`.
+   */
+  role: MemberRole,
+  name?: string | null,
+};
+
+export type ShareJoin = {
+  ticket: string,
+};
+
+export type ShareLeave = {
+  id: string,
+};
+
+export type ShareList = Record<symbol, never>;
+
+export type ShareListReceived = Record<symbol, never>;
+
+export type ShareMemberCode = Record<symbol, never>;
+
+export type ShareMembers = {
+  id: string,
+};
+
+export type SharePdf = {
+  id: string,
+  source_id: string,
+};
+
+export type SharePresence = {
+  id: string,
+};
+
+export type SharePublish = {
+  project_id: number,
+};
+
+export type SharePublishSecure = {
+  project_id: number,
+};
+
+export type ShareReconnect = Record<symbol, never>;
+
+export type ShareRekey = {
+  id: string,
+};
+
+export type ShareRemoveMember = {
+  id: string,
+  mid: string,
+};
+
+export type ShareRevoke = {
+  id: string,
+  member_id: string,
+};
+
+export type ShareSetRole = {
+  id: string,
+  mid: string,
+  /**
+   * `editor`, `viewer` or `co-admin`.
+   */
+  role: MemberRole,
+};
+
 export type ShareSettings = {
   paused: boolean,
   direction: SyncDirection,
+};
+
+export type ShareSettingsGet = {
+  id: string,
+};
+
+export type ShareSettingsSet = {
+  id: string,
+  paused?: boolean,
+  direction?: SyncDirection,
+};
+
+export type ShareSync = {
+  id: string,
+};
+
+export type ShareTicketMint = {
+  project_id: number,
+};
+
+export type ShareTransferAdmin = {
+  id: string,
+  member_id: string,
+};
+
+export type ShareUnlink = {
+  id: string,
+};
+
+export type ShareUnpublish = {
+  id: string,
 };
 
 export type SharedPdfSaved = {
@@ -2274,6 +2434,8 @@ export type SummaryRow = {
 export type SyncDirection = "two_way" | "shared_to_local" | "local_to_shared";
 
 export type SyncReason = "paused" | "direction" | "project gone" | "no ticket" | "bad ticket" | "p2p offline" | "awaiting first sync" | "no key for any content" | "revoked or awaiting key";
+
+export type SyncReceipt = SyncSkipped | SyncedReceipt;
 
 export type SyncRole = "hoster" | "reader" | "editor";
 

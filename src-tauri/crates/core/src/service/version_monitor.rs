@@ -74,8 +74,8 @@ pub struct VersionCheckResponse {
 pub fn stale_candidates(conn: &Connection, limit: i64) -> Result<Vec<Candidate>> {
     let prefixes: Vec<&str> = sources::all()
         .iter()
-        .filter(|s| s.versions().is_some())
-        .map(|s| s.id_prefix())
+        .filter(|s| s.versions.is_some())
+        .map(|s| s.id_prefix)
         .collect();
     version_check::stale_candidates(conn, limit, &prefixes)
 }
@@ -85,7 +85,7 @@ pub fn stale_candidates(conn: &Connection, limit: i64) -> Result<Vec<Candidate>>
 pub async fn fetch_latest(candidates: &[Candidate]) -> Result<Vec<PaperMetadata>> {
     let mut fetched = Vec::new();
     for source in sources::all() {
-        let Some(versions) = source.versions() else {
+        let Some(versions) = &source.versions else {
             continue;
         };
         let ids: Vec<String> = candidates
@@ -94,8 +94,8 @@ pub async fn fetch_latest(candidates: &[Candidate]) -> Result<Vec<PaperMetadata>
             .filter(|id| sources::of_id(id) == Some(*source))
             .cloned()
             .collect();
-        for batch in ids.chunks(versions.max_batch()) {
-            fetched.extend(versions.latest(ctx(*source), batch.to_vec()).await?);
+        for batch in ids.chunks(versions.max_batch) {
+            fetched.extend((versions.latest)(ctx(*source), batch.to_vec()).await?);
         }
     }
     Ok(fetched)

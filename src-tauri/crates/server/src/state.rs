@@ -1,21 +1,24 @@
-//! In-process backend state: the database handle plus the managed PDF/vault
-//! roots. Every router arm reaches the DB via `with_conn`.
+//! In-process backend state: the host every op runs on.
 
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rusqlite::Connection;
 
 use linxiv_core::config;
-use linxiv_core::op::Host;
+use linxiv_core::op::{Host, State};
 use linxiv_core::service::db_admin::Db;
 
-pub struct AppState {
-    db: Arc<Db>,
-    /// Managed PDF directory (`config::pdf_dir()`), used by the PDF/export arms.
-    pub pdf_dir: PathBuf,
-    /// LaTeX vault root (`config::vault_dir()`), used by the editor arms.
-    pub vault_root: PathBuf,
+/// The process's [`Host`]: the database, the PDF and vault directories, and what it adds.
+#[derive(Clone)]
+pub struct AppState(Host);
+
+impl Deref for AppState {
+    type Target = Host;
+    fn deref(&self) -> &Host {
+        &self.0
+    }
 }
 
 impl AppState {
@@ -29,39 +32,26 @@ impl AppState {
         }
         // Lazy: init (and its migrations) run once here, then the connection is
         // released, so an idle app or node does not block `restore`.
-        Ok(Self {
-            db: Arc::new(Db::lazy()?),
-            pdf_dir: config::pdf_dir(),
-            vault_root: config::vault_dir(),
-        })
+        Ok(Self(Host::new(
+            Arc::new(Db::lazy()?),
+            config::pdf_dir(),
+            config::vault_dir(),
+        )))
     }
 
     /// Build from already-resolved parts — the DI seam for tests. Not `cfg(test)`
     /// because downstream crates' tests (linxiv-app) build through it too.
-    pub fn from_parts(conn: Connection, pdf_dir: PathBuf, vault_root: PathBuf) -> Self {
-        Self {
-            db: Arc::new(Db::held(conn)),
-            pdf_dir,
-            vault_root,
-        }
+    pub fn from_parts(conn: Connection, pdf_dir: PathBuf, vault_dir: PathBuf) -> Self {
+        Self(Host::new(Arc::new(Db::held(conn)), pdf_dir, vault_dir))
     }
 
-    /// Runs `f` against the database, serialized process-wide. `f` is sync, so
-    /// the lock can never span an `.await`. See `db_admin::Db` for why the
-    /// connection itself is per-call in production.
-    ///
-    /// TODO: maybe parallel reads, serial writes if peers contend.
-    pub fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> T {
-        self.db.with(f)
+    /// The same state with one more value for ops to reach by type.
+    pub fn with<T: State>(self, state: Arc<T>) -> Self {
+        Self(self.0.with(state))
     }
 
-    /// What an async op runs against: the shared DB and the PDF directory.
+    /// What an op runs on.
     pub fn host(&self) -> Host {
-        Host {
-            db: self.db.clone(),
-            pdf_dir: self.pdf_dir.clone(),
-            vault_dir: self.vault_root.clone(),
-            remote: false,
-        }
+        self.0.clone()
     }
 }

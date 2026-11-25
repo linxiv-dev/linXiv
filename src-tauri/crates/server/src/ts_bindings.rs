@@ -85,19 +85,8 @@ pub(crate) fn render() -> String {
     for op in linxiv_core::op::OPS.iter() {
         (op.ts)(&mut out);
     }
-    // Only types no op reaches. Share and its sync are served by the share
-    // dispatcher (route/share.rs), which needs the iroh node and is not an op.
-    // ReceivedDetail, JoinedSummary and JoinPending stay hand-written in
-    // src/api/share.ts (untyped `Vec<Value>` papers, a literal-typed union).
-    out.add::<crate::route::share::SharedProjectsListing>();
-    out.add::<crate::route::share::ReceivedListing>();
-    out.add::<crate::route::share::ImportedReceipt>();
-    out.add::<crate::route::share::UnpublishedReceipt>();
-    out.add::<crate::route::share::LeftReceipt>();
-    out.add::<crate::route::share::UnlinkedReceipt>();
-    out.add::<crate::route::share::PublishedReceipt>();
-    out.add::<crate::route::share::TicketMinted>();
-    out.add::<crate::route::share::MemberCode>();
+    // Live docs are served by the hand-written `route::live` dispatcher, not an
+    // op, so their types are the ones the op registry cannot reach.
     out.add::<crate::route::live::LiveSource>();
     out.add::<crate::route::live::LiveRow>();
     out.add::<crate::route::live::LiveStored>();
@@ -112,19 +101,6 @@ pub(crate) fn render() -> String {
     out.add::<crate::route::live::LiveCursorSent>();
     out.add::<crate::route::live::LiveCursorRow>();
     out.add::<crate::route::live::LiveSynced>();
-    out.add::<crate::route::share::InviteMinted>();
-    out.add::<crate::route::share::MembersListing>();
-    out.add::<crate::route::share::PresenceListing>();
-    out.add::<crate::route::share::PresenceUpdate>();
-    out.add::<crate::route::share::RoleChanged>();
-    out.add::<crate::route::share::AdminTransferred>();
-    out.add::<crate::route::share::RevokedReceipt>();
-    out.add::<crate::route::share::RekeyedReceipt>();
-    out.add::<crate::route::share::RemovedReceipt>();
-    out.add::<crate::route::share::SharedPdfSaved>();
-    out.add::<crate::share_sync::ShareSettings>();
-    out.add::<crate::share_sync::SyncSkipped>();
-    out.add::<crate::share_sync::SyncedReceipt>();
     // The envelope around every call: the request the api commands take, their
     // rejection, and why a Remote Query failed.
     out.add::<crate::route::ApiRequest>();

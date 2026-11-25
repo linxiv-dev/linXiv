@@ -10,8 +10,8 @@ use biblatex::Bibliography;
 use chrono::NaiveDate;
 
 use crate::models::{
-    doi_source_id, local_source_id, strip_provider_prefix, PaperDetails, PaperMetadata,
-    LOCAL_ID_PREFIX,
+    date_of, date_unknown, doi_source_id, local_source_id, parse_partial_date,
+    strip_provider_prefix, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
 };
 use crate::recognize::{recognize, RecognizedInput};
 use crate::sources::{self, FoundId};
@@ -68,8 +68,8 @@ pub fn bibtex_export(papers: &[PaperDetails]) -> String {
             .unwrap_or_default();
         let authors = p.authors.join(" and ");
         let eprint = sources::ids().find_map(|(s, ids)| {
-            let bare = strip_provider_prefix(&p.source_id, s.id_prefix());
-            ids.matches(bare).then(|| ids.eprint(bare, p.version))?
+            let bare = strip_provider_prefix(&p.source_id, s.id_prefix);
+            (ids.matches)(bare).then(|| (ids.eprint)(bare, p.version))
         });
         out.push_str(&format!("@article{{{key}"));
         let mut fields: Vec<(&str, &str)> = vec![("title", p.title.as_str())];
@@ -168,14 +168,14 @@ fn paper_url(sid: &str, stored_url: Option<&str>) -> String {
         return u.to_string();
     }
     sources::of_bare_id(sid)
-        .map(|(_, ids)| ids.page(sid))
+        .map(|(_, ids)| (ids.page)(sid))
         .unwrap_or_default()
 }
 
 // ── BibTeX import ────────────────────────────────────────────────────────────
 
 /// Parse BibTeX into `PaperMetadata` (identity per [`identity`]), source "bibtex",
-/// ISO `date` or year→Jan-1 (falling back to 1900-01-01).
+/// ISO `date` (`YYYY[-MM[-DD]]`) or year→Jan-1 (falling back to 1900-01-01).
 pub fn bibtex_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
     let bib = Bibliography::parse(text).map_err(|e| format!("BibTeX parse error: {e}"))?;
     let mut out = Vec::new();
@@ -195,22 +195,12 @@ pub fn bibtex_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
         let published = parse_published(&entry);
         let (source_id, version) = identity(&entry, &key, doi.as_deref());
         out.push(PaperMetadata {
-            source_id,
             version,
-            title,
-            authors,
-            published,
-            updated: None,
-            summary,
-            category: None,
-            categories: None,
             doi,
             journal_ref,
-            comment: None,
             url,
-            tags: None,
             source: Some("bibtex".into()),
-            author_orcids: None,
+            ..PaperMetadata::new(source_id, title, authors, published, summary)
         });
     }
     Ok(out)
@@ -224,8 +214,8 @@ fn identity(entry: &biblatex::Entry, key: &str, doi: Option<&str>) -> (String, i
     }
     let eprint = field(entry, "eprint").map(|e| {
         let unlabelled = sources::all().iter().fold(e.as_str(), |e, s| {
-            e.trim_start_matches(&format!("{}:", s.label()))
-                .trim_start_matches(s.id_prefix())
+            e.trim_start_matches(&format!("{}:", s.label))
+                .trim_start_matches(s.id_prefix)
         });
         unlabelled.to_string()
     });
@@ -241,7 +231,7 @@ fn identity(entry: &biblatex::Entry, key: &str, doi: Option<&str>) -> (String, i
     let own = sources::of_id(key).and_then(|s| match named.iter().find(|n| n.source == s) {
         Some(n) => Some(n.stored()),
         None => {
-            let id = s.id_of_bib_key(strip_provider_prefix(key, s.id_prefix()))?;
+            let id = (s.id_of_bib_key)(strip_provider_prefix(key, s.id_prefix))?;
             Some(FoundId { source: s, id }.stored())
         }
     });
@@ -263,17 +253,15 @@ fn field(entry: &biblatex::Entry, key: &str) -> Option<String> {
 }
 
 fn parse_published(entry: &biblatex::Entry) -> NaiveDate {
-    if let Some(date) =
-        field(entry, "date").and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
-    {
+    if let Some(date) = field(entry, "date").and_then(|s| parse_partial_date(&s)) {
         return date;
     }
     let year = entry
         .get_as::<i64>("year")
         .ok()
         .or_else(|| field(entry, "year").and_then(|s| s.parse::<i64>().ok()));
-    year.and_then(|y| NaiveDate::from_ymd_opt(y as i32, 1, 1))
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1900, 1, 1).unwrap())
+    year.and_then(|y| date_of(y, None, None))
+        .unwrap_or_else(date_unknown)
 }
 
 /// "Given Last" display name (prefix/suffix folded in).
@@ -433,9 +421,13 @@ mod tests {
         let m =
             &bibtex_import("@article{k, title={T}, year = 2017, date = {2017-06-12}}").unwrap()[0];
         assert_eq!(m.published, NaiveDate::from_ymd_opt(2017, 6, 12).unwrap());
-        // a non-ISO date falls back to the year
+        // a date without a day keeps its month
         let m2 =
             &bibtex_import("@article{k, title={T}, year = 2017, date = {2017-06}}").unwrap()[0];
-        assert_eq!(m2.published, NaiveDate::from_ymd_opt(2017, 1, 1).unwrap());
+        assert_eq!(m2.published, NaiveDate::from_ymd_opt(2017, 6, 1).unwrap());
+        // a non-ISO date falls back to the year
+        let m3 =
+            &bibtex_import("@article{k, title={T}, year = 2017, date = {2017/2018}}").unwrap()[0];
+        assert_eq!(m3.published, NaiveDate::from_ymd_opt(2017, 1, 1).unwrap());
     }
 }

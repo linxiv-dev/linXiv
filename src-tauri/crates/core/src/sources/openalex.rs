@@ -3,25 +3,19 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
-use junc_opt::GET;
+use junc_opt::{Fields, GET};
 use serde::Deserialize;
 
 use crate::error::{CoreError, Result};
 use crate::models::{
-    date_min, normalize_orcid, openalex_source_id, strip_provider_prefix, PaperMetadata,
-    OPENALEX_ID_PREFIX,
+    date_min, normalize_orcid, openalex_source_id, parse_date, strip_provider_prefix,
+    PaperMetadata, OPENALEX_ID_PREFIX,
 };
-use crate::op::BoxFuture;
 use crate::sources::http::{self, ApiCommand};
 use crate::sources::reply::{Each, Lenient};
 use crate::sources::{ByDoi, Ctx, Search, Sort, Source, SOURCES};
 
 const HOST: &str = "https://api.openalex.org";
-
-/// Fixed `select` field list — only the fields `work_to_metadata` reads.
-const WORK_FIELDS: &str =
-    "id,title,authorships,publication_date,doi,primary_topic,abstract_inverted_index";
 
 /// OpenAlex reads `| ! * ?` in `search` as query operators (HTTP 400 on free
 /// text); replace each with a space and collapse the resulting whitespace.
@@ -71,88 +65,49 @@ fn sort_param(sort: &str) -> Option<&'static str> {
 }
 
 #[linkme::distributed_slice(SOURCES)]
-static OPENALEX: &'static dyn Source = &OpenAlex;
+static OPENALEX: Source = Source {
+    mailto_key: Some("OPENALEX_MAILTO"),
+    search: Some(Search {
+        sorts: SORTS,
+        syntax: None,
+        run: |cx, query, max, sort| Box::pin(search(cx, query, max, sort)),
+    }),
+    by_doi: Some(ByDoi {
+        order: 20,
+        lookup: |cx, doi| {
+            Box::pin(async move {
+                match fetch_by_doi(cx, doi).await {
+                    Err(CoreError::NotFound(_)) => Ok(None),
+                    found => found.map(Some),
+                }
+            })
+        },
+    }),
+    ..Source::new(
+        "openalex",
+        "OpenAlex",
+        20,
+        OPENALEX_ID_PREFIX,
+        work_id,
+        |cx, id| Box::pin(fetch_by_id(cx, id)),
+    )
+};
 
-struct OpenAlex;
-
-impl Source for OpenAlex {
-    fn name(&self) -> &'static str {
-        "openalex"
-    }
-    fn label(&self) -> &'static str {
-        "OpenAlex"
-    }
-    fn rank(&self) -> u32 {
-        20
-    }
-    fn id_prefix(&self) -> &'static str {
-        OPENALEX_ID_PREFIX
-    }
-    fn mailto_key(&self) -> Option<&'static str> {
-        Some("OPENALEX_MAILTO")
-    }
-    fn canonical_id(&self, id: &str) -> Result<String> {
-        work_id(id)
-    }
-    fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>> {
-        Box::pin(fetch_by_id(cx, id))
-    }
-    fn search(&self) -> Option<&dyn Search> {
-        Some(self)
-    }
-    fn by_doi(&self) -> Option<&dyn ByDoi> {
-        Some(self)
-    }
-}
-
-impl ByDoi for OpenAlex {
-    fn order(&self) -> u32 {
-        20
-    }
-    fn lookup(&self, cx: Ctx, doi: String) -> BoxFuture<Result<Option<PaperMetadata>>> {
-        Box::pin(async move {
-            match fetch_by_doi(cx, doi).await {
-                Err(CoreError::NotFound(_)) => Ok(None),
-                found => found.map(Some),
-            }
-        })
-    }
-}
-
-impl Search for OpenAlex {
-    fn sorts(&self) -> &'static [Sort] {
-        SORTS
-    }
-    fn run(
-        &self,
-        cx: Ctx,
-        query: String,
-        max: u32,
-        sort: String,
-    ) -> BoxFuture<Result<Vec<PaperMetadata>>> {
-        Box::pin(search(cx, query, max, sort))
-    }
-}
-
-#[derive(GET)]
+#[derive(Default, GET)]
 #[endpoint(GET "/works", host = HOST, reply = Works)]
 struct ListWorks {
     search: Option<String>,
     filter: Option<String>,
     per_page: u32,
-    select: &'static str,
+    select: String,
     sort: Option<&'static str>,
-    #[header("User-Agent")]
-    agent: String,
 }
 
 #[derive(GET)]
 #[endpoint(GET "/works/{id}", host = HOST, reply = Work)]
 struct GetWork {
     id: String,
-    select: &'static str,
-    #[header("User-Agent")]
-    agent: String,
+    select: String,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +116,7 @@ struct Works {
     results: Each<Work>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Fields)]
 #[serde(default)]
 struct Work {
     id: Lenient<String>,
@@ -237,7 +192,7 @@ fn work_to_metadata(work: &Work) -> Result<PaperMetadata> {
     let published = work
         .publication_date
         .as_deref()
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .and_then(|s| parse_date(s).ok())
         .unwrap_or_else(date_min);
 
     // Category — the primary topic's subfield display name, if any.
@@ -252,22 +207,18 @@ fn work_to_metadata(work: &Work) -> Result<PaperMetadata> {
     let summary = summary.and_then(reconstruct_abstract).unwrap_or_default();
 
     Ok(PaperMetadata {
-        source_id: openalex_source_id(openalex_id),
-        version: 1,
-        title: work.title.clone().unwrap_or_default(),
-        authors,
-        published,
-        updated: None,
-        summary,
         category,
-        categories: None,
         doi,
-        journal_ref: None,
-        comment: None,
         url,
-        tags: None,
         source: Some("openalex".into()),
         author_orcids,
+        ..PaperMetadata::new(
+            openalex_source_id(openalex_id),
+            work.title.as_deref().unwrap_or_default(),
+            authors,
+            published,
+            summary,
+        )
     })
 }
 
@@ -293,13 +244,12 @@ pub async fn search(
     }
     let request = ListWorks {
         search: Some(sanitized),
-        filter: None,
         per_page: max_results,
-        select: WORK_FIELDS,
+        select: Work::FIELDS.join(","),
         sort: Some(sort_value),
-        agent: http::polite_user_agent(&cx.mailto),
+        ..Default::default()
     };
-    let works = http::fetch(&request, &cx.data_dir, "OpenAlex search").await?;
+    let works = http::fetch(&request, &cx, "OpenAlex search").await?;
     Ok(parse_search_results(&works))
 }
 
@@ -307,36 +257,25 @@ pub async fn search(
 pub async fn fetch_by_id(cx: Ctx, source_id: String) -> Result<PaperMetadata> {
     let request = GetWork {
         id: work_id(&source_id)?,
-        select: WORK_FIELDS,
-        agent: http::polite_user_agent(&cx.mailto),
+        select: Work::FIELDS.join(","),
     };
-    let resp = http::send(&request, &cx.data_dir).await?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(CoreError::NotFound(format!(
-            "Paper '{source_id}' not found on OpenAlex."
-        )));
-    }
-    if !resp.status().is_success() {
-        return Err(CoreError::Upstream(format!(
-            "OpenAlex returned HTTP {} for '{source_id}'.",
-            resp.status().as_u16()
-        )));
-    }
-    work_to_metadata(&http::reply(resp, &format!("OpenAlex fetch for '{source_id}'")).await?)
+    let what = format!("OpenAlex fetch for '{source_id}'");
+    let work = http::find(&request, &cx, &what).await?.ok_or_else(|| {
+        CoreError::NotFound(format!("Paper '{source_id}' not found on OpenAlex."))
+    })?;
+    work_to_metadata(&work)
 }
 
 /// Look up a Work by DOI via `filter=doi:`, the closest OpenAlex offers to a
 /// direct-by-DOI GET. Errors `NotFound` when the filter has no hits.
 pub async fn fetch_by_doi(cx: Ctx, doi: String) -> Result<PaperMetadata> {
     let request = ListWorks {
-        search: None,
         filter: Some(format!("doi:{doi}")),
         per_page: 1,
-        select: WORK_FIELDS,
-        sort: None,
-        agent: http::polite_user_agent(&cx.mailto),
+        select: Work::FIELDS.join(","),
+        ..Default::default()
     };
-    let works = http::fetch(&request, &cx.data_dir, "OpenAlex DOI lookup").await?;
+    let works = http::fetch(&request, &cx, "OpenAlex DOI lookup").await?;
     parse_search_results(&works)
         .into_iter()
         .next()
@@ -349,6 +288,7 @@ pub async fn fetch_by_doi(cx: Ctx, doi: String) -> Result<PaperMetadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
     use serde_json::{json, Value};
 
     // A representative /works search response (wire shape: {"results":[...]}).
@@ -548,7 +488,7 @@ mod tests {
         http::mock(&server.uri());
         Ctx {
             data_dir: std::env::temp_dir(),
-            mailto: mailto.into(),
+            mailto: Some(mailto.into()),
         }
     }
 

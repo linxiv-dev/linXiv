@@ -1,8 +1,8 @@
 //! Operations: one `#[derive(Op)]` declaration per params struct, collected in
 //! [`OPS`]. The router, CLI and MCP server build their surfaces from it.
 
-use std::any::TypeId;
-use std::collections::{BTreeMap, HashSet};
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -17,7 +17,7 @@ use ts_rs::TS;
 use crate::error::{CoreError, Result};
 use crate::service::db_admin::Db;
 
-pub use crate::register_op;
+pub use crate::{op_state, register_op};
 pub use junc_opt::Op;
 #[doc(hidden)]
 pub use {clap, linkme, rusqlite::Connection, serde_json::Value};
@@ -26,10 +26,19 @@ pub use {clap, linkme, rusqlite::Connection, serde_json::Value};
 #[linkme::distributed_slice]
 pub static OPS: [OpEntry];
 
+/// Every state type this binary's ops can ask a [`Host`] for, and whether it has one.
+#[linkme::distributed_slice]
+pub static STATES: [(&'static str, fn(&Host) -> bool)];
+
+/// A type [`Host::state`] gives, declared by `op_state!`.
+pub trait State: Any + Send + Sync {}
+
 /// A declared operation: built from the request, then run by a door.
 pub trait Op {
     /// The op's struct, or [`NoParams`] when its fields are the row it returns.
     type Params: Send + 'static;
+    /// The declared method and path.
+    const ROUTE: (&'static str, &'static str);
     /// The declared path or alias that matched, the request's segments, raw query and JSON body.
     fn from_route(
         path: &str,
@@ -59,6 +68,15 @@ pub enum Remote {
     Provider,
 }
 
+/// What a successful call changes; the doors wake the sync loops for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutates {
+    Nothing,
+    Library,
+    /// A share itself: a sync pass is due even if no mirrored data changed.
+    Share,
+}
+
 /// What an async op gets: the shared database and the managed PDF and vault directories.
 #[derive(Clone)]
 pub struct Host {
@@ -67,9 +85,41 @@ pub struct Host {
     pub vault_dir: PathBuf,
     /// Called from another machine (iroh Remote Query, `/mcp`): server paths are off limits.
     pub remote: bool,
+    /// What the process adds, one value per type.
+    states: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
 impl Host {
+    pub fn new(db: Arc<Db>, pdf_dir: PathBuf, vault_dir: PathBuf) -> Self {
+        Self {
+            db,
+            pdf_dir,
+            vault_dir,
+            remote: false,
+            states: HashMap::new(),
+        }
+    }
+
+    /// The same host called from another machine.
+    pub fn remote(mut self) -> Self {
+        self.remote = true;
+        self
+    }
+
+    /// The same host with `state` for [`Host::state`].
+    pub fn with<T: State>(mut self, state: Arc<T>) -> Self {
+        self.states.insert(TypeId::of::<T>(), state);
+        self
+    }
+
+    /// The `T` this process runs with; without one it has no such route.
+    pub fn state<T: State>(&self) -> Result<Arc<T>> {
+        self.states
+            .get(&TypeId::of::<T>())
+            .and_then(|state| state.clone().downcast().ok())
+            .ok_or_else(|| CoreError::NotFound("route not found".into()))
+    }
+
     /// Run `f` with the connection on a blocking thread (long file work).
     pub async fn blocking<T: Send + 'static>(
         &self,
@@ -91,14 +141,35 @@ pub enum Job {
     Db(Box<dyn FnOnce(&mut Connection) -> Result<Value> + Send>),
     /// Awaits outside the lock (network); takes the lock itself when needed.
     Host(Box<dyn FnOnce(Host) -> BoxFuture<Result<Value>> + Send>),
+    /// As `Host`, for a reply that is bytes.
+    File(Box<dyn FnOnce(Host) -> BoxFuture<Result<FileOut>> + Send>),
 }
 
 impl Job {
     /// Run on `host`; a `Db` job blocks on the lock in place.
-    pub async fn exec(self, host: Host) -> Result<Value> {
+    pub async fn exec(self, host: Host) -> Result<Reply> {
+        Ok(match self {
+            Job::Db(f) => Reply::Json(host.db.try_with(f)??),
+            Job::Host(f) => Reply::Json(f(host).await?),
+            Job::File(f) => Reply::File(f(host).await?),
+        })
+    }
+}
+
+/// What an op replied.
+pub enum Reply {
+    Json(Value),
+    File(FileOut),
+}
+
+impl Reply {
+    /// For the doors that carry JSON only.
+    pub fn json(self) -> Result<Value> {
         match self {
-            Job::Db(f) => host.db.try_with(f)?,
-            Job::Host(f) => f(host).await,
+            Reply::Json(value) => Ok(value),
+            Reply::File(_) => Err(CoreError::BadRequest(
+                "the reply is a file, sent over HTTP only".into(),
+            )),
         }
     }
 }
@@ -115,14 +186,16 @@ pub struct OpEntry {
     pub verb: &'static str,
     /// Back-compat CLI paths, one or more words each.
     pub aliases: &'static [&'static [&'static str]],
-    /// Back-compat route paths, with the same method and params.
-    pub route_aliases: &'static [&'static str],
+    /// Back-compat routes (method and path), with the same params.
+    pub route_aliases: &'static [(&'static str, &'static str)],
     pub mcp: &'static str,
     /// Back-compat MCP tool names, each with the JSON keys it lacks.
     pub mcp_aliases: &'static [(&'static str, &'static [&'static str])],
     /// The struct's doc comment.
     pub doc: &'static str,
     pub remote: Remote,
+    /// By the method, unless declared.
+    pub mutates: Mutates,
     /// Schema of the whole params struct (MCP input).
     pub input: fn(&mut SchemaGenerator) -> Schema,
     /// Schema of what `run` returns.
@@ -139,11 +212,6 @@ pub struct OpEntry {
 }
 
 impl OpEntry {
-    /// Whether a successful call changes state (and so nudges share sync).
-    pub fn mutates(&self) -> bool {
-        self.method != "GET"
-    }
-
     /// Never a tool on headless `/mcp`: not opened to remote callers, or takes a server path.
     // `remote` is `Closed` when omitted, so a new op is blocked until it is declared open.
     pub fn local_only(&self) -> bool {
@@ -161,9 +229,9 @@ impl OpEntry {
             })
     }
 
-    /// Every path this op is served under, the declared one first.
-    pub fn paths(&self) -> impl Iterator<Item = &'static str> {
-        std::iter::once(self.path).chain(self.route_aliases.iter().copied())
+    /// Every method and path this op is served under, the declared ones first.
+    pub fn routes(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        std::iter::once((self.method, self.path)).chain(self.route_aliases.iter().copied())
     }
 }
 
@@ -218,9 +286,10 @@ impl OpTool {
     }
 }
 
-/// How many of `path`'s segments are literal.
-fn literal_segments(path: &str) -> usize {
-    pattern(path).filter(|s| !s.starts_with('{')).count()
+/// How many of `path`'s segments are literal, then which, from the left.
+fn specificity(path: &str) -> (usize, Vec<bool>) {
+    let literal: Vec<bool> = pattern(path).map(|s| !s.starts_with('{')).collect();
+    (literal.iter().filter(|l| **l).count(), literal)
 }
 
 fn matches(path: &str, segs: &[&str]) -> bool {
@@ -300,13 +369,31 @@ impl Matched {
     }
 }
 
-/// The op serving `method` on these segments: literals beat params, then declared beats alias.
+/// The op serving `method` on these segments: literals beat params (the leftmost
+/// first), then declared beats alias.
 pub fn find(method: &str, segs: &[&str]) -> Option<Matched> {
     OPS.iter()
-        .filter(|o| o.method == method)
-        .flat_map(|op| op.paths().map(move |path| Matched { op, path }))
-        .filter(|m| matches(m.path, segs))
-        .max_by_key(|m| (literal_segments(m.path), m.path == m.op.path))
+        .flat_map(|op| op.routes().map(move |route| (op, route)))
+        .filter(|(_, (m, path))| *m == method && matches(path, segs))
+        .map(|(op, (_, path))| Matched { op, path })
+        .max_by_key(|m| (specificity(m.path), m.path == m.op.path))
+}
+
+/// A route, CLI leaf or MCP tool that two ops of this binary claim, so one is hidden. For tests.
+pub fn claimed_twice() -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut names = OPS.iter().flat_map(|op| {
+        let routes = op.routes().map(|(method, path)| {
+            let segs = pattern(path).map(|s| if s.starts_with('{') { "{}" } else { s });
+            format!("{method} {}", segs.collect::<Vec<_>>().join("/"))
+        });
+        let leaves = std::iter::once(vec![op.noun, op.verb])
+            .chain(op.aliases.iter().map(|a| a.to_vec()))
+            .map(|words| format!("cli {}", words.join(" ")));
+        let names = leaves.chain(routes);
+        names.chain(op.tools().map(|t| format!("mcp {}", t.name)))
+    });
+    names.find(|name| !seen.insert(name.clone()))
 }
 
 fn pattern(path: &str) -> impl Iterator<Item = &str> {
@@ -347,6 +434,8 @@ pub struct NoArgs;
 pub struct NoArgsMut;
 #[doc(hidden)]
 pub struct Async;
+#[doc(hidden)]
+pub struct AsyncFile;
 
 /// A run fn: `(&Connection | &mut Connection [, &Params]) -> Result<Output>`,
 /// or `async (Host, Params) -> Result<Output>`. `M` only tells the shapes apart.
@@ -414,6 +503,18 @@ where
     }
 }
 
+// A `FileOut` is not `Serialize`, so this and the impl above never both apply.
+impl<P, F, Fut> Run<P, FileOut, AsyncFile> for F
+where
+    P: Send + 'static,
+    F: Fn(Host, P) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<FileOut>> + Send + 'static,
+{
+    fn job(self, p: P) -> Job {
+        Job::File(Box::new(move |host| Box::pin(self(host, p))))
+    }
+}
+
 #[doc(hidden)]
 pub fn output_schema<P, O: JsonSchema, M>(_: impl Run<P, O, M>, g: &mut SchemaGenerator) -> Schema {
     g.subschema_for::<O>()
@@ -432,6 +533,15 @@ pub fn takes_path<P: TS + 'static>() -> bool {
     let mut types = TsDecls::new(ts_rs::Config::default());
     types.add::<P>();
     types.seen.contains(&TypeId::of::<PathBuf>())
+}
+
+#[doc(hidden)]
+pub const fn mutates(method: &str, declared: &[Mutates]) -> Mutates {
+    match (declared, method.as_bytes()) {
+        ([m, ..], _) => *m,
+        (_, b"GET") => Mutates::Nothing,
+        _ => Mutates::Library,
+    }
 }
 
 #[doc(hidden)]
@@ -549,6 +659,24 @@ impl FileIn {
     }
 }
 
+/// A reply that is bytes, of a content type; a browser saves one with a name.
+#[derive(JsonSchema, TS)]
+#[schemars(with = "Binary")]
+#[ts(type = "never")]
+pub struct FileOut {
+    pub content_type: &'static str,
+    pub name: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(JsonSchema)]
+#[schemars(transparent, extend("format" = BINARY))]
+#[allow(dead_code)]
+struct Binary(String);
+
+/// The schema format of a [`FileOut`].
+pub(crate) const BINARY: &str = "binary";
+
 /// CLI value parser for a JSON-typed field (`--field '{"k": 1}'`).
 pub fn json_arg<T: DeserializeOwned>(s: &str) -> std::result::Result<T, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
@@ -626,6 +754,20 @@ macro_rules! op_run {
     };
 }
 
+/// Declare a type ops reach with [`Host::state`](crate::op::Host::state).
+#[macro_export]
+macro_rules! op_state {
+    ($ty:ty) => {
+        impl $crate::op::State for $ty {}
+        const _: () = {
+            #[$crate::op::linkme::distributed_slice($crate::op::STATES)]
+            #[linkme(crate = $crate::op::linkme)]
+            static HAS: (&str, fn(&$crate::op::Host) -> bool) =
+                (stringify!($ty), |host| host.state::<$ty>().is_ok());
+        };
+    };
+}
+
 /// What `#[derive(Op)]` expands to: the `Op` impl and the registry entry.
 #[doc(hidden)]
 #[macro_export]
@@ -639,8 +781,8 @@ macro_rules! register_op {
     (
         @ $ty:ident, $params:path, method: $method:ident, path: $path:literal,
         noun: $noun:literal, verb: $verb:literal, mcp: $mcp:literal, doc: $doc:literal,
-        remote: $remote:ident, aliases: [$([$($aw:literal),+]),*],
-        route_aliases: [$($ap:literal),*], mcp_aliases: [$($ma:literal without [$($mw:literal),*]),*],
+        remote: $remote:ident, mutates: [$($mutates:ident)?], aliases: [$([$($aw:literal),+]),*],
+        route_aliases: [$($am:ident $ap:literal),*], mcp_aliases: [$($ma:literal without [$($mw:literal),*]),*],
         run: { $($run:tt)* }, reply: { $($reply:ident { $key:ident })? },
         path_fields: [$($pf:ident),*], fields: $from:ident $fields:ident { $($ff:ident),* },
         flattened: [$($flat:ty),*],
@@ -655,6 +797,7 @@ macro_rules! register_op {
         type Params = $params;
         impl $crate::op::Op for $ty {
             type Params = Params;
+            const ROUTE: (&'static str, &'static str) = (stringify!($method), $path);
             fn from_route(
                 _path: &str,
                 _segs: &[&str],
@@ -683,11 +826,12 @@ macro_rules! register_op {
             noun: $noun,
             verb: $verb,
             aliases: &[$(&[$($aw),+]),*],
-            route_aliases: &[$($ap),*],
+            route_aliases: &[$((stringify!($am), $ap)),*],
             mcp: $mcp,
             mcp_aliases: &[$(($ma, &[$($mw),*])),*],
             doc: $doc,
             remote: $crate::op::Remote::$remote,
+            mutates: $crate::op::mutates(stringify!($method), &[$($crate::op::Mutates::$mutates)?]),
             input: |g| g.root_schema_for::<Params>(),
             output: |g| {
                 let run = $crate::op_run!($ty, Params, [$($reply { $key })?], $($run)*);
@@ -799,22 +943,6 @@ mod tests {
     /// Two ops claiming one route, CLI leaf or MCP tool would silently hide one.
     #[test]
     fn ops_never_share_a_route_cli_leaf_or_tool() {
-        let mut seen = HashSet::new();
-        for o in OPS.iter() {
-            let routes = o.paths().map(|path| {
-                let segs: Vec<&str> = pattern(path)
-                    .map(|s| if s.starts_with('{') { "{}" } else { s })
-                    .collect();
-                format!("{} {}", o.method, segs.join("/"))
-            });
-            let leaves = std::iter::once(vec![o.noun, o.verb])
-                .chain(o.aliases.iter().map(|a| a.to_vec()))
-                .map(|words| format!("cli {}", words.join(" ")));
-            let tools = o.tools().map(|tool| format!("mcp {}", tool.name));
-            let names = leaves.chain(routes).chain(tools);
-            for name in names {
-                assert!(seen.insert(name.clone()), "{name} is claimed twice ({o:?})");
-            }
-        }
+        assert_eq!(claimed_twice(), None);
     }
 }

@@ -10,7 +10,7 @@ use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, Subcomma
 use linxiv_core::config;
 use std::sync::Arc;
 
-use linxiv_core::op::{Host, OpEntry, OPS};
+use linxiv_core::op::{Host, OpEntry, Reply, OPS};
 use linxiv_core::service::db_admin;
 use linxiv_core::service::paper_import::PDF_META_SUBCOMMAND;
 
@@ -106,12 +106,11 @@ fn op_leaf(m: &ArgMatches) -> Option<(&'static OpEntry, &ArgMatches)> {
 /// can replace a library too broken to open.
 fn op_host() -> linxiv_core::error::Result<Host> {
     config::init_data_dir()?;
-    Ok(Host {
-        db: Arc::new(db_admin::Db::deferred()),
-        pdf_dir: config::pdf_dir(),
-        vault_dir: config::vault_dir(),
-        remote: false,
-    })
+    Ok(Host::new(
+        Arc::new(db_admin::Db::deferred()),
+        config::pdf_dir(),
+        config::vault_dir(),
+    ))
 }
 
 #[tokio::main]
@@ -120,7 +119,8 @@ async fn main() {
     if let Some((op, m)) = op_leaf(&matches) {
         let job = (op.cli_call)(m).unwrap_or_else(|e| output::fail(e));
         let host = op_host().unwrap_or_else(|e| output::fail(e));
-        output::output(&job.exec(host).await.unwrap_or_else(|e| output::fail(e)));
+        let reply = job.exec(host).await.and_then(Reply::json);
+        output::output(&reply.unwrap_or_else(|e| output::fail(e)));
         return;
     }
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
@@ -224,6 +224,7 @@ mod tests {
         std::fs::write(config::db_path(), b"not a database").unwrap();
         let out = run(&["linxiv", "restore", dest.to_str().unwrap()])
             .await
+            .and_then(Reply::json)
             .unwrap();
         assert_eq!(out["ok"], serde_json::json!(true));
         let conn = rusqlite::Connection::open(config::db_path()).unwrap();

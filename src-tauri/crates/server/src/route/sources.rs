@@ -1,4 +1,4 @@
-//! The source ops (`linxiv_core::service::source_ops`) through `route()`.
+//! The source ops (`linxiv_core::service::source`) through `route()`.
 
 use serde_json::{json, Value};
 

@@ -27,9 +27,9 @@ pub enum CoreError {
     /// Paper imported but project link failed. 400.
     #[error("{0}")]
     PaperLink(String),
-    /// PDF storage quota exceeded. 413.
+    /// Over a size limit or the PDF storage quota. 413.
     #[error("{0}")]
-    PdfTooLarge(String),
+    TooLarge(String),
     /// A source deliberately refuses this client (upstream 403). 502.
     #[error("{0}")]
     SourceBlocked(String),
@@ -45,6 +45,9 @@ pub enum CoreError {
     NotFound(String),
     #[error("{0}")]
     BadRequest(String),
+    /// The caller's role or standing doesn't allow it. 403.
+    #[error("{0}")]
+    Forbidden(String),
     /// Merge refusal / author-has-papers / DB in use. 409.
     #[error("{0}")]
     Conflict(String),
@@ -53,6 +56,12 @@ pub enum CoreError {
     /// Any upstream/source gateway failure. 502.
     #[error("{0}")]
     Upstream(String),
+    /// A part of this process it needs isn't running. 503.
+    #[error("{0}")]
+    Unavailable(String),
+    /// A peer didn't answer in time. 504.
+    #[error("{0}")]
+    Timeout(String),
     #[error("{0}")]
     Internal(String),
 }
@@ -64,10 +73,13 @@ impl CoreError {
         match self {
             ProjectNotFound(_) | PaperNotFound(_) | NotFound(_) => 404,
             ProjectDeleted(_) | PaperLink(_) | BadRequest(_) => 400,
+            Forbidden(_) => 403,
             Conflict(_) => 409,
-            PdfTooLarge(_) => 413,
+            TooLarge(_) => 413,
             PdfImport(_) | ProjectImport(_) | Validation(_) => 422,
             SourceBlocked(_) | SourceRateLimited(_) | Upstream(_) => 502,
+            Unavailable(_) => 503,
+            Timeout(_) => 504,
             Internal(_) => 500,
         }
     }
@@ -106,7 +118,7 @@ mod tests {
         assert_eq!(CoreError::ProjectDeleted("gone".into()).http_status(), 400);
         assert_eq!(CoreError::PdfImport("x".into()).http_status(), 422);
         assert_eq!(CoreError::PaperLink("x".into()).http_status(), 400);
-        assert_eq!(CoreError::PdfTooLarge("big".into()).http_status(), 413);
+        assert_eq!(CoreError::TooLarge("big".into()).http_status(), 413);
         assert_eq!(CoreError::SourceBlocked("ua".into()).http_status(), 502);
         assert_eq!(
             CoreError::SourceRateLimited("429".into()).http_status(),

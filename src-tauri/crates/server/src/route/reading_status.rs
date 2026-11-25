@@ -8,7 +8,7 @@ use crate::state::AppState;
 /// Seed a paper root plus a tagged reading-list project through the public
 /// routes where possible (paper roots have no route, so that row is direct).
 async fn seed_list_with_paper(st: &AppState) -> i64 {
-    st.with_conn(|conn| {
+    st.db.with(|conn| {
         conn.execute(
             "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1')",
             [],
@@ -114,7 +114,7 @@ async fn put_invalid_status_is_422() {
 #[tokio::test]
 async fn put_on_paper_outside_any_reading_list_applies_zero() {
     let st = state();
-    st.with_conn(|conn| {
+    st.db.with(|conn| {
         conn.execute(
             "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1')",
             [],

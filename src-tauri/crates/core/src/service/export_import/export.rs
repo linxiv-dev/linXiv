@@ -12,7 +12,9 @@ use super::dto::{
 };
 use crate::error::{CoreError, Result};
 use crate::models::{color_to_hex, PaperDetails};
-use crate::service::{annotation, author, note, paper, project};
+use crate::service::{author, paper, project};
+use crate::storage::queries::{annotation::AnnotationsOfProject, note::NotesOfProject};
+use crate::storage::query::DbStatement;
 
 /// Build the in-memory manifest for a project plus the list of
 /// `(archive_name, local_pdf_path)` entries to bundle. This is all of
@@ -70,13 +72,10 @@ pub fn build_manifest(
 
 /// Archive note records for a project's notes, keyed by source_id.
 fn collect_note_entries(conn: &Connection, project_fk: i64) -> Result<Vec<NoteEntry>> {
-    let notes = note::get_many(
-        conn,
-        &note::Notes {
-            project_fk: Some(project_fk),
-            ..Default::default()
-        },
-    )?;
+    let notes = NotesOfProject {
+        project_fk: Some(project_fk),
+    }
+    .rows(conn)?;
     let fks: Vec<i64> = notes.iter().map(|n| n.source_fk).collect();
     let source_ids = paper::source_ids_by_fk(conn, &fks)?;
     // Memoized per-paper version lookup — one query per distinct linked paper.
@@ -109,13 +108,10 @@ fn collect_note_entries(conn: &Connection, project_fk: i64) -> Result<Vec<NoteEn
 
 /// Archive annotation records for a project's annotations, keyed by source_id.
 fn collect_annotation_entries(conn: &Connection, project_fk: i64) -> Result<Vec<AnnotationEntry>> {
-    let annotations = annotation::get_many(
-        conn,
-        &annotation::Annotations {
-            project_fk: Some(project_fk),
-            ..Default::default()
-        },
-    )?;
+    let annotations = AnnotationsOfProject {
+        project_fk: Some(project_fk),
+    }
+    .rows(conn)?;
     let fks: Vec<i64> = annotations.iter().map(|a| a.source_fk).collect();
     let source_ids = paper::source_ids_by_fk(conn, &fks)?;
     let mut annotation_entries = Vec::new();

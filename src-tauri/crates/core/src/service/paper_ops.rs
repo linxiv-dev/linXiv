@@ -626,12 +626,8 @@ mod tests {
     async fn index_sources_never_touches_the_network() {
         let conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        let host = Host {
-            db: std::sync::Arc::new(Db::held(conn)),
-            pdf_dir: std::env::temp_dir(),
-            vault_dir: std::env::temp_dir(),
-            remote: false,
-        };
+        let dir = std::env::temp_dir();
+        let host = Host::new(std::sync::Arc::new(Db::held(conn)), dir.clone(), dir);
         // An arXiv paper with no /pdf/ URL has no tarball to fetch, so it is off the work list.
         let meta: PaperMetadata = serde_json::from_value(serde_json::json!({
             "source_id": "arxiv:nopdf", "version": 1, "title": "T", "authors": ["Alice"],

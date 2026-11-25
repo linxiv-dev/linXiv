@@ -1,5 +1,4 @@
-import { apiFetch, isTauri } from "./client";
-import { shareApi } from "./share";
+import { apiFetch } from "./client";
 import type {
   LiveClosed,
   LiveCursorBody,
@@ -18,15 +17,14 @@ import type {
 
 export type { LiveRow, LiveSource };
 
-// The desktop app reaches the share node through `share_api`; a headless node
-// serves the same routes over HTTP.
+// Live docs are served by the same local `api` command as every other route
+// (route::reply hands `/api/share/live` to the live dispatcher); a headless
+// node answers the same routes over HTTP.
 function share<T>(method: string, full: string, body?: unknown): Promise<T> {
-  return isTauri
-    ? shareApi<T>(method, full, body)
-    : apiFetch<T>(full, {
-        method,
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
+  return apiFetch<T>(full, {
+    method,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
 }
 
 function live<T>(method: string, path = "", body?: unknown): Promise<T> {

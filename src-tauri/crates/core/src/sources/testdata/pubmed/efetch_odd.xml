@@ -1,0 +1,5 @@
+<?xml version="1.0" ?>
+<PubmedArticleSet>
+<PubmedArticle><MedlineCitation><PMID>1</PMID><Article><Journal><Title>J <i>Odd</i></Title></Journal><ArticleTitle>Odd</ArticleTitle><ELocationID EIdType="doi"/><Abstract><AbstractText>One.</AbstractText></Abstract><Abstract><AbstractText>Two.</AbstractText></Abstract><AuthorList><Author><LastName>Old</LastName><LastName>New <b>B</b></LastName></Author><Author><CollectiveName>The <sup>2</sup> Group</CollectiveName></Author></AuthorList></Article></MedlineCitation></PubmedArticle>
+<PubmedArticle><MedlineCitation><PMID>2</PMID><Article><ArticleTitle>Plain</ArticleTitle></Article></MedlineCitation></PubmedArticle>
+</PubmedArticleSet>

@@ -1,23 +1,83 @@
-//! db-admin service — connection bootstrap and the backup/restore front door.
+//! db-admin service — connection bootstrap, the backup/restore front door, and the storage ops
+//! (back up, restore and merge the library database).
 //!
 //! ADR 0010: consumers must not open connections or call `storage::` themselves.
 //!
 //! * `open_app_db` — open `config::db_path()` and bring the schema forward.
-//! * `backup` / `validate_backup_source` / `restore_closed` — pass-throughs.
 //! * `reject_live_db` — path guard shared by the route and MCP surfaces.
 //! * `restore_in_place` — park the caller's live handle, swap the file, reopen.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use clap::Args;
 use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::storage::{
-    self,
-    backup::{BackupInfo, PreMigrationBackup},
-};
+use crate::op::{register_op, Host, Op};
+use crate::storage;
+pub use crate::storage::backup::{backup, restore, validate_backup_source};
+use crate::storage::backup::{list_pre_migration_backups, BackupInfo};
+pub use crate::storage::import_merge::import_merge;
+
+/// [`StorageRestore`] reply: the database file that was replaced.
+#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+pub struct Restored {
+    pub ok: bool,
+    pub restored: PathBuf,
+}
+
+/// Snapshot the database to a backup file, replacing any file at that path.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/storage/backup", verb = backup, run = {
+         reject_live_db(&p.dest_path, "dest_path", "destination")?;
+         host.blocking(move |c| backup_replacing(c, &p.dest_path)).await
+     }, alias(backup))]
+pub struct StorageBackup {
+    /// Absolute destination path.
+    pub dest_path: PathBuf,
+}
+
+/// Restore the database from a backup snapshot, replacing the current library.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/storage/restore", verb = restore, run = restore_library, alias(restore))]
+pub struct StorageRestore {
+    /// Absolute path of the snapshot.
+    pub src_path: PathBuf,
+}
+
+async fn restore_library(host: Host, p: StorageRestore) -> Result<Restored> {
+    reject_live_db(&p.src_path, "src_path", "source")?;
+    let db = host.db.clone();
+    tokio::task::spawn_blocking(move || db.restore(&p.src_path))
+        .await
+        .map_err(|e| CoreError::Internal(e.to_string()))??;
+    Ok(Restored {
+        ok: true,
+        restored: config::db_path(),
+    })
+}
+
+/// Merge a backup into the database (insert-only, nothing replaced).
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/storage/import", verb = import, run = {
+         reject_live_db(&p.src_path, "src_path", "source")?;
+         host.blocking(move |c| import_merge(c, &p.src_path)).await
+     }, alias(import))]
+pub struct StorageImport {
+    /// Absolute path of the snapshot.
+    pub src_path: PathBuf,
+}
+
+/// The copies taken before a schema upgrade, newest first.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/storage/pre-migration-backups", verb = pre_migration_backups,
+     run = list_pre_migration_backups(&config::db_path()))]
+pub struct StoragePreMigrationBackups {}
 
 /// Open the app database at its configured path with the schema applied.
 pub fn open_app_db() -> Result<Connection> {
@@ -62,7 +122,8 @@ impl Db {
         Db::Held(Mutex::new(conn))
     }
 
-    /// Lock, get a connection, run `f`, release. A poisoned mutex is recovered,
+    /// Lock, get a connection, run `f`, release. `f` is sync, so the lock can never
+    /// span an `.await`. A poisoned mutex is recovered,
     /// not propagated: a `Connection` has no broken invariant to protect, and
     /// refusing the lock forever would take every DB path down for the process.
     ///
@@ -72,6 +133,8 @@ impl Db {
     /// even an external `rm` yields an empty DB (loud "no such table: PAPER")
     /// rather than this. Open READ_WRITE without CREATE if that guess should
     /// become a hard failure instead.
+    ///
+    /// TODO: maybe parallel reads, serial writes if peers contend.
     pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> T {
         self.try_with(f)
             .expect("reopen the app database (it was openable at startup)")
@@ -102,7 +165,7 @@ impl Db {
             Db::Held(m) => restore_in_place(&mut m.lock().unwrap_or_else(|e| e.into_inner()), src),
             Db::Lazy(m) => {
                 let mut inited = m.lock().unwrap_or_else(|e| e.into_inner());
-                restore_closed(src)?;
+                storage::restore(src, &config::db_path())?;
                 open_app_db()?;
                 *inited = true;
                 Ok(())
@@ -146,11 +209,6 @@ pub fn reject_live_db(path: &Path, field: &str, role: &str) -> Result<()> {
     Ok(())
 }
 
-/// Snapshot the live DB to `dest` (must not exist). See `storage::backup`.
-pub fn backup(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
-    storage::backup(conn, dest)
-}
-
 /// Snapshot the live DB to `dest`, replacing any file there: written to a temp
 /// sibling first, then renamed over `dest`.
 pub fn backup_replacing(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
@@ -169,17 +227,6 @@ pub fn backup_replacing(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
     })?;
     info.path = dest.to_path_buf();
     Ok(info)
-}
-
-/// List the pre-migration copies beside the live DB, newest first.
-pub fn list_pre_migration_backups() -> Result<Vec<PreMigrationBackup>> {
-    storage::backup::list_pre_migration_backups(&config::db_path())
-}
-
-/// Reject a restore source that is not a usable linXiv snapshot. Callers run this
-/// before parking their live handle so a bad path fails cheaply.
-pub fn validate_backup_source(src: &Path) -> Result<()> {
-    storage::validate_backup_source(src)
 }
 
 /// Replace the live database with the `src` snapshot, leaving `conn` open either
@@ -213,19 +260,6 @@ pub fn restore_in_place(conn: &mut Connection, src: &Path) -> Result<()> {
             ))
         })?;
     result
-}
-
-/// Merge another linXiv DB into the live one, insert-only. See
-/// `storage::import_merge` for the matching rules; nothing is replaced.
-pub fn import_merge(conn: &mut Connection, src: &Path) -> Result<storage::ImportReport> {
-    storage::import_merge(conn, src)
-}
-
-/// Restore onto a database nobody currently holds open — the CLI's `restore`,
-/// which deliberately runs before the DB is opened so a corrupted library can
-/// still be recovered.
-pub fn restore_closed(src: &Path) -> Result<()> {
-    storage::restore(src, &config::db_path())
 }
 
 #[cfg(test)]

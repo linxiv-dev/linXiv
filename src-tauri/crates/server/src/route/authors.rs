@@ -1,6 +1,5 @@
-//! The author ops (`linxiv_core::service::author_ops`) through `route()`.
+//! The author ops (`linxiv_core::service::author`) through `route()`.
 
-use linxiv_core::models::AuthorIn;
 use linxiv_core::service::author as svc_author;
 use linxiv_core::storage;
 use rusqlite::{params, Connection};
@@ -65,18 +64,7 @@ fn seed_two_authors_with_papers(conn: &mut Connection) -> (i64, i64, i64, i64) {
     )
     .unwrap();
 
-    let author = |c: &mut Connection| {
-        svc_author::create(
-            c,
-            &AuthorIn {
-                full_name: "Bob Stone".into(),
-                first_name: None,
-                last_name: None,
-                orcid: None,
-            },
-        )
-        .unwrap()
-    };
+    let author = |c: &mut Connection| svc_author::create(c, "Bob Stone", None, None, None).unwrap();
     let canonical = author(conn);
     let dup = author(conn);
     linxiv_core::storage::queries::author::link_author_to_paper(conn, canonical, pid1, Some(0))
@@ -88,7 +76,7 @@ fn seed_two_authors_with_papers(conn: &mut Connection) -> (i64, i64, i64, i64) {
 #[tokio::test]
 async fn merge_folds_duplicate_and_returns_merged_ids() {
     let st = state();
-    let (canonical, dup, pid1, pid2) = st.with_conn(seed_two_authors_with_papers);
+    let (canonical, dup, pid1, pid2) = st.db.with(seed_two_authors_with_papers);
 
     let resp = req(
         &st,
@@ -125,24 +113,15 @@ async fn merge_folds_duplicate_and_returns_merged_ids() {
 async fn list_hides_authors_with_no_active_papers() {
     let st = state();
     // canonical: one active paper; dup: only paper about to be trashed.
-    let (active, trashed, _pid1, _pid2) = st.with_conn(seed_two_authors_with_papers);
-    st.with_conn(|conn| {
+    let (active, trashed, _pid1, _pid2) = st.db.with(seed_two_authors_with_papers);
+    st.db.with(|conn| {
         conn.execute(
             "UPDATE PAPER_ROOTS SET STATUS = 'deleted' WHERE SOURCE_ID = 'arxiv:2'",
             [],
         )
         .unwrap();
         // A hard-delete orphan (ADR-0009): AUTHOR row with no links at all.
-        svc_author::create(
-            conn,
-            &AuthorIn {
-                full_name: "Ghost Author".into(),
-                first_name: None,
-                last_name: None,
-                orcid: None,
-            },
-        )
-        .unwrap()
+        svc_author::create(conn, "Ghost Author", None, None, None).unwrap()
     });
 
     let resp = req(&st, "GET", "/api/authors", None).await.unwrap();
@@ -184,18 +163,9 @@ async fn merge_missing_canonical_is_404() {
 #[tokio::test]
 async fn merge_bogus_duplicate_id_is_absent_but_still_ok() {
     let st = state();
-    let canonical = st.with_conn(|conn| {
-        svc_author::create(
-            conn,
-            &AuthorIn {
-                full_name: "Solo Author".into(),
-                first_name: None,
-                last_name: None,
-                orcid: None,
-            },
-        )
-        .unwrap()
-    });
+    let canonical = st
+        .db
+        .with(|conn| svc_author::create(conn, "Solo Author", None, None, None).unwrap());
 
     let resp = req(
         &st,
@@ -212,18 +182,9 @@ async fn merge_bogus_duplicate_id_is_absent_but_still_ok() {
 #[tokio::test]
 async fn merge_candidates_matches_same_orcid_only() {
     let st = state();
-    let (a, b, c) = st.with_conn(|conn| {
+    let (a, b, c) = st.db.with(|conn| {
         let mk = |c: &mut Connection, name: &str, orcid: Option<&str>| {
-            svc_author::create(
-                c,
-                &AuthorIn {
-                    full_name: name.into(),
-                    first_name: None,
-                    last_name: None,
-                    orcid: orcid.map(String::from),
-                },
-            )
-            .unwrap()
+            svc_author::create(c, name, None, None, orcid).unwrap()
         };
         let a = mk(conn, "Alice Cole", Some("0000-1"));
         let b = mk(conn, "A. Cole", Some("0000-1"));
@@ -262,18 +223,9 @@ async fn merge_candidates_matches_same_orcid_only() {
 #[tokio::test]
 async fn merge_candidates_splits_orcid_from_name_matches() {
     let st = state();
-    let (target, orcid_twin, name_twin_a, name_twin_b) = st.with_conn(|conn| {
+    let (target, orcid_twin, name_twin_a, name_twin_b) = st.db.with(|conn| {
         let mk = |c: &mut Connection, name: &str, orcid: Option<&str>| {
-            svc_author::create(
-                c,
-                &AuthorIn {
-                    full_name: name.into(),
-                    first_name: None,
-                    last_name: None,
-                    orcid: orcid.map(String::from),
-                },
-            )
-            .unwrap()
+            svc_author::create(c, name, None, None, orcid).unwrap()
         };
         let target = mk(conn, "Bob Stone", Some("0000-1"));
         // Same ORCID *and* same name -> must surface as ORCID only, not twice.
@@ -311,7 +263,7 @@ async fn merge_candidates_splits_orcid_from_name_matches() {
 #[tokio::test]
 async fn merge_candidates_nameless_author_has_no_name_bucket() {
     let st = state();
-    let target = st.with_conn(|conn| {
+    let target = st.db.with(|conn| {
         conn.execute("INSERT INTO AUTHOR (AUTHOR_ORCID) VALUES ('0000-9')", [])
             .unwrap();
         conn.last_insert_rowid()
@@ -330,7 +282,7 @@ async fn merge_candidates_nameless_author_has_no_name_bucket() {
 #[tokio::test]
 async fn link_and_unlink_move_a_single_paper() {
     let st = state();
-    let (canonical, dup, _pid1, pid2) = st.with_conn(seed_two_authors_with_papers);
+    let (canonical, dup, _pid1, pid2) = st.db.with(seed_two_authors_with_papers);
 
     // Reassign pid2 from dup to canonical: link, then unlink.
     req(
@@ -364,7 +316,7 @@ async fn link_and_unlink_move_a_single_paper() {
 #[tokio::test]
 async fn link_is_idempotent_on_existing_pair() {
     let st = state();
-    let (canonical, _dup, pid1, _pid2) = st.with_conn(seed_two_authors_with_papers);
+    let (canonical, _dup, pid1, _pid2) = st.db.with(seed_two_authors_with_papers);
     req(
         &st,
         "POST",
@@ -382,7 +334,7 @@ async fn link_is_idempotent_on_existing_pair() {
 #[tokio::test]
 async fn link_and_unlink_missing_author_or_paper_is_404() {
     let st = state();
-    let (canonical, _dup, pid1, _pid2) = st.with_conn(seed_two_authors_with_papers);
+    let (canonical, _dup, pid1, _pid2) = st.db.with(seed_two_authors_with_papers);
     for (method, path) in [
         ("POST", format!("/api/authors/999/papers/{pid1}")),
         ("POST", format!("/api/authors/{canonical}/papers/999")),
@@ -397,10 +349,10 @@ async fn link_and_unlink_missing_author_or_paper_is_404() {
 #[tokio::test]
 async fn unlink_covers_every_version_of_the_root() {
     let st = state();
-    let (canonical, _dup, pid1, _pid2) = st.with_conn(seed_two_authors_with_papers);
+    let (canonical, _dup, pid1, _pid2) = st.db.with(seed_two_authors_with_papers);
     // A second version of paper 1: the author stays linked to v1's row only,
     // while the UI addresses the paper by the latest version's id.
-    let pid1_v2 = st.with_conn(|conn| {
+    let pid1_v2 = st.db.with(|conn| {
         let fk: i64 = conn
             .query_row(
                 "SELECT SOURCE_FK FROM PAPER WHERE PAPER_ID = ?",
@@ -480,7 +432,7 @@ async fn delete_missing_author_is_404() {
 #[tokio::test]
 async fn delete_linked_author_is_409() {
     let st = state();
-    let (canonical, ..) = st.with_conn(seed_two_authors_with_papers);
+    let (canonical, ..) = st.db.with(seed_two_authors_with_papers);
     let err = req(&st, "DELETE", &format!("/api/authors/{canonical}"), None)
         .await
         .unwrap_err();
@@ -490,7 +442,7 @@ async fn delete_linked_author_is_409() {
 #[tokio::test]
 async fn update_with_no_fields_is_422() {
     let st = state();
-    let (canonical, ..) = st.with_conn(seed_two_authors_with_papers);
+    let (canonical, ..) = st.db.with(seed_two_authors_with_papers);
     let err = req(
         &st,
         "PATCH",
@@ -505,7 +457,7 @@ async fn update_with_no_fields_is_422() {
 #[tokio::test]
 async fn update_and_delete_reply_with_the_author_id() {
     let st = state();
-    let (canonical, dup, _pid1, pid2) = st.with_conn(seed_two_authors_with_papers);
+    let (canonical, dup, _pid1, pid2) = st.db.with(seed_two_authors_with_papers);
     let resp = req(
         &st,
         "PATCH",

@@ -4,13 +4,14 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use linxiv_core::config::UserSettings;
+use linxiv_core::error::CoreError;
+use linxiv_core::op::Host;
 use linxiv_core::service::paper as paper_svc;
 use linxiv_core::service::project as project_svc;
 use linxiv_share::{
@@ -20,10 +21,19 @@ use linxiv_share::{
 };
 
 use crate::route::share::ShareState;
-use crate::route::{to_value, ApiError};
-use crate::state::AppState;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    Default,
+    clap::ValueEnum,
+    schemars::JsonSchema,
+    ts_rs::TS,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncDirection {
     #[default]
@@ -100,7 +110,7 @@ async fn presence_heartbeat(node: &ShareNode, share_id: &str) {
 
 /// Per-share sync settings, stored as `share_dir/settings/<id>.json` — share-local
 /// sidecar state.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, schemars::JsonSchema, ts_rs::TS)]
 pub struct ShareSettings {
     #[serde(default)]
     pub paused: bool,
@@ -145,15 +155,16 @@ pub fn save_settings(share_dir: &Path, share_id: &str, s: &ShareSettings) -> std
     std::fs::rename(&tmp, &path)
 }
 
+/// The local project linked to a share.
+pub(crate) fn project_of(host: &Host, share_id: &str) -> Result<Option<i64>, CoreError> {
+    host.db.with(|c| project_svc::find_by_share_id(c, share_id))
+}
+
 /// Import a received mirror into the canonical DB (find-or-create the linked
 /// project by SHARE_ID). Manual import path. Returns the linked project_fk.
-pub fn import_received(
-    state: &AppState,
-    share_dir: &Path,
-    share_id: &str,
-) -> Result<i64, ApiError> {
+pub fn import_received(host: &Host, share_dir: &Path, share_id: &str) -> Result<i64, CoreError> {
     if !valid_share_id(share_id) {
-        return Err(ApiError::new(404, format!("share {share_id:?} not found")));
+        return Err(CoreError::NotFound(format!("share {share_id:?} not found")));
     }
     let sp = match ShareNode::received(share_dir, share_id) {
         Err(linxiv_share::ShareError::NotFound(_)) => {
@@ -161,23 +172,19 @@ pub fn import_received(
         }
         other => other?,
     };
-    Ok(state.with_conn(|conn| import_shared_project(conn, &sp))?)
+    Ok(host.db.with(|conn| import_shared_project(conn, &sp))?)
 }
 
 /// The local PDF of a shared paper, if there is one.
-fn local_pdf(state: &AppState, p: &linxiv_share::SharedPaper) -> Option<PathBuf> {
-    let custom = state
-        .with_conn(|c| paper_svc::pdf_custom_path(c, &p.source_id, Some(p.version)))
+fn local_pdf(host: &Host, p: &linxiv_share::SharedPaper) -> Option<PathBuf> {
+    let custom = host
+        .db
+        .with(|c| paper_svc::pdf_custom_path(c, &p.source_id, Some(p.version)))
         .unwrap_or_else(|e| {
             eprintln!("share: paper lookup for {}: {e}", p.source_id);
             None
         });
-    linxiv_core::service::files::pdf_path(
-        &state.pdf_dir,
-        &p.source_id,
-        p.version,
-        custom.as_deref(),
-    )
+    linxiv_core::service::files::pdf_path(&host.pdf_dir, &p.source_id, p.version, custom.as_deref())
 }
 
 /// Fill `pdf_blob` tickets before an e2ee publish: tickets already in the
@@ -185,7 +192,7 @@ fn local_pdf(state: &AppState, p: &linxiv_share::SharedPaper) -> Option<PathBuf>
 /// ticket gets one stored. `rekey` skips the carry-forward and re-encrypts
 /// every blob under the new epoch. Blob failures are logged and skipped.
 pub(crate) async fn populate_pdf_blobs(
-    state: &AppState,
+    host: &Host,
     node: &ShareNode,
     share_dir: &Path,
     sp: &mut SharedProject,
@@ -218,7 +225,7 @@ pub(crate) async fn populate_pdf_blobs(
                 continue;
             }
         }
-        let Some(path) = local_pdf(state, p) else {
+        let Some(path) = local_pdf(host, p) else {
             // Rekey with no local PDF: re-encrypt from the prior blob under the
             // new epoch; on failure keep the old ticket.
             if rekey {
@@ -297,13 +304,15 @@ fn advance_applied(mirror_dir: &Path, share_id: &str) {
 /// Apply remote deletions (prior mirror − fresh mirror) to the linked project,
 /// after the additive import. Log-and-report; a logged line per non-empty pass.
 fn propagate_removals(
-    state: &AppState,
+    host: &Host,
     share_id: &str,
     prior: &SharedProject,
     fresh: &SharedProject,
     project_fk: i64,
-) -> Result<(), ApiError> {
-    let removed = state.with_conn(|c| apply_removals(c, prior, fresh, Some(project_fk)))?;
+) -> Result<(), CoreError> {
+    let removed = host
+        .db
+        .with(|c| apply_removals(c, prior, fresh, Some(project_fk)))?;
     if !removed.is_empty() {
         println!(
             "share sync {share_id}: propagated remote deletions papers={} notes={} annotations={} tags={}",
@@ -320,8 +329,8 @@ fn touch(p: &Path) {
     }
 }
 
-/// `POST /api/share/{id}/sync` `role` — which sync leg ran.
-#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
+/// Which sync leg ran.
+#[derive(Debug, Clone, Copy, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum SyncRole {
     Hoster,
@@ -331,8 +340,8 @@ pub enum SyncRole {
     Editor,
 }
 
-/// `POST /api/share/{id}/sync` `reason` — why a pass skipped or came up short.
-#[derive(Debug, Clone, Copy, Serialize, ts_rs::TS)]
+/// Why a pass skipped or came up short.
+#[derive(Debug, Clone, Copy, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub enum SyncReason {
     #[serde(rename = "paused")]
     Paused,
@@ -354,8 +363,16 @@ pub enum SyncReason {
     RevokedOrAwaitingKey,
 }
 
-/// `POST /api/share/{id}/sync` response — pass skipped, `reason` says why.
-#[derive(Debug, Serialize, ts_rs::TS)]
+/// What a sync pass did.
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[serde(untagged)]
+pub enum SyncReceipt {
+    Skipped(SyncSkipped),
+    Synced(SyncedReceipt),
+}
+
+/// Pass skipped, `reason` says why.
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct SyncSkipped {
     #[ts(type = "false")]
     synced: bool,
@@ -365,8 +382,8 @@ pub struct SyncSkipped {
     role: Option<SyncRole>,
 }
 
-/// `POST /api/share/{id}/sync` response — pass completed; e2ee legs add counters.
-#[derive(Debug, Serialize, ts_rs::TS)]
+/// Pass completed; e2ee legs add counters.
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct SyncedReceipt {
     #[ts(type = "true")]
     synced: bool,
@@ -404,12 +421,12 @@ pub struct SyncedReceipt {
 }
 
 /// `{ synced: false, reason [, role] }` skip envelope.
-fn skipped(reason: SyncReason, role: Option<SyncRole>) -> Result<Value, ApiError> {
-    to_value(&SyncSkipped {
+fn skipped(reason: SyncReason, role: Option<SyncRole>) -> Result<SyncReceipt, CoreError> {
+    Ok(SyncReceipt::Skipped(SyncSkipped {
         synced: false,
         reason,
         role,
-    })
+    }))
 }
 
 /// Bare synced receipt; the e2ee legs fill their extras via struct update.
@@ -445,12 +462,12 @@ async fn self_member_role(node: &ShareNode, share_id: &str) -> Option<linxiv_sha
 /// One sync pass for one share, honoring role (hoster/reader, by which doc file
 /// exists) and settings (paused + direction). Route arm + interval task both call this.
 pub async fn sync_share(
-    state: &AppState,
+    host: &Host,
     share: &ShareState,
     share_id: &str,
-) -> Result<Value, ApiError> {
+) -> Result<SyncReceipt, CoreError> {
     if !valid_share_id(share_id) {
-        return Err(ApiError::new(404, format!("share {share_id:?} not found")));
+        return Err(CoreError::NotFound(format!("share {share_id:?} not found")));
     }
     let dir = share.share_dir().to_path_buf();
     let settings = load_settings(&dir, share_id);
@@ -465,10 +482,9 @@ pub async fn sync_share(
     let e2ee_reader_doc = doc_path(&e2ee_received_dir(&dir), share_id);
     let roles = [&hoster_doc, &reader_doc, &e2ee_hoster_doc, &e2ee_reader_doc];
     if roles.iter().filter(|p| p.is_file()).count() > 1 {
-        return Err(ApiError::new(
-            500,
-            format!("share {share_id} has doc files in more than one role"),
-        ));
+        return Err(CoreError::Internal(format!(
+            "share {share_id} has doc files in more than one role"
+        )));
     }
 
     if hoster_doc.is_file() {
@@ -477,17 +493,17 @@ pub async fn sync_share(
         if settings.direction == SyncDirection::SharedToLocal {
             return skipped(SyncReason::Direction, Some(SyncRole::Hoster));
         }
-        let Some(fk) = state.with_conn(|c| project_svc::find_by_share_id(c, share_id))? else {
+        let Some(fk) = project_of(host, share_id)? else {
             // Doc + settings stay on disk; only explicit unpublish deletes them.
             return skipped(SyncReason::ProjectGone, None);
         };
-        let sp = state.with_conn(|c| build_shared_project(c, fk))?;
+        let sp = host.db.with(|c| build_shared_project(c, fk))?;
         let doc = save(&dir, &sp)?;
         if let Some(node) = share.node().await {
             node.register_doc(share_id, doc)?;
         }
         touch(&hoster_doc);
-        return to_value(&synced(SyncRole::Hoster));
+        return Ok(SyncReceipt::Synced(synced(SyncRole::Hoster)));
     }
 
     if reader_doc.is_file() {
@@ -522,17 +538,17 @@ pub async fn sync_share(
             node.fetch(&ticket, &dir),
         )
         .await
-        .map_err(|_| ApiError::new(504, "share sync fetch timed out"))??;
-        if let Some(fk) = state.with_conn(|c| project_svc::find_by_share_id(c, share_id))? {
-            import_received(state, &dir, share_id)?;
+        .map_err(|_| CoreError::Timeout("share sync fetch timed out".into()))??;
+        if let Some(fk) = project_of(host, share_id)? {
+            import_received(host, &dir, share_id)?;
             if let Some(prior) = prior {
                 let fresh = ShareNode::received(&dir, share_id)?;
-                propagate_removals(state, share_id, &prior, &fresh, fk)?;
+                propagate_removals(host, share_id, &prior, &fresh, fk)?;
             }
             advance_applied(&received_dir(&dir), share_id);
         }
         touch(&reader_doc);
-        return to_value(&synced(SyncRole::Reader));
+        return Ok(SyncReceipt::Synced(synced(SyncRole::Reader)));
     }
 
     if e2ee_hoster_doc.is_file() {
@@ -543,11 +559,11 @@ pub async fn sync_share(
         if settings.direction == SyncDirection::SharedToLocal {
             return skipped(SyncReason::Direction, Some(SyncRole::Hoster));
         }
-        let Some(fk) = state.with_conn(|c| project_svc::find_by_share_id(c, share_id))? else {
+        let Some(fk) = project_of(host, share_id)? else {
             // Doc + settings stay on disk; only explicit unpublish deletes them.
             return skipped(SyncReason::ProjectGone, None);
         };
-        let mut sp = state.with_conn(|c| build_shared_project(c, fk))?;
+        let mut sp = host.db.with(|c| build_shared_project(c, fk))?;
         let Some(node) = share.node().await else {
             eprintln!("share sync {share_id}: p2p offline");
             return skipped(SyncReason::P2pOffline, None);
@@ -556,13 +572,13 @@ pub async fn sync_share(
         presence_heartbeat(&node, share_id).await;
         // ponytail: a failed publish below orphans just-stored blobs (random
         // nonce, no dedup) and nothing GCs them; upgrade: sweep unreferenced tickets.
-        populate_pdf_blobs(state, &node, &dir, &mut sp, false).await?;
+        populate_pdf_blobs(host, &node, &dir, &mut sp, false).await?;
         tokio::time::timeout(
             crate::route::share::SHARE_NET_TIMEOUT * 2,
             node.publish_secure(&sp),
         )
         .await
-        .map_err(|_| ApiError::new(504, "share sync publish timed out"))??;
+        .map_err(|_| CoreError::Timeout("share sync publish timed out".into()))??;
         touch(&e2ee_hoster_doc);
         // Host-side counterpart of the reader line below: what this device just
         // republished, and to how many live members. Refresh the roster mirror
@@ -575,11 +591,11 @@ pub async fn sync_share(
             sp.notes.len(),
             sp.annotations.len(),
         );
-        return to_value(&SyncedReceipt {
+        return Ok(SyncReceipt::Synced(SyncedReceipt {
             e2ee: Some(true),
             members: Some(members),
             ..synced(SyncRole::Hoster)
-        });
+        }));
     }
 
     if e2ee_reader_doc.is_file() {
@@ -606,8 +622,8 @@ pub async fn sync_share(
             Some(linxiv_share::Role::Edit | linxiv_share::Role::Admin)
         );
         if editor {
-            if let Some(fk) = state.with_conn(|c| project_svc::find_by_share_id(c, share_id))? {
-                let sp = state.with_conn(|c| build_shared_project(c, fk))?;
+            if let Some(fk) = project_of(host, share_id)? {
+                let sp = host.db.with(|c| build_shared_project(c, fk))?;
                 node.merge_received_edits(share_id, &sp).await?;
             }
         }
@@ -620,8 +636,8 @@ pub async fn sync_share(
             node.sync_e2ee(share_id),
         )
         .await
-        .map_err(|_| ApiError::new(504, "share sync timed out"))??;
-        let linked = state.with_conn(|c| project_svc::find_by_share_id(c, share_id))?;
+        .map_err(|_| CoreError::Timeout("share sync timed out".into()))??;
+        let linked = project_of(host, share_id)?;
         // A mirror still empty after the sync (host asleep, or no key yet) has
         // nothing to import — and a manual retry needs told that, or it reads
         // as a silent success that changed nothing.
@@ -629,15 +645,15 @@ pub async fn sync_share(
         match ShareNode::e2ee_received(&dir, share_id) {
             Ok(sp) => {
                 if let Some(fk) = linked {
-                    state
-                        .with_conn(|c| import_shared_project(c, &sp))
+                    host.db
+                        .with(|c| import_shared_project(c, &sp))
                         .map(|_| ())?;
                     // Deletions propagate only from a CLEAN sync: undecryptable
                     // commits (no_key/failed) can hydrate the mirror incomplete,
                     // and prior − partial would delete content the host kept.
                     if outcome.no_key + outcome.failed == 0 {
                         if let Some(prior) = prior {
-                            propagate_removals(state, share_id, &prior, &sp, fk)?;
+                            propagate_removals(host, share_id, &prior, &sp, fk)?;
                         }
                         advance_applied(&e2ee_received_dir(&dir), share_id);
                     }
@@ -673,7 +689,7 @@ pub async fn sync_share(
                 SyncReason::AwaitingFirstSync
             }
         });
-        return to_value(&SyncedReceipt {
+        return Ok(SyncReceipt::Synced(SyncedReceipt {
             e2ee: Some(true),
             applied: Some(outcome.applied),
             no_key: Some(outcome.no_key),
@@ -686,10 +702,10 @@ pub async fn sync_share(
             } else {
                 SyncRole::Reader
             })
-        });
+        }));
     }
 
-    Err(ApiError::new(404, format!("share {share_id:?} not found")))
+    Err(CoreError::NotFound(format!("share {share_id:?} not found")))
 }
 
 /// Share ids with a doc file directly under `dir` (published or received set,
@@ -728,10 +744,10 @@ fn share_ids(dir: &Path) -> BTreeSet<String> {
 
 /// One best-effort sync pass over every share, sequential, log-and-continue.
 /// Loop body of the interval sync; the headless bin runs its own loop over this.
-pub async fn sync_all(state: &AppState, share: &ShareState) {
+pub async fn sync_all(host: &Host, share: &ShareState) {
     for id in share_ids(share.share_dir()) {
-        if let Err(e) = sync_share(state, share, &id).await {
-            eprintln!("share interval sync {id}: {} {}", e.status, e.detail);
+        if let Err(e) = sync_share(host, share, &id).await {
+            eprintln!("share interval sync {id}: {} {}", e.http_status(), e);
         }
     }
 }
@@ -747,6 +763,14 @@ pub const NUDGE_DEBOUNCE: Duration = Duration::from_secs(3);
 static NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Set by [`nudge`]: the next pass runs whether or not mirrored data changed.
 static FORCED: AtomicBool = AtomicBool::new(false);
+
+/// Syncs every share, now and whenever due: the one background loop (`mark_sync_started`).
+pub async fn interval_sync(host: Host, share: Arc<ShareState>) {
+    loop {
+        sync_all(&host, &share).await;
+        next_sync_due(&host, &share).await;
+    }
+}
 
 /// Poke the background sync loop after a share change (join, unpause, ...).
 pub fn nudge() {
@@ -765,16 +789,16 @@ pub fn nudge_write() {
 /// What a pass would send: the linked projects, their local PDFs, the presence opt-in.
 type Mirrored = (Vec<(SharedProject, Vec<bool>)>, bool);
 
-fn mirrored(state: &AppState, dir: &Path) -> Result<Mirrored, linxiv_share::ShareError> {
+fn mirrored(host: &Host, dir: &Path) -> Result<Mirrored, linxiv_share::ShareError> {
     let mut projects = Vec::new();
     for id in share_ids(dir) {
-        let snapshot = state.with_conn(|c| {
+        let snapshot = host.db.with(|c| {
             project_svc::find_by_share_id(c, &id)?
                 .map(|fk| build_project_snapshot(c, fk, id.clone()))
                 .transpose()
         })?;
         if let Some(sp) = snapshot {
-            let pdfs = sp.papers.iter().map(|p| local_pdf(state, p).is_some());
+            let pdfs = sp.papers.iter().map(|p| local_pdf(host, p).is_some());
             let pdfs = pdfs.collect();
             projects.push((sp, pdfs));
         }
@@ -783,9 +807,9 @@ fn mirrored(state: &AppState, dir: &Path) -> Result<Mirrored, linxiv_share::Shar
 }
 
 /// Whether mirrored data differs from the last call's; unreadable data counts as changed.
-fn mirrored_changed(state: &AppState, dir: &Path) -> bool {
+fn mirrored_changed(host: &Host, dir: &Path) -> bool {
     static LAST: Mutex<Option<Mirrored>> = Mutex::new(None);
-    let now = mirrored(state, dir)
+    let now = mirrored(host, dir)
         .map_err(|e| eprintln!("share sync: mirrored data unreadable: {e}"))
         .ok();
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -796,14 +820,14 @@ fn mirrored_changed(state: &AppState, dir: &Path) -> bool {
 
 /// Sleep until the next sync pass is due: the fixed interval, or sooner after a
 /// [`nudge`] or a [`nudge_write`] that changed mirrored data (both debounced).
-pub async fn next_sync_due(state: &AppState, share: &ShareState) {
+pub async fn next_sync_due(host: &Host, share: &ShareState) {
     let deadline = tokio::time::Instant::now() + INTERVAL_SYNC_PERIOD;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         next_sync_due_on(&NUDGE, left, NUDGE_DEBOUNCE).await;
         let forced = FORCED.swap(false, Ordering::SeqCst);
         // Compared on every wake, so a pass always follows the state it recorded.
-        let changed = mirrored_changed(state, share.share_dir());
+        let changed = mirrored_changed(host, share.share_dir());
         if forced || changed || tokio::time::Instant::now() >= deadline {
             return;
         }
@@ -831,8 +855,19 @@ pub(crate) async fn next_sync_due_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::AppState;
     use serde_json::json;
     use std::fs;
+
+    /// The reply as its JSON.
+    async fn sync_share(
+        state: &AppState,
+        share: &ShareState,
+        id: &str,
+    ) -> Result<serde_json::Value, CoreError> {
+        let receipt = super::sync_share(state, share, id).await?;
+        Ok(serde_json::to_value(receipt)?)
+    }
 
     /// The stale-`reading` clear fires once per share, not every pass — but only
     /// a LANDED write claims it (a failed one must keep owing the clear), and
@@ -1112,9 +1147,7 @@ mod tests {
 
         // A: canonical project linked to the share id + first secure publish.
         let sp = e2ee_sample();
-        state_a
-            .with_conn(|c| import_shared_project(c, &sp))
-            .unwrap();
+        state_a.db.with(|c| import_shared_project(c, &sp)).unwrap();
         let node_a = share_a.node().await.unwrap();
         slow(node_a.publish_secure(&sp)).await.unwrap();
 
@@ -1140,7 +1173,8 @@ mod tests {
         );
         let mirror = ShareNode::e2ee_received(b_dir.path(), E2EE_SID).unwrap();
         state_b
-            .with_conn(|c| import_shared_project(c, &mirror))
+            .db
+            .with(|c| import_shared_project(c, &mirror))
             .unwrap();
 
         // A evolves the share; B's reader leg pulls and imports the change.
@@ -1155,18 +1189,13 @@ mod tests {
         assert_eq!(v["role"], json!("reader"));
         assert_eq!(v["e2ee"], json!(true));
         let fk = state_b
-            .with_conn(|c| project_svc::find_by_share_id(c, E2EE_SID))
+            .db
+            .with(|c| project_svc::find_by_share_id(c, E2EE_SID))
             .unwrap()
             .expect("mirror linked to a project");
         let p = state_b
-            .with_conn(|c| {
-                project_svc::get(
-                    c,
-                    &project_svc::Project {
-                        project_fk: Some(fk),
-                    },
-                )
-            })
+            .db
+            .with(|c| project_svc::get(c, fk))
             .unwrap()
             .unwrap();
         assert!(p.project_tags.contains(&"post-invite".to_string()));
@@ -1179,14 +1208,8 @@ mod tests {
             .unwrap();
         assert_eq!(v["synced"], json!(true));
         let p = state_b
-            .with_conn(|c| {
-                project_svc::get(
-                    c,
-                    &project_svc::Project {
-                        project_fk: Some(fk),
-                    },
-                )
-            })
+            .db
+            .with(|c| project_svc::get(c, fk))
             .unwrap()
             .unwrap();
         assert!(
@@ -1198,9 +1221,13 @@ mod tests {
         // refreshing the mirror WITHOUT re-creating the project link — that
         // gate (find_by_share_id before import) is what the unlink feature's
         // "stops mirroring, membership survives" promise rests on.
-        assert!(state_b
-            .with_conn(|c| project_svc::release_share_id(c, E2EE_SID))
-            .unwrap());
+        assert!(
+            state_b
+                .db
+                .with(|c| project_svc::release_share_id(c, E2EE_SID))
+                .unwrap()
+                > 0
+        );
         let v = slow(sync_share(&state_b, &share_b, E2EE_SID))
             .await
             .unwrap();
@@ -1208,7 +1235,8 @@ mod tests {
         assert_eq!(v["role"], json!("reader"));
         assert_eq!(
             state_b
-                .with_conn(|c| project_svc::find_by_share_id(c, E2EE_SID))
+                .db
+                .with(|c| project_svc::find_by_share_id(c, E2EE_SID))
                 .unwrap(),
             None,
             "sync must not re-link an unlinked share"
@@ -1286,9 +1314,7 @@ mod tests {
         let state_b = mem_state();
 
         let sp = e2ee_sample();
-        state_a
-            .with_conn(|c| import_shared_project(c, &sp))
-            .unwrap();
+        state_a.db.with(|c| import_shared_project(c, &sp)).unwrap();
         let node_a = share_a.node().await.unwrap();
         slow(node_a.publish_secure(&sp)).await.unwrap();
 
@@ -1304,7 +1330,8 @@ mod tests {
         );
         let mirror = ShareNode::e2ee_received(b_dir.path(), E2EE_SID).unwrap();
         state_b
-            .with_conn(|c| import_shared_project(c, &mirror))
+            .db
+            .with(|c| import_shared_project(c, &mirror))
             .unwrap();
 
         // B adds a paper to its linked project, then syncs as an editor.
@@ -1321,7 +1348,8 @@ mod tests {
             author_orcids: vec![],
         });
         state_b
-            .with_conn(|c| import_shared_project(c, &local))
+            .db
+            .with(|c| import_shared_project(c, &local))
             .unwrap();
 
         let v = slow(sync_share(&state_b, &share_b, E2EE_SID))

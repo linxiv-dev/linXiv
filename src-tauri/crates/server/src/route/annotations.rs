@@ -1,4 +1,4 @@
-//! The annotation ops (`linxiv_core::service::annotation_ops`) through `route()`.
+//! The annotation ops (`linxiv_core::service::annotation`) through `route()`.
 
 use linxiv_core::service::paper as svc_paper;
 use serde_json::json;
@@ -9,7 +9,8 @@ use crate::state::AppState;
 const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
 
 fn seed(st: &AppState) {
-    st.with_conn(|conn| svc_paper::ensure_paper_root(conn, "arxiv:1"))
+    st.db
+        .with(|conn| svc_paper::ensure_paper_root(conn, "arxiv:1"))
         .unwrap();
 }
 
@@ -111,7 +112,8 @@ async fn create_on_unknown_paper_is_404_and_creates_no_root() {
     .unwrap_err();
     assert_eq!(err.status, 404);
     assert!(st
-        .with_conn(|conn| svc_paper::get_paper_root(conn, "arxiv:404"))
+        .db
+        .with(|conn| svc_paper::get_paper_root(conn, "arxiv:404"))
         .unwrap()
         .is_none());
 }

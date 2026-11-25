@@ -1,5 +1,5 @@
-//! Paper sources: one [`Source`] impl each, collected in [`SOURCES`] at link time.
-//! Names, ids, sorts and capabilities are read off the impl; nothing lists the sources.
+//! Paper sources: one [`Source`] literal each, collected in [`SOURCES`] at link time.
+//! Names, ids, sorts and capabilities are read off the literal; nothing lists the sources.
 
 use std::borrow::Cow;
 use std::ops::Deref;
@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParserFactory};
-use rusqlite::Connection;
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -29,13 +28,13 @@ mod listed;
 
 /// Every declared source, collected at link time.
 #[linkme::distributed_slice]
-pub static SOURCES: [&'static dyn Source];
+pub static SOURCES: [Source];
 
 /// Every source by rank; the first is the default.
 pub fn all() -> &'static [SourceName] {
     static ALL: LazyLock<Vec<SourceName>> = LazyLock::new(|| {
-        let mut all: Vec<SourceName> = SOURCES.iter().map(|s| SourceName(*s)).collect();
-        all.sort_by_key(|s| (s.rank(), s.name()));
+        let mut all: Vec<SourceName> = SOURCES.iter().map(SourceName).collect();
+        all.sort_by_key(|s| (s.rank, s.name));
         all
     });
     &ALL
@@ -45,24 +44,24 @@ pub fn all() -> &'static [SourceName] {
 pub fn of_id(source_id: &str) -> Option<SourceName> {
     all()
         .iter()
-        .find(|s| source_id.starts_with(s.id_prefix()))
+        .find(|s| source_id.starts_with(s.id_prefix))
         .copied()
 }
 
 /// Link to the PDF of a stored id, where its source lets the app stream PDFs.
 pub fn pdf_link(source_id: &str, version: i64) -> Option<String> {
     let source = of_id(source_id)?;
-    let id = &source_id[source.id_prefix().len()..];
-    Some(source.0.pdfs()?.link(id, version))
+    let id = &source_id[source.id_prefix.len()..];
+    Some((source.pdfs.as_ref()?.link)(id, version))
 }
 
 /// Sources that look papers up by DOI, in the order they are asked.
-pub fn by_doi() -> Vec<(SourceName, &'static dyn ByDoi)> {
+pub fn by_doi() -> Vec<(SourceName, &'static ByDoi)> {
     let mut found: Vec<_> = all()
         .iter()
-        .filter_map(|s| Some((*s, s.0.by_doi()?)))
+        .filter_map(|s| Some((*s, s.0.by_doi.as_ref()?)))
         .collect();
-    found.sort_by_key(|(_, d)| d.order());
+    found.sort_by_key(|(_, d)| d.order);
     found
 }
 
@@ -70,21 +69,21 @@ pub fn by_doi() -> Vec<(SourceName, &'static dyn ByDoi)> {
 pub fn of_doi(doi: &str) -> Option<(SourceName, String)> {
     let lower = doi.to_ascii_lowercase();
     all().iter().find_map(|s| {
-        let issuer = s.doi_issuer()?;
-        let prefix = issuer.prefix().to_ascii_lowercase();
+        let issuer = s.doi_issuer.as_ref()?;
+        let prefix = issuer.prefix.to_ascii_lowercase();
         let at = lower.find(&prefix)? + prefix.len();
-        Some((*s, issuer.id(&doi[at..])?))
+        Some((*s, (issuer.id)(&doi[at..])?))
     })
 }
 
 /// Sources whose ids are recognizable on their own, by rank.
-pub fn ids() -> impl Iterator<Item = (SourceName, &'static dyn Ids)> {
-    all().iter().filter_map(|s| Some((*s, s.0.ids()?)))
+pub fn ids() -> impl Iterator<Item = (SourceName, &'static Ids)> {
+    all().iter().filter_map(|s| Some((*s, s.0.ids.as_ref()?)))
 }
 
 /// The source whose bare id `s` is.
-pub fn of_bare_id(s: &str) -> Option<(SourceName, &'static dyn Ids)> {
-    ids().find(|(_, ids)| ids.matches(s))
+pub fn of_bare_id(s: &str) -> Option<(SourceName, &'static Ids)> {
+    ids().find(|(_, ids)| (ids.matches)(s))
 }
 
 /// The stored form of `id`; a bare id no source can tell is the default source's.
@@ -93,20 +92,20 @@ pub fn stored_id(id: &str) -> String {
         return id.to_string();
     }
     let source = of_bare_id(id).map(|(s, _)| s).unwrap_or_default();
-    format!("{}{id}", source.id_prefix())
+    format!("{}{id}", source.id_prefix)
 }
 
-/// The policy of the source whose host `url` is at.
-pub fn host_policy(url: &str) -> Option<&'static dyn HostPolicy> {
+/// The source whose host `url` is at, with its policy.
+pub fn host_policy(url: &str) -> Option<(SourceName, &'static HostPolicy)> {
     all()
         .iter()
-        .filter_map(|s| s.0.host_policy())
-        .find(|p| http::assert_host_allowed(url, p.hosts()).is_ok())
+        .filter_map(|s| Some((*s, s.0.host_policy.as_ref()?)))
+        .find(|(_, p)| http::assert_host_allowed(url, p.hosts).is_ok())
 }
 
 /// Settings keys of the contact addresses, one per source that takes one.
 pub fn mailto_keys() -> impl Iterator<Item = &'static str> {
-    all().iter().filter_map(|s| s.mailto_key())
+    all().iter().filter_map(|s| s.mailto_key)
 }
 
 /// `"Doe, Jane"` -> `"Jane Doe"`.
@@ -164,172 +163,160 @@ fn after_tag(s: &str) -> Option<&str> {
     }
 }
 
-/// A paper source: identity, ids and fetch; what else it can do it declares by override.
-pub trait Source: Send + Sync {
+/// A paper source, declared as one literal over [`Source::new`].
+pub struct Source {
     /// Its name on every surface, lowercase.
-    fn name(&self) -> &'static str;
+    pub name: &'static str,
     /// Its name as people write it.
-    fn label(&self) -> &'static str;
+    pub label: &'static str,
     /// Place in lists, lowest first (link order varies).
-    fn rank(&self) -> u32;
+    pub rank: u32,
     /// Namespace of the ids it stores, e.g. `openalex:`.
-    fn id_prefix(&self) -> &'static str;
-    /// Settings key of the contact address the user may set for it.
-    fn mailto_key(&self) -> Option<&'static str> {
-        None
-    }
-    /// `id` as this source's API takes it; refuses what can't be one.
-    fn canonical_id(&self, id: &str) -> Result<String>;
+    pub id_prefix: &'static str,
+    /// An id as this source's API takes it; refuses what can't be one.
+    pub canonical_id: fn(&str) -> Result<String>,
     /// One paper by canonical id; a miss is an error.
-    fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>>;
-    /// Store a fetched paper: its stored id and version.
-    fn save(&self, conn: &mut Connection, meta: &PaperMetadata) -> Result<(String, i64)> {
-        crate::service::paper::save_paper_metadata(conn, meta, None)
-    }
-    /// Keyword search, if the API has one.
-    fn search(&self) -> Option<&dyn Search> {
-        None
-    }
-    /// Batch lookup of newest versions, if its papers have versions.
-    fn versions(&self) -> Option<&dyn Versions> {
-        None
-    }
-    /// Full text it serves for papers of its own.
-    fn full_text(&self) -> Option<&dyn FullText> {
-        None
-    }
-    /// Lookup by DOI, if the API has one.
-    fn by_doi(&self) -> Option<&dyn ByDoi> {
-        None
-    }
-    /// DOIs it issues for its own papers.
-    fn doi_issuer(&self) -> Option<&dyn DoiIssuer> {
-        None
-    }
-    /// How its ids are recognized in pastes, links, BibTeX and PDF text.
-    fn ids(&self) -> Option<&dyn Ids> {
-        None
-    }
+    pub fetch: fn(Ctx, String) -> BoxFuture<Result<PaperMetadata>>,
+    /// Settings key of the contact address the user may set for it.
+    pub mailto_key: Option<&'static str>,
+    pub search: Option<Search>,
+    pub versions: Option<Versions>,
+    pub full_text: Option<FullText>,
+    pub by_doi: Option<ByDoi>,
+    pub doi_issuer: Option<DoiIssuer>,
+    pub ids: Option<Ids>,
     /// The bare id behind an exported BibTeX key, in which `.` and `/` became `_`.
-    fn id_of_bib_key(&self, key: &str) -> Option<String> {
-        (!key.contains('_')).then(|| key.to_string())
-    }
+    pub id_of_bib_key: fn(&str) -> Option<String>,
     /// A feed entry's summary without the boilerplate this source's feeds add.
-    fn feed_summary<'a>(&self, summary: &'a str) -> &'a str {
-        summary
-    }
+    pub feed_summary: fn(&str) -> &str,
     /// Its ids' key in Semantic Scholar's `externalIds`.
-    fn s2_key(&self) -> Option<&'static str> {
-        None
-    }
-    /// PDFs it lets the app stream.
-    fn pdfs(&self) -> Option<&dyn Pdfs> {
-        None
-    }
-    /// How requests to its hosts are paced, if it limits them.
-    fn host_policy(&self) -> Option<&dyn HostPolicy> {
-        None
+    pub s2_key: Option<&'static str>,
+    pub pdfs: Option<Pdfs>,
+    pub host_policy: Option<HostPolicy>,
+}
+
+impl Source {
+    pub const fn new(
+        name: &'static str,
+        label: &'static str,
+        rank: u32,
+        id_prefix: &'static str,
+        canonical_id: fn(&str) -> Result<String>,
+        fetch: fn(Ctx, String) -> BoxFuture<Result<PaperMetadata>>,
+    ) -> Self {
+        Self {
+            name,
+            label,
+            rank,
+            id_prefix,
+            canonical_id,
+            fetch,
+            mailto_key: None,
+            search: None,
+            versions: None,
+            full_text: None,
+            by_doi: None,
+            doi_issuer: None,
+            ids: None,
+            id_of_bib_key: |key| (!key.contains('_')).then(|| key.to_string()),
+            feed_summary: |summary| summary,
+            s2_key: None,
+            pdfs: None,
+            host_policy: None,
+        }
     }
 }
 
 /// Newest versions of stored papers.
-pub trait Versions: Send + Sync {
+pub struct Versions {
     /// Most ids one request takes.
-    fn max_batch(&self) -> usize;
+    pub max_batch: usize,
     /// Newest record of each stored id; unknown ids are absent.
-    fn latest(&self, cx: Ctx, ids: Vec<String>) -> BoxFuture<Result<Vec<PaperMetadata>>>;
+    pub latest: fn(Ctx, Vec<String>) -> BoxFuture<Result<Vec<PaperMetadata>>>,
 }
 
 /// Full text of stored papers, found from their URL.
-pub trait FullText: Send + Sync {
+pub struct FullText {
     /// What a stored URL must contain to lead to the text.
-    fn url_marker(&self) -> &'static str;
+    pub url_marker: &'static str,
     /// The text behind a stored URL; empty when there is none.
-    fn fetch(&self, cx: Ctx, url: String) -> BoxFuture<Result<String>>;
+    pub fetch: fn(Ctx, String) -> BoxFuture<Result<String>>,
 }
 
 /// Lookup by DOI.
-pub trait ByDoi: Send + Sync {
+pub struct ByDoi {
     /// Place among the DOI lookups, lowest asked first.
-    fn order(&self) -> u32;
+    pub order: u32,
     /// The paper with that DOI; `None` when the source has none.
-    fn lookup(&self, cx: Ctx, doi: String) -> BoxFuture<Result<Option<PaperMetadata>>>;
+    pub lookup: fn(Ctx, String) -> BoxFuture<Result<Option<PaperMetadata>>>,
 }
 
 /// DOIs that carry a paper's id at their issuer.
-pub trait DoiIssuer: Send + Sync {
+pub struct DoiIssuer {
     /// What its DOIs start with.
-    fn prefix(&self) -> &'static str;
+    pub prefix: &'static str,
     /// The bare id at the start of what follows the prefix.
-    fn id(&self, rest: &str) -> Option<String>;
+    pub id: fn(&str) -> Option<String>,
 }
 
-/// Ids recognizable on their own.
-pub trait Ids: Send + Sync {
-    /// Whether `s` is a bare id, version included.
-    fn matches(&self, s: &str) -> bool;
+/// Ids recognizable on their own: in pastes, links, BibTeX and PDF text.
+pub struct Ids {
+    /// Whether a string is a bare id, version included.
+    pub matches: fn(&str) -> bool,
     /// `(id, version)` of a bare id that may carry a version.
-    fn split_version(&self, id: &str) -> (String, i64) {
-        (id.to_string(), 1)
-    }
+    pub split_version: fn(&str) -> (String, i64),
     /// Hosts whose links are its papers (subdomains included).
-    fn hosts(&self) -> &'static [&'static str];
+    pub hosts: &'static [&'static str],
     /// The bare id in the path of such a link.
-    fn in_path(&self, path: &str) -> Option<String>;
+    pub in_path: fn(&str) -> Option<String>,
     /// The paper's page.
-    fn page(&self, id: &str) -> String;
-    /// BibTeX `archivePrefix` and `eprint`.
-    fn eprint(&self, _id: &str, _version: i64) -> Option<(&'static str, String)> {
-        None
-    }
+    pub page: fn(&str) -> String,
+    /// BibTeX `archivePrefix` and `eprint` of an id and version.
+    pub eprint: fn(&str, i64) -> (&'static str, String),
     /// The date an id holds.
-    fn date(&self, _id: &str) -> Option<NaiveDate> {
-        None
-    }
+    pub date: fn(&str) -> Option<NaiveDate>,
     /// The first id in a PDF page's text, as `canonical_id` takes it.
-    fn in_text(&self, _text: &str) -> Option<String> {
-        None
-    }
+    pub in_text: fn(&str) -> Option<String>,
 }
 
 /// PDF links the app may stream.
-pub trait Pdfs: Send + Sync {
+pub struct Pdfs {
     /// Hosts whose links it serves (subdomains included).
-    fn hosts(&self) -> &'static [&'static str];
-    /// Link to the PDF of a bare id.
-    fn link(&self, id: &str, version: i64) -> String;
-    fn get(&self, url: String) -> BoxFuture<Result<reqwest::Response>>;
+    pub hosts: &'static [&'static str],
+    /// Link to the PDF of a bare id and version.
+    pub link: fn(&str, i64) -> String,
+    pub get: fn(String) -> BoxFuture<Result<reqwest::Response>>,
 }
 
 /// How requests to a source's hosts behave, whoever sends them.
-pub trait HostPolicy: Source {
+pub struct HostPolicy {
     /// Hosts it covers (subdomains included).
-    fn hosts(&self) -> &'static [&'static str];
-    /// Host to fetch from in place of the one in a link.
-    fn mirror(&self) -> Option<&'static str> {
-        None
-    }
-    /// User-Agent of requests to them while no contact address is set.
-    fn user_agent(&self) -> &'static str {
-        http::GENERIC_USER_AGENT
-    }
+    pub hosts: &'static [&'static str],
     /// Least time between two requests.
-    fn spacing(&self) -> Duration;
-    /// How long a 429 holds requests back.
-    fn cooldown(&self) -> Duration {
-        Duration::from_secs(60)
-    }
+    pub spacing: Duration,
+    /// Host to fetch from in place of the one in a link.
+    pub mirror: Option<&'static str>,
+    /// User-Agent of requests to them while no contact address is set.
+    pub user_agent: &'static str,
     /// What a 429 with this body (cut to its start) tells the user.
-    fn rate_limited(&self, _body: &str) -> String {
-        let secs = self.cooldown().as_secs();
-        format!(
-            "{} returned 429, rate limited; retry in {secs}s.",
-            self.label()
-        )
-    }
+    pub rate_limited: fn(&Source, &str) -> String,
     /// What a 403 means, if it refuses the client and not one request.
-    fn blocked(&self) -> Option<Block> {
-        None
+    pub blocked: Option<Block>,
+}
+
+impl HostPolicy {
+    pub const fn new(hosts: &'static [&'static str], spacing: Duration) -> Self {
+        Self {
+            hosts,
+            spacing,
+            mirror: None,
+            user_agent: http::GENERIC_USER_AGENT,
+            rate_limited: |source, _| {
+                let (label, secs) = (source.label, http::COOLDOWN.as_secs());
+                format!("{label} returned 429, rate limited; retry in {secs}s.")
+            },
+            blocked: None,
+        }
     }
 }
 
@@ -340,27 +327,19 @@ pub struct Block {
 }
 
 /// Keyword search at one source.
-pub trait Search: Send + Sync {
-    fn sorts(&self) -> &'static [Sort];
+pub struct Search {
+    pub sorts: &'static [Sort],
     /// Structured query syntax, for a query builder.
-    fn syntax(&self) -> Option<QuerySyntax> {
-        None
-    }
-    /// Up to `max` papers; `sort` is one of [`Search::sorts`].
-    fn run(
-        &self,
-        cx: Ctx,
-        query: String,
-        max: u32,
-        sort: String,
-    ) -> BoxFuture<Result<Vec<PaperMetadata>>>;
+    pub syntax: Option<QuerySyntax>,
+    /// Up to so many papers for a query; the sort is one of `sorts`.
+    pub run: fn(Ctx, String, u32, String) -> BoxFuture<Result<Vec<PaperMetadata>>>,
 }
 
 /// What a source's calls are handed: its own configuration.
 pub struct Ctx {
     pub data_dir: PathBuf,
-    /// The user-set contact address, or empty.
-    pub mailto: String,
+    /// The user-set contact address, or empty; `None` if the source takes none.
+    pub mailto: Option<String>,
 }
 
 /// Where each source's [`Ctx`] comes from.
@@ -375,14 +354,14 @@ impl Env {
     pub fn ctx(&self, source: SourceName) -> Ctx {
         Ctx {
             data_dir: self.data_dir.clone(),
-            mailto: source.mailto_key().map(self.mailto).unwrap_or_default(),
+            mailto: source.mailto_key.map(self.mailto),
         }
     }
 
     /// One paper from `source` by any form of its id; a miss is an `Err`.
     pub async fn fetch(&self, source: SourceName, id: &str) -> Result<PaperMetadata> {
-        let id = source.canonical_id(id)?;
-        source.fetch(self.ctx(source), id).await
+        let id = (source.canonical_id)(id)?;
+        (source.fetch)(self.ctx(source), id).await
     }
 }
 
@@ -443,11 +422,11 @@ pub struct FoundId {
 impl FoundId {
     /// The stored `(source_id, version)`.
     pub fn stored(&self) -> (String, i64) {
-        let (id, version) = match self.source.ids() {
-            Some(ids) => ids.split_version(&self.id),
+        let (id, version) = match &self.source.ids {
+            Some(ids) => (ids.split_version)(&self.id),
             None => (self.id.clone(), 1),
         };
-        (format!("{}{id}", self.source.id_prefix()), version)
+        (format!("{}{id}", self.source.id_prefix), version)
     }
 
     fn kinds() -> Vec<String> {
@@ -505,18 +484,18 @@ impl TS for FoundId {
 /// A registered source, by name.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(try_from = "String")]
-pub struct SourceName(&'static dyn Source);
+pub struct SourceName(&'static Source);
 
 impl SourceName {
     /// What a recognized id of its is called on the wire.
     pub fn id_kind(&self) -> String {
-        format!("{}_id", self.name())
+        format!("{}_id", self.name)
     }
 }
 
 impl Deref for SourceName {
-    type Target = dyn Source;
-    fn deref(&self) -> &Self::Target {
+    type Target = Source;
+    fn deref(&self) -> &Source {
         self.0
     }
 }
@@ -529,7 +508,7 @@ impl Default for SourceName {
 
 impl PartialEq for SourceName {
     fn eq(&self, other: &Self) -> bool {
-        self.name() == other.name()
+        self.name == other.name
     }
 }
 
@@ -537,27 +516,23 @@ impl Eq for SourceName {}
 
 impl std::fmt::Debug for SourceName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
+        f.write_str(self.name)
     }
 }
 
 impl std::fmt::Display for SourceName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
+        f.write_str(self.name)
     }
 }
 
 impl FromStr for SourceName {
     type Err = CoreError;
     fn from_str(s: &str) -> Result<Self> {
-        all()
-            .iter()
-            .find(|n| n.name() == s)
-            .copied()
-            .ok_or_else(|| {
-                let names: Vec<String> = all().iter().map(|n| format!("'{n}'")).collect();
-                CoreError::Validation(format!("Unknown source '{s}'. Use {}.", names.join(", ")))
-            })
+        all().iter().find(|n| n.name == s).copied().ok_or_else(|| {
+            let names: Vec<String> = all().iter().map(|n| format!("'{n}'")).collect();
+            CoreError::Validation(format!("Unknown source '{s}'. Use {}.", names.join(", ")))
+        })
     }
 }
 
@@ -573,7 +548,7 @@ impl JsonSchema for SourceName {
         "SourceName".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let names: Vec<&str> = all().iter().map(|n| n.name()).collect();
+        let names: Vec<&str> = all().iter().map(|n| n.name).collect();
         json_schema!({ "type": "string", "enum": names })
     }
 }
@@ -581,7 +556,7 @@ impl JsonSchema for SourceName {
 impl ValueParserFactory for SourceName {
     type Parser = clap::builder::ValueParser;
     fn value_parser() -> Self::Parser {
-        PossibleValuesParser::new(all().iter().map(|n| n.name()))
+        PossibleValuesParser::new(all().iter().map(|n| n.name))
             .try_map(|s| s.parse::<SourceName>())
             .into()
     }
@@ -618,7 +593,7 @@ mod tests {
     #[test]
     fn source_names_parse_and_unknown_is_422() {
         for s in all() {
-            assert_eq!(s.name().parse::<SourceName>().unwrap(), *s);
+            assert_eq!(s.name.parse::<SourceName>().unwrap(), *s);
         }
         let e = "nowhere".parse::<SourceName>().unwrap_err();
         assert_eq!(e.http_status(), 422);
@@ -629,9 +604,9 @@ mod tests {
     #[test]
     fn source_names_and_ranks_are_unique() {
         for w in all().windows(2) {
-            assert!(w[0].rank() < w[1].rank(), "{} and {}", w[0], w[1]);
+            assert!(w[0].rank < w[1].rank, "{} and {}", w[0], w[1]);
         }
-        let names: std::collections::HashSet<_> = all().iter().map(|s| s.name()).collect();
+        let names: std::collections::HashSet<_> = all().iter().map(|s| s.name).collect();
         assert_eq!(names.len(), all().len());
     }
 }

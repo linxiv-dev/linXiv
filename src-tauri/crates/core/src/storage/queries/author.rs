@@ -424,9 +424,7 @@ pub fn merge_authors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::author_ops::{
-        AuthorDelete, AuthorUnlinkPaper, AuthorUpdate, DeletedAuthor,
-    };
+    use crate::service::author::{AuthorDelete, AuthorUnlinkPaper, AuthorUpdate, DeletedAuthor};
 
     fn unlink_author_from_paper(conn: &Connection, author_id: i64, paper_id: i64) -> Result<bool> {
         let link = AuthorUnlinkPaper {
@@ -439,7 +437,7 @@ mod tests {
     fn delete_author(conn: &Connection, author_id: i64) -> Result<Option<DeletedAuthor>> {
         AuthorDelete { author_id }.row(conn)
     }
-    use crate::service::author_ops::AuthorList;
+    use crate::service::author::AuthorList;
     use crate::storage::{db::open_in_memory, init_db};
     use rusqlite::params;
 

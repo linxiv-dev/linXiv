@@ -8,7 +8,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use rmcp::schemars::generate::SchemaSettings;
 use serde_json::Value;
 
-use linxiv_core::op::{Job, OpTool, OPS};
+use linxiv_core::op::{Job, Mutates, OpTool, Reply, OPS};
 
 use crate::util::{blocking, guard_err, json_ok};
 use crate::Server;
@@ -25,10 +25,10 @@ pub(crate) fn tools_ops() -> ToolRouter<Server> {
                 Box::pin(async move {
                     let out = match op_tool.call(args).map_err(guard_err)? {
                         Job::Db(f) => blocking(move || host.db.try_with(f).and_then(|r| r)).await?,
-                        job => job.exec(host).await,
+                        job => job.exec(host).await.and_then(Reply::json),
                     }
                     .map_err(guard_err)?;
-                    if op.mutates() {
+                    if op.mutates != Mutates::Nothing {
                         wrote();
                     }
                     Ok(CallToolResult::success(vec![ContentBlock::text(json_ok(
@@ -110,18 +110,13 @@ mod tests {
     }
 
     fn touches_settings(op: &OpEntry) -> bool {
-        op.paths()
-            .any(|p| p.starts_with("/api/settings") || p.starts_with("/api/env"))
+        op.routes()
+            .any(|(_, p)| p.starts_with("/api/settings") || p.starts_with("/api/env"))
     }
 
     #[test]
     fn no_remote_tool_takes_a_path_or_touches_settings() {
-        let host = Host {
-            db: Arc::new(Db::deferred()),
-            pdf_dir: PathBuf::new(),
-            vault_dir: PathBuf::new(),
-            remote: false,
-        };
+        let host = Host::new(Arc::new(Db::deferred()), PathBuf::new(), PathBuf::new());
         let server = Server::remote(host, || {});
         assert!(server.host.remote);
         for blocked in [has_path_arg, touches_settings] {

@@ -13,7 +13,9 @@ use super::dto::{
 };
 use crate::error::{CoreError, Result};
 use crate::models::{validate_anchor, AnnotationIn, NoteIn, ProjectIn};
+use crate::service::project_ops::ProjectDelete;
 use crate::service::{annotation, note, paper, project};
+use crate::storage::{db::Now, query::DbStatement};
 
 /// `preview_import` over an already-decoded manifest (no DB, no zip).
 pub fn preview_from_manifest(manifest: &Manifest) -> ImportPreview {
@@ -83,12 +85,11 @@ pub fn commit_from_manifest(
         Err(e) => {
             // Trash the partially-built project.
             tracing::warn!("import failed, trashing project {project_fk}: {e}");
-            let _ = project::delete(
-                conn,
-                &project::Project {
-                    project_fk: Some(project_fk),
-                },
-            );
+            let _ = ProjectDelete {
+                project_id: project_fk,
+                now: Now,
+            }
+            .row(conn);
             Err(CoreError::ProjectImport(e.to_string()))
         }
     }
@@ -116,7 +117,8 @@ fn commit_body(
                 if on_conflict == OnConflict::Overwrite {
                     // Unvalidated: an archive replays already-stored metadata, so it
                     // is not held to the Paper Repair input rules the front doors apply.
-                    paper::repair_paper_unvalidated(conn, root.source_fk, &pe.to_metadata())?;
+                    // No PAPER_REPAIRS row either: one per imported paper would drown it.
+                    paper::repair_paper_unvalidated(conn, root.source_fk, &pe.to_metadata(), None)?;
                 }
                 // UNION the archive paper's tags onto the existing paper so a
                 // merge-import never discards them.

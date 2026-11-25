@@ -19,21 +19,16 @@ pub fn db() -> Connection {
 /// asserting on one field is not reading around a pile of unrelated fixture data.
 pub fn meta(source_id: &str, version: i64) -> PaperMetadata {
     PaperMetadata {
-        source_id: source_id.into(),
         version,
-        title: format!("Title of {source_id} v{version}"),
-        authors: vec!["Alice".into()],
-        published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-        updated: None,
-        summary: "s".into(),
         category: Some("cs.LG".into()),
         categories: Some(vec!["cs.LG".into()]),
-        doi: None,
-        journal_ref: None,
-        comment: None,
-        url: None,
-        tags: None,
         source: Some("arxiv".into()),
-        author_orcids: None,
+        ..PaperMetadata::new(
+            source_id,
+            format!("Title of {source_id} v{version}"),
+            vec!["Alice".into()],
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            "s",
+        )
     }
 }

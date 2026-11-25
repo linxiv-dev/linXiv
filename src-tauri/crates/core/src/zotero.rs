@@ -13,7 +13,9 @@ use chrono::{Datelike, NaiveDate};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{doi_source_id, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX};
+use crate::models::{
+    date_of, date_unknown, doi_source_id, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
+};
 use crate::recognize::{recognize, RecognizedInput};
 use crate::sources::pdf_metadata::pdf_source_id;
 use crate::sources::{self, FoundId};
@@ -109,9 +111,9 @@ impl CslName {
 }
 
 /// First plausible 4-digit year in free text: "Spring 2020" → 2020.
-fn year_in(s: &str) -> Option<i32> {
+fn year_in(s: &str) -> Option<i64> {
     s.as_bytes().windows(4).find_map(|w| {
-        let y: i32 = std::str::from_utf8(w).ok()?.parse().ok()?;
+        let y: i64 = std::str::from_utf8(w).ok()?.parse().ok()?;
         (1000..=2999).contains(&y).then_some(y)
     })
 }
@@ -122,10 +124,8 @@ fn year_in(s: &str) -> Option<i32> {
 /// dropping the item on 1900 and sorting it under every date-ordered view.
 fn parse_issued(issued: Option<&CslDate>) -> NaiveDate {
     let parts = issued.and_then(|d| d.date_parts.first());
-    let get = |i: usize, dflt: u32| parts.and_then(|p| p.get(i)?.0).unwrap_or(dflt);
-    let year = parts
-        .and_then(|p| p.first()?.0)
-        .map(|y| y as i32)
+    let part = |i: usize| parts.and_then(|p| p.get(i)?.0).map(i64::from);
+    let year = part(0)
         .or_else(|| {
             issued
                 .and_then(|d| d.raw.as_deref().or(d.literal.as_deref()))
@@ -134,10 +134,10 @@ fn parse_issued(issued: Option<&CslDate>) -> NaiveDate {
         .unwrap_or(1900);
     // An out-of-range month or day must not cost the year: drop the day, then
     // the month, before falling back to the 1900 sentinel.
-    NaiveDate::from_ymd_opt(year, get(1, 1), get(2, 1))
-        .or_else(|| NaiveDate::from_ymd_opt(year, get(1, 1), 1))
-        .or_else(|| NaiveDate::from_ymd_opt(year, 1, 1))
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1900, 1, 1).unwrap())
+    date_of(year, part(1), part(2))
+        .or_else(|| date_of(year, part(1), None))
+        .or_else(|| date_of(year, None, None))
+        .unwrap_or_else(date_unknown)
 }
 
 /// `(source_id, version)` for one item: a source (URL or its own DOI) > our own
@@ -195,28 +195,20 @@ pub fn csl_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
             } else {
                 item.title.clone()
             };
+            let authors = item.author.iter().map(CslName::display);
             PaperMetadata {
-                source_id,
                 version,
-                title,
-                authors: item
-                    .author
-                    .iter()
-                    .map(CslName::display)
-                    .filter(|a| !a.is_empty())
-                    .collect(),
-                published: parse_issued(item.issued.as_ref()),
-                updated: None,
-                summary: item.r#abstract.clone().unwrap_or_default(),
-                category: None,
-                categories: None,
                 doi: item.doi.clone().filter(|d| !d.trim().is_empty()),
                 journal_ref: item.container_title.clone(),
-                comment: None,
                 url: item.url.clone(),
-                tags: None,
                 source: Some("zotero".into()),
-                author_orcids: None,
+                ..PaperMetadata::new(
+                    source_id,
+                    title,
+                    authors.filter(|a| !a.is_empty()).collect(),
+                    parse_issued(item.issued.as_ref()),
+                    item.r#abstract.clone().unwrap_or_default(),
+                )
             }
         })
         .collect())

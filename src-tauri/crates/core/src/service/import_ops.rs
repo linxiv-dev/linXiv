@@ -44,7 +44,7 @@ pub struct PdfAttach {
 async fn attach(host: Host, p: PdfAttach) -> Result<OkReceipt> {
     // Check order: 413 size, 404 paper, 400 not a PDF.
     if p.file.size()? > MAX_PDF_BYTES {
-        return Err(CoreError::PdfTooLarge("PDF exceeds size limit".into()));
+        return Err(CoreError::TooLarge("PDF exceeds size limit".into()));
     }
     let content = p.file.read(&host)?;
     let pdf_dir = host.pdf_dir.clone();
@@ -92,7 +92,7 @@ pub struct PdfImport {
 
 async fn import_pdf(host: Host, p: PdfImport) -> Result<PaperImportResult> {
     if p.file.size()? > MAX_PDF_BYTES {
-        return Err(CoreError::PdfTooLarge(
+        return Err(CoreError::TooLarge(
             "Upload rejected: file size exceeds 100 MB limit".into(),
         ));
     }
@@ -334,7 +334,7 @@ async fn export_text(
     required_dest(dest)?;
     let content = host.db.with(|c| -> Result<String> {
         let proj = project::get_required(c, project_id)?;
-        Ok(fmt(&project::export_papers(c, &proj.source_fks)?))
+        Ok(fmt(&paper::get_by_source_fks(c, &proj.source_fks)?))
     })?;
     let path = with_default_ext(dest, ext);
     std::fs::write(&path, content)

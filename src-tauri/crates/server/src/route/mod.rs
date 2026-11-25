@@ -3,8 +3,8 @@
 //! path segments)` and calls `linxiv-core`. Also entered by the dev HTTP shim
 //! (D32), the headless bin, and `remote_query`'s admitted peers.
 //!
-//! Every route is a declared op: add one with `#[derive(Op)]` in `linxiv_core::service`.
-//! The `share` group is the one hand-written door (its own `share_api` command).
+//! Every route is a declared op: add one with `#[derive(Op)]` in `linxiv_core::service`,
+//! in `share` when it needs the share node, or in the headless bin when only that has it.
 //!
 //! `source_id` segments arrive percent-encoded (the webview `encodeURIComponent`s
 //! them), so split first, then `pct_decode` — an old-style id like `math-ph/0309136`
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use linxiv_core::error::CoreError;
-use linxiv_core::op::Host;
+use linxiv_core::op::{Host, Mutates, Reply};
 pub use linxiv_core::sources::http::pct_decode;
 
 use crate::state::AppState;
@@ -45,7 +45,7 @@ mod projects; // project ops through route()
 mod reading_status; // reading-status ops through route()
 #[cfg(test)]
 mod search; // search ops through route()
-pub mod share; // ShareState + share_api command, managed beside AppState in main.rs
+pub mod share; // ShareState and the share ops
 #[cfg(test)]
 mod sources; // source ops through route()
 #[cfg(test)]
@@ -84,7 +84,7 @@ impl ApiError {
             detail: detail.into(),
         }
     }
-    /// Returned when no route arm matches: a plain 404.
+    /// No op has this route: a plain 404.
     pub(crate) fn not_routed() -> Self {
         Self::new(404, "route not found")
     }
@@ -96,47 +96,41 @@ impl From<CoreError> for ApiError {
     }
 }
 
-/// One parsed share request. `segs` are the percent-decoded path segments
-/// (`["api","share","3"]`); `body` is the parsed JSON request body.
-pub(crate) struct ReqCtx<'a> {
-    pub method: &'a str,
-    pub segs: &'a [&'a str],
-    pub body: Option<&'a Value>,
-}
-
-impl ReqCtx<'_> {
-    /// Deserialize the JSON body into `T`; 422 on a malformed/missing body.
-    pub fn parse_body<T: serde::de::DeserializeOwned>(&self) -> Result<T, ApiError> {
-        T::deserialize(self.body.unwrap_or(&Value::Null))
-            .map_err(|e| ApiError::new(422, e.to_string()))
-    }
-}
-
-/// Parse an integer path segment (`{author_id}` etc.); 422 on a non-integer.
-pub(crate) fn path_i64(seg: &str) -> Result<i64, ApiError> {
-    seg.parse()
-        .map_err(|_| ApiError::new(422, format!("Invalid path parameter: {seg:?}")))
-}
-
 pub async fn route(state: &AppState, req: ApiRequest) -> Result<Value, ApiError> {
+    Ok(reply(state, req).await?.json()?)
+}
+
+/// [`route`] for a door that can send a file too.
+pub async fn reply(state: &AppState, req: ApiRequest) -> Result<Reply, ApiError> {
+    // Live docs are the one hand-written family (they hold long-lived iroh
+    // sessions, not one-shot ops). Reaching them needs this process's own
+    // `ShareState`, so only the local app instance gets here: [`route_remote`]
+    // skips this hook entirely and an unregistered path 404s, which keeps live
+    // doc ids off the Remote Query and `/mcp` surfaces.
+    if is_live_path(&req.path) {
+        return Ok(Reply::Json(share::dispatch_live(state, req).await?));
+    }
     route_on(state.host(), req).await
+}
+
+/// Whether `path` is one of the live-doc routes (`/api/share/live[/…]`).
+fn is_live_path(path: &str) -> bool {
+    let raw = path.split('?').next().unwrap_or(path);
+    raw == "/api/share/live" || raw.starts_with("/api/share/live/")
 }
 
 /// [`route`] for an iroh Remote Query peer: ops may not read or write server paths.
 pub async fn route_remote(state: &AppState, req: ApiRequest) -> Result<Value, ApiError> {
-    let host = Host {
-        remote: true,
-        ..state.host()
-    };
-    route_on(host, req).await
+    Ok(route_on(state.host().remote(), req).await?.json()?)
 }
 
-async fn route_on(host: Host, req: ApiRequest) -> Result<Value, ApiError> {
+async fn route_on(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
     let res = route_inner(host, &req).await;
     if let Err(e) = &res {
         // Annotation errors log at any status: their 4xxs (anchor/source_id
-        // validation) are UI-flow bugs, not user typos.
-        if e.status >= 500 || req.path.starts_with("/api/annotations") {
+        // validation) are UI-flow bugs, not user typos. A 503 is the share node being off,
+        // answered on every paper open and close.
+        if (e.status >= 500 && e.status != 503) || req.path.starts_with("/api/annotations") {
             eprintln!(
                 "[linxiv] {} {} -> {}: {}",
                 req.method, req.path, e.status, e.detail
@@ -146,24 +140,57 @@ async fn route_on(host: Host, req: ApiRequest) -> Result<Value, ApiError> {
     res
 }
 
-/// Every route is a declared op (`linxiv_core::op::OPS`); share has its own command.
-async fn route_inner(host: Host, req: &ApiRequest) -> Result<Value, ApiError> {
+/// Every route is a declared op (`linxiv_core::op::OPS`).
+async fn route_inner(host: Host, req: &ApiRequest) -> Result<Reply, ApiError> {
     let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     let segs = split_segments(raw_path);
     let s: Vec<&str> = segs.iter().map(String::as_str).collect();
     let found = linxiv_core::op::find(&req.method, &s).ok_or_else(ApiError::not_routed)?;
     let job = found.job(&s, raw_query, req.body.as_ref())?;
     let out = job.exec(host).await?;
-    if found.op.mutates() {
-        crate::share_sync::nudge_write();
+    match found.op.mutates {
+        Mutates::Nothing => {}
+        Mutates::Library => crate::share_sync::nudge_write(),
+        Mutates::Share => crate::share_sync::nudge(),
     }
     Ok(out)
 }
 
+/// A decoded request for the hand-written live-doc arms, which predate ops.
+pub(crate) struct ReqCtx<'a> {
+    pub method: &'a str,
+    pub segs: &'a [&'a str],
+    pub query: &'a HashMap<String, String>,
+    pub body: Option<&'a Value>,
+}
+
+impl ReqCtx<'_> {
+    pub fn q(&self, key: &str) -> Option<&str> {
+        self.query.get(key).map(String::as_str)
+    }
+    /// Deserialize the JSON body into `T`; 422 on a malformed/missing body.
+    pub fn parse_body<T: serde::de::DeserializeOwned>(&self) -> Result<T, ApiError> {
+        let body = self
+            .body
+            .ok_or_else(|| ApiError::new(422, "missing request body"))?;
+        serde_json::from_value(body.clone())
+            .map_err(|e| ApiError::new(422, format!("invalid request body: {e}")))
+    }
+}
+
 // ── path/query helpers ──────────────────────────────────────────────────────
 
+pub(crate) fn path_i64(seg: &str) -> Result<i64, ApiError> {
+    seg.parse()
+        .map_err(|_| ApiError::new(422, format!("Invalid path parameter: {seg:?}")))
+}
+
+pub(crate) fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, ApiError> {
+    serde_json::to_value(v).map_err(|e| ApiError::new(500, e.to_string()))
+}
+
 /// Split a raw request path into percent-decoded, non-empty segments. Shared
-/// by `share_api`, `remote_query` and the `linxiv://` handler.
+/// by `remote_query` and the `linxiv://` handler.
 pub fn split_segments(raw_path: &str) -> Vec<String> {
     raw_path
         .trim_matches('/')
@@ -171,11 +198,6 @@ pub fn split_segments(raw_path: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(pct_decode)
         .collect()
-}
-
-/// Serialize a domain struct to JSON; an encode failure is a 500.
-pub(crate) fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, ApiError> {
-    serde_json::to_value(v).map_err(|e| ApiError::new(500, e.to_string()))
 }
 
 /// Parse a raw `k=v&k2=v2` query string, percent-decoding keys and values.

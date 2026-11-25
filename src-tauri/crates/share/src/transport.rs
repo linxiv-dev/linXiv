@@ -412,11 +412,6 @@ impl ShareNode {
         load(&received_dir(dest_share_dir), share_id)
     }
 
-    /// Summaries of every received mirror under `dest_share_dir/received`.
-    pub fn list_received(dest_share_dir: &Path) -> Result<Vec<crate::SharedSummary>> {
-        crate::list_shared(&received_dir(dest_share_dir))
-    }
-
     /// This node's iroh endpoint id (the device's share identity), as hex.
     pub fn endpoint_id(&self) -> String {
         self.inner.endpoint_id().to_string()
@@ -1472,16 +1467,6 @@ impl ShareNode {
         self.beelay()?.forget_project(share_id).await.map_err(net)
     }
 
-    /// Summaries of locally-published e2ee shares (`share_dir/e2ee`).
-    pub fn list_e2ee(share_dir: &Path) -> Result<Vec<crate::SharedSummary>> {
-        crate::list_shared(&e2ee_dir(share_dir))
-    }
-
-    /// Summaries of received e2ee mirrors (`share_dir/e2ee/received`).
-    pub fn list_e2ee_received(share_dir: &Path) -> Result<Vec<crate::SharedSummary>> {
-        crate::list_shared(&e2ee_received_dir(share_dir))
-    }
-
     /// Hydrate a received e2ee mirror by id.
     pub fn e2ee_received(share_dir: &Path, share_id: &str) -> Result<SharedProject> {
         if !valid_share_id(share_id) {
@@ -1697,7 +1682,7 @@ fn bump_presence(
 ) -> bool {
     match list.iter_mut().find(|p| p.member_id == me) {
         Some(p) => {
-            let recent = chrono::DateTime::parse_from_rfc3339(&p.last_seen)
+            let recent = linxiv_core::models::parse_time(&p.last_seen)
                 .is_ok_and(|t| now.signed_duration_since(t).abs() < HEARTBEAT_MIN);
             if recent && reading.as_ref().is_none_or(|r| *r == p.reading) {
                 return false;
@@ -1847,7 +1832,7 @@ mod tests {
         assert_eq!(got, sp);
         assert!(b_dir.path().join("received").join("7.automerge").is_file());
         assert_eq!(ShareNode::received(b_dir.path(), "7").unwrap(), sp);
-        let listed = ShareNode::list_received(b_dir.path()).unwrap();
+        let listed = crate::list_shared(&received_dir(b_dir.path())).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].share_id, "7");
 
@@ -2579,7 +2564,7 @@ mod tests {
             assert!(b_dir.path().join("e2ee/received/7.automerge").is_file());
             // ...but it carries no content yet, so it is not listed
             assert!(
-                ShareNode::list_e2ee_received(b_dir.path())
+                crate::list_shared(&e2ee_received_dir(b_dir.path()))
                     .unwrap()
                     .is_empty(),
                 "a pending share should not surface as a joined one"
@@ -2601,10 +2586,13 @@ mod tests {
             // reader mirror lives under e2ee/received and matches the content
             assert!(b_dir.path().join("e2ee/received/7.automerge").is_file());
             assert_eq!(ShareNode::e2ee_received(b_dir.path(), "7").unwrap(), sp);
-            let listed = ShareNode::list_e2ee_received(b_dir.path()).unwrap();
+            let listed = crate::list_shared(&e2ee_received_dir(b_dir.path())).unwrap();
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].share_id, "7");
-            assert_eq!(ShareNode::list_e2ee(a_dir.path()).unwrap().len(), 1);
+            assert_eq!(
+                crate::list_shared(&e2ee_dir(a_dir.path())).unwrap().len(),
+                1
+            );
             assert_eq!(a.query_role("7", member).await.unwrap(), Some(Role::Read));
 
             // plain top-level dirs untouched on both sides

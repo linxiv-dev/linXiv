@@ -66,9 +66,9 @@ pub fn recognize(input: &str) -> RecognizedInput {
     }
     // A source's own link is never handed to the generic PDF downloader.
     if let Some((source, ids)) =
-        sources::ids().find(|(_, ids)| assert_host_allowed(&url_str, ids.hosts()).is_ok())
+        sources::ids().find(|(_, ids)| assert_host_allowed(&url_str, ids.hosts).is_ok())
     {
-        return match ids.in_path(url.path()) {
+        return match (ids.in_path)(url.path()) {
             Some(id) => SourceId(FoundId { source, id }),
             None => Unrecognized,
         };

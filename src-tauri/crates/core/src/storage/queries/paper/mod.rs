@@ -65,22 +65,20 @@ mod testutil {
 
     pub(super) fn meta(source_id: &str, version: i64) -> PaperMetadata {
         PaperMetadata {
-            source_id: source_id.into(),
             version,
-            title: "T".into(),
-            authors: vec!["Alice".into(), "Bob".into()],
-            published: NaiveDate::from_ymd_opt(2024, 3, 5).unwrap(),
-            updated: None,
-            summary: "sum".into(),
             category: Some("cs.LG".into()),
             categories: Some(vec!["cs.LG".into(), "cs.AI".into()]),
             doi: Some("10.1/x".into()),
-            journal_ref: None,
-            comment: None,
             url: Some("http://x".into()),
             tags: Some(vec!["ml".into()]),
             source: Some("arxiv".into()),
-            author_orcids: None,
+            ..PaperMetadata::new(
+                source_id,
+                "T",
+                vec!["Alice".into(), "Bob".into()],
+                NaiveDate::from_ymd_opt(2024, 3, 5).unwrap(),
+                "sum",
+            )
         }
     }
 

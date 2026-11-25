@@ -1,10 +1,10 @@
 //! Network enrichment orchestration — `resolve_pdf_metadata` and the
 //! PDF-metadata-first identity/enrichment policy over the sources.
 
-use chrono::{NaiveDate, Utc};
+use chrono::Utc;
 
 use crate::error::{CoreError, Result};
-use crate::models::PaperMetadata;
+use crate::models::{date_of, PaperMetadata};
 use crate::sources::{doi_resolve, Env, SourceName};
 
 use super::extract::Extracted;
@@ -74,27 +74,23 @@ fn partial_meta_from_raw(local_id: String, raw: &Extracted) -> PaperMetadata {
     // date held in a source id is still PDF-derived (no network); only then today.
     let published = raw
         .year
-        .and_then(|y| NaiveDate::from_ymd_opt(y, 1, 1))
-        .or_else(|| raw.source_ids().find_map(|(s, id)| s.ids()?.date(id)))
+        .and_then(|y| date_of(y.into(), None, None))
+        .or_else(|| {
+            raw.source_ids()
+                .find_map(|(s, id)| (s.ids.as_ref()?.date)(id))
+        })
         .unwrap_or_else(|| Utc::now().date_naive());
 
     PaperMetadata {
-        source_id: local_id,
-        version: 1,
-        title: raw.title.clone().unwrap_or_default(),
-        authors,
-        published,
-        updated: None,
-        summary: String::new(),
-        category: None,
-        categories: None,
         doi: raw.doi.clone(),
-        journal_ref: None,
-        comment: None,
-        url: None,
-        tags: None,
         source: Some("pdf".into()),
-        author_orcids: None,
+        ..PaperMetadata::new(
+            local_id,
+            raw.title.as_deref().unwrap_or_default(),
+            authors,
+            published,
+            "",
+        )
     }
 }
 
@@ -145,27 +141,18 @@ async fn resolve_from_extracted(
     if let Some(enriched) = enrich_external(&raw, env).await {
         let external = (!enriched.source_id.is_empty())
             .then(|| (enriched.source_id.clone(), enriched.version));
+        let title = if enriched.title.is_empty() {
+            raw.title.clone().unwrap_or_default()
+        } else {
+            enriched.title
+        };
+        let (authors, published) = (enriched.authors, enriched.published);
         let meta = PaperMetadata {
-            source_id: local_id,
-            version: 1,
-            title: if enriched.title.is_empty() {
-                raw.title.clone().unwrap_or_default()
-            } else {
-                enriched.title
-            },
-            authors: enriched.authors,
-            published: enriched.published,
-            updated: None,
-            summary: enriched.summary,
             category: enriched.category,
-            categories: None,
             doi: enriched.doi,
-            journal_ref: None,
-            comment: None,
             url: enriched.url,
-            tags: None,
             source: Some("pdf".into()),
-            author_orcids: None,
+            ..PaperMetadata::new(local_id, title, authors, published, enriched.summary)
         };
         return Ok((meta, external));
     }
@@ -287,6 +274,7 @@ async fn try_title(title: &str, env: &Env) -> Option<PaperMetadata> {
 mod tests {
     use super::*;
     use crate::sources::pdf_metadata::identity::sha256;
+    use chrono::NaiveDate;
     use std::collections::BTreeMap;
 
     fn env(dir: &std::path::Path) -> Env {
@@ -452,7 +440,7 @@ mod tests {
             ids: arxiv("2604.99999"),
         };
         assert!(
-            matches!(identity_candidate(&both), IdentityCandidate::Id(s, "2604.99999") if s.name() == "arxiv")
+            matches!(identity_candidate(&both), IdentityCandidate::Id(s, "2604.99999") if s.name == "arxiv")
         );
 
         let doi_only = Extracted {

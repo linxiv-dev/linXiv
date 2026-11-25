@@ -1,13 +1,14 @@
 //! Share documents: one automerge doc per share (`<share_id>.automerge`) under an
-//! injected share dir. Publishing's one canonical write is `project::ensure_share_id`.
-//! Plain shares carry no per-share secret; e2ee shares live in the `e2ee/` subdir with
-//! keyhive membership. Import is additive+update only; the destructive sibling
-//! is `apply_removals` (deletion propagation + restore). `save` stamps every
-//! change with the pinned device actor, so `doc_history` answers who/what/when.
-// No network here: the p2p transport is the linxiv-share crate.
+//! injected share dir. Plain shares carry no per-share secret; e2ee shares live in the
+//! `e2ee/` subdir with keyhive membership. `apply_content` is additive+update only; its
+//! destructive sibling is `apply_removals` (deletion propagation + restore). `save` stamps
+//! every change with the pinned device actor, so `doc_history` answers who/what/when.
+// No network here: linxiv-share publishes, imports and has the p2p transport.
 
+mod entry;
 mod model;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // `save` hands back a doc, so callers need to be able to name `AutoCommit`.
@@ -16,28 +17,21 @@ use automerge::ReadDoc;
 use rusqlite::Connection;
 
 use crate::error::CoreError;
-use crate::models::{
-    validate_anchor, AnnotationIn, NoteIn, PaperMetadata, ProjectIn, ProjectUpdateIn,
-};
-use crate::service::annotation_ops::{AnnotationDelete, AnnotationUpdate};
-use crate::service::note_ops::NoteUpdate;
-use crate::service::{
-    annotation as annotation_svc, author as author_svc, note as note_svc, paper as paper_svc,
-    project as project_svc,
-};
-use crate::storage::db::Now;
-use crate::storage::query::DbStatement;
+use crate::models::{parse_date, PaperMetadata};
+use crate::service::{author as author_svc, paper as paper_svc, project as project_svc};
 
+pub use entry::key_of;
+pub(crate) use entry::{missing, Entry};
 pub use model::{
-    MemberMeta, PresenceMeta, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
-    SharedSummary,
+    MemberMeta, PresenceMeta, ReceivedPaper, SharedAnnotation, SharedNote, SharedPaper,
+    SharedProject, SharedSummary,
 };
 
 const RECEIVED_SUBDIR: &str = "received";
 const E2EE_SUBDIR: &str = "e2ee";
 const SHARE_EXT: &str = "automerge";
 const MAX_SHARED_TEXT: usize = 256 * 1024;
-const MAX_SHARED_ITEMS: usize = 10_000;
+pub const MAX_SHARED_ITEMS: usize = 10_000;
 const MAX_SOURCE_ID: usize = 512;
 
 // ── device actor (attribution) ──────────────────────────────────────────────
@@ -78,7 +72,7 @@ pub fn device_actor_hex(data_dir: &Path) -> Option<String> {
         .map(|a| a.to_hex_string())
 }
 
-fn truncate_text(s: &str) -> String {
+pub fn truncate_text(s: &str) -> String {
     if s.len() <= MAX_SHARED_TEXT {
         s.to_string()
     } else {
@@ -97,7 +91,7 @@ fn truncate_text(s: &str) -> String {
 }
 
 /// Lowercase hyphenated uuid (8-4-4-4-12 hex) — the form core mints and stores.
-fn canonical_uuid(s: &str) -> bool {
+pub fn canonical_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
@@ -140,8 +134,7 @@ impl From<ShareError> for CoreError {
             ShareError::Core(c) => c,
             ShareError::NotFound(_) => CoreError::NotFound(msg),
             ShareError::Transport(_) => CoreError::Upstream(msg),
-            // The one 413 variant; its name is PDF-specific, the status is what matters.
-            ShareError::TooLarge(_) => CoreError::PdfTooLarge(msg),
+            ShareError::TooLarge(_) => CoreError::TooLarge(msg),
             ShareError::RoleConflict | ShareError::LastReader => CoreError::Conflict(msg),
             ShareError::Io(_) | ShareError::Crdt(_) => CoreError::Internal(msg),
         }
@@ -150,43 +143,15 @@ impl From<ShareError> for CoreError {
 
 // ── canonical → CRDT projection ─────────────────────────────────────────────
 
-/// Gather a canonical project's subgraph onto the CRDT model; missing project →
-/// `ShareError::NotFound`. The one canonical write is `project::ensure_share_id`.
-pub fn build_shared_project(conn: &Connection, project_id: i64) -> Result<SharedProject> {
-    let project = project_svc::get(
-        conn,
-        &project_svc::Project {
-            project_fk: Some(project_id),
-        },
-    )?
-    .ok_or_else(|| ShareError::NotFound(project_id.to_string()))?;
-    let share_id = project_svc::ensure_share_id(conn, project_id)?;
-    gather_project(conn, project_id, project, share_id)
-}
-
-/// Same gathering under a caller-chosen doc id, no share-id mint — the journal
-/// snapshots untrashed projects without marking them share-linked.
+/// Gather a canonical project's subgraph onto the CRDT model, under a caller-chosen doc id;
+/// missing project → `ShareError::NotFound`. Writes nothing.
 pub fn build_project_snapshot(
     conn: &Connection,
     project_id: i64,
     doc_id: String,
 ) -> Result<SharedProject> {
-    let project = project_svc::get(
-        conn,
-        &project_svc::Project {
-            project_fk: Some(project_id),
-        },
-    )?
-    .ok_or_else(|| ShareError::NotFound(project_id.to_string()))?;
-    gather_project(conn, project_id, project, doc_id)
-}
-
-fn gather_project(
-    conn: &Connection,
-    project_id: i64,
-    project: crate::models::ProjectDetails,
-    share_id: String,
-) -> Result<SharedProject> {
+    let project = project_svc::get(conn, project_id)?
+        .ok_or_else(|| ShareError::NotFound(project_id.to_string()))?;
     // Batched: runs per project on every journal pass and share-sync tick, so
     // the per-paper/note/annotation lookups it replaces were the hottest N+1.
     let details = paper_svc::get_by_source_fks(conn, &project.source_fks)?;
@@ -207,25 +172,13 @@ fn gather_project(
         });
     }
 
-    let project_notes = note_svc::get_many(
-        conn,
-        &note_svc::Notes {
-            project_fk: Some(project_id),
-            ..Default::default()
-        },
-    )?;
-    let project_anns = annotation_svc::get_many(
-        conn,
-        &annotation_svc::Annotations {
-            project_fk: Some(project_id),
-            ..Default::default()
-        },
-    )?;
+    let project_notes = SharedNote::rows(conn, Some(project_id))?;
+    let project_anns = SharedAnnotation::rows(conn, Some(project_id))?;
     let fks: Vec<i64> = project_notes
         .iter()
         .map(|n| n.source_fk)
         .chain(project_anns.iter().map(|a| a.source_fk))
-        .collect::<std::collections::HashSet<_>>()
+        .collect::<HashSet<_>>()
         .into_iter()
         .collect();
     let source_ids = paper_svc::source_ids_by_fk(conn, &fks)?;
@@ -263,7 +216,7 @@ fn gather_project(
     }
 
     Ok(SharedProject {
-        share_id,
+        share_id: doc_id,
         name: project.name,
         description: project.description,
         color: project.color.map(i64::from),
@@ -282,114 +235,20 @@ fn paper_meta(p: &SharedPaper) -> PaperMetadata {
     let published = p
         .published
         .as_deref()
-        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .and_then(|s| parse_date(s).ok())
         .unwrap_or_else(|| chrono::Utc::now().date_naive());
     PaperMetadata {
-        source_id: p.source_id.clone(),
         version: p.version,
-        title: truncate_text(&p.title),
-        authors: p.authors.iter().map(|a| truncate_text(a)).collect(),
-        published,
-        updated: None,
-        summary: truncate_text(&p.summary),
-        category: None,
-        categories: None,
-        doi: None,
-        journal_ref: None,
-        comment: None,
-        url: None,
         tags: (!p.tags.is_empty()).then(|| p.tags.iter().map(|t| truncate_text(t)).collect()),
-        source: None,
         author_orcids: (!p.author_orcids.is_empty()).then(|| p.author_orcids.clone()),
+        ..PaperMetadata::new(
+            &p.source_id,
+            truncate_text(&p.title),
+            p.authors.iter().map(|a| truncate_text(a)).collect(),
+            published,
+            truncate_text(&p.summary),
+        )
     }
-}
-
-/// Merge a shared project into the canonical DB, additive + update only: notes
-/// and annotations match by uuid, papers by source_id, the project by SHARE_ID
-/// (created when absent). Remote deletions go through [`apply_removals`], driven
-/// by the sync legs holding a prior + fresh mirror.
-pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Result<i64> {
-    if !canonical_uuid(&sp.share_id) {
-        return Err(ShareError::Crdt(format!(
-            "malformed share_id {:?}",
-            sp.share_id
-        )));
-    }
-    if sp.papers.len() > MAX_SHARED_ITEMS
-        || sp.notes.len() > MAX_SHARED_ITEMS
-        || sp.annotations.len() > MAX_SHARED_ITEMS
-        || sp.tags.len() > MAX_SHARED_ITEMS
-    {
-        tracing::warn!(
-            "share import: truncating oversized collections to {MAX_SHARED_ITEMS} items"
-        );
-    }
-    let project_fk = match project_svc::find_by_share_id(conn, &sp.share_id)? {
-        Some(fk) => {
-            let existing = project_svc::get(
-                conn,
-                &project_svc::Project {
-                    project_fk: Some(fk),
-                },
-            )?
-            .ok_or(CoreError::ProjectNotFound(fk))?;
-            // Union so remote tag removals stay local-only (additive rule).
-            let mut tags = existing.project_tags.clone();
-            for t in sp.tags.iter().take(MAX_SHARED_ITEMS) {
-                let truncated = truncate_text(t);
-                if !tags.contains(&truncated) {
-                    tags.push(truncated);
-                }
-            }
-            let new_name = truncate_text(&sp.name);
-            let new_desc = truncate_text(&sp.description);
-            // None = ProjectUpdateIn's "no change": absent, out-of-range, or same.
-            let color = sp
-                .color
-                .and_then(|c| i32::try_from(c).ok())
-                .filter(|c| Some(*c) != existing.color);
-            if new_name != existing.name
-                || new_desc != existing.description
-                || color.is_some()
-                || tags != existing.project_tags
-            {
-                project_svc::update(
-                    conn,
-                    &ProjectUpdateIn {
-                        project_fk: fk,
-                        name: Some(new_name),
-                        description: Some(new_desc),
-                        color: color.map(Some),
-                        project_tags: Some(tags),
-                        status: None,
-                    },
-                )?;
-            }
-            fk
-        }
-        None => {
-            let fk = project_svc::create(
-                conn,
-                &ProjectIn {
-                    name: truncate_text(&sp.name),
-                    description: truncate_text(&sp.description),
-                    color: sp.color.and_then(|c| i32::try_from(c).ok()),
-                    tags: sp
-                        .tags
-                        .iter()
-                        .take(MAX_SHARED_ITEMS)
-                        .map(|t| truncate_text(t))
-                        .collect(),
-                    source_fks: Vec::new(),
-                },
-            )?;
-            // Adopt the remote share uuid onto the fresh row's NULL SHARE_ID.
-            project_svc::adopt_share_id(conn, fk, &sp.share_id)?;
-            fk
-        }
-    };
-    apply_content(conn, sp, Some(project_fk), false, false)?;
-    Ok(project_fk)
 }
 
 /// Additive apply shared by import and restore: papers created/tag-merged (+
@@ -416,10 +275,9 @@ pub fn apply_content(
         .map(|p| p.source_id.clone())
         .collect();
     let trashed = paper_svc::deleted_source_ids(conn, &candidate_ids)?;
-    let mut known: std::collections::HashSet<String> =
-        paper_svc::existing_source_ids(conn, &candidate_ids)?
-            .into_iter()
-            .collect();
+    let mut known: HashSet<String> = paper_svc::existing_source_ids(conn, &candidate_ids)?
+        .into_iter()
+        .collect();
     for p in sp.papers.iter().take(MAX_SHARED_ITEMS) {
         // Identity field: skipped, never truncated.
         if p.source_id.is_empty() || p.source_id.len() > MAX_SOURCE_ID {
@@ -451,177 +309,56 @@ pub fn apply_content(
             project_svc::link_imported(conn, fk, &linked)?;
         }
     }
-    let linked: std::collections::HashSet<&str> = linked.iter().map(String::as_str).collect();
+    let linked: HashSet<&str> = linked.iter().map(String::as_str).collect();
 
-    let existing_notes = scoped_notes(conn, project_fk)?;
-    let notes_by_uuid: std::collections::HashMap<&str, _> = existing_notes
-        .iter()
-        .map(|e| (e.uuid.as_str(), e))
-        .collect();
-    for n in sp.notes.iter().take(MAX_SHARED_ITEMS) {
-        if let Some(e) = notes_by_uuid.get(n.uuid.as_str()) {
+    upsert(conn, &sp.notes, &linked, project_fk, force)?;
+    upsert(conn, &sp.annotations, &linked, project_fk, force)
+}
+
+/// Entries onto their rows by uuid; a new one needs a paper in `linked`.
+fn upsert<E: Entry>(
+    conn: &mut Connection,
+    entries: &[E],
+    linked: &HashSet<&str>,
+    project_fk: Option<i64>,
+    force: bool,
+) -> Result<()> {
+    let rows = E::rows(conn, project_fk)?;
+    let by_uuid: HashMap<_, &E::Row> = rows.iter().map(|r| (E::stamp(r).0, r)).collect();
+    for e in entries.iter().take(MAX_SHARED_ITEMS) {
+        let Some(uuid) = key_of(e) else { continue };
+        if let Some(row) = by_uuid.get(&&*uuid) {
             // Skip when the local row is newer than the remote entry — unless
             // the snapshot is authoritative (restore).
-            let local_newer = !force
-                && match (e.updated_at.map(|t| t.to_string()), &n.updated_at) {
-                    (Some(local), Some(remote)) => &local > remote,
-                    _ => false,
-                };
-            if local_newer {
-                continue;
+            let local = E::stamp(row).1.map(|t| t.to_string());
+            let local_newer = matches!((&local, e.updated_at()), (Some(l), Some(r)) if l > r);
+            if force || !local_newer {
+                e.update(conn, row)?;
             }
-            let title = truncate_text(&n.title);
-            let content = truncate_text(&n.body);
-            if e.title != title || e.content != content {
-                note_svc::update(
-                    conn,
-                    &NoteUpdate {
-                        now: Now,
-                        note_id: e.note_id,
-                        title: Some(title),
-                        content: Some(content),
-                    },
-                )?;
-            }
-        } else {
-            if !canonical_uuid(&n.uuid) {
-                tracing::warn!(
-                    "share import: skipping note with malformed uuid {:?}",
-                    n.uuid
-                );
-                continue;
-            }
-            if note_svc::uuid_taken(conn, &n.uuid)? {
-                tracing::warn!(
-                    "share import: skipping note, uuid {} taken outside this project",
-                    n.uuid
-                );
-                continue;
-            }
-            // Creatable only when the doc names a paper this import linked.
-            let Some(sid) = n.paper_source_id.as_deref() else {
-                continue;
-            };
-            if !linked.contains(sid) {
-                continue;
-            }
-            let source_fk = paper_svc::ensure_paper_root(conn, sid)?;
-            note_svc::create(
-                conn,
-                &NoteIn {
-                    source_fk,
-                    title: truncate_text(&n.title),
-                    content: truncate_text(&n.body),
-                    paper_id: None,
-                    project_fk,
-                    uuid: Some(n.uuid.clone()),
-                },
-            )?;
+            continue;
         }
-    }
-
-    let existing_anns = scoped_annotations(conn, project_fk)?;
-    let anns_by_uuid: std::collections::HashMap<&str, _> =
-        existing_anns.iter().map(|e| (e.uuid.as_str(), e)).collect();
-    for a in sp.annotations.iter().take(MAX_SHARED_ITEMS) {
-        if let Some(e) = anns_by_uuid.get(a.uuid.as_str()) {
-            // Skip when the local row is newer than the remote entry.
-            let local_newer = !force
-                && match (e.updated_at.map(|t| t.to_string()), &a.updated_at) {
-                    (Some(local), Some(remote)) => &local > remote,
-                    _ => false,
-                };
-            if local_newer {
-                continue;
-            }
-            // The anchor is canonically immutable; only the comment updates.
-            let comment = truncate_text(&a.comment);
-            if e.comment != comment {
-                annotation_svc::update(
-                    conn,
-                    &AnnotationUpdate {
-                        now: Now,
-                        annotation_id: e.annotation_id,
-                        comment,
-                        anchor: None,
-                    },
-                )?;
-            }
-        } else {
-            if !canonical_uuid(&a.uuid) {
-                tracing::warn!(
-                    "share import: skipping annotation with malformed uuid {:?}",
-                    a.uuid
-                );
-                continue;
-            }
-            if annotation_svc::uuid_taken(conn, &a.uuid)? {
-                tracing::warn!(
-                    "share import: skipping annotation, uuid {} taken outside this project",
-                    a.uuid
-                );
-                continue;
-            }
-            // Bad anchor or unlinked paper: skip, don't fail (export_import).
-            if validate_anchor(&a.anchor).is_err() || !linked.contains(a.paper_source_id.as_str()) {
-                continue;
-            }
-            let source_fk = paper_svc::ensure_paper_root(conn, &a.paper_source_id)?;
-            annotation_svc::create(
-                conn,
-                &AnnotationIn {
-                    source_fk,
-                    anchor: a.anchor.clone(),
-                    comment: truncate_text(&a.comment),
-                    project_fk,
-                    uuid: Some(a.uuid.clone()),
-                },
-            )?;
+        if !canonical_uuid(&uuid) {
+            tracing::warn!(
+                "share import: skipping {} with malformed uuid {uuid:?}",
+                E::KIND
+            );
+            continue;
         }
+        if E::taken(conn, &uuid)? {
+            tracing::warn!(
+                "share import: skipping {}, uuid {uuid} taken outside this project",
+                E::KIND
+            );
+            continue;
+        }
+        // Creatable only on a paper this import linked.
+        let Some(paper) = e.paper().filter(|p| linked.contains(p)) else {
+            continue;
+        };
+        let source_fk = paper_svc::ensure_paper_root(conn, paper)?;
+        e.create(conn, source_fk, project_fk)?;
     }
     Ok(())
-}
-
-/// Notes in scope: a project's notes, or (None) the library's project-less notes.
-fn scoped_notes(
-    conn: &Connection,
-    project_fk: Option<i64>,
-) -> Result<Vec<crate::models::NoteDetails>> {
-    match project_fk {
-        Some(fk) => Ok(note_svc::get_many(
-            conn,
-            &note_svc::Notes {
-                project_fk: Some(fk),
-                ..Default::default()
-            },
-        )?),
-        None => {
-            let mut all = note_svc::list_all(conn)?;
-            all.retain(|n| n.project_id.is_none());
-            Ok(all)
-        }
-    }
-}
-
-/// Annotations in scope: same rule as [`scoped_notes`].
-fn scoped_annotations(
-    conn: &Connection,
-    project_fk: Option<i64>,
-) -> Result<Vec<crate::models::AnnotationDetails>> {
-    match project_fk {
-        Some(fk) => Ok(annotation_svc::get_many(
-            conn,
-            &annotation_svc::Annotations {
-                project_fk: Some(fk),
-                ..Default::default()
-            },
-        )?),
-        None => {
-            let mut all = annotation_svc::list_all(conn)?;
-            all.retain(|a| a.project_id.is_none());
-            Ok(all)
-        }
-    }
 }
 
 /// What a destructive apply removed — sync logs and restore receipts surface it.
@@ -639,71 +376,6 @@ impl RemovalOutcome {
     }
 }
 
-/// Union `local` (a SQLite projection) into `base` (a received doc's state) by
-/// CRDT identity key — papers by source_id, notes/annotations by uuid, tags by
-/// value — with `local` winning on collisions. `base` members absent from
-/// `local` are kept: reconciling `local` alone would delete them, which for a
-/// member pushing its edits means deleting host content it simply never
-/// imported. Host-minted fields the projection can't reproduce (`pdf_blob`,
-/// ORCIDs) survive a blank local value.
-pub fn merge_shared_project(base: &mut SharedProject, local: &SharedProject) {
-    base.name = local.name.clone();
-    base.description = local.description.clone();
-    base.color = local.color;
-    for t in &local.tags {
-        if !base.tags.contains(t) {
-            base.tags.push(t.clone());
-        }
-    }
-    for lp in &local.papers {
-        match base.papers.iter_mut().find(|p| p.source_id == lp.source_id) {
-            Some(bp) => {
-                bp.version = lp.version;
-                bp.published = lp.published.clone();
-                bp.title = lp.title.clone();
-                bp.summary = lp.summary.clone();
-                bp.authors = lp.authors.clone();
-                bp.tags = lp.tags.clone();
-                if !lp.author_orcids.is_empty() {
-                    bp.author_orcids = lp.author_orcids.clone();
-                }
-                if lp.pdf_blob.is_some() {
-                    bp.pdf_blob = lp.pdf_blob.clone();
-                }
-            }
-            None => base.papers.push(lp.clone()),
-        }
-    }
-    for ln in &local.notes {
-        match base.notes.iter_mut().find(|n| n.uuid == ln.uuid) {
-            Some(bn) => {
-                bn.paper_source_id = ln.paper_source_id.clone().or(bn.paper_source_id.clone());
-                bn.title = ln.title.clone();
-                bn.body = ln.body.clone();
-                if ln.created_at.is_some() {
-                    bn.created_at = ln.created_at.clone();
-                }
-                bn.updated_at = ln.updated_at.clone();
-            }
-            None => base.notes.push(ln.clone()),
-        }
-    }
-    for la in &local.annotations {
-        match base.annotations.iter_mut().find(|a| a.uuid == la.uuid) {
-            Some(ba) => {
-                ba.paper_source_id = la.paper_source_id.clone();
-                ba.anchor = la.anchor.clone();
-                ba.comment = la.comment.clone();
-                if la.created_at.is_some() {
-                    ba.created_at = la.created_at.clone();
-                }
-                ba.updated_at = la.updated_at.clone();
-            }
-            None => base.annotations.push(la.clone()),
-        }
-    }
-}
-
 /// Destructive sibling of the additive import: remove what `fresh` lost relative
 /// to `prior`. Project scope unlinks papers and subtracts project tags; library
 /// scope (None) trashes them. Notes/annotations delete by uuid within the scope.
@@ -716,12 +388,8 @@ pub fn apply_removals(
 ) -> Result<RemovalOutcome> {
     let mut out = RemovalOutcome::default();
 
-    let fresh_papers: std::collections::HashSet<&str> =
-        fresh.papers.iter().map(|p| p.source_id.as_str()).collect();
-    let removed_papers: Vec<String> = prior
-        .papers
-        .iter()
-        .filter(|p| !p.source_id.is_empty() && !fresh_papers.contains(p.source_id.as_str()))
+    let removed_papers: Vec<String> = missing(&prior.papers, &fresh.papers)
+        .filter(|p| !p.source_id.is_empty())
         .map(|p| p.source_id.clone())
         .collect();
     match project_fk {
@@ -732,22 +400,16 @@ pub fn apply_removals(
                 let failed = project_svc::remove_papers(conn, fk, &removed_papers)?;
                 out.papers -= failed.len();
             }
-            let removed_tags: Vec<String> = prior
-                .tags
-                .iter()
-                .filter(|t| !fresh.tags.contains(t))
-                .cloned()
-                .collect();
+            let removed_tags: Vec<String> = missing(&prior.tags, &fresh.tags).cloned().collect();
             out.tags = removed_tags.len();
             if !removed_tags.is_empty() {
                 project_svc::remove_project_tags(conn, fk, &removed_tags)?;
             }
         }
         None => {
-            let resolved: std::collections::HashSet<String> =
-                paper_svc::existing_source_ids(conn, &removed_papers)?
-                    .into_iter()
-                    .collect();
+            let resolved: HashSet<String> = paper_svc::existing_source_ids(conn, &removed_papers)?
+                .into_iter()
+                .collect();
             for sid in &removed_papers {
                 paper_svc::delete(conn, &paper_svc::PaperRef::source(sid.clone()))?;
             }
@@ -755,34 +417,25 @@ pub fn apply_removals(
         }
     }
 
-    let fresh_notes: std::collections::HashSet<&str> =
-        fresh.notes.iter().map(|n| n.uuid.as_str()).collect();
-    let existing_notes = scoped_notes(conn, project_fk)?;
-    for e in &existing_notes {
-        let in_prior = prior.notes.iter().any(|n| n.uuid == e.uuid);
-        if in_prior && !fresh_notes.contains(e.uuid.as_str()) {
-            note_svc::delete(
-                conn,
-                &note_svc::Note {
-                    note_id: Some(e.note_id),
-                },
-            )?;
-            out.notes += 1;
-        }
-    }
-
-    let fresh_anns: std::collections::HashSet<&str> =
-        fresh.annotations.iter().map(|a| a.uuid.as_str()).collect();
-    let existing_anns = scoped_annotations(conn, project_fk)?;
-    for e in &existing_anns {
-        let in_prior = prior.annotations.iter().any(|a| a.uuid == e.uuid);
-        if in_prior && !fresh_anns.contains(e.uuid.as_str()) {
-            let annotation_id = e.annotation_id;
-            AnnotationDelete { annotation_id }.row(conn)?;
-            out.annotations += 1;
-        }
-    }
+    out.notes = remove(conn, &prior.notes, &fresh.notes, project_fk)?;
+    out.annotations = remove(conn, &prior.annotations, &fresh.annotations, project_fk)?;
     Ok(out)
+}
+
+/// Deletes the rows of the entries `fresh` lost; how many.
+fn remove<E: Entry>(
+    conn: &Connection,
+    prior: &[E],
+    fresh: &[E],
+    project_fk: Option<i64>,
+) -> Result<usize> {
+    let lost: HashSet<_> = missing(prior, fresh).filter_map(key_of).collect();
+    let mut rows = E::rows(conn, project_fk)?;
+    rows.retain(|row| lost.contains(E::stamp(row).0));
+    for row in &rows {
+        E::delete(conn, row)?;
+    }
+    Ok(rows.len())
 }
 
 // ── persistence (the store) ─────────────────────────────────────────────────
@@ -935,14 +588,6 @@ pub fn snapshot_at(dir: &Path, doc_id: &str, heads: &[String]) -> Result<SharedP
     autosurgeon::hydrate(&fork).map_err(crdt)
 }
 
-/// Build + save a project's snapshot. Returns the persisted share_id (uuid v4,
-/// minted on first publish). Re-publishing evolves the existing doc.
-pub fn publish(conn: &Connection, share_dir: &Path, project_id: i64) -> Result<String> {
-    let sp = build_shared_project(conn, project_id)?;
-    save(share_dir, &sp)?;
-    Ok(sp.share_id)
-}
-
 /// Summaries of every `*.automerge` doc in `share_dir`. A missing dir is an empty
 /// list, not an error.
 pub fn list_shared(share_dir: &Path) -> Result<Vec<SharedSummary>> {
@@ -1015,298 +660,9 @@ fn list_len(doc: &AutoCommit, key: &str) -> Result<usize> {
     }
 }
 
-/// Hydrate one shared project by id (alias of `load` for the public read API).
-pub fn get_shared(share_dir: &Path, share_id: &str) -> Result<SharedProject> {
-    load(share_dir, share_id)
-}
-
-/// Owns the injected share directory — the DI seam mirroring server's
-/// `AppState::from_parts`: built from an explicit path, never from config.
-pub struct ShareStore {
-    share_dir: PathBuf,
-}
-
-impl ShareStore {
-    pub fn new(share_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            share_dir: share_dir.into(),
-        }
-    }
-
-    pub fn share_dir(&self) -> &Path {
-        &self.share_dir
-    }
-
-    pub fn publish(&self, conn: &Connection, project_id: i64) -> Result<String> {
-        publish(conn, &self.share_dir, project_id)
-    }
-
-    pub fn list_shared(&self) -> Result<Vec<SharedSummary>> {
-        list_shared(&self.share_dir)
-    }
-
-    pub fn get_shared(&self, share_id: &str) -> Result<SharedProject> {
-        get_shared(&self.share_dir, share_id)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AnnotationIn, NoteIn, PaperIn, ProjectIn};
-    use crate::storage::{self, db::open_in_memory};
-    use chrono::NaiveDate;
-
-    // annotation_svc comes from `use super::*` (the crate-root service aliases).
-    const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
-
-    // Seed a canonical in-memory DB via the real service WRITE APIs, returning
-    // (conn, project_id): two papers, two project tags, two project notes, one
-    // annotation, plus a library note the snapshot must exclude.
-    fn seed() -> (Connection, i64) {
-        let mut conn = open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-
-        let pin = |sid: &str, title: &str, authors: &[&str], tags: &[&str]| PaperIn {
-            title: title.into(),
-            published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-            source_id: Some(sid.into()),
-            version: None,
-            authors: Some(authors.iter().map(|s| s.to_string()).collect()),
-            summary: Some(format!("summary of {title}")),
-            category: Some("cs.LG".into()),
-            doi: None,
-            url: None,
-            tags: Some(tags.iter().map(|s| s.to_string()).collect()),
-            source: Some("arxiv".into()),
-        };
-        paper_svc::upsert(
-            &mut conn,
-            &pin("arxiv:1", "First", &["Alice", "Bob"], &["ml"]),
-            None,
-        )
-        .unwrap();
-        paper_svc::upsert(
-            &mut conn,
-            &pin("arxiv:2", "Second", &["Carol"], &["vision"]),
-            None,
-        )
-        .unwrap();
-        let fk1 = paper_svc::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
-        let fk2 = paper_svc::ensure_paper_root(&mut conn, "arxiv:2").unwrap();
-
-        let project_id = project_svc::create(
-            &mut conn,
-            &ProjectIn {
-                name: "My Project".into(),
-                description: "a project".into(),
-                color: Some(0x00ff00),
-                tags: vec!["RL".into(), "Robotics".into()],
-                source_fks: vec![fk1, fk2],
-            },
-        )
-        .unwrap();
-
-        note_svc::create(
-            &conn,
-            &NoteIn {
-                source_fk: fk1,
-                title: "note A".into(),
-                content: "body A".into(),
-                paper_id: None,
-                project_fk: Some(project_id),
-                uuid: None,
-            },
-        )
-        .unwrap();
-        note_svc::create(
-            &conn,
-            &NoteIn {
-                source_fk: fk2,
-                title: "note B".into(),
-                content: "body B".into(),
-                paper_id: None,
-                project_fk: Some(project_id),
-                uuid: None,
-            },
-        )
-        .unwrap();
-        // Library note (no project) — must be excluded from the snapshot.
-        note_svc::create(
-            &conn,
-            &NoteIn {
-                source_fk: fk1,
-                title: "lib".into(),
-                content: "library".into(),
-                paper_id: None,
-                project_fk: None,
-                uuid: None,
-            },
-        )
-        .unwrap();
-        // One project-scoped annotation that the snapshot must carry.
-        annotation_svc::create(
-            &conn,
-            &AnnotationIn {
-                source_fk: fk1,
-                anchor: ANCHOR.into(),
-                comment: "highlight".into(),
-                project_fk: Some(project_id),
-                uuid: None,
-            },
-        )
-        .unwrap();
-
-        (conn, project_id)
-    }
-
-    fn db_checksum(conn: &Connection) -> Vec<(String, i64)> {
-        [
-            "PAPER",
-            "PAPER_ROOTS",
-            "PROJECT",
-            "PROJECT_TO_PAPER",
-            "NOTE",
-            "ANNOTATION",
-            "TAG",
-        ]
-        .iter()
-        .map(|t| {
-            let sql = format!("SELECT COUNT(*) FROM {t}");
-            (
-                t.to_string(),
-                conn.query_row(&sql, [], |r| r.get(0)).unwrap(),
-            )
-        })
-        .collect()
-    }
-
-    #[test]
-    fn publish_list_get_roundtrip_matches_seed() {
-        let (conn, pid) = seed();
-        let dir = tempfile::tempdir().unwrap();
-        let store = ShareStore::new(dir.path());
-
-        let share_id = store.publish(&conn, pid).unwrap();
-        // Persisted uuid identity: stable across republish, not the project id.
-        assert_eq!(share_id.len(), 36);
-        assert_ne!(share_id, pid.to_string());
-        assert_eq!(store.publish(&conn, pid).unwrap(), share_id);
-
-        let summaries = store.list_shared().unwrap();
-        assert_eq!(summaries.len(), 1);
-        let s = &summaries[0];
-        assert_eq!(s.share_id, share_id);
-        assert_eq!(s.name, "My Project");
-        assert_eq!(s.paper_count, 2);
-        assert_eq!(s.note_count, 2); // the library note is excluded
-        assert_eq!(s.tag_count, 2);
-        assert_eq!(s.annotation_count, 1);
-
-        let sp = store.get_shared(&share_id).unwrap();
-        assert_eq!(sp.name, "My Project");
-        assert_eq!(sp.description, "a project");
-        assert_eq!(sp.color, Some(0x00ff00));
-        assert_eq!(sp.tags, vec!["RL", "Robotics"]);
-
-        let mut titles: Vec<_> = sp.papers.iter().map(|p| p.title.clone()).collect();
-        titles.sort();
-        assert_eq!(titles, vec!["First", "Second"]);
-        let first = sp.papers.iter().find(|p| p.title == "First").unwrap();
-        assert_eq!(first.authors, vec!["Alice", "Bob"]);
-        assert_eq!(first.tags, vec!["ml"]);
-        assert_eq!(first.summary, "summary of First");
-
-        let mut note_bodies: Vec<_> = sp.notes.iter().map(|n| n.body.clone()).collect();
-        note_bodies.sort();
-        assert_eq!(note_bodies, vec!["body A", "body B"]);
-
-        // The project-scoped annotation projects into the snapshot.
-        assert_eq!(sp.annotations.len(), 1);
-        assert_eq!(sp.annotations[0].comment, "highlight");
-        assert_eq!(sp.annotations[0].anchor, ANCHOR);
-    }
-
-    #[test]
-    fn build_and_import_roundtrip_carries_author_orcids() {
-        let (conn, pid) = seed();
-        // "First" has authors Alice, Bob (seeded via seed()'s pin() helper); give
-        // Alice an ORCID directly on the AUTHOR row (as the harvest path would).
-        conn.execute(
-            "UPDATE AUTHOR SET AUTHOR_ORCID = ? WHERE AUTHOR_FULL_NAME = ?",
-            rusqlite::params!["0000-0001-2345-6789", "Alice"],
-        )
-        .unwrap();
-
-        let sp = build_shared_project(&conn, pid).unwrap();
-        let first = sp.papers.iter().find(|p| p.title == "First").unwrap();
-        assert_eq!(first.authors, vec!["Alice", "Bob"]);
-        assert_eq!(
-            first.author_orcids,
-            vec![Some("0000-0001-2345-6789".to_string()), None]
-        );
-
-        // Import into a fresh DB: AUTHOR_ORCID lands via the fill-if-null path.
-        let mut conn2 = open_in_memory().unwrap();
-        storage::init_db(&conn2).unwrap();
-        import_shared_project(&mut conn2, &sp).unwrap();
-        let orcid: Option<String> = conn2
-            .query_row(
-                "SELECT AUTHOR_ORCID FROM AUTHOR WHERE AUTHOR_FULL_NAME = ?",
-                ["Alice"],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(orcid.as_deref(), Some("0000-0001-2345-6789"));
-        let bob_orcid: Option<String> = conn2
-            .query_row(
-                "SELECT AUTHOR_ORCID FROM AUTHOR WHERE AUTHOR_FULL_NAME = ?",
-                ["Bob"],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(bob_orcid, None);
-    }
-
-    #[test]
-    fn save_load_byte_roundtrip() {
-        let (conn, pid) = seed();
-        let dir = tempfile::tempdir().unwrap();
-        let built = build_shared_project(&conn, pid).unwrap();
-
-        save(dir.path(), &built).unwrap();
-        let loaded = load(dir.path(), &built.share_id).unwrap();
-        assert_eq!(built, loaded);
-    }
-
-    #[test]
-    fn save_load_byte_roundtrip_preserves_a_populated_orcid() {
-        let (conn, pid) = seed();
-        conn.execute(
-            "UPDATE AUTHOR SET AUTHOR_ORCID = ? WHERE AUTHOR_FULL_NAME = ?",
-            rusqlite::params!["0000-0001-2345-6789", "Alice"],
-        )
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let built = build_shared_project(&conn, pid).unwrap();
-
-        save(dir.path(), &built).unwrap();
-        let loaded = load(dir.path(), &built.share_id).unwrap();
-        let first = loaded.papers.iter().find(|p| p.title == "First").unwrap();
-        assert_eq!(
-            first.author_orcids,
-            vec![Some("0000-0001-2345-6789".to_string()), None]
-        );
-    }
-
-    #[test]
-    fn missing_project_is_not_found() {
-        let (conn, _pid) = seed();
-        match build_shared_project(&conn, 9999) {
-            Err(ShareError::NotFound(id)) => assert_eq!(id, "9999"),
-            other => panic!("expected NotFound, got {other:?}"),
-        }
-    }
 
     /// An e2ee mirror written before its first sync holds an empty doc; loading
     /// it must be NotFound, not a "crdt error: unexpected None" 500.
@@ -1326,352 +682,5 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("does-not-exist");
         assert!(list_shared(&absent).unwrap().is_empty());
-    }
-
-    #[test]
-    fn corrupt_doc_is_skipped_not_fatal() {
-        let (conn, project_id) = seed();
-        let dir = tempfile::tempdir().unwrap();
-        let share_id = publish(&conn, dir.path(), project_id).unwrap();
-        // A garbage doc beside the valid one must not break the whole listing.
-        std::fs::write(doc_path(dir.path(), "999"), b"not a valid automerge doc").unwrap();
-        // Nor an empty pre-first-sync e2ee placeholder doc.
-        let placeholder = "11111111-2222-4333-8444-555555555555";
-        std::fs::write(doc_path(dir.path(), placeholder), AutoCommit::new().save()).unwrap();
-        let listed = list_shared(dir.path()).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].share_id, share_id);
-    }
-
-    // The property that justifies a CRDT: two concurrent edits on independent
-    // clones converge to the SAME state regardless of merge direction.
-    #[test]
-    fn crdt_merge_is_convergent_and_order_independent() {
-        let (conn, pid) = seed();
-        let base = build_shared_project(&conn, pid).unwrap();
-
-        let mut doc0 = AutoCommit::new();
-        autosurgeon::reconcile(&mut doc0, &base).unwrap();
-
-        // Two clones share history; each adds a DIFFERENT tag concurrently.
-        let mut left = doc0.fork();
-        let mut right = doc0.fork();
-
-        let mut lsp: SharedProject = autosurgeon::hydrate(&left).unwrap();
-        lsp.tags.push("from-left".into());
-        autosurgeon::reconcile(&mut left, &lsp).unwrap();
-
-        let mut rsp: SharedProject = autosurgeon::hydrate(&right).unwrap();
-        rsp.tags.push("from-right".into());
-        autosurgeon::reconcile(&mut right, &rsp).unwrap();
-
-        // Merge in both directions on independent copies of each side.
-        let mut l_then_r = left.fork();
-        l_then_r.merge(&mut right.fork()).unwrap();
-        let mut r_then_l = right.fork();
-        r_then_l.merge(&mut left.fork()).unwrap();
-
-        let merged_lr: SharedProject = autosurgeon::hydrate(&l_then_r).unwrap();
-        let merged_rl: SharedProject = autosurgeon::hydrate(&r_then_l).unwrap();
-
-        // Order-independent: both merge orders land on the identical document.
-        assert_eq!(merged_lr, merged_rl);
-        // Convergent: neither concurrent edit was lost.
-        assert!(merged_lr.tags.contains(&"from-left".to_string()));
-        assert!(merged_lr.tags.contains(&"from-right".to_string()));
-        // And the base tags survived alongside the two new ones.
-        assert!(merged_lr.tags.contains(&"RL".to_string()));
-        assert_eq!(merged_lr.tags.len(), base.tags.len() + 2);
-    }
-
-    #[test]
-    fn publish_adds_no_rows_and_only_writes_share_id() {
-        let (conn, pid) = seed();
-        let dir = tempfile::tempdir().unwrap();
-        let before = db_checksum(&conn);
-        let row = |conn: &Connection| -> (Option<String>, String, String) {
-            conn.query_row(
-                "SELECT SHARE_ID, NAME, DESCRIPTION FROM PROJECT WHERE PROJECT_FK = ?1",
-                [pid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap()
-        };
-        assert_eq!(row(&conn).0, None);
-
-        let share_id = publish(&conn, dir.path(), pid).unwrap();
-        // Re-publish to exercise `save`'s no-op skip too.
-        publish(&conn, dir.path(), pid).unwrap();
-
-        assert_eq!(before, db_checksum(&conn));
-        let (stored, name, description) = row(&conn);
-        assert_eq!(stored.as_deref(), Some(share_id.as_str()));
-        assert_eq!(name, "My Project");
-        assert_eq!(description, "a project");
-    }
-
-    // The destructive sibling: what `fresh` lost relative to `prior` is removed
-    // (paper unlinked, note/annotation deleted, tag subtracted), while local-only
-    // additions — never present in `prior` — survive untouched.
-    #[test]
-    fn apply_removals_deletes_prior_minus_fresh_and_keeps_local_additions() {
-        let (mut conn, pid) = seed();
-        let prior = build_shared_project(&conn, pid).unwrap();
-
-        // Local-only addition after the "prior" snapshot: must survive.
-        let fk2 = paper_svc::ensure_paper_root(&mut conn, "arxiv:2").unwrap();
-        let local_note = note_svc::create(
-            &conn,
-            &NoteIn {
-                source_fk: fk2,
-                title: "local only".into(),
-                content: "kept".into(),
-                paper_id: None,
-                project_fk: Some(pid),
-                uuid: None,
-            },
-        )
-        .unwrap();
-
-        // Fresh doc: arxiv:1, note A, the annotation and tag RL all gone.
-        let mut fresh = prior.clone();
-        fresh.papers.retain(|p| p.source_id != "arxiv:1");
-        fresh.notes.retain(|n| n.title != "note A");
-        fresh.annotations.clear();
-        fresh.tags.retain(|t| t != "RL");
-
-        let out = apply_removals(&mut conn, &prior, &fresh, Some(pid)).unwrap();
-        assert_eq!(
-            out,
-            RemovalOutcome {
-                papers: 1,
-                notes: 1,
-                annotations: 1,
-                tags: 1
-            }
-        );
-
-        let p = project_svc::get_required(&conn, pid).unwrap();
-        assert_eq!(p.project_tags, vec!["Robotics"]);
-        let notes = note_svc::get_many(
-            &conn,
-            &note_svc::Notes {
-                project_fk: Some(pid),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let titles: Vec<_> = notes.iter().map(|n| n.title.as_str()).collect();
-        assert!(titles.contains(&"note B") && titles.contains(&"local only"));
-        assert!(!titles.contains(&"note A"));
-        assert!(note_svc::get(
-            &conn,
-            &note_svc::Note {
-                note_id: Some(local_note.note_id)
-            }
-        )
-        .unwrap()
-        .is_some());
-        // arxiv:1 is unlinked from the project but NOT trashed.
-        assert!(!p
-            .source_fks
-            .contains(&paper_svc::ensure_paper_root(&mut conn, "arxiv:1").unwrap()));
-        assert!(!storage::queries::paper::is_paper_deleted(&conn, "arxiv:1").unwrap());
-        let anns = annotation_svc::get_many(
-            &conn,
-            &annotation_svc::Annotations {
-                project_fk: Some(pid),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(anns.is_empty());
-    }
-
-    // A reader's push unions its SQLite projection into the doc state: host
-    // items it never imported survive, its own edits win, and host-minted
-    // fields the projection can't reproduce (pdf_blob) are kept.
-    #[test]
-    fn merge_shared_project_unions_and_preserves_host_fields() {
-        let paper = |sid: &str, title: &str, pdf: Option<&str>| SharedPaper {
-            source_id: sid.into(),
-            version: 1,
-            published: None,
-            title: title.into(),
-            summary: String::new(),
-            authors: Vec::new(),
-            tags: Vec::new(),
-            pdf_blob: pdf.map(String::from),
-            author_orcids: Vec::new(),
-        };
-        let mut base = SharedProject {
-            share_id: "s".into(),
-            name: "Host".into(),
-            description: String::new(),
-            color: None,
-            tags: vec!["host-tag".into()],
-            papers: vec![paper("arxiv:1", "Host title", Some("ticket"))],
-            notes: vec![SharedNote {
-                uuid: "n1".into(),
-                paper_source_id: Some("arxiv:1".into()),
-                title: "host note".into(),
-                body: "b".into(),
-                created_at: None,
-                updated_at: None,
-            }],
-            annotations: vec![],
-        };
-        // Local knows arxiv:1 but not the host-only note; it added arxiv:3.
-        let mut local = base.clone();
-        local.name = "Local".into();
-        local.notes.clear();
-        local.papers = vec![
-            paper("arxiv:1", "Local title", None),
-            paper("arxiv:3", "Local new", None),
-        ];
-
-        merge_shared_project(&mut base, &local);
-
-        assert_eq!(base.name, "Local");
-        let ids: Vec<&str> = base.papers.iter().map(|p| p.source_id.as_str()).collect();
-        assert!(ids.contains(&"arxiv:1") && ids.contains(&"arxiv:3"));
-        assert_eq!(base.papers[0].title, "Local title");
-        // host-minted ticket survives the projection's None
-        assert_eq!(base.papers[0].pdf_blob.as_deref(), Some("ticket"));
-        // host-only note kept; host tag kept
-        assert_eq!(base.notes.len(), 1);
-        assert!(base.tags.contains(&"host-tag".to_string()));
-    }
-
-    // The device actor pins every change `save` writes, changes carry real
-    // timestamps, and `doc_history`/`snapshot_at` read the log back.
-    #[test]
-    fn history_is_attributed_timestamped_and_forkable() {
-        let (conn, pid) = seed();
-        let dir = tempfile::tempdir().unwrap();
-        let actor_dir = tempfile::tempdir().unwrap();
-        let actor = init_device_actor(actor_dir.path()).unwrap();
-        // First-wins across the process: whichever test pinned it, hex matches.
-        let actor = device_actor_hex(actor_dir.path()).unwrap_or(actor);
-
-        let mut sp = build_shared_project(&conn, pid).unwrap();
-        save(dir.path(), &sp).unwrap();
-        sp.tags.push("later".into());
-        save(dir.path(), &sp).unwrap();
-
-        let log = doc_history(dir.path(), &sp.share_id).unwrap();
-        assert_eq!(log.len(), 2);
-        assert!(log.iter().all(|c| c.actor == actor));
-        assert!(log.iter().all(|c| c.time > 0));
-        // Linear history: the second change depends on the first.
-        assert_eq!(log[1].deps, vec![log[0].hash.clone()]);
-
-        // State as of the first change lacks the later tag; latest has it.
-        let at_first = snapshot_at(dir.path(), &sp.share_id, &[log[0].hash.clone()]).unwrap();
-        assert!(!at_first.tags.contains(&"later".to_string()));
-        let at_second = snapshot_at(dir.path(), &sp.share_id, &[log[1].hash.clone()]).unwrap();
-        assert!(at_second.tags.contains(&"later".to_string()));
-        // Empty heads = the pre-first-change empty baseline.
-        let baseline = snapshot_at(dir.path(), &sp.share_id, &[]).unwrap();
-        assert!(baseline.papers.is_empty() && baseline.name.is_empty());
-    }
-
-    // Pins the paper-loop semantics of import_shared_project: a locally-trashed
-    // paper stays trashed and unlinked (its notes/annotations skipped), a known
-    // paper keeps its local metadata but gains the remote tags, and an unknown
-    // paper is created from the remote metadata.
-    #[test]
-    fn import_skips_trashed_tags_known_and_creates_unknown_papers() {
-        let (conn, pid) = seed();
-        let mut sp = build_shared_project(&conn, pid).unwrap();
-        sp.papers.push(SharedPaper {
-            source_id: "arxiv:3".into(),
-            version: 1,
-            published: Some("2024-02-02".into()),
-            title: "Third".into(),
-            summary: "s3".into(),
-            authors: vec!["Dan".into()],
-            tags: vec!["new".into()],
-            pdf_blob: None,
-            author_orcids: Vec::new(),
-        });
-
-        // Target DB: arxiv:1 exists but is locally trashed, arxiv:2 exists
-        // active with different local metadata, arxiv:3 is unknown.
-        let mut conn2 = open_in_memory().unwrap();
-        storage::init_db(&conn2).unwrap();
-        let pin = |sid: &str, title: &str| PaperIn {
-            title: title.into(),
-            published: NaiveDate::from_ymd_opt(2023, 6, 1).unwrap(),
-            source_id: Some(sid.into()),
-            version: None,
-            authors: Some(vec!["Local".into()]),
-            summary: Some("local summary".into()),
-            category: Some("cs.LG".into()),
-            doi: None,
-            url: None,
-            tags: None,
-            source: Some("arxiv".into()),
-        };
-        paper_svc::upsert(&mut conn2, &pin("arxiv:1", "Local First"), None).unwrap();
-        paper_svc::upsert(&mut conn2, &pin("arxiv:2", "Local Second"), None).unwrap();
-        paper_svc::delete(
-            &mut conn2,
-            &paper_svc::PaperRef::source("arxiv:1".to_string()),
-        )
-        .unwrap();
-
-        let pfk = import_shared_project(&mut conn2, &sp).unwrap();
-
-        // Trashed stays trashed and is not linked to the imported project.
-        assert!(storage::queries::paper::is_paper_deleted(&conn2, "arxiv:1").unwrap());
-        let mut linked: Vec<String> = conn2
-            .prepare(
-                "SELECT r.SOURCE_ID FROM PROJECT_TO_PAPER pp \
-                 JOIN PAPER_ROOTS r ON r.SOURCE_FK = pp.SOURCE_FK \
-                 WHERE pp.PROJECT_FK = ?",
-            )
-            .unwrap()
-            .query_map([pfk], |r| r.get(0))
-            .unwrap()
-            .collect::<std::result::Result<_, _>>()
-            .unwrap();
-        linked.sort();
-        assert_eq!(linked, vec!["arxiv:2".to_string(), "arxiv:3".to_string()]);
-
-        // Known paper: local metadata kept, remote tags merged in.
-        let p2 = paper_svc::get(&conn2, &paper_svc::PaperRef::source("arxiv:2".to_string()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(p2.title, "Local Second");
-        assert!(p2.tags.contains(&"vision".to_string()));
-
-        // Unknown paper: created from the remote metadata.
-        let p3 = paper_svc::get(&conn2, &paper_svc::PaperRef::source("arxiv:3".to_string()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(p3.title, "Third");
-
-        // Only the note/annotation hanging off a linked paper come across:
-        // note B (arxiv:2) lands, note A and the annotation (arxiv:1) do not.
-        let notes = note_svc::get_many(
-            &conn2,
-            &note_svc::Notes {
-                project_fk: Some(pfk),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].content, "body B");
-        let anns = annotation_svc::get_many(
-            &conn2,
-            &annotation_svc::Annotations {
-                project_fk: Some(pfk),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(anns.is_empty());
     }
 }

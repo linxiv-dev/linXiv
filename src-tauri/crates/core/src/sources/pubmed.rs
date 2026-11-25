@@ -1,105 +1,72 @@
 //! PubMed source: NCBI E-utilities, `esearch` for ids and `efetch` for records.
 
-use std::path::Path;
 use std::time::Duration;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::NaiveDate;
 use junc_opt::GET;
 use serde::Deserialize;
+use tracing::warn;
 
 use super::http::{self, ApiCommand};
 use super::reply::{self, Lenient};
 use super::{Ctx, HostPolicy, Search, Sort, Source, SOURCES};
 use crate::error::{CoreError, Result};
-use crate::models::{date_min, normalize_orcid, strip_provider_prefix, PaperMetadata};
-use crate::op::BoxFuture;
+use crate::models::{date_min, date_of, normalize_orcid, strip_provider_prefix, PaperMetadata};
 
 const ID_PREFIX: &str = "pubmed:";
 const HOST: &str = "https://eutils.ncbi.nlm.nih.gov";
 
 #[linkme::distributed_slice(SOURCES)]
-static PUBMED: &'static dyn Source = &Pubmed;
+static PUBMED: Source = Source {
+    search: Some(Search {
+        sorts: SORTS,
+        syntax: None,
+        run: |cx, query, max, sort| Box::pin(search(cx, query, max, sort)),
+    }),
+    // Documented limit: 3 requests per second per IP without an API key.
+    host_policy: Some(HostPolicy::new(
+        &["eutils.ncbi.nlm.nih.gov"],
+        Duration::from_millis(350),
+    )),
+    ..Source::new("pubmed", "PubMed", 40, ID_PREFIX, canonical_id, |cx, id| {
+        Box::pin(fetch(cx, id))
+    })
+};
 
-struct Pubmed;
-
-impl Source for Pubmed {
-    fn name(&self) -> &'static str {
-        "pubmed"
+/// The PMID in `123`, `pubmed:123` or a PubMed URL.
+fn canonical_id(id: &str) -> Result<String> {
+    let bare = strip_provider_prefix(id, ID_PREFIX);
+    let bare = match bare.split_once("pubmed.ncbi.nlm.nih.gov/") {
+        Some((_, rest)) => rest.trim_end_matches('/'),
+        None => bare,
+    };
+    if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::Validation(format!("Invalid PubMed ID: '{id}'")));
     }
-    fn label(&self) -> &'static str {
-        "PubMed"
-    }
-    fn rank(&self) -> u32 {
-        40
-    }
-    fn id_prefix(&self) -> &'static str {
-        ID_PREFIX
-    }
-    /// The PMID in `123`, `pubmed:123` or a PubMed URL.
-    fn canonical_id(&self, id: &str) -> Result<String> {
-        let bare = strip_provider_prefix(id, ID_PREFIX);
-        let bare = match bare.split_once("pubmed.ncbi.nlm.nih.gov/") {
-            Some((_, rest)) => rest.trim_end_matches('/'),
-            None => bare,
-        };
-        if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(CoreError::Validation(format!("Invalid PubMed ID: '{id}'")));
-        }
-        Ok(bare.to_string())
-    }
-    fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>> {
-        Box::pin(async move {
-            records(&id, &cx.data_dir)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on PubMed.")))
-        })
-    }
-    fn search(&self) -> Option<&dyn Search> {
-        Some(self)
-    }
-    fn host_policy(&self) -> Option<&dyn HostPolicy> {
-        Some(self)
-    }
+    Ok(bare.to_string())
 }
 
-impl HostPolicy for Pubmed {
-    fn hosts(&self) -> &'static [&'static str] {
-        &["eutils.ncbi.nlm.nih.gov"]
-    }
-    /// Documented limit: 3 requests per second per IP without an API key.
-    fn spacing(&self) -> Duration {
-        Duration::from_millis(350)
-    }
+async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
+    records(&id, &cx)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on PubMed.")))
 }
 
-impl Search for Pubmed {
-    fn sorts(&self) -> &'static [Sort] {
-        SORTS
+async fn search(cx: Ctx, query: String, max: u32, sort: String) -> Result<Vec<PaperMetadata>> {
+    let by = Sort::find(SORTS, &sort).map_or("relevance", |s| s.by);
+    let request = Esearch {
+        retmax: max,
+        sort: by,
+        term: query,
+    };
+    let found = http::fetch(&request, &cx, "PubMed").await?;
+    let ids = found.ids();
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
-    fn run(
-        &self,
-        cx: Ctx,
-        query: String,
-        max: u32,
-        sort: String,
-    ) -> BoxFuture<Result<Vec<PaperMetadata>>> {
-        Box::pin(async move {
-            let by = Sort::find(SORTS, &sort).map_or("relevance", |s| s.by);
-            let request = Esearch {
-                retmax: max,
-                sort: by,
-                term: query,
-            };
-            let found = http::fetch(&request, &cx.data_dir, "PubMed").await?;
-            let ids = found.ids();
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            records(&ids.join(","), &cx.data_dir).await
-        })
-    }
+    records(&ids.join(","), &cx).await
 }
 
 const SORTS: &[Sort] = &[
@@ -138,8 +105,8 @@ impl Found {
     }
 }
 
-async fn records(ids: &str, data_dir: &Path) -> Result<Vec<PaperMetadata>> {
-    let resp = http::send(&Efetch { id: ids }, data_dir).await?;
+async fn records(ids: &str, cx: &Ctx) -> Result<Vec<PaperMetadata>> {
+    let resp = http::send(&Efetch { id: ids }, cx).await?;
     parse(&http::body(resp, "PubMed").await?)
 }
 
@@ -246,12 +213,13 @@ fn words(text: &str) -> String {
 
 /// Parse an `efetch` reply: one record per `<PubmedArticle>` with a PMID and a title.
 fn parse(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
-    let leaves = ["ArticleTitle", "AbstractText"];
-    let articles = reply::elements::<PubmedArticle>(xml, &["PubmedArticle"], &leaves);
     let mut out = Vec::new();
-    for article in articles {
+    for article in reply::elements(xml, &["PubmedArticle"]) {
         let article = article.map_err(|e| CoreError::Upstream(format!("PubMed bad XML: {e}")))?;
-        out.extend(article.paper());
+        match article.read::<PubmedArticle>() {
+            Ok(article) => out.extend(article.paper()),
+            Err(e) => warn!("Skipping malformed PubMed article: {e}"),
+        }
     }
     Ok(out)
 }
@@ -285,30 +253,30 @@ impl PubmedArticle {
         let (authors, orcids) = authors.filter_map(Author::name_and_orcid).unzip();
         let parts = article.summary.abstract_text.iter();
         let parts: Vec<_> = parts
+            .filter(|p| !p.text.is_empty())
             .map(|p| match words(&p.text) {
                 text if p.kind.is_empty() => text,
                 text => format!("{}: {text}", p.kind),
             })
             .collect();
         let dois = article.locations.iter().rev();
-        let mut dois = dois.chain(&self.pubmed_data.article_id_list.article_id);
+        let dois = dois.chain(&self.pubmed_data.article_id_list.article_id);
+        let doi = dois
+            .filter(|d| !d.text.is_empty())
+            .find(|d| d.kind == "doi");
         Some(PaperMetadata {
-            source_id: format!("{ID_PREFIX}{pmid}"),
-            version: 1,
-            title,
-            authors,
-            published: article.journal.journal_issue.pub_date.date(),
-            updated: None,
-            summary: parts.join("\n\n"),
             category: Some(words(&article.journal.title)).filter(|j| !j.is_empty()),
-            categories: None,
-            doi: dois.find(|d| d.kind == "doi").map(|d| words(&d.text)),
-            journal_ref: None,
-            comment: None,
+            doi: doi.map(|d| words(&d.text)),
             url: Some(format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/")),
-            tags: None,
             source: Some("pubmed".into()),
             author_orcids: Some(orcids),
+            ..PaperMetadata::new(
+                format!("{ID_PREFIX}{pmid}"),
+                title,
+                authors,
+                article.journal.journal_issue.pub_date.date(),
+                parts.join("\n\n"),
+            )
         })
     }
 }
@@ -323,22 +291,20 @@ impl PubDate {
             _ => medline.next().unwrap_or_default().to_string(),
         };
         let (year, month) = (part(&self.year), part(&self.month));
-        let month = match month.parse() {
-            Ok(m) => m,
+        let month = match month.parse::<u32>() {
+            Ok(m) => m.into(),
             Err(_) => month.get(..3).map_or(1, month_number),
         };
-        let first = year.parse().ok();
-        let Some(first) = first.and_then(|y| NaiveDate::from_ymd_opt(y, month, 1)) else {
-            return date_min();
-        };
-        let day = self.day.parse().ok().and_then(|d| first.with_day(d));
-        day.unwrap_or(first)
+        let date = |day| date_of(year.parse().ok()?, Some(month), day);
+        date(self.day.parse().ok())
+            .or_else(|| date(None))
+            .unwrap_or_else(date_min)
     }
 }
 
-fn month_number(name: &str) -> u32 {
+fn month_number(name: &str) -> i64 {
     name.parse::<chrono::Month>()
-        .map_or(1, |m| m.number_from_month())
+        .map_or(1, |m| m.number_from_month().into())
 }
 
 #[cfg(test)]
@@ -367,6 +333,20 @@ mod tests {
         );
         assert_eq!(b.published, NaiveDate::from_ymd_opt(2014, 11, 1).unwrap());
         assert_eq!(b.doi.as_deref(), Some("10.1000/two"));
+    }
+
+    #[test]
+    fn odd_elements_keep_their_article() {
+        let found = parse(include_bytes!("testdata/pubmed/efetch_odd.xml")).unwrap();
+        let [odd, plain] = &found[..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!(odd.authors, ["New B", "The 2 Group"]);
+        assert_eq!(odd.category.as_deref(), Some("J Odd"));
+        assert_eq!(odd.summary, "One.\n\nTwo.");
+        assert_eq!(odd.doi, None);
+        assert_eq!(plain.title, "Plain");
+        assert!(parse(b"<a><PubmedArticle></b></a>").is_err());
     }
 
     #[test]

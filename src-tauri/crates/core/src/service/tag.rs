@@ -230,11 +230,6 @@ pub fn get(conn: &Connection, tag: &Tag) -> Result<Option<TagDetails>> {
     Ok(None)
 }
 
-/// PROJECT_FKs of every project carrying `label` (COLLATE NOCASE), any status.
-pub fn project_fks_by_label(conn: &Connection, label: &str) -> Result<Vec<i64>> {
-    q::project_fks_by_tag(conn, label)
-}
-
 /// Canonical label, tagged papers, active tagged projects.
 pub fn detail(conn: &Connection, p: &TagGet) -> Result<TagDetail> {
     let label = p.label.as_str();
@@ -251,7 +246,7 @@ pub fn detail(conn: &Connection, p: &TagGet) -> Result<TagDetail> {
     let papers = crate::service::paper::get_papers_by_tag(conn, label)?;
 
     // Active-only: PROJECT_TO_TAG rows survive soft-delete.
-    let project_fks = list_to_sql(&project_fks_by_label(conn, label)?);
+    let project_fks = list_to_sql(&q::project_fks_by_tag(conn, label)?);
     let projects = ActiveProjects { project_fks }.rows(conn)?;
 
     Ok(TagDetail {
@@ -353,7 +348,7 @@ mod tests {
 
         let db = |job| match job {
             crate::op::Job::Db(run) => run,
-            crate::op::Job::Host(_) => unreachable!(),
+            _ => unreachable!(),
         };
         let gone = TagDelete { tag_id: 999 };
         let err = db(TagDelete::run(gone))(&mut conn).unwrap_err();

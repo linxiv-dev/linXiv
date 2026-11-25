@@ -4087,9 +4087,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "linxiv-app"
 version = "0.8.0"
 dependencies = [
- "futures-util",
  "gtk",
  "iroh",
+ "junc-opt",
  "linxiv-core",
  "linxiv-p2p",
  "linxiv-server",
@@ -4223,6 +4223,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "clap",
  "futures-util",
  "getrandom 0.3.4",
  "http-body-util",
@@ -4233,6 +4234,7 @@ dependencies = [
  "linxiv-p2p",
  "linxiv-share",
  "rusqlite",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
  "tempfile",
@@ -4254,6 +4256,7 @@ dependencies = [
  "chrono",
  "linxiv-core",
  "linxiv-p2p",
+ "rusqlite",
  "serde",
  "tempfile",
  "tokio",
@@ -5865,7 +5868,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2474bd2e5029e7ccb6abb2ba48cf2383a333851dedf495901544281590c7da7f"
 dependencies = [
  "memchr",
- "serde",
 ]
 
 [[package]]

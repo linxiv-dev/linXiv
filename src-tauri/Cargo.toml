@@ -50,6 +50,7 @@ linxiv-server = { path = "crates/server" }
 # In-process backend: the app calls linxiv-core directly via the `api` dispatch
 # command — no HTTP hop.
 linxiv-core = { path = "crates/core" }
+junc-opt = { path = "crates/junc-opt" }
 # remote_backend.rs holds a ShareNode Arc per cached outbound connection.
 linxiv-share = { path = "crates/share", features = ["auth-keyhive", "sync-beelay"] }
 # Remote Query Mode client half (src/remote_backend.rs): dials linxiv-api/1
@@ -58,10 +59,8 @@ linxiv-p2p = { path = "crates/p2p" }
 # Native-package self-update (apply_linux_package_update): downloads the release asset
 # directly, since the Tauri updater plugin only ever swaps AppImage/app.tar.gz/
 # NSIS-MSI in place. 0.12.x already pulled transitively (linxiv-core/tex-brain);
-# tauri-plugin-updater pulls its own, newer 0.13.x separately. json: parses the
-# GitHub Releases API response; stream: bounds the download by running total
-# instead of trusting Content-Length.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# tauri-plugin-updater pulls its own, newer 0.13.x separately.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # apply_linux_package_update: an O_EXCL-created unique path for the downloaded
 # native packages, so a local process can't symlink-swap a predictable temp path
 # before pkexec reads it. (Also used by the share-dispatcher test below.)
@@ -74,9 +73,6 @@ sha2 = "0.10"
 # hand mishandles userinfo (a `user:pass@host` prefix defeats a naive host
 # check). Already pulled transitively by reqwest.
 url = "2"
-# StreamExt::next() for apply_linux_package_update's bounded download.
-# Already pulled transitively by tokio/reqwest.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tauri-plugin-deep-link = "2"
 
 [dev-dependencies]

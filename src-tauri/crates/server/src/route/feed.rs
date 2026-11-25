@@ -1,8 +1,8 @@
-//! The feed ops (`linxiv_core::service::feed_ops`) through `route()`.
+//! The feed ops (`linxiv_core::service::feed`) through `route()`.
 
 use crate::route::{route, ApiRequest};
 use crate::state::AppState;
-use linxiv_core::service::feed_ops;
+use linxiv_core::service::feed;
 use linxiv_core::storage;
 use linxiv_core::storage::queries::rss;
 
@@ -225,20 +225,22 @@ async fn empty_upstream_fetch_does_not_clobber_previously_cached_entries() {
     let encoded_url = feed_url.replace(":", "%3A").replace("/", "%2F");
 
     let st = state();
-    st.with_conn(|conn| {
-        rss::merge_cache_entries(
-            conn,
-            &feed_url,
-            &[rss::CacheEntry {
-                dedup_key: "arxiv:9999.00001v1".into(),
-                source_id: Some("arxiv:9999.00001".into()),
-                entry_json: r#"{"title":"Yesterday's Paper","arxiv_id":"9999.00001","version":1}"#
-                    .into(),
-                published_at: None,
-            }],
-        )
-    })
-    .unwrap();
+    st.db
+        .with(|conn| {
+            rss::merge_cache_entries(
+                conn,
+                &feed_url,
+                &[rss::CacheEntry {
+                    dedup_key: "arxiv:9999.00001v1".into(),
+                    source_id: Some("arxiv:9999.00001".into()),
+                    entry_json:
+                        r#"{"title":"Yesterday's Paper","arxiv_id":"9999.00001","version":1}"#
+                            .into(),
+                    published_at: None,
+                }],
+            )
+        })
+        .unwrap();
 
     // Well-formed but empty upstream response -- the weekend case.
     Mock::given(method("GET"))
@@ -277,20 +279,21 @@ async fn successive_fetches_accumulate_additively() {
     let encoded_url = feed_url.replace(":", "%3A").replace("/", "%2F");
 
     let st = state();
-    st.with_conn(|conn| {
-        rss::merge_cache_entries(
-            conn,
-            &feed_url,
-            &[rss::CacheEntry {
-                dedup_key: "arxiv:1111.00001v1".into(),
-                source_id: Some("arxiv:1111.00001".into()),
-                entry_json: r#"{"title":"Day One Paper","arxiv_id":"1111.00001","version":1}"#
-                    .into(),
-                published_at: None,
-            }],
-        )
-    })
-    .unwrap();
+    st.db
+        .with(|conn| {
+            rss::merge_cache_entries(
+                conn,
+                &feed_url,
+                &[rss::CacheEntry {
+                    dedup_key: "arxiv:1111.00001v1".into(),
+                    source_id: Some("arxiv:1111.00001".into()),
+                    entry_json: r#"{"title":"Day One Paper","arxiv_id":"1111.00001","version":1}"#
+                        .into(),
+                    published_at: None,
+                }],
+            )
+        })
+        .unwrap();
 
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -353,12 +356,11 @@ async fn run_fn_persists_entries_for_the_poll_loop() {
 
     let st = state();
     let url = feed_url.clone();
-    let page = feed_ops::get(st.host(), feed_ops::FeedGet { url })
-        .await
-        .unwrap();
+    let page = feed::get(st.host(), feed::FeedGet { url }).await.unwrap();
     assert_eq!(page.title, "Poll Feed");
     let page = st
-        .with_conn(|conn| linxiv_core::service::feed::read_page(conn, &feed_url, 30))
+        .db
+        .with(|conn| linxiv_core::service::feed::read_page(conn, &feed_url, 30))
         .unwrap();
     let titles: Vec<&str> = page
         .entries

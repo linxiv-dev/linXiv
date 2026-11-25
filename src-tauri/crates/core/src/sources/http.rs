@@ -1,6 +1,7 @@
 //! http — shared async client, host-allowlist + redirect guard, per-host pacing. Plan §5.4.
 
 use std::collections::BTreeMap;
+use std::future::{ready, Ready};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -9,9 +10,12 @@ use chrono::{DateTime, Utc};
 use reqwest::header::LOCATION;
 use reqwest::Url;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::error::{CoreError, Result};
-use crate::sources::{self, HostPolicy};
+use crate::models::parse_time;
+use crate::sources::{self, Ctx, HostPolicy, SourceName};
 
 /// Retries on a failed [`source_get`].
 const NUM_RETRIES: usize = 1;
@@ -104,23 +108,12 @@ pub fn assert_host_allowed(url: &str, allow: &[&str]) -> Result<()> {
 /// a hostile redirect is rejected BEFORE the next request is sent. Non-3xx
 /// responses (including 429) are returned as-is.
 pub async fn get_guarded(url: &str, allow: &[&str]) -> Result<reqwest::Response> {
-    get_guarded_with(url, allow, &[]).await
+    get_checked(url, &[], at(allow), None).await
 }
 
-/// `get_guarded` plus per-request headers, re-sent on every redirect hop; the
-/// allowlist is still enforced per hop, so extra headers never weaken the guard.
-pub async fn get_guarded_with(
-    url: &str,
-    allow: &[&str],
-    headers: &[(&str, &str)],
-) -> Result<reqwest::Response> {
-    get_checked(
-        url,
-        headers,
-        |u| async move { assert_host_allowed(&u, allow) },
-        None,
-    )
-    .await
+/// A check that a hop's host is one of `allow`.
+fn at<'a>(allow: &'a [&'a str]) -> impl Fn(String) -> Ready<Result<()>> + 'a {
+    move |url: String| ready(assert_host_allowed(&url, allow))
 }
 
 /// Shared redirect-follow GET: `check` guards the initial URL and every hop
@@ -144,24 +137,24 @@ where
         check(current.clone()).await?;
         let policy = sources::host_policy(&current);
         let paced = policy.zip(pace);
-        if let Some((policy, dir)) = paced {
-            if let Some(block) = policy.blocked() {
-                let file = stamp(dir, policy.name(), UA_BLOCK);
+        if let Some(((source, policy), dir)) = paced {
+            if let Some(block) = &policy.blocked {
+                let file = stamp(dir, source.name, UA_BLOCK);
                 if stamp_remaining(&file, block.wait, Utc::now()).is_some() {
                     return Err(CoreError::SourceBlocked(block.message.into()));
                 }
             }
-            let file = stamp(dir, policy.name(), RATELIMIT);
-            if let Some(w) = stamp_remaining(&file, policy.cooldown(), Utc::now()) {
+            let file = stamp(dir, source.name, RATELIMIT);
+            if let Some(w) = stamp_remaining(&file, COOLDOWN, Utc::now()) {
                 tokio::time::sleep(w).await;
             }
-            enforce_spacing(policy, dir).await;
+            enforce_spacing(source, policy.spacing, dir).await;
         }
         let mut req = client.get(&current);
-        if let Some(policy) = policy {
-            let mailto = policy.mailto_key().map(crate::config::mailto_setting);
+        if let Some((source, policy)) = policy {
+            let mailto = source.mailto_key.map(crate::config::mailto_setting);
             let mailto = mailto.unwrap_or_default();
-            if let Some(ua) = source_ua(&mailto, policy.user_agent(), headers) {
+            if let Some(ua) = source_ua(&mailto, policy.user_agent, headers) {
                 req = req.header("User-Agent", ua);
             }
         }
@@ -172,13 +165,13 @@ where
             .send()
             .await
             .map_err(|e| CoreError::Upstream(format!("GET {current:?} failed: {e}")))?;
-        if let Some((policy, dir)) = paced {
+        if let Some((own @ (source, policy), dir)) = paced {
             if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(paced_ratelimit(policy, dir, resp).await);
+                return Err(paced_ratelimit(own, dir, resp).await);
             }
             if resp.status() == reqwest::StatusCode::FORBIDDEN {
-                if let Some(block) = policy.blocked() {
-                    record(&stamp(dir, policy.name(), UA_BLOCK));
+                if let Some(block) = &policy.blocked {
+                    record(&stamp(dir, source.name, UA_BLOCK));
                     return Err(CoreError::SourceBlocked(block.message.into()));
                 }
             }
@@ -209,11 +202,11 @@ where
 /// 1 KiB of the body for the policy's wording (an arbitrarily large body must
 /// not be buffered just to build an error string).
 async fn paced_ratelimit(
-    policy: &dyn HostPolicy,
+    (source, policy): (SourceName, &HostPolicy),
     data_dir: &Path,
     mut resp: reqwest::Response,
 ) -> CoreError {
-    record(&stamp(data_dir, policy.name(), RATELIMIT));
+    record(&stamp(data_dir, source.name, RATELIMIT));
     let mut buf = Vec::new();
     while buf.len() < 1024 {
         match resp.chunk().await {
@@ -222,7 +215,10 @@ async fn paced_ratelimit(
         }
     }
     buf.truncate(1024);
-    CoreError::SourceRateLimited(policy.rate_limited(&String::from_utf8_lossy(&buf)))
+    CoreError::SourceRateLimited((policy.rate_limited)(
+        &source,
+        &String::from_utf8_lossy(&buf),
+    ))
 }
 
 /// Decode `%XX` escapes (and nothing else: `encodeURIComponent` never emits `+` for
@@ -253,12 +249,13 @@ fn substitute_domain(url: &str, domain: &str) -> Result<String> {
 /// `now`; `None` otherwise (including unreadable/garbage stamps). Pure for tests.
 fn stamp_remaining(file: &Path, wait: Duration, now: DateTime<Utc>) -> Option<Duration> {
     let contents = std::fs::read_to_string(file).ok()?;
-    let last = DateTime::parse_from_rfc3339(contents.trim())
-        .ok()?
-        .with_timezone(&Utc);
+    let last = parse_time(contents.trim()).ok()?;
     let elapsed = now.signed_duration_since(last).to_std().ok()?;
     wait.checked_sub(elapsed)
 }
+
+/// How long a 429 holds a source's requests back.
+pub(super) const COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Stamp of a source's last 429.
 const RATELIMIT: &str = "ratelimit";
@@ -280,14 +277,14 @@ fn record(file: &Path) {
         std::fs::create_dir_all(dir).and_then(|_| std::fs::write(file, Utc::now().to_rfc3339()));
 }
 
-/// Block until the policy's spacing has elapsed since the source's previous GET.
+/// Block until `spacing` has elapsed since the source's previous GET.
 /// Callers claim their slot while still holding the lock, so concurrent callers
 /// queue one spacing apart instead of firing together. The `last_request` stamp
 /// under `data_dir` adds a cross-process floor on top: the app, CLI, and MCP
 /// server divide the budget instead of multiplying it.
-async fn enforce_spacing(policy: &dyn HostPolicy, data_dir: &Path) {
+async fn enforce_spacing(source: SourceName, spacing: Duration, data_dir: &Path) {
     static NEXT: Mutex<BTreeMap<&str, Instant>> = Mutex::new(BTreeMap::new());
-    let (name, spacing) = (policy.name(), policy.spacing());
+    let name = source.name;
     let now = Instant::now();
     let slot = claim_slot(&mut NEXT.lock().unwrap(), name, spacing, now);
     if let Some(w) = slot.checked_duration_since(now) {
@@ -339,8 +336,9 @@ pub(crate) fn mock(base: &str) {
     MOCK.with(|m| *m.borrow_mut() = Some(base.to_string()));
 }
 
-/// Send a declared request: to its own host only, paced if a source's policy covers it.
-pub(crate) async fn send(cmd: &impl ApiCommand, data_dir: &Path) -> Result<reqwest::Response> {
+/// Send a declared request: to its own host only, by the policy that covers it if
+/// any, else with the polite pool's UA if the source takes a contact address.
+pub(crate) async fn send(cmd: &impl ApiCommand, cx: &Ctx) -> Result<reqwest::Response> {
     debug_assert_eq!(cmd.method(), "GET");
     let url = cmd.url();
     let parsed =
@@ -353,48 +351,129 @@ pub(crate) async fn send(cmd: &impl ApiCommand, data_dir: &Path) -> Result<reqwe
         }
         None => (url, parsed),
     };
-    let headers = cmd.headers();
+    let policy = sources::host_policy(&url);
+    let mut headers = cmd.headers();
+    if let (None, Some(mailto)) = (&policy, &cx.mailto) {
+        headers.push(("User-Agent", polite_user_agent(mailto)));
+    }
     let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    match sources::host_policy(&url) {
-        Some(policy) => source_get(policy, &url, &headers, data_dir).await,
+    match policy {
+        Some((_, policy)) => source_get(policy, &url, &headers, &cx.data_dir).await,
         None => {
-            let host = parsed.host_str().unwrap_or_default();
-            get_guarded_with(&url, &[host], &headers).await
+            let own = [parsed.host_str().unwrap_or_default()];
+            get_checked(&url, &headers, at(&own), None).await
         }
     }
 }
 
 /// `send`, then its reply; `what` names the call in an error.
-pub(crate) async fn fetch<C: ApiCommand>(cmd: &C, data_dir: &Path, what: &str) -> Result<C::Reply> {
-    reply(send(cmd, data_dir).await?, what).await
+pub(crate) async fn fetch<C: ApiCommand>(cmd: &C, cx: &Ctx, what: &str) -> Result<C::Reply> {
+    reply(send(cmd, cx).await?, what).await
+}
+
+/// `fetch`; a 404 is `None`.
+pub(crate) async fn find<C: ApiCommand>(cmd: &C, cx: &Ctx, what: &str) -> Result<Option<C::Reply>> {
+    let resp = send(cmd, cx).await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    reply(resp, what).await.map(Some)
 }
 
 /// The reply a response holds; any status but a success is an error.
-pub(crate) async fn reply<T: DeserializeOwned>(resp: reqwest::Response, what: &str) -> Result<T> {
-    serde_json::from_slice(&body(resp, what).await?)
-        .map_err(|e| CoreError::Upstream(format!("{what} failed: {e}")))
+pub async fn reply<T: DeserializeOwned>(resp: reqwest::Response, what: &str) -> Result<T> {
+    decode(&body(resp, what).await?).map_err(|e| CoreError::Upstream(format!("{what} failed: {e}")))
+}
+
+/// A JSON body, over a `Value` so that the last of a repeated key wins.
+pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> serde_json::Result<T> {
+    T::deserialize(serde_json::from_slice::<Value>(body)?)
 }
 
 /// The body of a response; any status but a success is an error.
 pub(crate) async fn body(resp: reqwest::Response, what: &str) -> Result<Vec<u8>> {
-    let failed = |e: String| CoreError::Upstream(format!("{what} failed: {e}"));
-    if !resp.status().is_success() {
-        return Err(failed(format!("HTTP {}", resp.status().as_u16())));
-    }
-    let body = resp.bytes().await.map_err(|e| failed(e.to_string()))?;
+    let resp = ok(resp, |r| {
+        format!("{what} failed: HTTP {}", r.status().as_u16())
+    })?;
+    let body = resp.bytes().await;
+    let body = body.map_err(|e| CoreError::Upstream(format!("{what} failed: {e}")))?;
     Ok(body.into())
+}
+
+/// The response; any status but a success is an error, which `failed` words.
+pub fn ok(
+    resp: reqwest::Response,
+    failed: impl FnOnce(&reqwest::Response) -> String,
+) -> Result<reqwest::Response> {
+    match resp.status().is_success() {
+        true => Ok(resp),
+        false => Err(CoreError::Upstream(failed(&resp))),
+    }
+}
+
+/// Deletes the file, if it is still there.
+struct Discard(PathBuf);
+
+impl Drop for Discard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// `copy_body` to a file that is at `dest` only once it is whole.
+pub(crate) async fn save_body(
+    resp: reqwest::Response,
+    dest: &Path,
+    max: u64,
+    over: CoreError,
+    reading: &str,
+) -> Result<()> {
+    let failed = |e| CoreError::Internal(format!("save to {dest:?} failed: {e}"));
+    let tmp = Discard(dest.with_file_name(format!(".{}.part", uuid::Uuid::new_v4())));
+    let mut file = tokio::fs::File::create(&tmp.0).await.map_err(failed)?;
+    copy_body(resp, &mut file, max, over, reading).await?;
+    drop(file); // an open file can't be renamed on Windows
+    tokio::fs::rename(&tmp.0, dest).await.map_err(failed)
+}
+
+/// Stream a body into `out`; past `max` bytes it is the error `over`. The length it
+/// declares may lie. `reading` names the reads in an error.
+pub async fn copy_body(
+    mut resp: reqwest::Response,
+    out: &mut (impl AsyncWrite + Unpin),
+    max: u64,
+    over: CoreError,
+    reading: &str,
+) -> Result<()> {
+    let write_failed = |e| CoreError::Internal(format!("write failed: {e}"));
+    if resp.content_length().is_some_and(|n| n > max) {
+        return Err(over);
+    }
+    let mut total = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CoreError::Upstream(format!("{reading}: {e}")))?
+    {
+        total += chunk.len() as u64;
+        if total > max {
+            return Err(over);
+        }
+        out.write_all(&chunk).await.map_err(write_failed)?;
+    }
+    out.flush().await.map_err(write_failed)
 }
 
 /// GET at a source's own hosts, through its mirror if it has one, then the paced
 /// `get_checked` (redirect hops pace too). Transport errors are retried; the
 /// typed 429/403 outcomes are not.
 pub async fn source_get(
-    policy: &dyn HostPolicy,
+    policy: &HostPolicy,
     url: &str,
     headers: &[(&str, &str)],
     data_dir: &Path,
 ) -> Result<reqwest::Response> {
-    let target = match policy.mirror() {
+    let target = match policy.mirror {
         Some(host) => substitute_domain(url, host)?,
         None => url.to_string(),
     };
@@ -405,25 +484,16 @@ pub async fn source_get(
         None => target,
     };
 
-    let hosts = policy.hosts();
-    let mut last_err = None;
-    for _ in 0..=NUM_RETRIES {
-        match get_checked(
-            &target,
-            headers,
-            |u| async move { assert_host_allowed(&u, hosts) },
-            Some(data_dir),
-        )
-        .await
-        {
-            Ok(resp) => return Ok(resp),
-            Err(e @ (CoreError::SourceBlocked(_) | CoreError::SourceRateLimited(_))) => {
-                return Err(e)
+    let mut retries = NUM_RETRIES;
+    loop {
+        match get_checked(&target, headers, at(policy.hosts), Some(data_dir)).await {
+            done @ (Ok(_) | Err(CoreError::SourceBlocked(_) | CoreError::SourceRateLimited(_))) => {
+                return done
             }
-            Err(e) => last_err = Some(e),
+            Err(_) if retries > 0 => retries -= 1,
+            failed => return failed,
         }
     }
-    Err(last_err.unwrap_or_else(|| CoreError::Upstream(format!("{} GET failed", policy.label()))))
 }
 
 #[cfg(test)]
@@ -498,24 +568,25 @@ mod tests {
 
     #[test]
     fn host_allow_exact_and_subdomain() {
-        assert!(assert_host_allowed("https://arxiv.org/abs/1", arxiv().hosts()).is_ok());
-        assert!(assert_host_allowed("https://export.arxiv.org/x", arxiv().hosts()).is_ok());
+        assert!(assert_host_allowed("https://arxiv.org/abs/1", arxiv().1.hosts).is_ok());
+        assert!(assert_host_allowed("https://export.arxiv.org/x", arxiv().1.hosts).is_ok());
         // ".suffix" subdomain of an allowed host.
-        assert!(assert_host_allowed("https://foo.arxiv.org/x", arxiv().hosts()).is_ok());
+        assert!(assert_host_allowed("https://foo.arxiv.org/x", arxiv().1.hosts).is_ok());
     }
 
     #[test]
     fn host_allow_rejects_spoofs() {
         // Suffix-without-dot and lookalikes must NOT match (the classic allowlist bug).
-        assert!(assert_host_allowed("https://notarxiv.org/x", arxiv().hosts()).is_err());
-        assert!(assert_host_allowed("https://evilarxiv.org/x", arxiv().hosts()).is_err());
+        assert!(assert_host_allowed("https://notarxiv.org/x", arxiv().1.hosts).is_err());
+        assert!(assert_host_allowed("https://evilarxiv.org/x", arxiv().1.hosts).is_err());
         // Allowed host as a left-label of an attacker domain.
-        assert!(assert_host_allowed("https://arxiv.org.evil.com/x", arxiv().hosts()).is_err());
-        assert!(assert_host_allowed("not a url", arxiv().hosts()).is_err());
+        assert!(assert_host_allowed("https://arxiv.org.evil.com/x", arxiv().1.hosts).is_err());
+        assert!(assert_host_allowed("not a url", arxiv().1.hosts).is_err());
     }
 
-    fn arxiv() -> &'static dyn HostPolicy {
-        sources::host_policy("https://arxiv.org/").expect("arXiv declares a policy")
+    fn arxiv() -> (SourceName, &'static HostPolicy) {
+        let found = sources::host_policy("https://arxiv.org/");
+        found.expect("arXiv declares a policy")
     }
 
     #[test]
@@ -526,7 +597,7 @@ mod tests {
             "http://export.arxiv.org/api/query",
             "https://ar5iv.labs.arxiv.org/html/1",
         ] {
-            let name = sources::host_policy(url).map(|p| p.name());
+            let name = sources::host_policy(url).map(|(s, _)| s.name);
             assert_eq!(name, Some("arxiv"), "{url}");
         }
         for url in [
@@ -598,9 +669,14 @@ mod tests {
     async fn source_get_fails_fast_while_blocked() {
         let dir = tempfile::tempdir().unwrap();
         record(&stamp(dir.path(), "arxiv", UA_BLOCK));
-        let err = source_get(arxiv(), "https://arxiv.org/abs/1234.5678", &[], dir.path())
-            .await
-            .expect_err("fresh UA block must fail fast");
+        let err = source_get(
+            arxiv().1,
+            "https://arxiv.org/abs/1234.5678",
+            &[],
+            dir.path(),
+        )
+        .await
+        .expect_err("fresh UA block must fail fast");
         assert!(err.to_string().contains("User-Agent"), "got {err}");
         assert!(err.to_string().contains("arxiv.org/support"), "got {err}");
     }
