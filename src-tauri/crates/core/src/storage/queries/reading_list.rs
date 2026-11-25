@@ -10,13 +10,12 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::storage::db::enum_from_sql;
-use crate::storage::queries::tag::READING_LIST_TAG;
+use crate::models::named;
 use crate::storage::query::DbStatement;
 
 /// A paper's reading status within a reading list. The default `Unread` is never
 /// stored — it is the absence of a PAPER_TO_READING row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum ReadingStatus {
     #[serde(skip)]
@@ -31,14 +30,7 @@ impl std::str::FromStr for ReadingStatus {
     /// Wire parse; unlike the row values, `"unread"` is accepted (a request to
     /// clear the status).
     fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "unread" => Ok(ReadingStatus::Unread),
-            other => enum_from_sql(other.into()).map_err(|_| {
-                CoreError::Validation(format!(
-                    "Invalid reading status {other:?}. Use 'unread', 'reading', or 'read'."
-                ))
-            }),
-        }
+        named(s, format!("reading status {s:?}"))
     }
 }
 
@@ -51,6 +43,8 @@ pub struct PaperStatus {
     pub status: ReadingStatus,
 }
 
+/// The non-trashed projects with that tag this paper is in: a status write can't
+/// silently touch rows the UI hides. Archived ones are included (their statuses stay visible).
 #[derive(Select)]
 #[table("PROJECT_TO_PAPER")]
 #[columns("PROJECT_FK")]
@@ -60,9 +54,9 @@ pub struct PaperStatus {
     "EXISTS (SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK \
      WHERE pt.PROJECT_FK = PROJECT_TO_PAPER.PROJECT_FK AND t.TAG = :tag COLLATE NOCASE)"
 )]
-struct TaggedWith<'a> {
-    source_fk: i64,
-    tag: &'a str,
+pub struct TaggedWith<'a> {
+    pub source_fk: i64,
+    pub tag: &'a str,
 }
 
 #[derive(Insert)]
@@ -80,18 +74,6 @@ struct SetStatus {
 struct ClearedStatus {
     project_fk: i64,
     source_fk: i64,
-}
-
-/// PROJECT_FKs of every non-trashed reading list this paper is a member of —
-/// the write fan-out set for [`set_reading_status`]. Trashed (`deleted`)
-/// projects are skipped so a status write can't silently touch rows the UI
-/// hides; archived lists are included (their statuses stay visible).
-pub fn reading_list_fks_for_paper(conn: &Connection, source_fk: i64) -> Result<Vec<i64>> {
-    TaggedWith {
-        source_fk,
-        tag: READING_LIST_TAG,
-    }
-    .scalars(conn)
 }
 
 /// Set this paper's reading status. `Unread` deletes the row (back to default);
@@ -128,6 +110,7 @@ mod tests {
     use crate::service::reading_list::ReadingStatusList;
     use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
+    use crate::storage::queries::tag::READING_LIST_TAG;
     use crate::test_support::reading_status;
 
     fn setup() -> Connection {
@@ -223,11 +206,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(reading_list_fks_for_paper(&conn, 1).unwrap(), vec![10]);
-        assert_eq!(
-            reading_list_fks_for_paper(&conn, 999).unwrap(),
-            Vec::<i64>::new()
-        );
+        let lists = |source_fk| {
+            let tag = READING_LIST_TAG;
+            TaggedWith { source_fk, tag }.scalars::<i64>(&conn).unwrap()
+        };
+        assert_eq!(lists(1), vec![10]);
+        assert_eq!(lists(999), Vec::<i64>::new());
     }
 
     fn paper_status(source_id: &str, status: ReadingStatus) -> PaperStatus {

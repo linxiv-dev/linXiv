@@ -16,17 +16,15 @@ use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::models::ProjectUpdateIn;
 use crate::op::{register_op, Op};
 use crate::service::members::Member;
-use crate::service::paper_ops::PaperList;
 use crate::service::{members, note as note_svc, paper as paper_svc, project as project_svc};
 use crate::share_doc::{
     apply_content, apply_removals, build_project_snapshot, device_actor_hex, doc_dir, doc_history,
     key_of, missing, snapshot, snapshot_at, DocChange, Entry, RemovalOutcome, ShareError,
     SharedPaper, SharedProject,
 };
-use crate::storage::query::DbCommand;
+use crate::storage::query::DbStatement;
 
 /// This device's journal actor; the GUI asks its own node, never a remote one.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
@@ -123,11 +121,8 @@ pub struct DeviceActor {
 /// One row of `GET /api/history/...`.
 #[derive(Serialize, JsonSchema, ts_rs::TS)]
 pub struct ChangeRow {
-    pub hash: String,
-    pub actor: String,
-    /// Unix seconds; 0 on changes written before timestamps landed.
-    pub time: i64,
-    pub message: Option<String>,
+    #[serde(flatten)]
+    pub change: DocChange,
     /// Written by this device (its pinned actor id).
     pub mine: bool,
     /// Host-assigned name from the node's Member List; None when unnamed.
@@ -177,10 +172,7 @@ fn timeline_with(dir: &Path, doc_id: &str, names: &HashMap<String, String>) -> R
         .map(|c| ChangeRow {
             mine: Some(c.actor.as_str()) == device.as_deref(),
             display_name: names.get(&c.actor.to_ascii_lowercase()).cloned(),
-            hash: c.hash,
-            actor: c.actor,
-            time: c.time,
-            message: c.message,
+            change: c,
         })
         .collect();
     Ok(Timeline {
@@ -269,7 +261,11 @@ fn link_targets(conn: &Connection, d: &mut HistoryDiff) {
     sids.extend(d.annotations().map(|a| a.title.clone()));
     sids.sort();
     sids.dedup();
-    let fks = paper_svc::active_source_fks(conn, &sids).unwrap_or_default();
+    let fks = paper_svc::FksOfIds {
+        source_ids: &sids,
+        trashed: false,
+    };
+    let fks: HashMap<_, _> = fks.rows(conn).unwrap_or_default().into_iter().collect();
     for p in d.papers_added.iter_mut().chain(d.papers_removed.iter_mut()) {
         p.source_fk = fks.get(&p.source_id).copied();
     }
@@ -385,21 +381,13 @@ fn diff_projects(from: &SharedProject, to: &SharedProject) -> HistoryDiff {
 #[derive(Serialize, JsonSchema, ts_rs::TS)]
 pub struct RestoredToChange {
     pub ok: bool,
-    pub removed_papers: usize,
-    pub removed_notes: usize,
-    pub removed_annotations: usize,
-    pub removed_tags: usize,
+    #[serde(flatten)]
+    pub removed: RemovalOutcome,
 }
 
 impl From<RemovalOutcome> for RestoredToChange {
-    fn from(r: RemovalOutcome) -> Self {
-        Self {
-            ok: true,
-            removed_papers: r.papers,
-            removed_notes: r.notes,
-            removed_annotations: r.annotations,
-            removed_tags: r.tags,
-        }
+    fn from(removed: RemovalOutcome) -> Self {
+        Self { ok: true, removed }
     }
 }
 
@@ -429,10 +417,9 @@ fn change(dir: &Path, doc_id: &str, hash: &str) -> Result<DocChange> {
 
 /// The library snapshot: every active paper, plus project-less notes/annotations.
 pub fn build_library_snapshot(conn: &Connection) -> std::result::Result<SharedProject, ShareError> {
-    let papers = PaperList::default().rows(conn)?;
     Ok(SharedProject {
         name: "Library".to_string(),
-        ..snapshot(conn, LIBRARY_DOC.to_string(), papers, None)?
+        ..snapshot(conn, LIBRARY_DOC.to_string(), None)?
     })
 }
 
@@ -451,14 +438,15 @@ pub fn restore_project(
     let cur = build_project_snapshot(c, project_fk, doc_id.clone())?;
     project_svc::update(
         c,
-        &ProjectUpdateIn {
+        &project_svc::ChangedProject {
             project_fk,
-            name: Some(old.name.clone()),
-            description: Some(old.description.clone()),
-            color: Some(old.color.and_then(|v| i32::try_from(v).ok())),
-            project_tags: Some(old.tags.clone()),
-            status: None,
+            name: Some(&old.name),
+            description: Some(&old.description),
+            recolored: true,
+            color: old.color.and_then(|v| i32::try_from(v).ok()),
+            ..Default::default()
         },
+        Some(&old.tags),
     )?;
     apply_content(c, &old, Some(project_fk), false, true)?;
     Ok(apply_removals(c, &cur, &old, Some(project_fk))?)
@@ -542,7 +530,7 @@ mod tests {
         let tl = timeline_with(dir, LIBRARY_DOC, &empty).unwrap();
         let row = &tl.changes[0];
         assert!(row.display_name.is_none());
-        let (actor, hash) = (row.actor.clone(), row.hash.clone());
+        let (actor, hash) = (row.change.actor.clone(), row.change.hash.clone());
 
         // Name that actor on a member; lookup is case-insensitive, and the
         // member's endpoint id resolves as an actor too.

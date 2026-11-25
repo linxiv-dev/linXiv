@@ -10,56 +10,55 @@ pub struct Detail {
 #[derive(thiserror::Error, Debug)]
 pub enum CoreError {
     // ── Typed failure modes (named so callers can branch + word them) ──────
-    /// Project row absent. 404. Carries the id so every surface words the
-    /// message identically.
+    /// Carries the id so every surface words the message identically.
     #[error("Project {0} not found")]
     ProjectNotFound(i64),
-    /// Project is soft-deleted. 400.
+    /// Project is soft-deleted.
     #[error("{0}")]
     ProjectDeleted(String),
     /// Carries the key the caller addressed the paper by (source_id, or a
-    /// stringified SOURCE_FK) so every surface words the message identically. 404.
+    /// stringified SOURCE_FK) so every surface words the message identically.
     #[error("Paper {0} not found")]
     PaperNotFound(String),
-    /// PDF metadata extraction failed. 422.
+    /// PDF metadata extraction failed.
     #[error("Could not extract PDF metadata: {0}")]
     PdfImport(String),
-    /// Paper imported but project link failed. 400.
+    /// Paper imported but project link failed.
     #[error("{0}")]
     PaperLink(String),
-    /// Over a size limit or the PDF storage quota. 413.
+    /// Over a size limit or the PDF storage quota.
     #[error("{0}")]
     TooLarge(String),
-    /// A source deliberately refuses this client (upstream 403). 502.
+    /// A source deliberately refuses this client (upstream 403).
     #[error("{0}")]
     SourceBlocked(String),
-    /// A source's 429, own throttling or a service-wide limit. 502.
+    /// A source's 429, own throttling or a service-wide limit.
     #[error("{0}")]
     SourceRateLimited(String),
-    /// Import bundle invalid. 422.
+    /// Import bundle invalid.
     #[error("{0}")]
     ProjectImport(String),
 
-    // ── Generic catch-alls (one per HTTP class) ────────────────────────────
+    // ── Generic catch-alls ─────────────────────────────────────────────────
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
     BadRequest(String),
-    /// The caller's role or standing doesn't allow it. 403.
+    /// The caller's role or standing doesn't allow it.
     #[error("{0}")]
     Forbidden(String),
-    /// Merge refusal / author-has-papers / DB in use. 409.
+    /// Merge refusal / author-has-papers / DB in use.
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
     Validation(String),
-    /// Any upstream/source gateway failure. 502.
+    /// Any upstream/source gateway failure.
     #[error("{0}")]
     Upstream(String),
-    /// A part of this process it needs isn't running. 503.
+    /// A part of this process it needs isn't running.
     #[error("{0}")]
     Unavailable(String),
-    /// A peer didn't answer in time. 504.
+    /// A peer didn't answer in time.
     #[error("{0}")]
     Timeout(String),
     #[error("{0}")]

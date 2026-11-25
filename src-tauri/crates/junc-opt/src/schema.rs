@@ -438,7 +438,7 @@ impl Schema {
     // Looks up "table.column", or "column" in the struct's own table.
     pub(crate) fn column(&self, main: &str, at: &LitStr) -> Result<ColumnRef> {
         let text = at.value();
-        let (table, column, qualified) = match text.split_once('.') {
+        let (table, column, qualified) = match text.rsplit_once('.') {
             Some((table, column)) => (table, column, true),
             None => (main, text.as_str(), false),
         };

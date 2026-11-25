@@ -69,11 +69,6 @@ pub fn list_from_sql<T: DeserializeOwned>(v: ValueRef<'_>) -> FromSqlResult<Vec<
         .map_err(FromSqlError::other)
 }
 
-/// DATE column ⇄ NaiveDate as ISO-8601 `YYYY-MM-DD`.
-pub fn date_to_sql(d: NaiveDate) -> String {
-    d.format("%Y-%m-%d").to_string()
-}
-
 pub fn date_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDate>> {
     v.as_str_or_null()?
         .map(|s| {
@@ -83,23 +78,17 @@ pub fn date_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDate>> {
         .transpose()
 }
 
-/// TIMESTAMP ⇄ NaiveDateTime. Write keeps the sub-second fraction (`%.f`, omitted
-/// at zero) so microsecond precision is not dropped; read accepts BOTH the 'T'
-/// form and the space form `datetime('now')` emits.
-pub fn timestamp_to_sql(dt: NaiveDateTime) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string()
-}
-
-/// Binds as the current time.
+/// Binds as the current time, with its sub-second fraction (`%.f`, omitted at zero).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Now;
 
 impl ToSql for Now {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(timestamp_to_sql(Utc::now().naive_utc()).into())
+        Ok(Utc::now().format("%Y-%m-%dT%H:%M:%S%.f").to_string().into())
     }
 }
 
+/// A TIMESTAMP, in the 'T' form or the space form `datetime('now')` emits.
 pub fn timestamp_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDateTime>> {
     v.as_str_or_null()?
         .map(|s| {
@@ -184,7 +173,7 @@ mod tests {
         );
         let d = NaiveDate::from_ymd_opt(2024, 3, 5).unwrap();
         assert_eq!(
-            date_from_sql(date_to_sql(d).as_str().into()).unwrap(),
+            date_from_sql(d.to_string().as_str().into()).unwrap(),
             Some(d)
         );
         // read tolerates both separators

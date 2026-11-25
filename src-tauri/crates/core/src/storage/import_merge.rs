@@ -4,17 +4,18 @@
 //! inserted, matched by natural key: PAPER_ROOTS by SOURCE_ID, PAPER by
 //! (SOURCE_ID, VERSION), TAG by label (nocase), AUTHOR by full name (nocase),
 //! PROJECT by name (nocase, reading list matched by flag), NOTE/ANNOTATION by
-//! UUID. Surrogate ids are remapped via temp map tables; FTS stays consistent
+//! UUID. Surrogate ids are remapped via in-memory map tables; FTS stays consistent
 //! through the existing triggers. Transient tables (RSS, search history,
 //! version checks, quarantine) are not imported.
 
 use std::path::Path;
 
 use junc_opt::{Insert, Select, Update};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use serde::Serialize;
 
 use crate::error::{CoreError, Result};
+use crate::storage::db::transaction;
 use crate::storage::queries::paper::set_has_pdf;
 use crate::storage::query::DbStatement;
 
@@ -43,9 +44,14 @@ pub fn import_merge(conn: &mut Connection, src: &Path) -> Result<ImportReport> {
     let src_str = src
         .to_str()
         .ok_or_else(|| CoreError::Validation("source path is not valid UTF-8".into()))?;
-    conn.execute("ATTACH DATABASE ?1 AS src", [src_str])?;
-    let result = merge_attached(conn);
-    let _ = conn.execute_batch("DETACH DATABASE src");
+    let result = conn
+        .execute("ATTACH DATABASE ?1 AS src", [src_str])
+        .and_then(|_| conn.execute_batch("ATTACH ':memory:' AS map"))
+        .map_err(CoreError::from)
+        .and_then(|()| transaction(conn, merge_attached));
+    // One at a time: a DETACH that fails must not skip the other.
+    let _ = conn.execute_batch("DETACH map");
+    let _ = conn.execute_batch("DETACH src");
     result
 }
 
@@ -111,7 +117,7 @@ struct Projects;
     "src.PAPER",
     "SOURCE_ID, VERSION, TITLE, CATEGORY, HAS_PDF, CREATED_AT, UPDATED_AT"
 )]
-#[join("root_map", "root_map.src_fk", "SOURCE_FK")]
+#[join("map.root_map", "map.root_map.src_fk", "SOURCE_FK")]
 #[set("SOURCE_FK", "dst_fk")]
 #[filter(
     "NOT EXISTS (SELECT 1 FROM main.PAPER d WHERE d.SOURCE_ID = PAPER.SOURCE_ID AND d.VERSION = \
@@ -126,7 +132,7 @@ struct Papers;
     "URL, PUBLISHED, UPDATED, CATEGORIES, DOI, JOURNAL_REF, COMMENT, SUMMARY, PROVIDER, \
      PDF_PATH, FULL_TEXT, DOWNLOADED_SOURCE, AUTHORS, TAGS, CREATED_AT, UPDATED_AT"
 )]
-#[join("paper_map", "paper_map.src_id", "PAPER_ID")]
+#[join("map.paper_map", "map.paper_map.src_id", "PAPER_ID")]
 #[set("PAPER_ID", "dst_id")]
 #[filter("NOT EXISTS (SELECT 1 FROM main.PAPER_META d WHERE d.PAPER_ID = dst_id)")]
 struct PaperMeta;
@@ -135,8 +141,8 @@ struct PaperMeta;
 #[table("PAPER_TO_AUTHOR")]
 #[or_ignore]
 #[from("src.PAPER_TO_AUTHOR", "AUTHOR_INDEX, CREATED_AT, UPDATED_AT")]
-#[join("paper_map", "paper_map.src_id", "PAPER_ID")]
-#[join("author_map", "author_map.src_id", "AUTHOR_FK")]
+#[join("map.paper_map", "map.paper_map.src_id", "PAPER_ID")]
+#[join("map.author_map", "map.author_map.src_id", "AUTHOR_FK")]
 #[set("PAPER_ID", "paper_map.dst_id")]
 #[set("AUTHOR_FK", "author_map.dst_id")]
 struct AuthorLinks;
@@ -145,8 +151,8 @@ struct AuthorLinks;
 #[derive(Insert)]
 #[table("PAPER_TO_TAG")]
 #[from("src.PAPER_TO_TAG", "SOURCE_ID, VERSION, CREATED_AT, UPDATED_AT")]
-#[join("paper_map", "paper_map.src_id", "PAPER_ID")]
-#[join("tag_map", "tag_map.src_id", "TAG_FK")]
+#[join("map.paper_map", "map.paper_map.src_id", "PAPER_ID")]
+#[join("map.tag_map", "map.tag_map.src_id", "TAG_FK")]
 #[set("PAPER_ID", "paper_map.dst_id")]
 #[set("TAG_FK", "tag_map.dst_id")]
 #[filter(
@@ -159,8 +165,8 @@ struct TagLinks;
 #[table("PROJECT_TO_PAPER")]
 #[or_ignore]
 #[from("src.PROJECT_TO_PAPER", "CREATED_AT, UPDATED_AT")]
-#[join("project_map", "project_map.src_id", "PROJECT_FK")]
-#[join("root_map", "root_map.src_fk", "SOURCE_FK")]
+#[join("map.project_map", "map.project_map.src_id", "PROJECT_FK")]
+#[join("map.root_map", "map.root_map.src_fk", "SOURCE_FK")]
 #[set("PROJECT_FK", "dst_id")]
 #[set("SOURCE_FK", "dst_fk")]
 struct Members;
@@ -169,8 +175,8 @@ struct Members;
 #[table("PROJECT_TO_TAG")]
 #[or_ignore]
 #[from("src.PROJECT_TO_TAG", "CREATED_AT, UPDATED_AT")]
-#[join("project_map", "project_map.src_id", "PROJECT_FK")]
-#[join("tag_map", "tag_map.src_id", "TAG_FK")]
+#[join("map.project_map", "map.project_map.src_id", "PROJECT_FK")]
+#[join("map.tag_map", "map.tag_map.src_id", "TAG_FK")]
 #[set("PROJECT_FK", "project_map.dst_id")]
 #[set("TAG_FK", "tag_map.dst_id")]
 struct ProjectTags;
@@ -179,8 +185,8 @@ struct ProjectTags;
 #[table("PAPER_TO_READING")]
 #[or_ignore]
 #[from("src.PAPER_TO_READING", "STATUS, UPDATED_AT")]
-#[join("project_map", "project_map.src_id", "PROJECT_FK")]
-#[join("root_map", "root_map.src_fk", "SOURCE_FK")]
+#[join("map.project_map", "map.project_map.src_id", "PROJECT_FK")]
+#[join("map.root_map", "map.root_map.src_fk", "SOURCE_FK")]
 #[set("PROJECT_FK", "dst_id")]
 #[set("SOURCE_FK", "dst_fk")]
 #[filter(
@@ -193,7 +199,7 @@ struct Statuses;
 #[derive(Insert)]
 #[table("NOTE")]
 #[from("src.NOTE", "TITLE, NOTE, NOTE_UUID, CREATED_AT, UPDATED_AT")]
-#[join("root_map", "root_map.src_fk", "SOURCE_FK")]
+#[join("map.root_map", "map.root_map.src_fk", "SOURCE_FK")]
 #[set("SOURCE_FK", "dst_fk")]
 #[set(
     "PAPER_ID_FK",
@@ -215,7 +221,7 @@ struct Notes;
     "src.ANNOTATION",
     "ANCHOR, COMMENT, ANNOTATION_UUID, CREATED_AT, UPDATED_AT"
 )]
-#[join("root_map", "root_map.src_fk", "SOURCE_FK")]
+#[join("map.root_map", "map.root_map.src_fk", "SOURCE_FK")]
 #[set("SOURCE_FK", "dst_fk")]
 #[set(
     "PROJECT_FK",
@@ -245,39 +251,32 @@ struct LostPath {
     paper_id: i64,
 }
 
-fn merge_attached(conn: &mut Connection) -> Result<ImportReport> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+fn merge_attached(tx: &Transaction) -> Result<ImportReport> {
     // the rows the others' ids point at, then the maps from the source's ids
     let mut report = ImportReport {
-        roots: Roots.execute(&tx)?,
-        authors: Authors.execute(&tx)?,
-        tags: Tags.execute(&tx)?,
-        projects: Projects.execute(&tx)?,
+        roots: Roots.execute(tx)?,
+        authors: Authors.execute(tx)?,
+        tags: Tags.execute(tx)?,
+        projects: Projects.execute(tx)?,
         ..Default::default()
     };
     tx.execute_batch(include_str!("../../schema/import_merge/maps.sql"))?;
-    report.papers = Papers.execute(&tx)?;
+    report.papers = Papers.execute(tx)?;
     tx.execute_batch(include_str!("../../schema/import_merge/paper_map.sql"))?;
-    report.paper_meta = PaperMeta.execute(&tx)?;
-    report.paper_links = AuthorLinks.execute(&tx)? + TagLinks.execute(&tx)?;
+    report.paper_meta = PaperMeta.execute(tx)?;
+    report.paper_links = AuthorLinks.execute(tx)? + TagLinks.execute(tx)?;
     report.project_links =
-        Members.execute(&tx)? + ProjectTags.execute(&tx)? + Statuses.execute(&tx)?;
-    report.notes = Notes.execute(&tx)?;
-    report.annotations = Annotations.execute(&tx)?;
+        Members.execute(tx)? + ProjectTags.execute(tx)? + Statuses.execute(tx)?;
+    report.notes = Notes.execute(tx)?;
+    report.annotations = Annotations.execute(tx)?;
 
-    let mut stale = WithPdf.rows(&tx)?;
+    let mut stale = WithPdf.rows(tx)?;
     stale.retain(|(.., path)| !path.as_ref().is_some_and(|p| Path::new(p).exists()));
     for &(paper_id, ref source_id, version, _) in &stale {
-        LostPath { paper_id }.execute(&tx)?;
-        set_has_pdf(&tx, source_id, version, false)?;
+        LostPath { paper_id }.execute(tx)?;
+        set_has_pdf(tx, source_id, version, false)?;
     }
 
-    tx.execute_batch(
-        "DROP TABLE temp.root_map; DROP TABLE temp.paper_map;
-         DROP TABLE temp.author_map; DROP TABLE temp.tag_map;
-         DROP TABLE temp.project_map;",
-    )?;
-    tx.commit()?;
     report.pdf_refs_cleared = stale.len();
     Ok(report)
 }
@@ -370,5 +369,18 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_import_leaves_the_connection_able_to_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.db");
+        drop(seeded_db(&src_path));
+        let mut dest = seeded_db(&dir.path().join("dest.db"));
+
+        // `map` is taken, so the second ATTACH fails.
+        dest.execute_batch("ATTACH ':memory:' AS map").unwrap();
+        assert!(import_merge(&mut dest, &src_path).is_err());
+        import_merge(&mut dest, &src_path).unwrap();
     }
 }

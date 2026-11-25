@@ -13,23 +13,16 @@ use crate::storage::query::DbStatement;
 
 use super::fts::refresh_fts;
 
+/// SOURCE_ID and SOURCE_FK of many ids, the trashed ones only if asked.
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
 #[columns("SOURCE_ID", "SOURCE_FK")]
 #[row((String, i64))]
-struct FksOfIds<'a> {
+#[filter(":trashed OR DELETED_AT IS NULL")]
+pub struct FksOfIds<'a, S: Serialize> {
     #[column("SOURCE_ID")]
-    source_ids: &'a [&'a str],
-}
-
-#[derive(Select)]
-#[table("PAPER_ROOTS")]
-#[columns("SOURCE_ID", "SOURCE_FK")]
-#[row((String, i64))]
-#[filter("DELETED_AT IS NULL")]
-struct ActiveFksOfIds<'a> {
-    #[column("SOURCE_ID")]
-    source_ids: &'a [String],
+    pub source_ids: &'a [S],
+    pub trashed: bool,
 }
 
 #[derive(Select)]
@@ -110,17 +103,7 @@ pub fn get_source_id(conn: &Connection, source_fk: i64) -> Result<Option<String>
     RootByFk { source_fk }.scalar(conn)
 }
 
-/// SOURCE_ID → SOURCE_FK map for a set of ids; unknown ids are simply absent.
-/// No status filter, matching `get_paper_root`: trashed papers resolve.
-pub fn source_fks_by_id(
-    conn: &Connection,
-    source_ids: &[&str],
-) -> Result<std::collections::HashMap<String, i64>> {
-    Ok(FksOfIds { source_ids }.rows(conn)?.into_iter().collect())
-}
-
-/// PAPER_ROOTS row. No model exists (PAPER_ROOTS is storage-internal) and
-/// models.rs is out of scope this phase, so this local struct carries the row.
+/// A PAPER_ROOTS row.
 #[derive(Debug, Clone, Serialize, FromRow)]
 #[table("PAPER_ROOTS")]
 pub struct PaperRoot {
@@ -135,16 +118,6 @@ pub struct PaperRoot {
     pub updated_at: Option<NaiveDateTime>,
 }
 
-/// SOURCE_ID -> SOURCE_FK for many ids in one batched
-/// pass, omitting soft-deleted roots.
-pub fn active_source_fks(
-    conn: &Connection,
-    source_ids: &[String],
-) -> Result<std::collections::HashMap<String, i64>> {
-    let found = ActiveFksOfIds { source_ids }.rows(conn)?;
-    Ok(found.into_iter().collect())
-}
-
 /// The PAPER_ROOTS row for a source_id, or None.
 pub fn get_paper_root(conn: &Connection, source_id: &str) -> Result<Option<PaperRoot>> {
     RootById { source_id }.row(conn)
@@ -154,6 +127,7 @@ pub fn get_paper_root(conn: &Connection, source_id: &str) -> Result<Option<Paper
 mod tests {
     use super::super::testutil::meta;
     use super::super::*;
+    use super::DbStatement;
     use crate::storage::{db::open_in_memory, init_db};
 
     #[test]
@@ -169,10 +143,17 @@ mod tests {
             Some("arxiv:v")
         );
         assert_eq!(get_source_id(&conn, 999_999).unwrap(), None);
-        let by_id = source_fks_by_id(&conn, &["arxiv:v", "ghost"]).unwrap();
-        assert_eq!(by_id.get("arxiv:v"), Some(&fk));
-        assert!(!by_id.contains_key("ghost"));
-        assert!(source_fks_by_id(&conn, &[]).unwrap().is_empty());
+        let trashed = true;
+        let by_id = |source_ids: &[&str]| {
+            let by_id = FksOfIds {
+                source_ids,
+                trashed,
+            };
+            by_id.rows(&conn).unwrap()
+        };
+        let found = [("arxiv:v".to_string(), fk)];
+        assert_eq!(by_id(&["arxiv:v", "ghost"]), found);
+        assert!(by_id(&[]).is_empty());
 
         let versions = crate::test_support::get_all_versions(&conn, "arxiv:v").unwrap();
         assert_eq!(
@@ -184,10 +165,11 @@ mod tests {
         soft_delete_paper(&mut conn, "arxiv:v").unwrap();
         assert!(is_paper_deleted(&conn, "arxiv:v").unwrap());
         // No status filter: trashed papers still resolve, like get_paper_root.
-        assert_eq!(
-            source_fks_by_id(&conn, &["arxiv:v"]).unwrap()["arxiv:v"],
-            fk
-        );
+        let by_id = FksOfIds {
+            source_ids: &["arxiv:v"],
+            trashed,
+        };
+        assert_eq!(by_id.rows(&conn).unwrap(), found);
         ensure_paper_root(&mut conn, "arxiv:v").unwrap();
         assert!(!is_paper_deleted(&conn, "arxiv:v").unwrap());
     }

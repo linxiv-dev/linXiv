@@ -159,6 +159,7 @@ fn build_and_commit_round_trip_annotations() {
             description: "d".into(),
             color: None,
             tags: vec![],
+            now: Default::default(),
         },
     )
     .unwrap();
@@ -220,6 +221,7 @@ fn build_manifest_round_trips_project_papers_notes_and_pdfs() {
             description: "d".into(),
             color: Some(0x00ff00),
             tags: vec!["t".into()],
+            now: Default::default(),
         },
     )
     .unwrap();
@@ -575,6 +577,7 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
             description: "d".into(),
             color: Some(0x00ff00),
             tags: vec!["t".into()],
+            now: Default::default(),
         },
     )
     .unwrap();
@@ -678,6 +681,7 @@ fn build_and_commit_round_trip_author_orcids() {
             description: "d".into(),
             color: None,
             tags: vec![],
+            now: Default::default(),
         },
     )
     .unwrap();

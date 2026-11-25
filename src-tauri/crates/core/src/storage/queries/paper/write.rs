@@ -1,14 +1,17 @@
 //! Saving paper versions and repairing stored metadata, including the dual
 //! tag/author storage sync (JSON columns AND relational join tables).
 
+use std::borrow::Cow;
+
+use chrono::NaiveDate;
 use junc_opt::{Delete, FromRow, Insert, Select, Update};
 use rusqlite::{Connection, Transaction};
 
 use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
 use crate::service::author::AuthorLinkPaper;
-use crate::storage::db::{date_to_sql, list_from_sql, transaction};
-use crate::storage::queries::author::{create_author, fill_orcid_if_null};
+use crate::storage::db::{list_from_sql, transaction};
+use crate::storage::queries::author::fill_orcid_if_null;
 use crate::storage::queries::tag::{tag_fk_for_label, NewTags};
 use crate::storage::query::DbStatement;
 
@@ -19,9 +22,14 @@ use super::roots::{ensure_paper_root_row, get_source_id};
 #[table("AUTHOR")]
 #[columns("AUTHOR_FK")]
 struct AuthorFkByName<'a> {
-    #[column("AUTHOR_FULL_NAME")]
     #[nocase]
-    name: &'a str,
+    author_full_name: &'a str,
+}
+
+#[derive(Insert)]
+#[table("AUTHOR")]
+struct NewAuthor<'a> {
+    author_full_name: &'a str,
 }
 
 #[derive(Select)]
@@ -53,24 +61,6 @@ struct NewVersion<'a> {
     title: &'a str,
     category: Option<&'a str>,
     source_fk: i64,
-}
-
-#[derive(Insert)]
-#[table("PAPER_META")]
-#[set("DOWNLOADED_SOURCE", "NULL")]
-struct NewMeta<'a> {
-    paper_id: i64,
-    url: Option<&'a str>,
-    published: &'a str,
-    updated: Option<&'a str>,
-    categories: Option<&'a [String]>,
-    doi: Option<&'a str>,
-    journal_ref: Option<&'a str>,
-    comment: Option<&'a str>,
-    summary: &'a str,
-    provider: &'a str,
-    authors: &'a [String],
-    tags: Option<&'a [String]>,
 }
 
 #[derive(Default, FromRow)]
@@ -175,7 +165,7 @@ struct RepairedMeta<'a> {
     #[key]
     paper_id: i64,
     authors: &'a [String],
-    published: String,
+    published: NaiveDate,
     doi: Option<&'a str>,
     url: Option<&'a str>,
     summary: &'a str,
@@ -188,11 +178,12 @@ fn latest_tags(tx: &Transaction, source_id: &str) -> Result<Option<Vec<String>>>
 }
 
 /// Find (case-insensitive) or create an AUTHOR row.
-fn author_fk_for_name(tx: &Transaction, full_name: &str) -> Result<i64> {
-    if let Some(fk) = (AuthorFkByName { name: full_name }).scalar(tx)? {
+fn author_fk_for_name(tx: &Transaction, author_full_name: &str) -> Result<i64> {
+    if let Some(fk) = (AuthorFkByName { author_full_name }).scalar(tx)? {
         return Ok(fk);
     }
-    create_author(tx, full_name, None, None, None)
+    NewAuthor { author_full_name }.execute(tx)?;
+    Ok(tx.last_insert_rowid())
 }
 
 /// Relational half of dual author storage: replaces the PAPER_TO_AUTHOR rows,
@@ -290,22 +281,19 @@ pub(super) fn store_tags(
     sync_paper_tags(tx, rows, source_id, Some(tags))
 }
 
-/// Union of the paper's own tags and the extra tags, deduped. `None`/empty
-/// extra leaves the paper's tags (incl. `None`) untouched — preserving the
-/// NULL-vs-`[]` distinction in PAPER_META.TAGS.
-fn merge_tags(base: &Option<Vec<String>>, extra: Option<&[String]>) -> Option<Vec<String>> {
-    match extra {
-        Some(e) if !e.is_empty() => {
-            let mut out: Vec<String> = base.clone().unwrap_or_default();
-            for t in e {
-                if !out.contains(t) {
-                    out.push(t.clone());
-                }
-            }
-            Some(out)
+/// Appends those of `extra` that `tags` lacks; which ones that were.
+pub(super) fn merge_tags(
+    tags: &mut Vec<String>,
+    extra: &[String],
+    same: fn(&str, &str) -> bool,
+) -> Vec<String> {
+    let before = tags.len();
+    for t in extra {
+        if !tags.iter().any(|own| same(own, t)) {
+            tags.push(t.clone());
         }
-        _ => base.clone(),
     }
+    tags[before..].to_vec()
 }
 
 /// INSERT OR IGNORE one PAPER version + its PAPER_META, then sync the relational
@@ -318,7 +306,10 @@ pub(crate) fn write_paper_version_in_tx(
     meta: &PaperMetadata,
     extra_tags: Option<&[String]>,
 ) -> Result<()> {
-    let merged_tags = merge_tags(&meta.tags, extra_tags);
+    let mut meta = Cow::Borrowed(meta);
+    if let Some(extra) = extra_tags.filter(|e| !e.is_empty()) {
+        merge_tags(meta.to_mut().tags.get_or_insert_default(), extra, str::eq);
+    }
     let source_fk = ensure_paper_root_row(tx, &meta.source_id)?;
     let added = NewVersion {
         source_id: &meta.source_id,
@@ -332,24 +323,10 @@ pub(crate) fn write_paper_version_in_tx(
         return Ok(());
     }
     let paper_id = tx.last_insert_rowid();
-    NewMeta {
-        paper_id,
-        url: meta.url.as_deref(),
-        published: &date_to_sql(meta.published),
-        updated: meta.updated.map(date_to_sql).as_deref(),
-        categories: meta.categories.as_deref(),
-        doi: meta.doi.as_deref(),
-        journal_ref: meta.journal_ref.as_deref(),
-        comment: meta.comment.as_deref(),
-        summary: &meta.summary,
-        provider: meta.source.as_deref().unwrap_or_default(),
-        authors: &meta.authors,
-        tags: merged_tags.as_deref(),
-    }
-    .execute(tx)?;
+    meta.execute(tx)?;
     sync_paper_authors(tx, paper_id, &meta.authors, meta.author_orcids.as_deref())?;
     let rows = [(paper_id, meta.version)];
-    sync_paper_tags(tx, &rows, &meta.source_id, merged_tags.as_deref())
+    sync_paper_tags(tx, &rows, &meta.source_id, meta.tags.as_deref())
 }
 
 /// Persist one paper version atomically (PAPER + PAPER_META + PAPER_ROOTS +
@@ -390,11 +367,7 @@ pub fn add_paper_tags(
         let Some(mut merged) = latest_tags(tx, source_id)? else {
             return Err(CoreError::PaperNotFound(source_id.to_string()));
         };
-        for t in tags {
-            if !merged.contains(t) {
-                merged.push(t.clone());
-            }
-        }
+        merge_tags(&mut merged, tags, str::eq);
         let versions = VersionsOf { source_id }.rows(tx)?;
         store_tags(tx, &versions, source_id, &merged)?;
         Ok(merged)
@@ -474,7 +447,7 @@ pub fn repair_paper(
         RepairedMeta {
             paper_id: pid,
             authors: &meta.authors,
-            published: date_to_sql(meta.published),
+            published: meta.published,
             doi: meta.doi.as_deref(),
             url: meta.url.as_deref(),
             summary: &meta.summary,

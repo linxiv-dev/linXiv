@@ -36,19 +36,8 @@ pub struct MergeReceipt {
     pub winner_source_id: String,
     /// The id that no longer exists after the merge.
     pub merged_source_id: String,
-    pub notes_moved: usize,
-    pub annotations_moved: usize,
-    pub memberships_moved: usize,
-    /// Loser memberships dropped because the winner was already in the project.
-    pub memberships_collapsed: usize,
-    pub reading_statuses_moved: usize,
-    /// Loser versions the winner lacked, re-keyed under the winner (same
-    /// version numbers).
-    pub versions_transplanted: usize,
-    /// Loser versions collapsed into the winner's same-numbered versions.
-    pub versions_collapsed: usize,
-    /// Tags the loser carried that the winner didn't (now unioned in).
-    pub tags_added: Vec<String>,
+    #[serde(flatten)]
+    pub moved: MergeStats,
     /// Loser PDFs renamed to winner on-disk names in the managed dir.
     pub pdfs_renamed: usize,
     /// Loser PDFs that filled a PDF-less winner version — renamed in, or
@@ -161,8 +150,8 @@ pub fn merge_papers(
     }
 
     // ── DB phase ────────────────────────────────────────────────────────────
-    let stats: MergeStats = match store::merge_paper_roots(conn, &plan, &renames) {
-        Ok(s) => s,
+    let moved = match store::merge_paper_roots(conn, &plan, &renames) {
+        Ok(moved) => moved,
         Err(e) => {
             return Err(fold_undo_failures(e, undo_renames(pdf_dir, &done)));
         }
@@ -202,14 +191,7 @@ pub fn merge_papers(
         winner_source_fk: plan.winner_fk,
         winner_source_id: plan.winner_id,
         merged_source_id: plan.loser_id,
-        notes_moved: stats.notes_moved,
-        annotations_moved: stats.annotations_moved,
-        memberships_moved: stats.memberships_moved,
-        memberships_collapsed: stats.memberships_collapsed,
-        reading_statuses_moved: stats.reading_statuses_moved,
-        versions_transplanted: stats.versions_transplanted,
-        versions_collapsed: stats.versions_collapsed,
-        tags_added: stats.tags_added,
+        moved,
         pdfs_renamed: done.len(),
         pdfs_adopted,
         pdfs_deleted,
@@ -304,8 +286,8 @@ mod tests {
 
         assert_eq!(r.winner_source_id, "arxiv:W");
         assert_eq!(r.merged_source_id, "local:L");
-        assert_eq!(r.versions_transplanted, 1);
-        assert_eq!(r.versions_collapsed, 2);
+        assert_eq!(r.moved.versions_transplanted, 1);
+        assert_eq!(r.moved.versions_collapsed, 2);
         assert_eq!(r.pdfs_renamed, 2); // adopt v2 + transplant v3
         assert_eq!(r.pdfs_adopted, 1);
         assert_eq!(r.pdfs_deleted, 1); // duplicate v1

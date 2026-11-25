@@ -13,13 +13,14 @@ use crate::storage::query::DbStatement;
 use super::fts::{refresh_fts, UnindexedLineage};
 use super::roots::{DeletedRoot, NewStatus, RootStatus};
 
+/// Which of the ids are soft-deleted.
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
 #[columns("SOURCE_ID")]
 #[filter("STATUS = 'deleted'")]
-struct DeletedIds<'a> {
+pub struct DeletedIds<'a> {
     #[column("SOURCE_ID")]
-    source_ids: &'a [String],
+    pub source_ids: &'a [String],
 }
 
 #[derive(Select)]
@@ -82,17 +83,6 @@ pub fn hard_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Optio
 pub fn is_paper_deleted(conn: &Connection, source_id: &str) -> Result<bool> {
     let root = RootStatus { source_id }.row(conn)?;
     Ok(root.is_some_and(|(_, status)| status == Status::Deleted))
-}
-
-/// Which of `source_ids` are soft-deleted — the batched sibling of
-/// [`is_paper_deleted`] for callers checking many ids (e.g. share import).
-/// Unknown ids are simply absent.
-pub fn deleted_source_ids(
-    conn: &Connection,
-    source_ids: &[String],
-) -> Result<std::collections::HashSet<String>> {
-    let found = DeletedIds { source_ids }.scalars(conn)?;
-    Ok(found.into_iter().collect())
 }
 
 /// A soft-deleted paper; the service fills in its project memberships.
@@ -191,23 +181,21 @@ mod tests {
     }
 
     #[test]
-    fn deleted_source_ids_matches_per_id_checks() {
+    fn deleted_ids_match_per_id_checks() {
         let mut conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:kept", 1), None).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:gone", 1), None).unwrap();
         soft_delete_paper(&mut conn, "arxiv:gone").unwrap();
 
-        let found = deleted_source_ids(
-            &conn,
-            &[
-                "arxiv:kept".into(),    // active -> absent
-                "arxiv:gone".into(),    // trashed -> present
-                "arxiv:unknown".into(), // never saved -> absent
-            ],
-        )
-        .unwrap();
-        assert_eq!(found, ["arxiv:gone".to_string()].into_iter().collect());
-        assert!(deleted_source_ids(&conn, &[]).unwrap().is_empty());
+        let ids = [
+            "arxiv:kept".into(),    // active -> absent
+            "arxiv:gone".into(),    // trashed -> present
+            "arxiv:unknown".into(), // never saved -> absent
+        ];
+        let found = DeletedIds { source_ids: &ids };
+        assert_eq!(found.scalars::<String>(&conn).unwrap(), ["arxiv:gone"]);
+        let none = DeletedIds { source_ids: &[] };
+        assert!(none.scalars::<String>(&conn).unwrap().is_empty());
     }
 }

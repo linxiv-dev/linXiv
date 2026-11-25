@@ -2619,6 +2619,7 @@ mod tests {
                 description: "a project".into(),
                 color: Some(0x00ff00),
                 tags: vec!["RL".into(), "Robotics".into()],
+                now: Default::default(),
             },
         )
         .unwrap();
@@ -3001,6 +3002,7 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec![],
+                now: Default::default(),
             },
         )
         .unwrap();

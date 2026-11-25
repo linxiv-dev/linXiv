@@ -2,12 +2,13 @@
 
 use autosurgeon::Reconcile;
 use linxiv_core::error::CoreError;
-use linxiv_core::models::{ProjectIn, ProjectUpdateIn};
+use linxiv_core::models::ProjectIn;
 use linxiv_core::service::project as project_svc;
 use linxiv_core::share_doc::{
     apply_content, build_project_snapshot, canonical_uuid, key_of, truncate_text, Result,
     ShareError, SharedProject, MAX_SHARED_ITEMS,
 };
+use linxiv_core::storage::db::Now;
 use rusqlite::Connection;
 
 /// Gather a canonical project's subgraph onto the CRDT model; missing project →
@@ -44,6 +45,7 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
         description: truncate_text(&sp.description),
         color: sp.color.and_then(|c| i32::try_from(c).ok()),
         tags: tags.map(|t| truncate_text(t)).collect(),
+        now: Now,
     };
     let project_fk = match project_svc::find_by_share_id(conn, &sp.share_id)? {
         Some(fk) => {
@@ -55,7 +57,7 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
                     tags.push(t);
                 }
             }
-            // None = ProjectUpdateIn's "no change": absent, out-of-range, or same.
+            // None = no change: absent, out-of-range, or same.
             let color = shared.color.filter(|c| Some(*c) != existing.color);
             if shared.name != existing.name
                 || shared.description != existing.description
@@ -64,14 +66,15 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
             {
                 project_svc::update(
                     conn,
-                    &ProjectUpdateIn {
+                    &project_svc::ChangedProject {
                         project_fk: fk,
-                        name: Some(shared.name),
-                        description: Some(shared.description),
-                        color: color.map(Some),
-                        project_tags: Some(tags),
-                        status: None,
+                        name: Some(&shared.name),
+                        description: Some(&shared.description),
+                        recolored: color.is_some(),
+                        color,
+                        ..Default::default()
                     },
+                    Some(&tags),
                 )?;
             }
             fk
@@ -184,6 +187,7 @@ mod tests {
                 description: "a project".into(),
                 color: Some(0x00ff00),
                 tags: vec!["RL".into(), "Robotics".into()],
+                now: Default::default(),
             },
         )
         .unwrap();

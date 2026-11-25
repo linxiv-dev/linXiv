@@ -29,11 +29,10 @@ const GCS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
 /// rate limit); on any miss fall back to the arXiv host. Both hops are host-guarded.
 pub async fn get_pdf(pdf_url: String) -> Result<reqwest::Response> {
     if let Some(gcs) = gcs_pdf_url(&pdf_url) {
-        if let Ok(Ok(resp)) =
-            tokio::time::timeout(GCS_ATTEMPT_TIMEOUT, http::get_guarded(&gcs, GCS_HOSTS)).await
-        {
-            if resp.status().is_success() {
-                return Ok(resp);
+        let get = http::get_guarded(&gcs, GCS_HOSTS);
+        if let Ok(Ok(resp)) = tokio::time::timeout(GCS_ATTEMPT_TIMEOUT, get).await {
+            if let found @ Ok(_) = http::ok(resp, |_| String::new()) {
+                return found;
             }
         }
     }
@@ -42,11 +41,6 @@ pub async fn get_pdf(pdf_url: String) -> Result<reqwest::Response> {
 
 /// The path segment an arXiv PDF link carries.
 pub(crate) const PDF_MARKER: &str = "/pdf/";
-
-/// Rewrite an arXiv `/pdf/` URL to its `/src/` (TeX tarball) sibling.
-fn pdf_to_src(url: &str) -> String {
-    url.replace(PDF_MARKER, "/src/")
-}
 
 /// Map an arXiv `…/pdf/<id>v<n>` URL to its object on the free public GCS
 /// mirror (`gs://arxiv-dataset`), so a PDF view skips arXiv's rate limit.
@@ -196,13 +190,8 @@ const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Extract TeX source from a `.tar.gz`: `.tex` members only, root files before
 /// nested (stable sort by `/` depth), unsafe paths skipped; noise-stripped
-/// concat. Any tar/io error -> `""`. Kept members are read whole (bounded
-/// by `MAX_DECOMPRESSED_BYTES`) before the sort; `MAX_TEX_BYTES` caps output.
-pub fn extract_source(tarpath: &Path) -> String {
-    extract_capped(tarpath, MAX_DECOMPRESSED_BYTES, MAX_TEX_BYTES).unwrap_or_default()
-}
-
-/// `extract_source` with both ceilings injected, so the bomb guards can be
+/// concat. Kept members are read whole (bounded by `max_decompressed`) before the
+/// sort; `max_tex` caps output. Both ceilings are injected, so the bomb guards can be
 /// exercised at kilobyte scale instead of allocating the real 256 MiB.
 fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result<String> {
     let file = std::fs::File::open(tarpath)
@@ -276,7 +265,8 @@ const MAX_DOWNLOAD_BYTES: u64 = download::MAX_PDF_BYTES;
 pub async fn fetch_source_text(cx: Ctx, pdf_url: String) -> Result<String> {
     let scratch = tempfile::tempdir()
         .map_err(|e| CoreError::Internal(format!("create temp dir for TeX source: {e}")))?;
-    let url = pdf_to_src(&pdf_url);
+    // The TeX tarball is the PDF's `/src/` sibling.
+    let url = pdf_url.replace(PDF_MARKER, "/src/");
     let resp = http::ok(arxiv::get(&url, &cx.data_dir).await?, |r| {
         format!("GET {url:?} -> HTTP {}", r.status().as_u16())
     })?;
@@ -289,9 +279,9 @@ pub async fn fetch_source_text(cx: Ctx, pdf_url: String) -> Result<String> {
     // Gunzip + tar walk is CPU-bound and can inflate to MAX_DECOMPRESSED_BYTES,
     // so keep it off the async worker; `scratch` is moved in and drops here.
     tokio::task::spawn_blocking(move || {
-        let text = extract_source(&tarball);
+        let text = extract_capped(&tarball, MAX_DECOMPRESSED_BYTES, MAX_TEX_BYTES);
         drop(scratch);
-        text
+        text.unwrap_or_default()
     })
     .await
     .map_err(|e| CoreError::Internal(format!("extract TeX source: {e}")))
@@ -331,7 +321,7 @@ mod tests {
         p
     }
 
-    // -- default_filename / pdf_to_src --------------------------------------
+    // -- default_filename ---------------------------------------------------
 
     #[test]
     fn default_filename_stem_and_extension() {
@@ -348,13 +338,6 @@ mod tests {
         assert!(!out.contains(' '));
         assert!(!out.contains(':'));
         assert_eq!(out, "bad_id_here.pdf");
-    }
-
-    #[test]
-    fn pdf_to_src_rewrite() {
-        let out = pdf_to_src("https://arxiv.org/pdf/2204.12985v4");
-        assert!(out.contains("/src/"));
-        assert!(!out.contains("/pdf/"));
     }
 
     #[test]
@@ -385,6 +368,10 @@ mod tests {
         );
         // Not an arXiv /pdf/ link.
         assert_eq!(gcs_pdf_url("https://example.com/foo.pdf"), None);
+    }
+
+    fn extract_source(tarpath: &Path) -> String {
+        extract_capped(tarpath, MAX_DECOMPRESSED_BYTES, MAX_TEX_BYTES).unwrap_or_default()
     }
 
     // -- what extract_source strips -----------------------------------------

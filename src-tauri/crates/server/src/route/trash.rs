@@ -56,6 +56,7 @@ fn trashed_project(st: &Host) -> i64 {
                 description: String::new(),
                 color: None,
                 tags: vec![],
+                now: Default::default(),
             },
         )
         .unwrap();
@@ -112,6 +113,7 @@ async fn active_project_is_rejected_by_both_trash_endpoints() {
                 description: String::new(),
                 color: None,
                 tags: vec![],
+                now: Default::default(),
             },
         )
         .unwrap()
@@ -141,6 +143,7 @@ async fn force_skips_the_trash_guard() {
                 description: String::new(),
                 color: None,
                 tags: vec![],
+                now: Default::default(),
             },
         )
         .unwrap()

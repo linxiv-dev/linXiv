@@ -14,5 +14,5 @@ CREATE TABLE IF NOT EXISTS RSS_PAPER_ROOTS (
     UPDATED_AT   TIMESTAMP NOT NULL DEFAULT (datetime('now'))
 );
 
--- Every feed GET scans for 'DOI' rows (queries::rss::blocked_source_ids).
+-- Every feed GET scans for 'DOI' rows (queries::rss::BlockedRoots).
 CREATE INDEX IF NOT EXISTS IDX_RSS_PAPER_ROOTS_REMOVAL_TYPE ON RSS_PAPER_ROOTS(REMOVAL_TYPE);

@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS RSS_PAPER(
     FOREIGN KEY (SOURCE_FK) REFERENCES RSS_PAPER_ROOTS(SOURCE_FK) ON DELETE CASCADE
 );
 
--- Every feed GET scans for 'VER' rows (queries::rss::dismissed_versions).
+-- Every feed GET scans for 'VER' rows (queries::rss::DismissedVersions).
 CREATE INDEX IF NOT EXISTS IDX_RSS_PAPER_REMOVAL_TYPE ON RSS_PAPER(REMOVAL_TYPE);
 
 -- Unindexed FK child columns force a full table scan per parent delete (SQLite

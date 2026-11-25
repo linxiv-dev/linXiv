@@ -60,6 +60,19 @@ pub fn get_all_versions(conn: &Connection, source_id: &str) -> Result<Vec<PaperD
     PaperVersions { source_id }.rows(conn)
 }
 
+pub fn create_author(
+    conn: &Connection,
+    full_name: &str,
+    first_name: Option<&str>,
+    last_name: Option<&str>,
+    orcid: Option<&str>,
+) -> Result<i64> {
+    let sql = "INSERT INTO AUTHOR (AUTHOR_FULL_NAME, AUTHOR_FIRST, AUTHOR_LAST, AUTHOR_ORCID)
+               VALUES (?, ?, ?, ?)";
+    conn.execute(sql, (full_name, first_name, last_name, orcid))?;
+    Ok(conn.last_insert_rowid())
+}
+
 /// The stored status; "" without a row, which is unread.
 pub fn reading_status(conn: &Connection, project_fk: i64, source_fk: i64) -> String {
     let sql = "SELECT COALESCE(MAX(STATUS), '') FROM PAPER_TO_READING

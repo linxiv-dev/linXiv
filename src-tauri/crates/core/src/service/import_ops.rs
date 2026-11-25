@@ -14,7 +14,7 @@ use crate::models::{OkReceipt, PaperDetails};
 use crate::op::{register_op, FileIn, Host, Op};
 use crate::recognize::recognize;
 use crate::service::export_import::{self, ImportPreview, ImportedProject, OnConflict};
-use crate::service::paper::{self, pdf_on_disk_name, PaperRef};
+use crate::service::paper::{self, pdf_on_disk_name};
 use crate::service::paper_import::{self, BibtexImportReceipt, PaperImportResult};
 use crate::service::{files, project};
 
@@ -50,8 +50,7 @@ async fn attach(host: Host, p: PdfAttach) -> Result<OkReceipt> {
     let pdf_dir = host.pdf_dir.clone();
     host.blocking(move |conn| {
         let sid = p.source_id;
-        let found = paper::get(conn, &PaperRef::source(sid.clone()))?
-            .ok_or_else(|| CoreError::PaperNotFound(sid.clone()))?;
+        let found = paper::get_required(conn, &sid)?;
         if !content.starts_with(b"%PDF") {
             return Err(CoreError::BadRequest("Not a valid PDF".into()));
         }
@@ -132,11 +131,10 @@ async fn import_pdf_url(host: Host, p: PdfImportUrl) -> Result<PaperImportResult
     // A fresh path: the downloader skips a file that already exists.
     let tmp = tempfile::Builder::new()
         .prefix("linxiv_urlpdf_")
-        .tempdir()
-        .map_err(|e| CoreError::Internal(e.to_string()))?;
+        .tempdir()?;
     let dest = tmp.path().join("download.pdf");
     crate::sources::download::download_pdf(&dest, url, remaining).await?;
-    let content = std::fs::read(&dest).map_err(|e| CoreError::Internal(e.to_string()))?;
+    let content = std::fs::read(&dest)?;
     if !content.starts_with(b"%PDF") {
         return Err(CoreError::BadRequest("URL did not return a PDF".into()));
     }

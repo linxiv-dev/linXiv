@@ -12,22 +12,18 @@ use crate::error::{CoreError, Result};
 use crate::models::{
     AuthorMergeResponse, AuthorWithCount, AuthorWithPapers, BasicAuthorDetails, OkReceipt,
 };
-use crate::op::{register_op, Op};
+use crate::op::{not_found, register_op, Op};
 use crate::service::paper::{self, PaperRef};
 use crate::storage::queries::author as store;
 use crate::storage::query::DbStatement;
 
 pub use store::{merge_authors as merge, paper_author_orcids};
-use store::{PapersOfAuthor, SharingName, SharingOrcid};
-
-fn not_found(author_id: i64) -> CoreError {
-    CoreError::NotFound(format!("Author {author_id} not found"))
-}
+use store::{LinkedPapers, PapersOfAuthor, SharingName, SharingOrcid};
 
 fn require(conn: &Connection, author_id: i64) -> Result<()> {
     store::get_author(conn, author_id)?
         .map(|_| ())
-        .ok_or_else(|| not_found(author_id))
+        .ok_or_else(|| not_found("author", &author_id))
 }
 
 /// Authors with their active-paper counts.
@@ -71,7 +67,15 @@ pub struct AuthorGet {
 }
 
 fn detail(conn: &Connection, author_id: i64) -> Result<AuthorWithPapers> {
-    get_with_papers(conn, author_id)?.ok_or_else(|| not_found(author_id))
+    let base =
+        store::get_author(conn, author_id)?.ok_or_else(|| not_found("author", &author_id))?;
+    let author_fk = author_id;
+    let papers = PapersOfAuthor { author_fk }.rows(conn)?;
+    Ok(AuthorWithPapers {
+        base,
+        paper_count: papers.len(),
+        papers,
+    })
 }
 
 /// Likely duplicates of an author: same ORCID, then same full name (case-insensitive).
@@ -167,7 +171,10 @@ pub struct AuthorDelete {
 
 /// `Conflict` while the author is linked to papers.
 fn unlinked(conn: &Connection, author_id: i64) -> Result<()> {
-    match store::count_paper_links(conn, author_id)? {
+    let links = LinkedPapers {
+        author_fk: author_id,
+    };
+    match links.scalar(conn)?.unwrap_or(0) {
         0 => Ok(()),
         links => Err(CoreError::Conflict(format!(
             "Author is linked to {links} paper(s); unlink before deleting."
@@ -208,7 +215,7 @@ fn require_both(conn: &Connection, author_id: i64, paper_id: i64) -> Result<()> 
     require(conn, author_id)?;
     paper::get(conn, &PaperRef::Id(paper_id))?
         .map(|_| ())
-        .ok_or_else(|| CoreError::NotFound(format!("Paper {paper_id} not found")))
+        .ok_or_else(|| not_found("paper", &paper_id))
 }
 
 /// Attach one paper to an author without merging authors; relinking is a no-op.
@@ -260,28 +267,12 @@ pub struct MergeCandidates {
     pub author_id: i64,
 }
 
-// ── derived reads ───────────────────────────────────────────────────────────
-
-/// The author-detail composite (`AuthorWithPapers`) all three surfaces emit:
-/// base fields + `paper_count` + `papers` previews. `Ok(None)` if absent.
-pub fn get_with_papers(conn: &Connection, author_fk: i64) -> Result<Option<AuthorWithPapers>> {
-    let Some(base) = store::get_author(conn, author_fk)? else {
-        return Ok(None);
-    };
-    let papers = PapersOfAuthor { author_fk }.rows(conn)?;
-    Ok(Some(AuthorWithPapers {
-        base,
-        paper_count: papers.len(),
-        papers,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::store::{count_paper_links, create_author, get_author};
+    use super::store::get_author;
     use super::*;
     use crate::op::Job;
-    use crate::test_support::db;
+    use crate::test_support::{create_author, db};
     use rusqlite::params;
 
     fn delete(conn: &mut Connection, author_id: i64) -> Result<serde_json::Value> {
@@ -415,7 +406,10 @@ mod tests {
 
         // Bob now covers both paper roots, with exactly one link row per paper
         // (the shared paper did not double-link).
-        assert_eq!(count_paper_links(&conn, bob).unwrap(), 2);
+        assert_eq!(
+            LinkedPapers { author_fk: bob }.scalar(&conn).unwrap(),
+            Some(2)
+        );
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM PAPER_TO_AUTHOR WHERE AUTHOR_FK = ?",
@@ -432,7 +426,10 @@ mod tests {
         let conn = db();
         let (pid, bob, _alice) = seed(&conn);
 
-        assert_eq!(count_paper_links(&conn, bob).unwrap(), 1);
+        assert_eq!(
+            LinkedPapers { author_fk: bob }.scalar(&conn).unwrap(),
+            Some(1)
+        );
 
         let prev = (PapersOfAuthor { author_fk: bob }).rows(&conn).unwrap();
         assert_eq!(prev.len(), 1);
@@ -445,7 +442,10 @@ mod tests {
 
         // unlink drops the link + one paper author
         unlink(&conn, bob, pid);
-        assert_eq!(count_paper_links(&conn, bob).unwrap(), 0);
+        assert_eq!(
+            LinkedPapers { author_fk: bob }.scalar(&conn).unwrap(),
+            Some(0)
+        );
         assert_eq!(link_count(&conn, pid), 1);
     }
 
@@ -454,7 +454,7 @@ mod tests {
     fn author_with_papers_wire_shape() {
         let conn = db();
         let (_pid, bob, _alice) = seed(&conn);
-        let v = serde_json::to_value(get_with_papers(&conn, bob).unwrap().unwrap()).unwrap();
+        let v = serde_json::to_value(detail(&conn, bob).unwrap()).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
@@ -470,7 +470,7 @@ mod tests {
         );
         assert_eq!(v["paper_count"], 1);
         assert_eq!(v["papers"][0]["source_id"], "arxiv:1");
-        assert!(get_with_papers(&conn, 99_999).unwrap().is_none());
+        assert_eq!(detail(&conn, 99_999).unwrap_err().http_status(), 404);
     }
 
     #[test]

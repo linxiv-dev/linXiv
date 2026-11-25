@@ -227,9 +227,11 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
     })
 }
 
-/// `(paper SOURCE_FK -> its authors in author order, every distinct author)`.
-/// A person listed twice on one paper appears once, so one edge per pair.
+/// SOURCE_FK -> its authors, in author order.
 type AuthorsByPaper = HashMap<i64, Vec<GraphAuthor>>;
+
+/// Each paper's authors, and every distinct author. A person listed twice on one
+/// paper appears once, so one edge per pair.
 fn author_rows(
     conn: &Connection,
     exclude_single_authors: bool,
@@ -635,6 +637,7 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec!["ml".into(), READING_LIST_TAG.into()],
+                now: Default::default(),
             },
         )
         .unwrap();
@@ -646,6 +649,7 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec![],
+                now: Default::default(),
             },
         )
         .unwrap();

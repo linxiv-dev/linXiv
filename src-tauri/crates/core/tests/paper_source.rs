@@ -2,24 +2,21 @@
 //! paths exercised here refuse input *before* any request goes out.
 
 use linxiv_core::error::CoreError;
-use linxiv_core::sources::{arxiv, openalex, Ctx};
-
-fn cx() -> Ctx {
-    Ctx {
-        data_dir: std::env::temp_dir(),
-        mailto: Some("me@example.org".into()),
-    }
-}
+use linxiv_core::sources::Env;
 
 /// Each Provider module, on a path that refuses before it opens a socket —
 /// proof the input validation sits in front of the network call.
 #[tokio::test]
 async fn provider_modules_refuse_bad_input_without_leaving_the_process() {
-    let err = arxiv::fetch_by_id(cx(), "arxiv:".into()).await.unwrap_err();
+    let env = Env {
+        data_dir: std::env::temp_dir(),
+        mailto: |_| "me@example.org".into(),
+    };
+    let fetch = |source: &str, id| env.fetch(source.parse().unwrap(), id);
+
+    let err = fetch("arxiv", "arxiv:").await.unwrap_err();
     assert!(matches!(err, CoreError::Validation(_)), "got {err}");
 
-    let err = openalex::fetch_by_id(cx(), "openalex:not-a-work".into())
-        .await
-        .unwrap_err();
+    let err = fetch("openalex", "openalex:not-a-work").await.unwrap_err();
     assert!(matches!(err, CoreError::BadRequest(_)), "got {err}");
 }

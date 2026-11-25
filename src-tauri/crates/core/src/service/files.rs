@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use junc_opt::FromRow;
+
 use crate::error::{CoreError, Result};
 
 /// Writes `path` whole (with its directory): a temp sibling is renamed over it. The
@@ -138,17 +140,6 @@ pub fn remove_pdf_counted(path: &Path) {
     }
 }
 
-/// Remove `path` when it is a file inside `pdf_dir`; a user's own PDF elsewhere stays.
-pub fn remove_managed_pdf(pdf_dir: &Path, path: &Path) {
-    let inside = match (pdf_dir.canonicalize(), path.canonicalize()) {
-        (Ok(dir), Ok(file)) => file.starts_with(dir),
-        _ => false,
-    };
-    if inside {
-        remove_pdf_counted(path);
-    }
-}
-
 /// Rename a managed PDF, moving its cache entry under ONE lock acquisition so a
 /// concurrent quota check never sees the forgotten-but-not-yet-recorded gap. Size
 /// is re-stat'd post-rename, falling back to the old cached size. Keyed by the
@@ -182,11 +173,6 @@ pub fn rename_pdf_counted(pdf_dir: &Path, from: &Path, to: &Path) -> std::io::Re
     Ok(())
 }
 
-/// `pdf_storage_bytes` in MB.
-pub fn pdf_storage_mb(pdf_dir: &Path) -> f64 {
-    pdf_storage_bytes(pdf_dir) as f64 / (1024.0 * 1024.0)
-}
-
 /// `pdf list` reply.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct SavedPdfListing {
@@ -204,42 +190,32 @@ pub struct DeletedPdf {
 }
 
 /// One row of the saved-PDF list — paper identity plus on-disk file size.
-#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("latest_papers")]
 pub struct SavedPdf {
     pub source_id: String,
     pub source_fk: i64,
     pub title: String,
     /// The paper's latest version, from `PdfList`.
     pub version: i64,
+    #[skip]
     pub size_bytes: u64,
+    #[serde(skip)]
+    pub pdf_path: Option<String>,
 }
 
 /// Saved-PDF listing rows from `PdfList` output: stat each paper's
 /// on-disk PDF (dropping rows whose file is missing), sorted size desc then source_id
 /// asc. Uncapped; `pdf list` takes an optional limit.
-pub fn saved_pdf_sizes(pdf_dir: &Path, papers: Vec<crate::models::PaperDetails>) -> Vec<SavedPdf> {
-    let mut out: Vec<SavedPdf> = Vec::new();
-    for p in papers {
-        let Some(path) = pdf_path(pdf_dir, &p.source_id, p.version, p.pdf_path.as_deref()) else {
-            continue;
-        };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        out.push(SavedPdf {
-            source_id: p.source_id,
-            source_fk: p.source_fk,
-            title: p.title,
-            version: p.version,
-            size_bytes: meta.len(),
-        });
-    }
-    out.sort_by(|a, b| {
-        b.size_bytes
-            .cmp(&a.size_bytes)
-            .then_with(|| a.source_id.cmp(&b.source_id))
+pub fn saved_pdf_sizes(pdf_dir: &Path, mut pdfs: Vec<SavedPdf>) -> Vec<SavedPdf> {
+    pdfs.retain_mut(|p| {
+        let path = pdf_path(pdf_dir, &p.source_id, p.version, p.pdf_path.as_deref());
+        let meta = path.and_then(|path| std::fs::metadata(path).ok());
+        p.size_bytes = meta.as_ref().map_or(0, |m| m.len());
+        meta.is_some()
     });
-    out
+    pdfs.sort_by(|a, b| (b.size_bytes, &a.source_id).cmp(&(a.size_bytes, &b.source_id)));
+    pdfs
 }
 
 /// SECURITY BOUNDARY: deletes `path` only if it resolves inside the managed `pdf_dir`.
@@ -396,22 +372,21 @@ mod tests {
     }
 
     #[test]
-    fn pdf_storage_mb_sums_only_pdfs() {
+    fn pdf_storage_bytes_sums_only_pdfs() {
         let dir = tempfile::tempdir().unwrap();
         let pdf_dir = dir.path();
 
-        // Missing dir → 0.0.
-        assert_eq!(pdf_storage_mb(&pdf_dir.join("nope")), 0.0);
+        // Missing dir → 0.
+        assert_eq!(pdf_storage_bytes(&pdf_dir.join("nope")), 0);
 
-        // Empty dir → 0.0 (own dir: the total is cached per dir on first read).
-        assert_eq!(pdf_storage_mb(tempfile::tempdir().unwrap().path()), 0.0);
+        // Empty dir → 0 (own dir: the total is cached per dir on first read).
+        assert_eq!(pdf_storage_bytes(tempfile::tempdir().unwrap().path()), 0);
 
         // 1 + 0.5 MiB of pdf, plus a non-pdf that must be ignored.
         write_pdf(pdf_dir, "a v1.pdf", 1024 * 1024);
         write_pdf(pdf_dir, "bv1.pdf", 512 * 1024);
         write_pdf(pdf_dir, "notes.txt", 9_000_000);
-        let mb = pdf_storage_mb(pdf_dir);
-        assert!((mb - 1.5).abs() < 1e-9, "expected ~1.5 MB, got {mb}");
+        assert_eq!(pdf_storage_bytes(pdf_dir), 1536 * 1024);
     }
 
     /// The cached total walks once, then tracks the service add/delete seams

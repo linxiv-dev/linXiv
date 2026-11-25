@@ -98,25 +98,23 @@ pub fn export_project(
     pdf_dir: &Path,
 ) -> Result<PathBuf> {
     let (manifest, pdf_files) = build_manifest(conn, project_fk, include_pdfs, pdf_dir)?;
-    let manifest_json =
-        serde_json::to_string_pretty(&manifest).map_err(|e| CoreError::Internal(e.to_string()))?;
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
     let dest = dest_path.with_extension("lxproj");
 
-    let file = std::fs::File::create(&dest).map_err(|e| CoreError::Internal(e.to_string()))?;
+    let file = std::fs::File::create(&dest)?;
     let mut zw = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
 
     let zerr = |e: zip::result::ZipError| CoreError::Internal(e.to_string());
-    let werr = |e: std::io::Error| CoreError::Internal(e.to_string());
 
     zw.start_file("manifest.json", opts).map_err(zerr)?;
-    zw.write_all(manifest_json.as_bytes()).map_err(werr)?;
+    zw.write_all(manifest_json.as_bytes())?;
 
     for (archive_name, local_path) in &pdf_files {
-        let bytes = std::fs::read(local_path).map_err(werr)?;
+        let bytes = std::fs::read(local_path)?;
         zw.start_file(archive_name.as_str(), opts).map_err(zerr)?;
-        zw.write_all(&bytes).map_err(werr)?;
+        zw.write_all(&bytes)?;
     }
     zw.finish().map_err(zerr)?;
     Ok(dest)

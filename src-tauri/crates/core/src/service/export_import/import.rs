@@ -64,6 +64,7 @@ pub fn commit_from_manifest(
             description: manifest.project.description.clone(),
             color,
             tags: manifest.project.tags.clone(),
+            now: Now,
         },
     )?;
     match commit_body(conn, project_fk, manifest, pdfs, on_conflict, pdf_dir) {
@@ -173,7 +174,7 @@ pub(super) fn import_pdfs(
     if pdfs.is_empty() {
         return Ok(skipped);
     }
-    std::fs::create_dir_all(pdf_dir).map_err(|e| CoreError::Internal(e.to_string()))?;
+    std::fs::create_dir_all(pdf_dir)?;
 
     let known: HashSet<&str> = source_ids.iter().map(String::as_str).collect();
     for entry in pdfs {
@@ -192,7 +193,7 @@ pub(super) fn import_pdfs(
             .next()
             .unwrap_or(&entry.archive_name);
         let dest = pdf_dir.join(basename);
-        std::fs::write(&dest, &entry.bytes).map_err(|e| CoreError::Internal(e.to_string()))?;
+        std::fs::write(&dest, &entry.bytes)?;
         crate::service::files::note_pdf_written(&dest, entry.bytes.len() as u64);
         let dest_str = dest.to_string_lossy().to_string();
 
@@ -306,9 +307,7 @@ pub fn commit_import(
             .into_owned();
         if name.starts_with("pdfs/") && name.ends_with(".pdf") {
             let mut bytes = Vec::new();
-            entry
-                .read_to_end(&mut bytes)
-                .map_err(|e| CoreError::Internal(e.to_string()))?;
+            entry.read_to_end(&mut bytes)?;
             pdfs.push(ArchivePdf {
                 archive_name: name,
                 bytes,

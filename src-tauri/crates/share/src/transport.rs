@@ -129,15 +129,10 @@ pub struct ShareNode {
 }
 
 impl ShareNode {
-    /// Production node: iroh n0 defaults (relay + discovery). Serves only
-    /// `share_dir`; `p2p_dir` holds the key files + keyhive/beelay state.
-    pub async fn bind(share_dir: impl Into<PathBuf>, p2p_dir: &Path) -> Result<Self> {
-        Self::bind_inner(share_dir.into(), p2p_dir, false, None, None).await
-    }
-
-    /// Like [`Self::bind`]; `Some(dek)` AEAD-wraps the at-rest key files under the
+    /// Production node. Serves only `share_dir`; `p2p_dir` holds the key files +
+    /// keyhive/beelay state. `Some(dek)` AEAD-wraps the at-rest key files under the
     /// 32-byte DEK (legacy plaintext migrates once), `None` keeps plaintext.
-    /// `relay` swaps in a self-hosted relay; `None` keeps n0 defaults.
+    /// `relay` swaps in a self-hosted relay; `None` keeps n0 defaults (relay + discovery).
     #[cfg(feature = "sync-beelay")]
     pub async fn bind_with_dek(
         share_dir: impl Into<PathBuf>,
@@ -1392,9 +1387,9 @@ impl ShareNode {
 }
 
 // ── distributed admin metadata (co-admin spec) ──────────────────────────────
-// Two root props ride the e2ee doc BESIDE the SharedProject fields (a struct
-// reconcile only touches its own keys, pinned by lib.rs tests), so membership
-// metadata syncs to every member through the ordinary beelay path:
+// Root props ride the e2ee doc BESIDE the SharedProject fields (a struct
+// reconcile only touches its own keys), so membership metadata syncs to every
+// member through the ordinary beelay path:
 //  - `admin_member`: THE ADMIN's member id (hex). An automerge LWW register,
 //    so two concurrent admin transfers converge to exactly one THE ADMIN.
 //  - `member_meta`: the shared roster ([`MemberMeta`]), keyed by member id.

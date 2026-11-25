@@ -15,7 +15,7 @@ use crate::storage::query::DbStatement;
 
 use super::fts::{refresh_fts, UnindexedLineage};
 use super::roots::{DeletedRoot, RootByFk};
-use super::write::{store_tags, NewRepair, Tags, VersionsOfRoot};
+use super::write::{merge_tags, store_tags, NewRepair, Tags, VersionsOfRoot};
 
 #[derive(Select)]
 #[table("PROJECT_TO_PAPER")]
@@ -26,13 +26,14 @@ struct SharedProjectsOf {
     source_fk: i64,
 }
 
+/// A root's versions, ascending: the drift check's unit.
 #[derive(Select)]
 #[table("PAPER")]
 #[columns("VERSION", "PAPER_META.PDF_PATH")]
 #[row((i64, Option<String>))]
 #[order_by("VERSION")]
-struct PdfsOfRoot {
-    source_fk: i64,
+pub(super) struct PdfsOfRoot {
+    pub source_fk: i64,
 }
 
 #[derive(Select)]
@@ -43,17 +44,21 @@ struct TagsOfRoot {
     source_fk: i64,
 }
 
-#[derive(Select)]
-#[table("SEARCH_STATE")]
-#[columns("SAVED_IDS_JSON")]
-#[filter("ID = 1")]
-struct SavedIds;
-
+/// Each id once, where it was first; a list that isn't JSON stays.
 #[derive(Update)]
 #[table("SEARCH_STATE")]
-#[filter("ID = 1")]
-struct NewSavedIds {
-    saved_ids_json: String,
+#[set(
+    "SAVED_IDS_JSON",
+    "(SELECT json_group_array(json(saved) ORDER BY at) FROM (SELECT MIN(key) AS at, \
+     CASE WHEN type = 'text' AND value = :loser THEN json_quote(:winner) \
+     ELSE SAVED_IDS_JSON -> fullkey END AS saved FROM json_each(SAVED_IDS_JSON) GROUP BY saved))"
+)]
+#[filter(
+    "ID = 1 AND CASE WHEN json_valid(SAVED_IDS_JSON) THEN json_type(SAVED_IDS_JSON) = 'array' END"
+)]
+struct RenamedSavedIds<'a> {
+    winner: &'a str,
+    loser: &'a str,
 }
 
 #[derive(Update)]
@@ -190,15 +195,20 @@ pub struct MergePlan {
 
 /// What the merge transaction moved — the DB half of the receipt (the
 /// service adds the file-op counts).
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct MergeStats {
     pub notes_moved: usize,
     pub annotations_moved: usize,
     pub memberships_moved: usize,
+    /// Loser memberships dropped because the winner was already in the project.
     pub memberships_collapsed: usize,
     pub reading_statuses_moved: usize,
+    /// Loser versions the winner lacked, re-keyed under the winner (same
+    /// version numbers).
     pub versions_transplanted: usize,
+    /// Loser versions collapsed into the winner's same-numbered versions.
     pub versions_collapsed: usize,
+    /// Tags the loser carried that the winner didn't (now unioned in).
     pub tags_added: Vec<String>,
 }
 
@@ -233,14 +243,6 @@ fn ensure_loser_not_shared(conn: &Connection, loser_fk: i64, loser_id: &str) -> 
     Ok(())
 }
 
-/// A root's (VERSION, PDF_PATH) rows, ascending — the drift check's unit.
-pub(super) fn version_snapshot(
-    conn: &Connection,
-    source_fk: i64,
-) -> Result<Vec<(i64, Option<String>)>> {
-    PdfsOfRoot { source_fk }.rows(conn)
-}
-
 /// Classify every loser version against the winner's version set. Read-only.
 /// Guards: both roots must exist, be `active`, and be distinct (a trashed root
 /// must be restored first). `pdf_exists` tests the WINNER's stored path only:
@@ -271,8 +273,14 @@ pub fn merge_plan(
 
     // Both roots' version rows: classifies collisions and is the drift
     // baseline the transaction re-checks.
-    let winner_versions = version_snapshot(conn, winner_fk)?;
-    let loser_versions = version_snapshot(conn, loser_fk)?;
+    let winner_versions = PdfsOfRoot {
+        source_fk: winner_fk,
+    }
+    .rows(conn)?;
+    let loser_versions = PdfsOfRoot {
+        source_fk: loser_fk,
+    }
+    .rows(conn)?;
 
     let actions = loser_versions
         .clone()
@@ -344,8 +352,8 @@ pub fn merge_paper_roots(
             }
         }
         ensure_loser_not_shared(tx, loser, &plan.loser_id)?;
-        if version_snapshot(tx, loser)? != plan.loser_snapshot
-            || version_snapshot(tx, winner)? != plan.winner_snapshot
+        if (PdfsOfRoot { source_fk: loser }).rows(tx)? != plan.loser_snapshot
+            || (PdfsOfRoot { source_fk: winner }).rows(tx)? != plan.winner_snapshot
         {
             return Err(CoreError::Conflict(format!(
                 "Paper {:?} or {:?} gained or lost versions (or a PDF was attached) while \
@@ -395,12 +403,8 @@ pub fn merge_paper_roots(
         // duplicate PAPER_TO_TAG rows for one logical tag.
         let tags_of = |source_fk| TagsOfRoot { source_fk }.row(tx);
         let mut merged_tags = tags_of(winner)?.unwrap_or_default().tags;
-        for t in tags_of(loser)?.unwrap_or_default().tags {
-            if !merged_tags.iter().any(|m| m.eq_ignore_ascii_case(&t)) {
-                stats.tags_added.push(t.clone());
-                merged_tags.push(t);
-            }
-        }
+        let loser_tags = tags_of(loser)?.unwrap_or_default().tags;
+        stats.tags_added = merge_tags(&mut merged_tags, &loser_tags, str::eq_ignore_ascii_case);
 
         // Without a path the file was missing on disk, and the stale pointer is
         // cleared.
@@ -465,17 +469,11 @@ pub fn merge_paper_roots(
         // SEARCH_STATE saved-ids (the Search page's "already saved" checkmarks)
         // durably hold source_id strings with no FK: rewrite the loser's id to
         // the winner's so the mark survives the merge instead of dangling.
-        if let Some(json) = SavedIds.scalar::<String>(tx)? {
-            if let Ok(mut ids) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
-                let mut seen = std::collections::HashSet::new();
-                for id in ids.iter_mut().filter(|id| **id == plan.loser_id) {
-                    *id = plan.winner_id.as_str().into();
-                }
-                ids.retain(|id| seen.insert(id.to_string()));
-                let saved_ids_json = serde_json::to_string(&ids)?;
-                NewSavedIds { saved_ids_json }.execute(tx)?;
-            }
+        RenamedSavedIds {
+            winner: &plan.winner_id,
+            loser: &plan.loser_id,
         }
+        .execute(tx)?;
 
         // Ledger trail: the loser id's disappearance is findable afterwards.
         NewRepair {

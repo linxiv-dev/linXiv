@@ -11,7 +11,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParserFactory};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
@@ -329,13 +329,15 @@ impl HostPolicy {
             spacing,
             mirror: None,
             user_agent: http::GENERIC_USER_AGENT,
-            rate_limited: |source, _| {
-                let (label, secs) = (source.label, http::COOLDOWN.as_secs());
-                format!("{label} returned 429, rate limited; retry in {secs}s.")
-            },
+            rate_limited: returned_429,
             blocked: None,
         }
     }
+}
+
+fn returned_429(source: &Source, _: &str) -> String {
+    let (label, secs) = (source.label, http::COOLDOWN.as_secs());
+    format!("{label} returned 429, rate limited; retry in {secs}s.")
 }
 
 /// A refusal of the client: how long to send nothing, and what to tell the user.
@@ -429,12 +431,23 @@ pub struct QueryWord {
     pub text: &'static str,
 }
 
-/// A source's bare id; on the wire `{kind: "<source>_id", value: id}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(into = "FoundIdOut")]
+// A source's bare id; on the wire `{kind: "<source>_id", value: id}`. Not a doc comment: schemars would publish it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(inline)]
 pub struct FoundId {
+    #[serde(rename = "kind", serialize_with = "id_kind")]
+    #[schemars(schema_with = "id_kinds")]
     pub source: SourceName,
+    #[serde(rename = "value")]
     pub id: String,
+}
+
+fn id_kind<S: Serializer>(source: &SourceName, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(&source.id_kind())
+}
+
+fn id_kinds(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "string", "enum": FoundId::kinds() })
 }
 
 impl FoundId {
@@ -449,41 +462,6 @@ impl FoundId {
 
     fn kinds() -> Vec<String> {
         ids().map(|(s, _)| s.id_kind()).collect()
-    }
-}
-
-#[derive(Serialize)]
-struct FoundIdOut {
-    kind: String,
-    value: String,
-}
-
-impl From<FoundId> for FoundIdOut {
-    fn from(found: FoundId) -> Self {
-        let kind = found.source.id_kind();
-        FoundIdOut {
-            kind,
-            value: found.id,
-        }
-    }
-}
-
-impl JsonSchema for FoundId {
-    fn inline_schema() -> bool {
-        true
-    }
-    fn schema_name() -> Cow<'static, str> {
-        "FoundId".into()
-    }
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "type": "object",
-            "properties": {
-                "kind": { "type": "string", "enum": Self::kinds() },
-                "value": { "type": "string" },
-            },
-            "required": ["kind", "value"],
-        })
     }
 }
 

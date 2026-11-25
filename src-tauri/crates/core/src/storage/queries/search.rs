@@ -49,7 +49,15 @@ pub fn match_expr(raw: &str) -> String {
             tok.push(next);
             chars.next();
         }
-        match_expr_helper(&mut out, &tok);
+        // AND/OR/NOT are FTS5 operators, kept only after a term.
+        let prefix = tok.ends_with('*');
+        let body = tok.strip_suffix('*').unwrap_or(&tok);
+        if prefix || !matches!(body, "AND" | "OR" | "NOT") {
+            push_term(&mut out, body, prefix);
+        } else if !out.is_empty() && !is_operator(out.last()) {
+            // Two operators in a row (or a leading one) is a syntax error.
+            out.push(body.to_string());
+        }
     }
     if is_operator(out.last()) {
         out.pop();
@@ -58,21 +66,6 @@ pub fn match_expr(raw: &str) -> String {
         return "\"\"".to_string();
     }
     out.join(" ")
-}
-
-/// Classifies one raw token as an FTS5 operator (AND/OR/NOT, kept only after
-/// a term) or a term/prefix (via `push_term`).
-fn match_expr_helper(out: &mut Vec<String>, tok: &str) {
-    let prefix = tok.ends_with('*');
-    let body = tok.strip_suffix('*').unwrap_or(tok);
-    if !prefix && matches!(body, "AND" | "OR" | "NOT") {
-        // Two operators in a row (or a leading one) is a syntax error.
-        if !out.is_empty() && !is_operator(out.last()) {
-            out.push(body.to_string());
-        }
-    } else {
-        push_term(out, body, prefix);
-    }
 }
 
 fn is_operator(tok: Option<&String>) -> bool {

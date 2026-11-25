@@ -11,7 +11,7 @@ use crate::storage::query::{DbCommand, DbStatement};
 /// Multi-project filter (any combination of fields).
 #[derive(Debug, Clone, Default, Select)]
 #[dynamic]
-#[table("PROJECT")]
+#[table("project_lists")]
 #[row(ProjectDetails)]
 pub struct Projects {
     #[column("PROJECT_FK")]
@@ -20,7 +20,7 @@ pub struct Projects {
 }
 
 #[derive(Select)]
-#[table("PROJECT")]
+#[table("project_lists")]
 #[row(ProjectDetails)]
 struct ProjectById {
     project_fk: i64,
@@ -29,8 +29,8 @@ struct ProjectById {
 #[derive(Select)]
 #[table("PROJECT")]
 #[columns("STATUS")]
-struct StatusOf {
-    project_fk: i64,
+pub struct StatusOf {
+    pub project_fk: i64,
 }
 
 #[derive(Select)]
@@ -67,18 +67,6 @@ struct ActivePapers {
 }
 
 #[derive(Insert)]
-#[table("PROJECT")]
-#[set("STATUS", "'active'")]
-#[set("CREATED_AT", ":now")]
-#[set("UPDATED_AT", ":now")]
-pub struct NewProject<'a> {
-    pub name: &'a str,
-    pub description: &'a str,
-    pub color: Option<i32>,
-    pub now: Now,
-}
-
-#[derive(Insert)]
 #[table("PROJECT_TO_PAPER")]
 #[or_ignore]
 struct NewMember {
@@ -100,14 +88,15 @@ struct NewShareId<'a> {
 #[table("PROJECT")]
 #[set("SHARE_ID", "NULL")]
 #[filter("(STATUS = 'deleted') = :trashed")]
-struct ReleasedShareId<'a> {
+pub struct ReleasedShareId<'a> {
     #[key]
-    share_id: &'a str,
-    trashed: bool,
+    pub share_id: &'a str,
+    pub trashed: bool,
 }
 
-/// `None` keeps a column; `status` is a new one.
-#[derive(Update)]
+/// `None` keeps a column, and `recolored` writes `color`, `None` clearing it; `status`
+/// is a new one.
+#[derive(Default, Update)]
 #[table("PROJECT")]
 #[set("NAME", "COALESCE(:name, NAME)")]
 #[set("DESCRIPTION", "COALESCE(:description, DESCRIPTION)")]
@@ -131,7 +120,7 @@ pub struct ChangedProject<'a> {
 
 #[derive(Delete)]
 #[table("PROJECT_TO_PAPER")]
-pub(super) struct RemovedMembers<'a> {
+pub struct RemovedMembers<'a> {
     #[column("PROJECT_FK")]
     pub project_fks: &'a [i64],
     #[column("SOURCE_FK")]
@@ -209,26 +198,6 @@ pub fn release_share_id(conn: &Connection, share_id: &str) -> Result<usize> {
     ReleasedShareId { share_id, trashed }.execute(conn)
 }
 
-/// Clear SHARE_ID from any trashed (STATUS = 'deleted') holder of this share_id.
-pub fn release_share_id_from_deleted(conn: &Connection, share_id: &str) -> Result<usize> {
-    let trashed = true;
-    ReleasedShareId { share_id, trashed }.execute(conn)
-}
-
-/// The second values by their first, in order.
-fn grouped(pairs: Vec<(i64, i64)>) -> HashMap<i64, Vec<i64>> {
-    let mut by_key: HashMap<i64, Vec<i64>> = HashMap::new();
-    for (key, value) in pairs {
-        by_key.entry(key).or_default().push(value);
-    }
-    by_key
-}
-
-/// `None` when the project is absent.
-pub fn project_status(conn: &Connection, project_fk: i64) -> Result<Option<Status>> {
-    StatusOf { project_fk }.scalar(conn)
-}
-
 /// How many active papers a project has, `None` when it is absent.
 pub fn active_paper_count(conn: &Connection, project_fk: i64) -> Result<Option<usize>> {
     let count = ActivePapers { project_fk }.scalar::<i64>(conn)?;
@@ -255,16 +224,6 @@ pub fn add_papers(conn: &Connection, project_fk: i64, source_fks: &[i64]) -> Res
     Ok(())
 }
 
-/// Incremental remove.
-pub fn remove_papers(conn: &Connection, project_fk: i64, source_fks: &[i64]) -> Result<()> {
-    RemovedMembers {
-        project_fks: &[project_fk],
-        source_fks,
-    }
-    .execute(conn)?;
-    Ok(())
-}
-
 /// PROJECT_FKs of every project containing this paper — any status, unfiltered.
 pub fn get_paper_project_fks(conn: &Connection, source_fk: i64) -> Result<Vec<i64>> {
     Ok(project_fks_by_source_fk(conn, &[source_fk])?
@@ -280,7 +239,11 @@ pub fn project_fks_by_source_fk(
     conn: &Connection,
     source_fks: &[i64],
 ) -> Result<HashMap<i64, Vec<i64>>> {
-    Ok(grouped(Memberships { source_fks }.rows(conn)?))
+    let mut by_paper: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (source_fk, project_fk) in (Memberships { source_fks }).rows(conn)? {
+        by_paper.entry(source_fk).or_default().push(project_fk);
+    }
+    Ok(by_paper)
 }
 
 /// Remove a paper from every project (select-then-delete, transactional);
@@ -332,10 +295,11 @@ mod tests {
     }
 
     fn insert_project(conn: &Connection, name: &str, color: Option<i32>) -> i64 {
-        let project = NewProject {
-            name,
-            description: "d",
+        let project = crate::models::ProjectIn {
+            name: name.into(),
+            description: "d".into(),
             color,
+            tags: vec![],
             now: Now,
         };
         project.execute(conn).unwrap();
@@ -422,7 +386,12 @@ mod tests {
             get_project(&conn, id).unwrap().unwrap().source_fks,
             vec![10, 11]
         );
-        remove_papers(&conn, id, &[11]).unwrap();
+        RemovedMembers {
+            project_fks: &[id],
+            source_fks: &[11],
+        }
+        .execute(&conn)
+        .unwrap();
         assert_eq!(
             get_project(&conn, id).unwrap().unwrap().source_fks,
             vec![10]
@@ -540,7 +509,12 @@ mod tests {
         assert_eq!(reading_status(&conn, 1, 10), "read");
 
         // removing the paper from the project cascades to drop its reading row.
-        remove_papers(&conn, 1, &[10]).unwrap();
+        RemovedMembers {
+            project_fks: &[1],
+            source_fks: &[10],
+        }
+        .execute(&conn)
+        .unwrap();
         assert_eq!(reading_status(&conn, 1, 10), "");
 
         // re-adding it starts fresh — the cascade left nothing to resurrect.

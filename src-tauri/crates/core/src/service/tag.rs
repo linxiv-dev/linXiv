@@ -1,5 +1,4 @@
-//! tag service — lookup seam (D17): the `Tag` query object is the ONE lookup form.
-//! Ops that are one statement carry it; the rest is in `storage::queries::tag`.
+//! tag service. Ops that are one statement carry it; the rest is in `storage::queries::tag`.
 
 use clap::Args;
 use junc_opt::{FromRow, Insert, Select};
@@ -10,7 +9,7 @@ use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::models::{PaperDetails, ProjectOut, TagDetails};
-use crate::op::{register_op, Op};
+use crate::op::{not_found, register_op, Op};
 use crate::service::paper::{self, GivenId};
 use crate::storage::db::list_from_sql;
 use crate::storage::queries::tag as q;
@@ -93,7 +92,7 @@ pub struct TagLabel {
 }
 
 #[derive(Select)]
-#[table("PROJECT")]
+#[table("project_lists")]
 #[row(ProjectOut)]
 #[filter("STATUS = 'active'")]
 struct ActiveProjects {
@@ -132,7 +131,7 @@ pub struct TagGet {
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/tags/{tag_id}", run = match q::delete_tag(conn, p.tag_id)? {
          true => Ok(DeletedTag { deleted_tag_id: p.tag_id, deleted: p.tag_id }),
-         false => Err(CoreError::NotFound(format!("Tag {} not found", p.tag_id))),
+         false => Err(not_found("tag", &p.tag_id)),
      }, remote = Write, alias(mcp = delete_tag))]
 pub struct TagDelete {
     /// Numeric tag id.
@@ -189,65 +188,25 @@ pub struct PaperTagRemove {
 
 /// Trimmed, blanks dropped, case-deduped; nothing left is a validation error.
 pub(crate) fn clean_tags(tags: &[String]) -> Result<Vec<String>> {
-    let mut seen = std::collections::HashSet::new();
-    let tags: Vec<String> = tags
-        .iter()
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
-        .map(str::to_string)
-        .collect();
+    let tags = q::normalize_tags(tags);
     if tags.is_empty() {
         return Err(CoreError::Validation("tags must not be empty".into()));
     }
     Ok(tags)
 }
 
-/// Single-tag lookup. Resolution order: tag_id -> label.
-#[derive(Debug, Default, Clone)]
-pub struct Tag {
-    pub tag_id: Option<i64>,
-    pub label: Option<String>,
-}
-
-/// Resolve a single tag. tag_id wins; else a case-insensitive label match
-/// returns a sentinel `tag_id = -1` row. `None` when nothing matches.
-pub fn get(conn: &Connection, tag: &Tag) -> Result<Option<TagDetails>> {
-    if let Some(id) = tag.tag_id {
-        return q::get_tag(conn, id);
-    }
-    if let Some(label) = &tag.label {
-        // NOCASE is ASCII in sqlite default collation — same fold as eq_ignore_ascii_case.
-        return Ok(
-            q::canonical_tag_label(conn, label)?.map(|existing| TagDetails {
-                tag_id: -1,
-                label: Some(existing),
-            }),
-        );
-    }
-    Ok(None)
-}
-
 /// Canonical label, tagged papers, active tagged projects.
 pub fn detail(conn: &Connection, p: &TagGet) -> Result<TagDetail> {
     let label = p.label.as_str();
-    let canonical = get(
-        conn,
-        &Tag {
-            label: Some(label.to_string()),
-            ..Default::default()
-        },
-    )?
-    .and_then(|t| t.label)
-    .unwrap_or_else(|| label.to_string());
-
+    let canonical = q::VisibleLabel { label }.scalar(conn)?;
     let papers = (crate::service::paper::PapersTagged { label }).rows(conn)?;
 
     // Active-only: PROJECT_TO_TAG rows survive soft-delete.
-    let project_fks = q::project_fks_by_tag(conn, label)?;
+    let project_fks = q::ProjectsTagged { label }.scalars(conn)?;
     let projects = ActiveProjects { project_fks }.rows(conn)?;
 
     Ok(TagDetail {
-        label: canonical,
+        label: canonical.unwrap_or_else(|| label.to_string()),
         papers,
         projects,
     })
@@ -268,52 +227,14 @@ mod tests {
     }
 
     #[test]
-    fn get_by_id_returns_real_row() {
+    fn detail_label_is_the_stored_casing_or_the_queried_one() {
         let conn = seeded();
-        let id = q::tag_fk_for_label(&conn, "Graphs").unwrap();
-        let got = get(
-            &conn,
-            &Tag {
-                tag_id: Some(id),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(got.tag_id, id);
-        assert_eq!(got.label.as_deref(), Some("Graphs"));
-    }
-
-    #[test]
-    fn get_by_label_is_case_insensitive_sentinel() {
-        let conn = seeded();
-        let got = get(
-            &conn,
-            &Tag {
-                label: Some("neural".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(got.tag_id, -1, "label-only path has no TAG_FK");
-        assert_eq!(
-            got.label.as_deref(),
-            Some("Neural"),
-            "returns the stored casing"
-        );
-        // missing label -> None
-        assert!(get(
-            &conn,
-            &Tag {
-                label: Some("nope".into()),
-                ..Default::default()
-            }
-        )
-        .unwrap()
-        .is_none());
-        // empty Tag -> None
-        assert!(get(&conn, &Tag::default()).unwrap().is_none());
+        let of = |label: &str| {
+            let label = label.into();
+            detail(&conn, &TagGet { label }).unwrap().label
+        };
+        assert_eq!(of("neural"), "Neural");
+        assert_eq!(of("nope"), "nope");
     }
 
     #[test]
