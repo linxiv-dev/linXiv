@@ -3,14 +3,14 @@
 //! optionally scoped to a project.
 
 use clap::Args;
-use junc_opt::{Delete, FromRow, Select, Update};
+use junc_opt::{Delete, FromRow, Insert, Select, Update};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::models::{validate_anchor, AnnotationDetails, AnnotationIn};
+use crate::models::{resolve_uuid, validate_anchor, AnnotationDetails};
 use crate::op::{register_op, Op};
 use crate::service::note::scoped_list;
 use crate::service::paper::{self as svc_paper, GivenId};
@@ -19,10 +19,6 @@ use crate::storage::queries::annotation as q;
 use crate::storage::query::{DbCommand, DbStatement};
 
 pub use q::uuid_taken;
-
-fn not_found(annotation_id: i64) -> CoreError {
-    CoreError::NotFound(format!("Annotation {annotation_id} not found"))
-}
 
 scoped_list!(
     AnnotationList,
@@ -44,12 +40,17 @@ pub struct AnnotationGet {
 }
 
 /// Create a PDF highlight on a paper in the library; returns the stored row.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Insert, Args, Clone, Default, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(POST "/api/annotations", run = create_on_paper, remote = Write, alias(mcp = create_annotation))]
+#[table("ANNOTATION")]
+#[row(AnnotationDetails)]
+#[set("CREATED_AT", ":now")]
+#[set("UPDATED_AT", ":now")]
 pub struct AnnotationCreate {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
+    #[skip]
     pub source_id: String,
     /// Opaque highlight anchor JSON ({v,version,page,color,quote,rects}).
     pub anchor: String,
@@ -60,7 +61,20 @@ pub struct AnnotationCreate {
     pub comment: String,
     /// Scope the annotation to this project.
     #[arg(long)]
+    #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
+    /// The paper, when its `source_id` is already resolved.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub source_fk: i64,
+    /// An imported annotation's; [`create`] makes one up without it.
+    #[arg(skip)]
+    #[serde(skip)]
+    #[column("ANNOTATION_UUID")]
+    pub uuid: Option<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub now: Now,
 }
 
 fn create_on_paper(conn: &Connection, p: &AnnotationCreate) -> Result<AnnotationDetails> {
@@ -68,18 +82,13 @@ fn create_on_paper(conn: &Connection, p: &AnnotationCreate) -> Result<Annotation
         return Err(CoreError::Validation("source_id must not be empty".into()));
     }
     let source_fk = svc_paper::resolve_source_fk(conn, &p.source_id)?;
-    let id = create(
+    create(
         conn,
-        &AnnotationIn {
+        &AnnotationCreate {
             source_fk,
-            project_fk: p.project_id,
-            anchor: p.anchor.clone(),
-            comment: p.comment.clone(),
-            uuid: None,
+            ..p.clone()
         },
-    )?;
-    let created = AnnotationGet { annotation_id: id }.row(conn)?;
-    created.ok_or_else(|| not_found(id))
+    )
 }
 
 /// [`AnnotationUpdate`] reply: the updated row plus `updated: true`.
@@ -96,7 +105,7 @@ pub struct UpdatedAnnotation {
 #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(PATCH "/api/annotations/{annotation_id}",
-     run = update(conn, p)?.ok_or_else(|| not_found(p.annotation_id)),
+     check = p.anchor.as_deref().map_or(Ok(()), validate_anchor),
      remote = Write, alias(mcp = update_annotation))]
 #[table("ANNOTATION")]
 #[row(UpdatedAnnotation)]
@@ -141,35 +150,19 @@ pub struct AnnotationDelete {
     pub annotation_id: i64,
 }
 
-/// Insert a new annotation. Returns ANNOTATION_SK. `Validation` if the anchor
-/// is invalid, `ProjectNotFound` if `project_fk` is set and does not exist.
-pub fn create(conn: &Connection, ann: &AnnotationIn) -> Result<i64> {
-    validate_anchor(&ann.anchor).map_err(|m| CoreError::Validation(m.into()))?;
-    if let Some(pid) = ann.project_fk {
-        if crate::storage::queries::project::get_project(conn, pid, false)?.is_none() {
-            return Err(CoreError::ProjectNotFound(pid));
-        }
+/// Insert a new annotation. Returns the created row. `Validation` if the anchor
+/// is invalid, `ProjectNotFound` if `project_id` is set and does not exist.
+pub fn create(conn: &Connection, ann: &AnnotationCreate) -> Result<AnnotationDetails> {
+    validate_anchor(&ann.anchor)?;
+    if let Some(pid) = ann.project_id {
+        crate::service::project::require(conn, pid)?;
     }
-    let uuid: Option<String> = match &ann.uuid {
-        Some(u) => crate::models::resolve_uuid(u, |n| q::uuid_taken(conn, n))?,
-        None => None,
+    let uuid = resolve_uuid(ann.uuid.as_deref(), |n| q::uuid_taken(conn, n))?;
+    let ann = AnnotationCreate {
+        uuid: Some(uuid),
+        ..ann.clone()
     };
-    q::create_annotation(
-        conn,
-        ann.source_fk,
-        ann.project_fk,
-        &ann.anchor,
-        &ann.comment,
-        uuid.as_deref(),
-    )
-}
-
-/// Update the comment, and the anchor when given (validated). `None` if no row matched.
-pub fn update(conn: &Connection, ann: &AnnotationUpdate) -> Result<Option<UpdatedAnnotation>> {
-    if let Some(anchor) = &ann.anchor {
-        validate_anchor(anchor).map_err(|m| CoreError::Validation(m.into()))?;
-    }
-    ann.row(conn)
+    Ok(ann.row(conn)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
 }
 
 #[cfg(test)]
@@ -204,31 +197,28 @@ mod tests {
         let conn = setup();
         let id = create(
             &conn,
-            &AnnotationIn {
+            &AnnotationCreate {
                 source_fk: 1,
                 anchor: ANCHOR.into(),
                 comment: String::new(),
-                project_fk: Some(10),
-                uuid: None,
+                project_id: Some(10),
+                ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .annotation_id;
 
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.comment, "");
         assert_eq!(got.project_id, Some(10));
 
-        assert!(update(
-            &conn,
-            &AnnotationUpdate {
-                now: Now,
-                annotation_id: id,
-                comment: "hello".into(),
-                anchor: None,
-            },
-        )
-        .unwrap()
-        .is_some());
+        let changed = AnnotationUpdate {
+            now: Now,
+            annotation_id: id,
+            comment: "hello".into(),
+            anchor: None,
+        };
+        assert!(changed.row(&conn).unwrap().is_some());
         assert_eq!(get(&conn, id).unwrap().unwrap().comment, "hello");
 
         let gone = AnnotationDelete { annotation_id: id };
@@ -243,30 +233,34 @@ mod tests {
 
         let id1 = create(
             &conn,
-            &AnnotationIn {
+            &AnnotationCreate {
                 source_fk: 1,
                 anchor: ANCHOR.into(),
                 comment: "first".into(),
-                project_fk: Some(10),
+                project_id: Some(10),
                 uuid: Some(fixed_uuid.into()),
+                ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .annotation_id;
 
         let got1 = get(&conn, id1).unwrap().unwrap();
         assert_eq!(got1.uuid, fixed_uuid);
 
         let id2 = create(
             &conn,
-            &AnnotationIn {
+            &AnnotationCreate {
                 source_fk: 1,
                 anchor: ANCHOR.into(),
                 comment: "second".into(),
-                project_fk: Some(10),
+                project_id: Some(10),
                 uuid: Some(fixed_uuid.into()),
+                ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .annotation_id;
 
         let got2 = get(&conn, id2).unwrap().unwrap();
         assert_ne!(got2.uuid, fixed_uuid);
@@ -283,12 +277,13 @@ mod tests {
 
         create(
             &conn,
-            &AnnotationIn {
+            &AnnotationCreate {
                 source_fk: 1,
                 anchor: ANCHOR.into(),
                 comment: String::new(),
-                project_fk: None,
+                project_id: None,
                 uuid: Some(uuid.into()),
+                ..Default::default()
             },
         )
         .unwrap();

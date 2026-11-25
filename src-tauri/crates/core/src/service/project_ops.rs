@@ -16,22 +16,13 @@ use crate::service::paper as svc_paper;
 use crate::service::project::{self as svc};
 use crate::service::tag::clean_tags;
 use crate::service::trash::RestoredProject;
-use crate::storage::db::Now;
+use crate::storage::db::{list_from_sql, Now};
 use crate::storage::queries::project as pq;
 use crate::storage::query::DbStatement;
 
 /// `--status` parser: `Status: FromStr` owns the message.
 fn status_arg(s: &str) -> Result<Status> {
     s.parse()
-}
-
-/// Trimmed name; blank is a validation error.
-fn clean_name(name: &str) -> Result<String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(CoreError::Validation("name cannot be blank".into()));
-    }
-    Ok(name.to_string())
 }
 
 /// `""` means no color; anything else must be hex.
@@ -98,7 +89,7 @@ pub struct ProjectCreate {
 
 pub fn create(conn: &mut Connection, p: &ProjectCreate) -> Result<ProjectOut> {
     let pin = ProjectIn {
-        name: clean_name(&p.name)?,
+        name: svc::clean_name(&p.name)?.to_string(),
         description: p.description.trim().to_string(),
         color: parse_color(p.color_hex.as_deref().unwrap_or(""))?,
         tags: p.project_tags.clone(),
@@ -137,7 +128,11 @@ pub struct ProjectUpdate {
 pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
     let upd = ProjectUpdateIn {
         project_fk: p.project_id,
-        name: p.name.as_deref().map(clean_name).transpose()?,
+        name: p
+            .name
+            .as_deref()
+            .map(|n| svc::clean_name(n).map(String::from))
+            .transpose()?,
         description: p.description.as_deref().map(|d| d.trim().to_string()),
         color: p.color_hex.as_deref().map(parse_color).transpose()?,
         project_tags: p.project_tags.clone(),
@@ -305,21 +300,25 @@ pub struct ProjectRemovePaper {
 }
 
 /// A project's tags, after any change.
-#[derive(Debug, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("project_lists")]
 pub struct ProjectTags {
+    #[column("project_fk")]
     pub project_id: i64,
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
 }
 
 /// List a project's tags.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/projects/{project_id}/tags", noun = tag, verb = list_project,
-     run = Ok(ProjectTags {
-         project_id: p.project_id,
-         tags: out(conn, p.project_id)?.project_tags,
-     }), remote = Read, alias(mcp = get_project_tags))]
+     run = p.row(conn)?.ok_or(CoreError::ProjectNotFound(p.project_id)),
+     remote = Read, alias(mcp = get_project_tags))]
+#[table("project_lists")]
+#[row(ProjectTags)]
 pub struct ProjectTagList {
     /// Numeric project id.
+    #[column("project_fk")]
     pub project_id: i64,
 }
 

@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 
-use chrono::{NaiveDateTime, Utc};
 use junc_opt::{Delete, Insert, Select, Update};
 use rusqlite::{Connection, Transaction};
 
 use crate::error::Result;
 use crate::models::{ProjectDetails, Status};
-use crate::storage::db::{list_to_sql, timestamp_to_sql, transaction, Now};
+use crate::storage::db::{list_to_sql, transaction, Now};
 use crate::storage::query::{DbCommand, DbStatement};
 
 /// Multi-project filter (any combination of fields).
@@ -25,17 +24,6 @@ pub struct Projects {
 #[row(ProjectDetails)]
 struct ProjectById {
     project_fk: i64,
-}
-
-#[derive(Select)]
-#[table("PROJECT_TO_PAPER")]
-#[columns("PROJECT_FK", "SOURCE_FK")]
-#[row((i64, i64))]
-#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "PROJECT_TO_PAPER.SOURCE_FK")]
-#[filter("PROJECT_FK IN (SELECT value FROM json_each(:project_fks)) AND STATUS = 'active'")]
-#[order_by("PROJECT_TO_PAPER_FK")]
-struct ActiveMembers {
-    project_fks: String,
 }
 
 #[derive(Select)]
@@ -65,26 +53,22 @@ struct LiveSharing<'a> {
 
 /// A row for an existing project only.
 #[derive(Select)]
-#[table("PROJECT")]
-#[columns(
-    "(SELECT COUNT(*) FROM PROJECT_TO_PAPER p2p \
-      JOIN PAPER_ROOTS r ON r.SOURCE_FK = p2p.SOURCE_FK \
-      WHERE p2p.PROJECT_FK = PROJECT.PROJECT_FK AND r.STATUS = 'active')"
-)]
+#[table("project_lists")]
+#[columns("json_array_length(source_ids)")]
 struct ActivePapers {
     project_fk: i64,
 }
 
 #[derive(Insert)]
 #[table("PROJECT")]
-struct NewProject<'a> {
-    name: &'a str,
-    description: &'a str,
-    color: Option<i32>,
-    status: Status,
-    created_at: &'a str,
-    updated_at: &'a str,
-    archived_at: Option<&'a str>,
+#[set("STATUS", "'active'")]
+#[set("CREATED_AT", ":now")]
+#[set("UPDATED_AT", ":now")]
+pub struct NewProject<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub color: Option<i32>,
+    pub now: Now,
 }
 
 #[derive(Select)]
@@ -124,15 +108,15 @@ struct ReleasedShareId<'a> {
 
 #[derive(Update)]
 #[table("PROJECT")]
-struct ChangedProject<'a> {
+pub struct ChangedProject<'a> {
     #[key]
-    project_fk: i64,
-    name: &'a str,
-    description: &'a str,
-    color: Option<i32>,
-    status: Status,
-    updated_at: Now,
-    archived_at: Option<String>,
+    pub project_fk: i64,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub color: Option<i32>,
+    pub status: Status,
+    pub updated_at: Now,
+    pub archived_at: Option<String>,
 }
 
 #[derive(Delete)]
@@ -221,26 +205,6 @@ pub fn release_share_id_from_deleted(conn: &Connection, share_id: &str) -> Resul
     ReleasedShareId { share_id, trashed }.execute(conn)
 }
 
-/// Active-paper membership in PROJECT_TO_PAPER_FK (insertion) order;
-/// soft-deleted roots are excluded.
-fn load_source_fks(conn: &Connection, project_fk: i64) -> Result<Vec<i64>> {
-    Ok(source_fks_by_project(conn, &[project_fk])?
-        .remove(&project_fk)
-        .unwrap_or_default())
-}
-
-/// Batched [`load_source_fks`]: PROJECT_FK → active-membership SOURCE_FKs (in
-/// PROJECT_TO_PAPER_FK order) for a set of projects in one query, so
-/// list paths are not a membership query per project. Projects with no active
-/// papers are simply absent.
-pub fn source_fks_by_project(
-    conn: &Connection,
-    project_fks: &[i64],
-) -> Result<HashMap<i64, Vec<i64>>> {
-    let project_fks = list_to_sql(project_fks);
-    Ok(grouped(ActiveMembers { project_fks }.rows(conn)?))
-}
-
 /// The second values by their first, in order.
 fn grouped(pairs: Vec<(i64, i64)>) -> HashMap<i64, Vec<i64>> {
     let mut by_key: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -257,101 +221,18 @@ pub fn project_exists(conn: &Connection, project_fk: i64) -> Result<bool> {
     Ok(row.is_some())
 }
 
-/// Active-membership count for one project (same PAPER_ROOTS `active` join as
-/// [`source_fks_by_project`]), `None` when the project is absent — the narrow
-/// form of `get_project(..).source_fks.len()`.
+/// How many active papers a project has, `None` when it is absent.
 pub fn active_paper_count(conn: &Connection, project_fk: i64) -> Result<Option<usize>> {
     let count = ActivePapers { project_fk }.scalar::<i64>(conn)?;
     Ok(count.map(|n| n as usize))
 }
 
-/// Full project row. `load_sources = false` leaves `source_fks` empty for the
-/// caller to fill via the bulk loader.
-pub fn get_project(
-    conn: &Connection,
-    project_fk: i64,
-    load_sources: bool,
-) -> Result<Option<ProjectDetails>> {
-    let Some(mut proj) = (ProjectById { project_fk }).row(conn)? else {
-        return Ok(None);
-    };
-    if load_sources {
-        proj.source_fks = load_source_fks(conn, project_fk)?;
-    }
-    Ok(Some(proj))
-}
-
-/// List the projects `matching` selects. `load_sources = true` batches every
-/// project's membership into one query (no N+1); `false` skips it.
-pub fn list_projects(
-    conn: &Connection,
-    matching: &Projects,
-    load_sources: bool,
-) -> Result<Vec<ProjectDetails>> {
-    let mut out = matching.rows(conn)?;
-
-    if load_sources {
-        let ids: Vec<i64> = out.iter().filter_map(|p| p.id).collect();
-        let mut by_project = source_fks_by_project(conn, &ids)?;
-        for p in &mut out {
-            p.source_fks =
-                p.id.and_then(|id| by_project.remove(&id))
-                    .unwrap_or_default();
-        }
-    }
-    Ok(out)
+/// Full project row, any status.
+pub fn get_project(conn: &Connection, project_fk: i64) -> Result<Option<ProjectDetails>> {
+    ProjectById { project_fk }.row(conn)
 }
 
 // ── Writes ────────────────────────────────────────────────────────────────────
-
-/// Insert a new PROJECT row (CREATED_AT = UPDATED_AT = now). Returns PROJECT_FK.
-/// Membership is NOT written here — the caller composes `save_source_fks` next.
-pub fn insert_project(
-    conn: &Connection,
-    name: &str,
-    description: &str,
-    color: Option<i32>,
-    status: Status,
-    archived_at: Option<NaiveDateTime>,
-) -> Result<i64> {
-    let now = timestamp_to_sql(Utc::now().naive_utc());
-    NewProject {
-        name,
-        description,
-        color,
-        status,
-        created_at: &now,
-        updated_at: &now,
-        archived_at: archived_at.map(timestamp_to_sql).as_deref(),
-    }
-    .execute(conn)?;
-    Ok(conn.last_insert_rowid())
-}
-
-/// Fields-only UPDATE (NAME/DESCRIPTION/COLOR/STATUS/ARCHIVED_AT + UPDATED_AT).
-/// NON-NEGOTIABLE: membership is deliberately NOT rewritten, so a stale
-/// in-memory member list can't clobber rows other requests wrote. Returns false
-/// if no row matched. Covers delete/archive/restore.
-pub fn update_project_fields(
-    conn: &Connection,
-    project_fk: i64,
-    name: &str,
-    description: &str,
-    color: Option<i32>,
-    status: Status,
-    archived_at: Option<NaiveDateTime>,
-) -> Result<bool> {
-    let changed = ChangedProject {
-        project_fk,
-        name,
-        description,
-        color,
-        status,
-        updated_at: Now,
-        archived_at: archived_at.map(timestamp_to_sql),
-    };
-    Ok(changed.execute(conn)? > 0)
-}
 
 /// Full membership replace, diffed against current rows so a retained paper's
 /// PAPER_TO_READING cascade never fires (not a blanket delete-then-reinsert).
@@ -472,16 +353,38 @@ mod tests {
         .unwrap();
     }
 
+    fn insert_project(conn: &Connection, name: &str, color: Option<i32>) -> i64 {
+        let project = NewProject {
+            name,
+            description: "d",
+            color,
+            now: Now,
+        };
+        project.execute(conn).unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn update_project(conn: &Connection, project_fk: i64, name: &str, status: Status) -> bool {
+        let project = ChangedProject {
+            project_fk,
+            name,
+            description: "d2",
+            color: None,
+            status,
+            updated_at: Now,
+            archived_at: None,
+        };
+        project.execute(conn).unwrap() > 0
+    }
+
     #[test]
     fn get_project_loads_row_and_active_membership_in_order() {
         let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         seed(&conn);
 
-        let p = get_project(&conn, 1, true)
-            .unwrap()
-            .expect("project exists");
-        assert_eq!(p.id, Some(1));
+        let p = get_project(&conn, 1).unwrap().expect("project exists");
+        assert_eq!(p.id, 1);
         assert_eq!(p.name, "My Proj");
         assert_eq!(p.description, "desc");
         assert_eq!(p.color, Some(255));
@@ -491,7 +394,7 @@ mod tests {
         // sfk 11 dropped (deleted root); ordered by PROJECT_TO_PAPER_FK: 100->12, 102->10
         assert_eq!(p.source_fks, vec![12, 10]);
 
-        assert!(get_project(&conn, 999, true).unwrap().is_none());
+        assert!(get_project(&conn, 999).unwrap().is_none());
     }
 
     #[test]
@@ -500,24 +403,17 @@ mod tests {
         storage::init_db(&conn).unwrap();
         seed(&conn);
 
-        let all = list_projects(&conn, &Projects::default(), true).unwrap();
+        let all = Projects::default().rows(&conn).unwrap();
         assert_eq!(all.len(), 2);
 
-        // load_sources=false skips the membership query (source_fks stay empty).
-        let lite = list_projects(&conn, &Projects::default(), false).unwrap();
-        assert!(lite.iter().all(|p| p.source_fks.is_empty()));
-
-        let active = list_projects(
-            &conn,
-            &Projects {
-                status: Some(Status::Active),
-                ..Default::default()
-            },
-            true,
-        )
+        let active = Projects {
+            status: Some(Status::Active),
+            ..Default::default()
+        }
+        .rows(&conn)
         .unwrap();
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].id, Some(1));
+        assert_eq!(active[0].id, 1);
         assert_eq!(active[0].source_fks, vec![12, 10]);
     }
 
@@ -533,8 +429,8 @@ mod tests {
         .unwrap();
 
         // insert → re-read confirms the row landed.
-        let id = insert_project(&conn, "P", "d", Some(0x00ff00), Status::Active, None).unwrap();
-        let p = get_project(&conn, id, true).unwrap().unwrap();
+        let id = insert_project(&conn, "P", Some(0x00ff00));
+        let p = get_project(&conn, id).unwrap().unwrap();
         assert_eq!(p.name, "P");
         assert_eq!(p.color, Some(0x00ff00));
         assert_eq!(p.status, Status::Active);
@@ -546,26 +442,24 @@ mod tests {
         // membership via add/replace.
         add_papers(&conn, id, &[10, 11]).unwrap();
         assert_eq!(
-            get_project(&conn, id, true).unwrap().unwrap().source_fks,
+            get_project(&conn, id).unwrap().unwrap().source_fks,
             vec![10, 11]
         );
         // same set as existing {10, 11} (dedup applies) — reorder is a no-op.
         replace_papers(&mut conn, id, &[11, 11, 10]).unwrap();
         assert_eq!(
-            get_project(&conn, id, true).unwrap().unwrap().source_fks,
+            get_project(&conn, id).unwrap().unwrap().source_fks,
             vec![10, 11]
         );
         remove_papers(&conn, id, &[11]).unwrap();
         assert_eq!(
-            get_project(&conn, id, true).unwrap().unwrap().source_fks,
+            get_project(&conn, id).unwrap().unwrap().source_fks,
             vec![10]
         );
 
         // fields-only update must NOT touch membership.
-        assert!(
-            update_project_fields(&conn, id, "P2", "d2", None, Status::Archived, None).unwrap()
-        );
-        let p = get_project(&conn, id, true).unwrap().unwrap();
+        assert!(update_project(&conn, id, "P2", Status::Archived));
+        let p = get_project(&conn, id).unwrap().unwrap();
         assert_eq!(p.name, "P2");
         assert_eq!(p.status, Status::Archived);
         assert_eq!(
@@ -573,7 +467,7 @@ mod tests {
             vec![10],
             "fields-only update left membership intact"
         );
-        assert!(!update_project_fields(&conn, 999, "x", "", None, Status::Active, None).unwrap());
+        assert!(!update_project(&conn, 999, "x", Status::Active));
 
         // a note + tag link, then hard_delete: project gone, note kept but unscoped.
         conn.execute(
@@ -596,7 +490,7 @@ mod tests {
         assert_eq!(get_paper_project_fks(&conn, 10).unwrap(), vec![id]);
 
         hard_delete_project(&mut conn, id).unwrap();
-        assert!(get_project(&conn, id, true).unwrap().is_none());
+        assert!(get_project(&conn, id).unwrap().is_none());
         assert!(get_paper_project_fks(&conn, 10).unwrap().is_empty());
         let note_proj: Option<i64> = conn
             .query_row(
@@ -772,7 +666,7 @@ mod tests {
         // partial removal: 11 drops out, 12 is new, 10 stays untouched.
         replace_papers(&mut conn, 1, &[10, 12]).unwrap();
         assert_eq!(
-            get_project(&conn, 1, true).unwrap().unwrap().source_fks,
+            get_project(&conn, 1).unwrap().unwrap().source_fks,
             vec![10, 12]
         );
         // 10 kept its row and reading status — not wiped by an incidental reinsert.
@@ -802,8 +696,9 @@ mod tests {
                  (10, 'arxiv:1', 'active'), (11, 'arxiv:2', 'active'), (12, 'arxiv:3', 'active');",
         )
         .unwrap();
-        let a = insert_project(&conn, "A", "d", None, Status::Active, None).unwrap();
-        let b = insert_project(&conn, "B", "d", None, Status::Deleted, None).unwrap();
+        let a = insert_project(&conn, "A", None);
+        let b = insert_project(&conn, "B", None);
+        assert!(update_project(&conn, b, "B", Status::Deleted));
         add_papers(&conn, a, &[10, 11]).unwrap();
         add_papers(&conn, b, &[11]).unwrap();
 
@@ -821,7 +716,7 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
 
-        let id = insert_project(&conn, "P", "d", None, Status::Active, None).unwrap();
+        let id = insert_project(&conn, "P", None);
 
         // First call with "first_id" sets SHARE_ID.
         let result1 = ensure_share_id(&conn, id, "first_id").unwrap();
@@ -832,7 +727,7 @@ mod tests {
         assert_eq!(result2, Some("first_id".to_string()));
 
         // Verify the project has the first candidate.
-        let p = get_project(&conn, id, false).unwrap().unwrap();
+        let p = get_project(&conn, id).unwrap().unwrap();
         assert_eq!(p.share_id, Some("first_id".to_string()));
     }
 }

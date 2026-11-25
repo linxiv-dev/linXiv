@@ -8,7 +8,7 @@ use rusqlite::types::{FromSql, FromSqlResult, ValueRef};
 trait DbStatement {
     const SQL: &'static str;
     type Row;
-    fn params(&self) -> Vec<&dyn rusqlite::ToSql>;
+    fn params(&self) -> Vec<Box<dyn rusqlite::ToSql + '_>>;
 }
 
 fn or_zero(value: ValueRef<'_>) -> FromSqlResult<i64> {
@@ -103,7 +103,7 @@ fn rows_become_structs() {
     let first: <ItemsOf as DbStatement>::Row = db
         .query_row(
             ItemsOf::SQL,
-            ItemsOf { owner: "Ada" }.params().as_slice(),
+            rusqlite::params_from_iter(ItemsOf { owner: "Ada" }.params()),
             |r| r.try_into(),
         )
         .unwrap();
@@ -149,7 +149,11 @@ fn rows_become_structs() {
     assert_eq!(owned, [labelled("pen"), labelled("Ink")]);
     let new = NewItem { label: "mug" };
     let mug: <NewItem as DbStatement>::Row = db
-        .query_row(NewItem::SQL, new.params().as_slice(), |r| r.try_into())
+        .query_row(
+            NewItem::SQL,
+            rusqlite::params_from_iter(new.params()),
+            |r| r.try_into(),
+        )
         .unwrap();
     assert_eq!(mug, item("mug", 0));
     db.execute("UPDATE ITEMS SET OWNER_ID = 'x'", []).unwrap();

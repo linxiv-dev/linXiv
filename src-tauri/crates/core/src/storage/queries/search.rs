@@ -1,101 +1,23 @@
-use std::collections::HashMap;
+//! What a library search is given: the query in FTS5's and in LIKE's syntax.
 
-use junc_opt::Select;
-use rusqlite::Connection;
-
-use crate::error::Result;
-use crate::models::PaperDetails;
-use crate::storage::db::list_to_sql;
-use crate::storage::query::DbStatement;
-
-#[derive(Select)]
-#[table("latest_papers")]
-#[row(PaperDetails)]
-#[filter("source_id IN (SELECT value FROM json_each(:source_ids))")]
-struct LatestOf {
-    source_ids: String,
-}
-
-/// FTS5 over TeX source AND note content: the latest version of each matching
-/// paper, ranked by bm25 (lower = better); a paper matched both ways (or on
-/// several versions' bodies) takes its best score.
-///
-/// `papers_fts.source_id` is the lineage string that `latest_papers` is then
-/// read by — a hit on an older version's body still surfaces the paper as its
-/// latest version; notes_fts carries SOURCE_FK, joined back through
-/// PAPER_ROOTS. `match_expr` turns raw input into FTS5 syntax; an index that
-/// cannot be queried is an error, never an empty result.
-pub fn search_full_text(conn: &Connection, query: &str, limit: i64) -> Result<Vec<PaperDetails>> {
-    let limit = limit.clamp(0, 1000);
-    let Some(expr) = match_expr(query) else {
-        return Ok(Vec::new());
-    };
-    // Each branch keeps only its own top-`limit` (bm25 ascending = best first),
-    // so a whole-library match ("the" over a TeX corpus) never crosses the FFI.
-    // Sound for the min-merge below: a paper outside both branch top-`limit`s is
-    // beaten by `limit` papers whose merged score is at least as good. Both
-    // branches are many rows per paper (one per version body / per NOTE), so
-    // each groups to per-paper best before limiting — a row-limit could crowd a
-    // distinct paper out behind one many-version or many-note paper.
-    // MATERIALIZED is load-bearing: flattened, bm25() would land inside min(),
-    // which FTS5 refuses. No STATUS gate on the papers branch: papers_fts only
-    // ever holds active roots' rows (delete sites + triggers drop the rest).
-    let mut best: HashMap<String, f64> = HashMap::new();
-    for (sid, score) in fts_matches(
-        conn,
-        "WITH p AS MATERIALIZED (SELECT source_id, bm25(papers_fts) AS score \
-             FROM papers_fts WHERE papers_fts MATCH ?1) \
-         SELECT source_id, min(score) FROM p \
-         GROUP BY source_id ORDER BY 2 LIMIT ?2",
-        &expr,
-        limit,
-    )?
-    .into_iter()
-    .chain(fts_matches(
-        conn,
-        "WITH n AS MATERIALIZED (SELECT source_fk, bm25(notes_fts) AS score \
-             FROM notes_fts WHERE notes_fts MATCH ?1) \
-         SELECT r.SOURCE_ID, min(n.score) FROM n \
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = n.source_fk \
-         WHERE r.STATUS = 'active' \
-         GROUP BY r.SOURCE_ID ORDER BY 2 LIMIT ?2",
-        &expr,
-        limit,
-    )?) {
-        best.entry(sid)
-            .and_modify(|s| {
-                if score < *s {
-                    *s = score;
-                }
-            })
-            .or_insert(score);
-    }
-
-    let mut scored: Vec<(String, f64)> = best.into_iter().collect();
-    scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit as usize);
-    let ids: Vec<&str> = scored.iter().map(|(sid, _)| sid.as_str()).collect();
-    let source_ids = list_to_sql(&ids);
-    let papers = LatestOf { source_ids }.rows(conn)?;
-    let mut by_source_id: HashMap<String, PaperDetails> = papers
-        .into_iter()
-        .map(|paper| (paper.source_id.clone(), paper))
-        .collect();
-    Ok(scored
-        .into_iter()
-        .filter_map(|(sid, _)| by_source_id.remove(&sid))
-        .collect())
+/// `query` anywhere in a text, taken literally (`\` is the ESCAPE char).
+pub fn like_pattern(query: &str) -> String {
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
 }
 
 /// Rewrite raw search box input into an FTS5 MATCH expression. FTS5 reads
 /// `-`/`:` as column-filter syntax and rejects stray punctuation, so each bare
 /// word becomes a quoted phrase (tokenized like the document, so
 /// `encoder-decoder` still matches). Double-quoted phrases, AND/OR/NOT, and a
-/// trailing `*` are preserved. `None` when nothing searchable is left — an
-/// empty MATCH is itself an error.
+/// trailing `*` are preserved. With nothing searchable left it is an empty phrase,
+/// which matches nothing: an empty MATCH is itself an error.
 /// `ponytail: NEAR()/^ are not preserved (they'd need a real parser); they
 /// fall through to a literal term search.`
-fn match_expr(raw: &str) -> Option<String> {
+pub fn match_expr(raw: &str) -> String {
     // FTS5 reads its query as a C string; an embedded NUL truncates it before
     // the closing quote is seen, so strip NUL up front.
     let raw: String = raw.chars().filter(|&c| c != '\0').collect();
@@ -132,7 +54,10 @@ fn match_expr(raw: &str) -> Option<String> {
     if is_operator(out.last()) {
         out.pop();
     }
-    (!out.is_empty()).then(|| out.join(" "))
+    if out.is_empty() {
+        return "\"\"".to_string();
+    }
+    out.join(" ")
 }
 
 /// Classifies one raw token as an FTS5 operator (AND/OR/NOT, kept only after
@@ -168,25 +93,13 @@ fn push_term(out: &mut Vec<String>, term: &str, prefix: bool) {
     });
 }
 
-/// Run one FTS MATCH query, returning (source_id, bm25 score) pairs. A missing,
-/// corrupt, or unqueryable index propagates: callers must be able to tell a
-/// broken search from one that genuinely found nothing.
-fn fts_matches(
-    conn: &Connection,
-    sql: &str,
-    query: &str,
-    limit: i64,
-) -> Result<Vec<(String, f64)>> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map((query, limit), |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::{self, db};
+    use crate::test_support::search_full_text;
     use chrono::NaiveDate;
+    use rusqlite::Connection;
 
     fn seed(conn: &Connection, source_id: &str, full_text: &str) {
         conn.execute(
@@ -481,7 +394,7 @@ mod tests {
 
     /// The invariant the rewrite rests on: whatever `match_expr` emits parses as
     /// FTS5, for any input at all. An expression FTS5 rejects would surface as
-    /// an error from `fts_matches`, indistinguishable from a broken index, so
+    /// an error, indistinguishable from a broken index, so
     /// pin the invariant at the source: run MATCH directly and unwrap.
     #[test]
     fn every_match_expr_output_parses_as_fts5() {
@@ -526,9 +439,7 @@ mod tests {
             for b in atoms {
                 for c in atoms {
                     for raw in [format!("{a}{b}{c}"), format!("{a} {b} {c}")] {
-                        let Some(expr) = match_expr(&raw) else {
-                            continue;
-                        };
+                        let expr = match_expr(&raw);
                         conn.query_row(
                             "SELECT count(*) FROM papers_fts WHERE papers_fts MATCH ?1",
                             [&expr],
@@ -545,35 +456,26 @@ mod tests {
 
     #[test]
     fn match_expr_quotes_terms_and_keeps_operators() {
-        assert_eq!(
-            match_expr("encoder-decoder").unwrap(),
-            "\"encoder-decoder\""
-        );
-        assert_eq!(
-            match_expr("neural networks").unwrap(),
-            "\"neural\" \"networks\""
-        );
-        assert_eq!(match_expr("a OR b").unwrap(), "\"a\" OR \"b\"");
-        assert_eq!(match_expr("dot-product*").unwrap(), "\"dot-product\"*");
-        assert_eq!(match_expr("\"exact phrase\"").unwrap(), "\"exact phrase\"");
+        assert_eq!(match_expr("encoder-decoder"), "\"encoder-decoder\"");
+        assert_eq!(match_expr("neural networks"), "\"neural\" \"networks\"");
+        assert_eq!(match_expr("a OR b"), "\"a\" OR \"b\"");
+        assert_eq!(match_expr("dot-product*"), "\"dot-product\"*");
+        assert_eq!(match_expr("\"exact phrase\""), "\"exact phrase\"");
         // A quote mid-query starts a fresh quoted-phrase term rather than being
         // swallowed into the prior bare word.
+        assert_eq!(match_expr("say \"hi\" now"), "\"say\" \"hi\" \"now\"");
         assert_eq!(
-            match_expr("say \"hi\" now").unwrap(),
-            "\"say\" \"hi\" \"now\""
-        );
-        assert_eq!(
-            match_expr("\"scaled dot-product\"*").unwrap(),
+            match_expr("\"scaled dot-product\"*"),
             "\"scaled dot-product\"*"
         );
-        assert_eq!(match_expr("\"a b\" *").unwrap(), "\"a b\"");
+        assert_eq!(match_expr("\"a b\" *"), "\"a b\"");
         // Dangling and doubled operators would each be a syntax error.
-        assert_eq!(match_expr("a AND").unwrap(), "\"a\"");
-        assert_eq!(match_expr("AND a").unwrap(), "\"a\"");
-        assert_eq!(match_expr("a AND OR b").unwrap(), "\"a\" AND \"b\"");
-        assert_eq!(match_expr(""), None);
-        assert_eq!(match_expr("  -%- "), None);
-        assert_eq!(match_expr("foo\0bar").unwrap(), "\"foobar\"");
+        assert_eq!(match_expr("a AND"), "\"a\"");
+        assert_eq!(match_expr("AND a"), "\"a\"");
+        assert_eq!(match_expr("a AND OR b"), "\"a\" AND \"b\"");
+        assert_eq!(match_expr(""), "\"\"");
+        assert_eq!(match_expr("  -%- "), "\"\"");
+        assert_eq!(match_expr("foo\0bar"), "\"foobar\"");
     }
 
     /// The per-branch LIMIT pushdown must still return the best-scored papers:

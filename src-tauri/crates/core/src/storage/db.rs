@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use chrono::{NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Transaction};
 use serde::de::value::Error as NameError;
@@ -11,7 +11,7 @@ use serde::de::{DeserializeOwned, IntoDeserializer};
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::models::{parse_date, parse_time, Status};
+use crate::models::{parse_date, Status};
 use crate::storage::queries::reading_list::ReadingStatus;
 use crate::storage::queries::rss::{FilterAction, FilterField};
 
@@ -63,7 +63,7 @@ pub fn list_to_sql<T: Serialize>(v: &[T]) -> String {
 }
 
 /// NULL reads as empty.
-pub fn list_from_sql(v: ValueRef<'_>) -> FromSqlResult<Vec<String>> {
+pub fn list_from_sql<T: DeserializeOwned>(v: ValueRef<'_>) -> FromSqlResult<Vec<T>> {
     v.as_str_or_null()?
         .map_or(Ok(Vec::new()), serde_json::from_str)
         .map_err(FromSqlError::other)
@@ -103,12 +103,9 @@ impl ToSql for Now {
 pub fn timestamp_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDateTime>> {
     v.as_str_or_null()?
         .map(|s| {
-            let t = s.trim();
-            let norm = t.replacen('T', " ", 1);
-            NaiveDateTime::parse_from_str(&norm, "%Y-%m-%d %H:%M:%S%.f")
-                // Legacy rows are RFC3339 with an offset ("…T03:10:47.041006+00:00"),
-                // which the naive parse rejects as trailing input; re-parse to UTC.
-                .or_else(|_| parse_time(t).map(|dt| dt.naive_utc()))
+            // legacy rows end in an offset
+            DateTime::<Utc>::column_result(s.trim().into())
+                .map(|t| t.naive_utc())
                 .map_err(|e| FromSqlError::Other(format!("bad TIMESTAMP {s:?}: {e}").into()))
         })
         .transpose()
@@ -172,7 +169,7 @@ mod tests {
         assert_eq!(fk, 1, "foreign_keys must be ON on every connection");
 
         assert_eq!(
-            list_from_sql(
+            list_from_sql::<String>(
                 list_to_sql::<String>(&["a".into(), "b".into()])
                     .as_str()
                     .into()

@@ -3,6 +3,8 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::TagDetails;
+use crate::service::project_ops::ProjectTagList;
+use crate::service::tag::TagCreate;
 use crate::storage::db;
 use crate::storage::query::DbStatement;
 
@@ -14,12 +16,6 @@ struct TagFkByLabel<'a> {
     #[column("TAG")]
     #[nocase]
     label: &'a str,
-}
-
-#[derive(Insert)]
-#[table("TAG")]
-struct NewTag<'a> {
-    tag: &'a str,
 }
 
 #[derive(Select)]
@@ -61,16 +57,6 @@ struct PaperTags {
     paper_id: i64,
     #[from_sql(db::list_from_sql)]
     tags: Vec<String>,
-}
-
-#[derive(Select)]
-#[table("PROJECT_TO_TAG")]
-#[columns("PROJECT_FK", "TAG.TAG")]
-#[row((i64, Option<String>))]
-#[filter("PROJECT_FK IN (SELECT value FROM json_each(:project_fks))")]
-#[order_by("TAG.TAG")]
-struct TagsOfProjects {
-    project_fks: String,
 }
 
 #[derive(Insert)]
@@ -146,20 +132,11 @@ pub fn project_fks_by_tag(conn: &Connection, label: &str) -> Result<Vec<i64>> {
     ProjectsTagged { label }.scalars(conn)
 }
 
-/// Find (COLLATE NOCASE) or create a TAG row inside the caller's transaction.
-/// Shared by `create_tag` and paper.rs's tag sync.
-pub(crate) fn tag_fk_for_label(tx: &rusqlite::Transaction, label: &str) -> Result<i64> {
-    if let Some(id) = (TagFkByLabel { label }).scalar(tx)? {
-        return Ok(id);
-    }
-    NewTag { tag: label }.execute(tx)?;
-    Ok(tx.last_insert_rowid())
-}
-
-/// Get-or-create: the existing TAG_FK on a COLLATE NOCASE match, else a fresh
-/// insert — in one transaction so a concurrent insert can't slip a duplicate in.
-pub fn create_tag(conn: &mut Connection, label: &str) -> Result<i64> {
-    db::transaction(conn, |tx| tag_fk_for_label(tx, label))
+/// Find (COLLATE NOCASE) or create a TAG row.
+pub fn tag_fk_for_label(conn: &Connection, label: &str) -> Result<i64> {
+    let label = label.to_string();
+    let tag = TagCreate { label }.row(conn)?;
+    Ok(tag.ok_or(rusqlite::Error::QueryReturnedNoRows)?.tag_id)
 }
 
 /// Hard delete by id (no-op if absent). Unlinks first — TAG_FK has no ON DELETE,
@@ -193,31 +170,10 @@ pub fn delete_tag(conn: &mut Connection, tag_fk: i64) -> Result<bool> {
     })
 }
 
-/// Labels of every tag linked to a project (DISTINCT join), ordered by label.
+/// Labels of every tag linked to a project, ordered by label.
 pub fn get_project_tags(conn: &Connection, project_id: i64) -> Result<Vec<String>> {
-    Ok(project_tags_by_project(conn, &[project_id])?
-        .remove(&project_id)
-        .unwrap_or_default())
-}
-
-/// Batched [`get_project_tags`]: PROJECT_FK → label-ordered tags for a set of
-/// projects in one query, so list paths are not a tag query per
-/// project. Untagged projects are simply absent.
-pub fn project_tags_by_project(
-    conn: &Connection,
-    project_ids: &[i64],
-) -> Result<std::collections::HashMap<i64, Vec<String>>> {
-    let mut by_project: std::collections::HashMap<i64, Vec<String>> =
-        std::collections::HashMap::with_capacity(project_ids.len());
-    let project_fks = db::list_to_sql(project_ids);
-    for (pfk, label) in (TagsOfProjects { project_fks }).rows(conn)? {
-        // TAG is nullable, but linked tags always carry a label in
-        // practice — drop nulls rather than surface a None label.
-        if let Some(label) = label {
-            by_project.entry(pfk).or_default().push(label);
-        }
-    }
-    Ok(by_project)
+    let found = ProjectTagList { project_id }.row(conn)?;
+    Ok(found.map(|p| p.tags).unwrap_or_default())
 }
 
 /// Get-or-create each (trimmed, case-insensitively deduped) label, then link it
@@ -274,12 +230,12 @@ mod tests {
     use crate::storage::{self, db, query};
 
     fn labels(conn: &Connection) -> Vec<String> {
-        let rows = query::fetch::<TagLabel>(conn, &[]).unwrap();
+        let rows = query::fetch::<TagLabel>(conn, []).unwrap();
         rows.into_iter().map(|t| t.label).collect()
     }
 
     fn counted(conn: &Connection) -> Vec<TagWithCount> {
-        query::fetch::<TagWithCount>(conn, &[]).unwrap()
+        query::fetch::<TagWithCount>(conn, []).unwrap()
     }
 
     #[test]
@@ -296,10 +252,10 @@ mod tests {
 
     #[test]
     fn canonical_tag_label_matches_nocase_and_hides_reading_list() {
-        let mut conn = db::open_in_memory().unwrap();
+        let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        create_tag(&mut conn, "Neural").unwrap();
-        create_tag(&mut conn, READING_LIST_TAG).unwrap();
+        tag_fk_for_label(&conn, "Neural").unwrap();
+        tag_fk_for_label(&conn, READING_LIST_TAG).unwrap();
 
         assert_eq!(
             canonical_tag_label(&conn, "nEuRaL").unwrap().as_deref(),
@@ -340,10 +296,10 @@ mod tests {
 
     #[test]
     fn list_tags_with_count_counts_active_papers_only() {
-        let mut conn = db::open_in_memory().unwrap();
+        let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        let used = create_tag(&mut conn, "Used").unwrap();
-        create_tag(&mut conn, "Empty").unwrap();
+        let used = tag_fk_for_label(&conn, "Used").unwrap();
+        tag_fk_for_label(&conn, "Empty").unwrap();
 
         // one active + one deleted paper, both tagged "Used".
         for (sid, status) in [("p-active", "active"), ("p-trashed", "deleted")] {
@@ -377,10 +333,10 @@ mod tests {
 
     #[test]
     fn create_tag_inserts_then_returns_existing_id_nocase() {
-        let mut conn = db::open_in_memory().unwrap();
+        let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
 
-        let id = create_tag(&mut conn, "Neural").unwrap();
+        let id = tag_fk_for_label(&conn, "Neural").unwrap();
         assert!(id > 0);
         // re-read the row actually exists
         assert_eq!(
@@ -388,7 +344,7 @@ mod tests {
             Some("Neural")
         );
         // dup (different case) returns the same id, no second row
-        assert_eq!(create_tag(&mut conn, "neural").unwrap(), id);
+        assert_eq!(tag_fk_for_label(&conn, "neural").unwrap(), id);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM TAG", [], |r| r.get(0))
             .unwrap();
@@ -399,7 +355,7 @@ mod tests {
     fn delete_tag_removes_row() {
         let mut conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        let id = create_tag(&mut conn, "doomed").unwrap();
+        let id = tag_fk_for_label(&conn, "doomed").unwrap();
         delete_tag(&mut conn, id).unwrap();
         assert!(get_tag(&conn, id).unwrap().is_none());
     }
@@ -410,7 +366,7 @@ mod tests {
     fn delete_tag_unlinks_papers_and_projects_first() {
         let mut conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        let id = create_tag(&mut conn, "inuse").unwrap();
+        let id = tag_fk_for_label(&conn, "inuse").unwrap();
         let project_id = crate::service::project::create(
             &mut conn,
             &crate::models::ProjectIn {
@@ -546,7 +502,7 @@ mod tests {
         .unwrap();
 
         // TAG row is "ML"; the paper stores "ml" and reuses that row (NOCASE unique).
-        let upper = create_tag(&mut conn, "ML").unwrap();
+        let upper = tag_fk_for_label(&conn, "ML").unwrap();
         super::super::paper::add_paper_tags(&mut conn, "arxiv:1", &["ml".to_string()]).unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM TAG", [], |r| r.get(0))
@@ -633,7 +589,7 @@ mod tests {
             get_project_tags(&conn, 1).unwrap(),
             vec!["ml".to_string(), READING_LIST_TAG.to_string()]
         );
-        let id = create_tag(&mut conn, READING_LIST_TAG).unwrap();
+        let id = tag_fk_for_label(&conn, READING_LIST_TAG).unwrap();
         assert!(get_tag(&conn, id).unwrap().is_some());
     }
 }

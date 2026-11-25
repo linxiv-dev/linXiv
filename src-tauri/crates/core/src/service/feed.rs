@@ -115,7 +115,7 @@ pub struct FeedRuleList {}
 
 /// Add a feed auto-filter rule: keywords matched against a field, DENY (default) or ALLOW.
 #[derive(Op, Insert, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/feed/rules", noun = feed_rule, remote = Write, run = create_rule(conn, p),
+#[op(POST "/api/feed/rules", noun = feed_rule, remote = Write, check = p.keywords_given(),
      alias(feed, rules, add), alias(mcp = create_feed_rule))]
 #[table("RSS_FILTER_RULE")]
 #[row(CreatedFeedRule)]
@@ -131,6 +131,15 @@ pub struct FeedRuleCreate {
     #[serde(default)]
     #[ts(optional, as = "Option<FilterAction>")]
     pub action: FilterAction,
+}
+
+impl FeedRuleCreate {
+    fn keywords_given(&self) -> Result<()> {
+        match self.keywords.trim() {
+            "" => Err(CoreError::Validation("keywords is required".into())),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Delete a feed auto-filter rule by id.
@@ -437,16 +446,6 @@ pub fn dismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Re
     rss::dismiss(conn, &stored_id(id), version, permanent)
 }
 
-/// The rule's keywords can't be blank.
-pub fn create_rule(conn: &Connection, rule: &FeedRuleCreate) -> Result<CreatedFeedRule> {
-    if rule.keywords.trim().is_empty() {
-        return Err(CoreError::Validation("keywords is required".into()));
-    }
-    Ok(rule
-        .row(conn)?
-        .ok_or(rusqlite::Error::QueryReturnedNoRows)?)
-}
-
 /// Undo a `dismiss` made with the same arguments.
 pub fn undismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Result<()> {
     rss::undismiss(conn, &stored_id(id), version, permanent)
@@ -616,11 +615,12 @@ mod tests {
             keywords: keywords.into(),
             action: FilterAction::Deny,
         };
-        assert!(matches!(
-            create_rule(&c, &rule("  ")),
-            Err(CoreError::Validation(_))
-        ));
-        let id = create_rule(&c, &rule("llm")).unwrap().rule_id;
+        let mut create = |keywords| match FeedRuleCreate::run(rule(keywords)) {
+            Job::Db(run) => run(&mut c),
+            _ => unreachable!(),
+        };
+        assert!(matches!(create("  "), Err(CoreError::Validation(_))));
+        let id = create("llm").unwrap()["rule_id"].as_i64().unwrap();
         let mut delete = || match FeedRuleDelete::run(FeedRuleDelete { rule_id: id }) {
             Job::Db(run) => run(&mut c),
             _ => unreachable!(),

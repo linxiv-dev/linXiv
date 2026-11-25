@@ -6,8 +6,9 @@ use rusqlite::{Connection, Transaction};
 
 use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
+use crate::service::author::AuthorLinkPaper;
 use crate::storage::db::{date_to_sql, list_from_sql, list_to_sql, transaction};
-use crate::storage::queries::author::{create_author, fill_orcid_if_null, link_author_to_paper};
+use crate::storage::queries::author::{create_author, fill_orcid_if_null};
 use crate::storage::queries::tag::{tag_fk_for_label, NewTags};
 use crate::storage::query::DbStatement;
 
@@ -212,15 +213,20 @@ fn sync_paper_authors(
         ClearedAuthors { paper_id }.execute(tx)?;
     }
     for (i, name) in authors.iter().enumerate() {
-        let aid = author_fk_for_name(tx, name)?;
+        let author_id = author_fk_for_name(tx, name)?;
         // Metadata occasionally lists the same author twice; the unique link
         // index keeps the first occurrence (and its AUTHOR_INDEX).
-        link_author_to_paper(tx, aid, paper_id, Some(i as i64))?;
+        AuthorLinkPaper {
+            author_id,
+            paper_id,
+            author_index: Some(i as i64),
+        }
+        .execute(tx)?;
         if let Some(orcid) = author_orcids
             .and_then(|v| v.get(i))
             .and_then(|o| o.as_deref())
         {
-            fill_orcid_if_null(tx, aid, orcid)?;
+            fill_orcid_if_null(tx, author_id, orcid)?;
         }
     }
     if !old_fks.is_empty() {
@@ -399,9 +405,7 @@ pub fn add_paper_tags(
 ) -> Result<Vec<String>> {
     transaction(conn, |tx| {
         let Some(mut merged) = latest_tags(tx, source_id)? else {
-            return Err(CoreError::NotFound(format!(
-                "paper {source_id:?} not found"
-            )));
+            return Err(CoreError::PaperNotFound(source_id.to_string()));
         };
         for t in tags {
             if !merged.contains(t) {
@@ -425,9 +429,7 @@ pub fn remove_paper_tags(
     let remove: std::collections::HashSet<&str> = tags.iter().map(String::as_str).collect();
     transaction(conn, |tx| {
         let Some(mut updated) = latest_tags(tx, source_id)? else {
-            return Err(CoreError::NotFound(format!(
-                "paper {source_id:?} not found"
-            )));
+            return Err(CoreError::PaperNotFound(source_id.to_string()));
         };
         updated.retain(|t| !remove.contains(t.as_str()));
         let versions = VersionsOf { source_id }.rows(tx)?;
@@ -556,7 +558,9 @@ mod tests {
         // Re-saving the same (source_id, version) is a no-op (INSERT OR IGNORE).
         save_paper_metadata(&mut conn, &m, None).unwrap();
         assert_eq!(
-            get_all_versions(&conn, "arxiv:2204.12985").unwrap().len(),
+            crate::test_support::get_all_versions(&conn, "arxiv:2204.12985")
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -573,7 +577,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids, vec!["arxiv:A", "arxiv:B", "arxiv:A"]);
-        assert_eq!(get_all_versions(&conn, "arxiv:A").unwrap().len(), 1);
+        assert_eq!(
+            crate::test_support::get_all_versions(&conn, "arxiv:A")
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Same stored shape as the per-paper path (dual author storage populated).
         let p = get_paper(&conn, "arxiv:B", None).unwrap().unwrap();

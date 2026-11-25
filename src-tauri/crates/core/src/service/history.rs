@@ -20,14 +20,14 @@ use crate::models::ProjectUpdateIn;
 use crate::op::{register_op, Op};
 use crate::service::export_import::valid_share_id;
 use crate::service::members::Member;
-use crate::service::{
-    author as author_svc, members, note as note_svc, paper as paper_svc, project as project_svc,
-};
+use crate::service::paper_ops::PaperList;
+use crate::service::{members, note as note_svc, paper as paper_svc, project as project_svc};
 use crate::share_doc::{
     apply_content, apply_removals, build_project_snapshot, device_actor_hex, doc_history, doc_path,
-    e2ee_dir, e2ee_received_dir, key_of, missing, received_dir, snapshot_at, Entry, RemovalOutcome,
-    ShareError, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
+    e2ee_dir, e2ee_received_dir, key_of, missing, received_dir, snapshot, snapshot_at, DocChange,
+    Entry, RemovalOutcome, ShareError, SharedPaper, SharedProject,
 };
+use crate::storage::query::DbCommand;
 
 /// This device's journal actor; the GUI asks its own node, never a remote one.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
@@ -251,11 +251,7 @@ impl HistoryDiff {
 }
 
 fn diff_at(conn: &Connection, dir: &Path, doc_id: &str, at: &str) -> Result<HistoryDiff> {
-    let history = doc_history(dir, doc_id)?;
-    let change = history
-        .iter()
-        .find(|c| c.hash == at)
-        .ok_or_else(|| CoreError::NotFound(format!("change {at:?} not in {doc_id}")))?;
+    let change = change(dir, doc_id, at)?;
     let from = snapshot_at(dir, doc_id, &change.deps)?;
     let to = snapshot_at(dir, doc_id, std::slice::from_ref(&change.hash))?;
     let mut d = diff_projects(&from, &to);
@@ -438,87 +434,20 @@ pub fn project_doc_id(project_fk: i64) -> String {
     format!("p{project_fk}")
 }
 
-/// 404 unless `to` names a change actually in this doc's history — a stale or
-/// foreign hash must fail cleanly, never feed the destructive apply.
-fn require_change(dir: &Path, doc_id: &str, to: &str) -> Result<()> {
-    if !doc_history(dir, doc_id)?.iter().any(|c| c.hash == to) {
-        return Err(CoreError::NotFound(format!(
-            "change {to:?} not in {doc_id}"
-        )));
-    }
-    Ok(())
+/// The doc's change of this hash; 404 when it has none.
+fn change(dir: &Path, doc_id: &str, hash: &str) -> Result<DocChange> {
+    let mut history = doc_history(dir, doc_id)?.into_iter();
+    history
+        .find(|c| c.hash == hash)
+        .ok_or_else(|| CoreError::NotFound(format!("change {hash:?} not in {doc_id}")))
 }
 
 /// The library snapshot: every active paper, plus project-less notes/annotations.
 pub fn build_library_snapshot(conn: &Connection) -> std::result::Result<SharedProject, ShareError> {
-    let details = paper_svc::list_papers(conn, true, None, 0, None)?;
-    let paper_ids: Vec<i64> = details.iter().map(|p| p.paper_id).collect();
-    let mut orcids = author_svc::paper_author_orcids(conn, &paper_ids)?;
-    let mut papers = Vec::with_capacity(details.len());
-    let mut fks = Vec::with_capacity(details.len());
-    for p in details {
-        fks.push(p.source_fk);
-        papers.push(SharedPaper {
-            source_id: p.source_id,
-            version: p.version,
-            published: p.published.map(|d| d.to_string()),
-            title: p.title,
-            summary: p.summary.unwrap_or_default(),
-            authors: p.authors,
-            author_orcids: orcids.remove(&p.paper_id).unwrap_or_default(),
-            tags: p.tags,
-            pdf_blob: None,
-        });
-    }
-
-    let lib_notes = SharedNote::rows(conn, None)?;
-    let lib_anns = SharedAnnotation::rows(conn, None)?;
-    let note_fks: Vec<i64> = lib_notes
-        .iter()
-        .map(|n| n.source_fk)
-        .chain(lib_anns.iter().map(|a| a.source_fk))
-        .chain(fks)
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-    let source_ids = paper_svc::source_ids_by_fk(conn, &note_fks)?;
-
-    let notes = lib_notes
-        .into_iter()
-        .filter_map(|n| {
-            Some(SharedNote {
-                paper_source_id: Some(source_ids.get(&n.source_fk)?.clone()),
-                uuid: n.uuid,
-                title: n.title,
-                body: n.content,
-                created_at: n.created_at.map(|t| t.to_string()),
-                updated_at: n.updated_at.map(|t| t.to_string()),
-            })
-        })
-        .collect();
-    let annotations = lib_anns
-        .into_iter()
-        .filter_map(|a| {
-            Some(SharedAnnotation {
-                paper_source_id: source_ids.get(&a.source_fk)?.clone(),
-                uuid: a.uuid,
-                anchor: a.anchor,
-                comment: a.comment,
-                created_at: a.created_at.map(|t| t.to_string()),
-                updated_at: a.updated_at.map(|t| t.to_string()),
-            })
-        })
-        .collect();
-
+    let papers = PaperList::default().rows(conn)?;
     Ok(SharedProject {
-        share_id: LIBRARY_DOC.to_string(),
         name: "Library".to_string(),
-        description: String::new(),
-        color: None,
-        tags: Vec::new(),
-        papers,
-        notes,
-        annotations,
+        ..snapshot(conn, LIBRARY_DOC.to_string(), papers, None)?
     })
 }
 
@@ -532,7 +461,7 @@ pub fn restore_project(
     to: &str,
 ) -> Result<RemovalOutcome> {
     let doc_id = project_doc_id(project_fk);
-    require_change(dir, &doc_id, to)?;
+    change(dir, &doc_id, to)?;
     let old = snapshot_at(dir, &doc_id, &[to.to_string()])?;
     let cur = build_project_snapshot(c, project_fk, doc_id.clone())?;
     project_svc::update(
@@ -553,7 +482,7 @@ pub fn restore_project(
 /// Restore the library to its state as of change `to`. Papers deleted since
 /// come back from the trash; papers added since are trashed (never purged).
 pub fn restore_library(c: &mut Connection, dir: &Path, to: &str) -> Result<RemovalOutcome> {
-    require_change(dir, LIBRARY_DOC, to)?;
+    change(dir, LIBRARY_DOC, to)?;
     let old = snapshot_at(dir, LIBRARY_DOC, &[to.to_string()])?;
     let cur = build_library_snapshot(c)?;
     apply_content(c, &old, None, true, true)?;
@@ -563,7 +492,7 @@ pub fn restore_library(c: &mut Connection, dir: &Path, to: &str) -> Result<Remov
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AnnotationIn, NoteIn, PaperIn};
+    use crate::models::PaperIn;
     use crate::service::annotation as ann_svc;
     use crate::service::members::Role;
     use crate::share_doc::{save, SharedNote};
@@ -603,25 +532,24 @@ mod tests {
         // A library note (no project) so the library doc journals it.
         note_svc::create(
             &conn,
-            &NoteIn {
+            &note_svc::NoteCreate {
                 source_fk: fk,
                 title: "lib note".into(),
                 content: "body".into(),
-                paper_id: None,
-                project_fk: None,
-                uuid: None,
+                project_id: None,
+                ..Default::default()
             },
         )
         .unwrap();
         // A library annotation (no project) on that paper.
         ann_svc::create(
             &conn,
-            &AnnotationIn {
+            &ann_svc::AnnotationCreate {
                 source_fk: fk,
                 anchor: r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##.into(),
                 comment: "hi".into(),
-                project_fk: None,
-                uuid: None,
+                project_id: None,
+                ..Default::default()
             },
         )
         .unwrap();

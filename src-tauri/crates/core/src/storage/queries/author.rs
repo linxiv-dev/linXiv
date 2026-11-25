@@ -9,32 +9,13 @@ use rusqlite::Connection;
 use crate::error::{CoreError, Result};
 use crate::models::{AuthorPaperPreview, BasicAuthorDetails};
 use crate::storage::db::{self, list_from_sql, list_to_sql};
-use crate::storage::query::{DbCommand, DbStatement};
+use crate::storage::query::DbStatement;
 
 #[derive(Select)]
 #[table("AUTHOR")]
 #[row(BasicAuthorDetails)]
 struct AuthorById {
     author_fk: i64,
-}
-
-#[derive(Select)]
-#[dynamic]
-#[table("AUTHOR")]
-#[row(BasicAuthorDetails)]
-#[filter("AUTHOR_FULL_NAME = :name COLLATE NOCASE")]
-struct Authors<'a> {
-    #[order_by(None => "AUTHOR_FULL_NAME", Some(_) => "")]
-    name: Option<&'a str>,
-}
-
-/// Ties broken by full name.
-#[derive(Select)]
-#[table("AUTHOR")]
-#[row(BasicAuthorDetails)]
-#[order_by("AUTHOR_FULL_NAME")]
-struct AuthorByOrcid<'a> {
-    author_orcid: &'a str,
 }
 
 #[derive(Select)]
@@ -77,6 +58,19 @@ struct PapersOfAuthor {
      (SELECT own.AUTHOR_ORCID FROM AUTHOR own WHERE own.AUTHOR_FK = :author_fk)"
 )]
 struct SharingOrcid {
+    author_fk: i64,
+}
+
+#[derive(Select)]
+#[table("AUTHOR")]
+#[row(BasicAuthorDetails)]
+#[filter(
+    "AUTHOR_FK != :author_fk AND AUTHOR_FULL_NAME = \
+     (SELECT own.AUTHOR_FULL_NAME FROM AUTHOR own WHERE own.AUTHOR_FK = :author_fk) \
+     COLLATE NOCASE"
+)]
+#[order_by("AUTHOR_FK")]
+struct SharingName {
     author_fk: i64,
 }
 
@@ -134,15 +128,6 @@ struct NewAuthor<'a> {
     author_orcid: Option<&'a str>,
 }
 
-#[derive(Insert)]
-#[table("PAPER_TO_AUTHOR")]
-#[or_ignore]
-struct AuthorLink {
-    paper_id: i64,
-    author_fk: i64,
-    author_index: Option<i64>,
-}
-
 #[derive(Update)]
 #[table("AUTHOR")]
 #[filter("AUTHOR_ORCID IS NULL")]
@@ -192,21 +177,6 @@ struct Repointed<'a> {
 /// One author by FK, or None.
 pub fn get_author(conn: &Connection, author_fk: i64) -> Result<Option<BasicAuthorDetails>> {
     AuthorById { author_fk }.row(conn)
-}
-
-/// `name` Some -> exact match under
-/// COLLATE NOCASE; None -> every author ordered by full name.
-pub fn get_many(conn: &Connection, name: Option<&str>) -> Result<Vec<BasicAuthorDetails>> {
-    Authors { name }.rows(conn)
-}
-
-/// One author by exact ORCID (binary match, like the Rust `==` scan it replaced).
-/// Ties broken by full name to mirror the old find-first-in-`get_many` order.
-pub fn get_author_by_orcid(conn: &Connection, orcid: &str) -> Result<Option<BasicAuthorDetails>> {
-    AuthorByOrcid {
-        author_orcid: orcid,
-    }
-    .row(conn)
 }
 
 /// Authors of one paper, ordered by their stored AUTHOR_INDEX.
@@ -269,6 +239,11 @@ pub fn orcid_merge_candidates(
     SharingOrcid { author_fk }.rows(conn)
 }
 
+/// Authors of the same full name (case-insensitive), except `author_fk` itself.
+pub fn name_merge_candidates(conn: &Connection, author_fk: i64) -> Result<Vec<BasicAuthorDetails>> {
+    SharingName { author_fk }.rows(conn)
+}
+
 /// An ORCID-less author linked to a DOI-bearing paper, for `service::orcid_backfill`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 #[table("AUTHOR")]
@@ -323,23 +298,6 @@ pub fn create_author(
     }
     .execute(conn)?;
     Ok(conn.last_insert_rowid())
-}
-
-/// Link row + optional author_index (order within the paper). Idempotent:
-/// the (PAPER_ID, AUTHOR_FK) unique index makes a re-link a silent no-op.
-pub fn link_author_to_paper(
-    conn: &Connection,
-    author_fk: i64,
-    paper_id: i64,
-    author_index: Option<i64>,
-) -> Result<()> {
-    AuthorLink {
-        paper_id,
-        author_fk,
-        author_index,
-    }
-    .execute(conn)?;
-    Ok(())
 }
 
 /// Merge `dup_ids` into `canonical_id` in one transaction: resync
@@ -424,7 +382,23 @@ pub fn merge_authors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::author::{AuthorDelete, AuthorUnlinkPaper, AuthorUpdate, DeletedAuthor};
+    use crate::service::author::{
+        AuthorDelete, AuthorLinkPaper, AuthorUnlinkPaper, AuthorUpdate, DeletedAuthor,
+    };
+
+    fn link_author_to_paper(
+        conn: &Connection,
+        author_id: i64,
+        paper_id: i64,
+        author_index: Option<i64>,
+    ) -> Result<()> {
+        let link = AuthorLinkPaper {
+            author_id,
+            paper_id,
+            author_index,
+        };
+        link.execute(conn).map(drop)
+    }
 
     fn unlink_author_from_paper(conn: &Connection, author_id: i64, paper_id: i64) -> Result<bool> {
         let link = AuthorUnlinkPaper {
@@ -508,19 +482,17 @@ mod tests {
     }
 
     #[test]
-    fn get_many_by_name_and_all() {
+    fn name_merge_candidates_ignore_case() {
         let conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();
-        seed(&conn);
-        // all, ordered by full name -> Alice before Bob.
-        let all = get_many(&conn, None).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].full_name.as_deref(), Some("Alice Cole"));
-        // exact match under NOCASE.
-        let hit = get_many(&conn, Some("bob stone")).unwrap();
-        assert_eq!(hit.len(), 1);
-        assert_eq!(hit[0].full_name.as_deref(), Some("Bob Stone"));
-        assert!(get_many(&conn, Some("nobody")).unwrap().is_empty());
+        let (_, bob, alice) = seed(&conn);
+        let twin = create_author(&conn, "BOB stone", None, None, None).unwrap();
+        let found = name_merge_candidates(&conn, bob).unwrap();
+        assert_eq!(
+            found.iter().map(|a| a.author_id).collect::<Vec<_>>(),
+            [twin]
+        );
+        assert!(name_merge_candidates(&conn, alice).unwrap().is_empty());
     }
 
     #[test]
@@ -663,7 +635,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let authors = db::list_from_sql(authors_json.as_str().into()).unwrap();
+        let authors: Vec<String> = db::list_from_sql(authors_json.as_str().into()).unwrap();
         assert_eq!(
             authors,
             vec!["Bob Stone".to_string(), "Someone Else".to_string()]

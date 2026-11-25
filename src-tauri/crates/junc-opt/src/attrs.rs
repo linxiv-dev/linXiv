@@ -56,11 +56,46 @@ pub(crate) fn fields_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     let fields = named_fields(input)?;
     let names = fields.iter().map(|f| wire_name(input, f));
     let names = names.collect::<Result<Vec<_>>>()?;
+    let paths = fields.iter().zip(&names).map(|(field, name)| {
+        if !has_attr(&field.attrs, "nested") {
+            return quote! { paths.push(#name.to_string()); };
+        }
+        let of = innermost(&field.ty);
+        quote! { paths.extend(<#of>::paths().iter().map(|p| format!("{}.{p}", #name))); }
+    });
     Ok(quote! {
         impl #name {
+            #[allow(dead_code)]
             const FIELDS: &'static [&'static str] = &[#(#names),*];
+
+            #[allow(dead_code)]
+            fn paths() -> ::std::vec::Vec<::std::string::String> {
+                let mut paths = ::std::vec::Vec::new();
+                #(#paths)*
+                paths
+            }
         }
     })
+}
+
+// the type in a type's angle brackets
+pub(crate) fn inner(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else { return None };
+    let syn::PathArguments::AngleBracketed(args) = &path.path.segments.last()?.arguments else {
+        return None;
+    };
+    match args.args.last()? {
+        syn::GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+// the `T` in `Vec<Option<T>>`
+fn innermost(mut ty: &Type) -> &Type {
+    while let Some(of) = inner(ty) {
+        ty = of;
+    }
+    ty
 }
 
 // the column a field is about: `#[column("roles.name")]`, or its own name
@@ -85,9 +120,17 @@ pub(crate) fn refuse_attr(attrs: &[syn::Attribute], name: &str, why: &str) -> Re
 }
 
 // A macro never sees real types, only how they are spelled. So "is this a
-// list?" is literally "is the type written `Vec<...>`?".
+// list?" is literally "is the type written `Vec<...>` or `&[...]`?".
 pub(crate) fn is_vec(ty: &Type) -> bool {
-    is_type(ty, "Vec")
+    match ty {
+        Type::Reference(to) => matches!(*to.elem, Type::Slice(_)),
+        _ => is_type(ty, "Vec"),
+    }
+}
+
+// `Option<Vec<...>>` or `Option<&[...]>`
+pub(crate) fn is_optional_vec(ty: &Type) -> bool {
+    is_type(ty, "Option") && inner(ty).is_some_and(is_vec)
 }
 
 pub(crate) fn is_type(ty: &Type, name: &str) -> bool {

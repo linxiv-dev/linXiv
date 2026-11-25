@@ -17,11 +17,11 @@ use crate::error::Result;
 use crate::models::{color_to_hex, Status};
 use crate::op::{register_op, Op};
 use crate::service::paper_ops::Category;
-use crate::service::project::{self, Projects};
+use crate::service::project;
 use crate::service::tag::TagLabel;
 use crate::storage::queries::graph::{GraphPapers, PaperAuthor, PaperAuthors};
 use crate::storage::queries::tag::READING_LIST_TAG;
-use crate::storage::query::{self, DbStatement};
+use crate::storage::query::{self, DbCommand, DbStatement};
 
 pub use crate::storage::queries::graph::{GraphAuthor, GraphPaper};
 
@@ -108,25 +108,21 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
     // Canonical tag spellings, indexed by key. `TagLabel` walks the TAG
     // table, so this answers for tags no paper carries too — the narrowing
     // below is what keeps those out of the payload.
-    let canonical: HashMap<String, String> = query::fetch::<TagLabel>(conn, &[])?
+    let canonical: HashMap<String, String> = query::fetch::<TagLabel>(conn, [])?
         .into_iter()
         .map(|t| (norm_tag(&t.label), t.label.trim().to_string()))
         .collect();
 
     // paper SOURCE_FK -> its active project ids.
-    let active = project::get_many(
-        conn,
-        &Projects {
-            status: Some(Status::Active),
-            ..Default::default()
-        },
-    )?;
+    let active = project::Projects {
+        status: Some(Status::Active),
+        ..Default::default()
+    }
+    .rows(conn)?;
     let mut paper_to_projects: HashMap<i64, Vec<i64>> = HashMap::new();
     for proj in &active {
-        if let Some(pid) = proj.id {
-            for &sfk in &proj.source_fks {
-                paper_to_projects.entry(sfk).or_default().push(pid);
-            }
+        for &sfk in &proj.source_fks {
+            paper_to_projects.entry(sfk).or_default().push(proj.id);
         }
     }
 
@@ -201,22 +197,19 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
 
     let mut projects: Vec<GraphProject> = active
         .into_iter()
-        .filter_map(|p| {
-            let id = p.id?;
-            Some(GraphProject {
-                id,
-                name: p.name,
-                color: p
-                    .color
-                    .map(color_to_hex)
-                    .unwrap_or_else(|| DEFAULT_PROJECT_COLOR.to_string()),
-                tags: p
-                    .project_tags
-                    .into_iter()
-                    .filter(|t| !t.eq_ignore_ascii_case(READING_LIST_TAG))
-                    .collect(),
-                on_graph: on_graph_projects.contains(&id),
-            })
+        .map(|p| GraphProject {
+            id: p.id,
+            name: p.name,
+            color: p
+                .color
+                .map(color_to_hex)
+                .unwrap_or_else(|| DEFAULT_PROJECT_COLOR.to_string()),
+            tags: p
+                .project_tags
+                .into_iter()
+                .filter(|t| !t.eq_ignore_ascii_case(READING_LIST_TAG))
+                .collect(),
+            on_graph: on_graph_projects.contains(&p.id),
         })
         .collect();
     projects.sort_by_key(|p| p.id);
@@ -226,7 +219,7 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
         authors,
         tags,
         edges,
-        categories: query::fetch::<Category>(conn, &[])?
+        categories: query::fetch::<Category>(conn, [])?
             .into_iter()
             .map(|c| c.category)
             .collect(),
@@ -335,7 +328,7 @@ mod tests {
             rusqlite::params![pid, authors_json, tags_json, published],
         )
         .unwrap();
-        let names = list_from_sql(authors_json.into()).unwrap();
+        let names: Vec<String> = list_from_sql(authors_json.into()).unwrap();
         for (i, name) in names.iter().enumerate() {
             let fk = author_fk(conn, name);
             // OR IGNORE mirrors write.rs: the unique link index drops a

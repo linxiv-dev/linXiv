@@ -5,7 +5,7 @@
 
 use chrono::NaiveDateTime;
 use clap::Args;
-use junc_opt::{FromRow, Select};
+use junc_opt::{FromRow, Select, Update};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,6 @@ use crate::models::ProjectOut;
 use crate::op::{register_op, Host, Op};
 use crate::service::paper::{self as svc_paper, DeletedPaperDetails, PaperRef};
 use crate::service::project as svc_project;
-use crate::service::project_ops::ProjectRestore;
 use crate::storage::db::{timestamp_from_sql, Now};
 use crate::storage::query::DbStatement;
 
@@ -135,17 +134,26 @@ pub struct RestoredProject {
 }
 
 /// Restore a soft-deleted project; 400 unless it is in the trash.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/trash/projects/{project_id}/restore", verb = restore_project,
      run = {
          svc_project::require_trashed(conn, p.project_id)?;
-         let project_id = p.project_id;
-         let restored = ProjectRestore { project_id, now: Now }.row(conn)?;
-         restored.ok_or(CoreError::ProjectNotFound(project_id))
+         p.row(conn)?.ok_or(CoreError::ProjectNotFound(p.project_id))
      }, remote = Write, alias(mcp = restore_project_from_trash))]
+#[table("PROJECT")]
+#[row(RestoredProject)]
+#[set("STATUS", "'active'")]
+#[set("UPDATED_AT", ":now")]
+#[set("ARCHIVED_AT", "NULL")]
+#[filter("STATUS = 'deleted'")]
 pub struct TrashRestoreProject {
     /// Numeric project id.
+    #[key]
+    #[column("PROJECT_FK")]
     pub project_id: i64,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub now: Now,
 }
 
 /// [`TrashHardDeleteProject`] reply.

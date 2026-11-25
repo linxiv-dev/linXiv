@@ -2,13 +2,15 @@ use quote::quote;
 use syn::{DeriveInput, Type, parse::Result};
 
 use crate::attrs::{
-    column_name, has_attr, is_vec, named_fields, refuse_attr, string_list_attr, table_name,
+    column_name, has_attr, is_optional_vec, is_vec, named_fields, refuse_attr, string_list_attr,
+    table_name,
 };
 use crate::op::fields_are_row;
 use crate::row::from_row_impl;
 use crate::schema::{Affinity, ColumnRef, JoinPlan, Schema, quote_ident};
 use crate::sql::{
-    Written, conditions, filters_column, join_sql, limits, predicates, written_joins,
+    Written, conditions, equals, filters_column, join_sql, limits, named_sql, predicates,
+    written_joins,
 };
 
 // ---- compiled statements ---------------------------------------------------
@@ -18,7 +20,10 @@ use crate::sql::{
 // order, and `params()` handing over the fields. `Row` is the type `#[row(T)]`
 // names; no value has it without one. SQLite itself checks the whole statement
 // against the schema before the code compiles. The crate using them needs a
-// `DbStatement` trait with that shape in scope.
+// `DbStatement` trait with that shape in scope. `#[to_sql(path)]` on a field of
+// a Select or Insert binds what `path(&field)` gives. A list without one is bound
+// as what the trait's `list(&[T])` gives, which must be a JSON list; what it is
+// compared with must be one of its values.
 //
 // Select's filters are all applied, every call; a `None` is bound as NULL. On a field:
 //   #[nocase]   compare text ignoring case (`COLLATE NOCASE`)
@@ -29,6 +34,8 @@ use crate::sql::{
 // reads the #[columns] as a tuple. Joins come from the foreign keys: INNER for
 // a filter's table, LEFT for one only returned. #[join] replaces them, INNER as
 // written, and unlike them doesn't make the rows DISTINCT.
+// `#[with("name", "SELECT ...")]`, any number of times, is a table of that name
+// for this statement and the later ones (a materialized CTE).
 
 pub(crate) fn select_compiled(
     input: &DeriveInput,
@@ -59,6 +66,7 @@ pub(crate) fn select_compiled(
     let order = terms("order_by")?;
     let group = terms("group_by")?;
     let predicates = predicates(input, &fields)?;
+    let withs = named_sql(input, "with", &fields)?;
     let mut filters = Vec::new();
     let mut wheres = Vec::new();
     let mut idents = Vec::new();
@@ -69,14 +77,18 @@ pub(crate) fn select_compiled(
         }
         let terms = returned.iter().chain(&order).chain(&group);
         let terms = terms.map(|term| &term.sql);
-        if !filters_column(&fields, index, predicates.iter().chain(terms)) {
+        let written = withs.iter().map(|(_, sql)| sql).chain(terms);
+        if !filters_column(&fields, index, predicates.iter().chain(written)) {
             continue;
         }
+        if is_optional_vec(&field.ty) {
+            let why = "a list to filter by can't be an Option";
+            return Err(syn::Error::new_spanned(field, why));
+        }
         if is_vec(&field.ty) {
-            return Err(syn::Error::new_spanned(
-                field,
-                format!("a Vec field {fixed}"),
-            ));
+            for word in ["nocase", "not"] {
+                refuse_attr(&field.attrs, word, "doesn't go with a list")?;
+            }
         }
         let column = schema.column(&table, &column_name(field)?)?;
         column.check_type(&field.ty)?;
@@ -90,13 +102,12 @@ pub(crate) fn select_compiled(
                 ),
             ));
         }
-        let op = if has_attr(&field.attrs, "not") {
-            "IS NOT"
-        } else {
-            "="
-        };
         let collate = if nocase { " COLLATE NOCASE" } else { "" };
-        wheres.push(format!("{} {op} {}{collate}", column.sql(), mark(index)));
+        let compared = match has_attr(&field.attrs, "not") {
+            true => format!("{} IS NOT {}", column.sql(), mark(index)),
+            false => equals(&column, field, &mark(index)),
+        };
+        wheres.push(compared + collate);
         filters.push(column);
     }
     wheres.extend(conditions(&predicates, mark));
@@ -113,7 +124,13 @@ pub(crate) fn select_compiled(
     let inner: std::collections::BTreeSet<usize> =
         filters.iter().flat_map(|c| plan.route(&c.table)).collect();
 
-    let mut sql = String::from("SELECT ");
+    let mut sql = String::new();
+    for (name, with) in &withs {
+        sql += if sql.is_empty() { "WITH " } else { ", " };
+        let (name, with) = (quote_ident(name), with.sql(mark));
+        sql += &format!("{name} AS MATERIALIZED ({with}) ");
+    }
+    sql.push_str("SELECT ");
     if !plan.steps.is_empty() {
         // a row can match once per joined row, so ask for each result only once
         sql.push_str("DISTINCT ");
@@ -304,14 +321,35 @@ pub(crate) fn compiled(
         None => quote! { ::core::convert::Infallible },
     };
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let params = match fields {
+        [] => Vec::new(),
+        _ => named_fields(input)?
+            .into_iter()
+            .filter(|f| fields.contains(&f.ident.as_ref().unwrap()))
+            .map(|f| {
+                let ident = &f.ident;
+                match f.attrs.iter().find(|a| a.path().is_ident("to_sql")) {
+                    Some(hook) => {
+                        let hook: syn::Path = hook.parse_args()?;
+                        Ok(quote! { #hook(&self.#ident) })
+                    }
+                    None if is_vec(&f.ty) => Ok(quote! { Self::list(&self.#ident) }),
+                    None if is_optional_vec(&f.ty) => {
+                        Ok(quote! { self.#ident.as_ref().map(|list| Self::list(list)) })
+                    }
+                    None => Ok(quote! { &self.#ident }),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?,
+    };
     Ok(quote! {
         #tracked
 
         impl #impl_generics DbStatement for #name #ty_generics #where_clause {
             const SQL: &'static str = #text;
             type Row = #row;
-            fn params(&self) -> ::std::vec::Vec<&dyn ::rusqlite::ToSql> {
-                ::std::vec![ #( &self.#fields as &dyn ::rusqlite::ToSql ),* ]
+            fn params(&self) -> ::std::vec::Vec<::std::boxed::Box<dyn ::rusqlite::ToSql + '_>> {
+                ::std::vec![ #( ::std::boxed::Box::new(#params) ),* ]
             }
         }
     })

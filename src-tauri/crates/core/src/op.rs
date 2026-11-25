@@ -728,9 +728,16 @@ macro_rules! op_run {
             out
         }
     };
+    ($ty:ident, $p:path, [$($w:tt)*], check |$conn:ident, $a:ident| { $e:expr } $($run:tt)+) => {
+        |$conn: &$crate::op::Connection, $a: &$p| {
+            let checked: $crate::error::Result<()> = $e;
+            checked?;
+            ($crate::op_run!($ty, $p, [$($w)*], $($run)+))($conn, $a)
+        }
+    };
     ($ty:ident, $p:path, [$($w:ident { $key:ident })?], every) => {
         |conn: &$crate::op::Connection| {
-            $crate::storage::query::fetch::<$ty>(conn, &[])$(.map(|$key| $w { $key }))?
+            $crate::storage::query::fetch::<$ty>(conn, [])$(.map(|$key| $w { $key }))?
         }
     };
     ($ty:ident, $p:path, [$($w:ident { $key:ident })?], rows) => {
@@ -738,6 +745,11 @@ macro_rules! op_run {
             #[allow(unused_imports)]
             use $crate::storage::query::{DbCommand as _, DbStatement as _};
             p.rows(conn)$(.map(|$key| $w { $key }))?
+        }
+    };
+    ($ty:ident, $p:path, [], done { $reply:expr }) => {
+        |conn: &$crate::op::Connection, p: &$p| {
+            $crate::storage::query::DbStatement::execute(p, conn).map(|_| $reply)
         }
     };
     ($ty:ident, $p:path, [], row($noun:literal, $param:ident)) => {

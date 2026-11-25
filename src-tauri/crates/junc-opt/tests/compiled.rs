@@ -8,7 +8,10 @@ use rusqlite::{Connection, Row};
 trait DbStatement {
     const SQL: &'static str;
     type Row;
-    fn params(&self) -> Vec<&dyn rusqlite::ToSql>;
+    fn params(&self) -> Vec<Box<dyn rusqlite::ToSql + '_>>;
+    fn list<T: std::fmt::Debug>(list: &[T]) -> String {
+        format!("{list:?}")
+    }
 }
 
 trait DbCommand {
@@ -23,7 +26,7 @@ fn rows<S: DbStatement, T>(
 ) -> Vec<T> {
     db.prepare(S::SQL)
         .unwrap()
-        .query_map(statement.params().as_slice(), map)
+        .query_map(rusqlite::params_from_iter(statement.params()), map)
         .unwrap()
         .map(Result::unwrap)
         .collect()
@@ -41,6 +44,19 @@ struct NewOwner<'a> {
 }
 
 // field names match columns whatever their case
+// Vec binds through a hook, not as a Vec
+#[derive(Insert)]
+#[schema("tests/schema_dir")]
+#[table("owners")]
+struct JoinedOwner {
+    #[to_sql(joined)]
+    name: Vec<String>,
+}
+
+fn joined(words: &[String]) -> String {
+    words.join(" ")
+}
+
 #[derive(Insert)]
 #[schema("tests/schema_dir")]
 #[table("items")]
@@ -202,6 +218,28 @@ struct NamesOf<'a> {
     kind: &'a str,
 }
 
+// items with one of the labels, and the owner of the first of `beside` there is
+#[derive(Select)]
+#[schema("tests/schema_dir")]
+#[table("ITEMS")]
+#[columns("LABEL")]
+struct Labelled<'a> {
+    #[column("LABEL")]
+    labels: &'a [&'a str],
+    #[column("OWNER_ID")]
+    #[first_of("ITEMS.LABEL")]
+    beside: Vec<String>,
+}
+
+#[derive(Update)]
+#[schema("tests/schema_dir")]
+#[table("owners")]
+struct Nicknamed<'a> {
+    #[key]
+    id: Vec<i64>,
+    name: Option<&'a [&'a str]>,
+}
+
 fn seeded() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(include_str!("schema_dir/owners.sql"))
@@ -213,13 +251,15 @@ fn seeded() -> Connection {
     db.execute_batch(include_str!("schema_dir/views/owned.sql"))
         .unwrap();
     let ada = NewOwner { name: "Ada" };
-    db.execute(NewOwner::SQL, ada.params().as_slice()).unwrap();
+    db.execute(NewOwner::SQL, rusqlite::params_from_iter(ada.params()))
+        .unwrap();
     for (label, owner) in [("pen", Some(1)), ("Ink", Some(1)), ("cup", None)] {
         let item = NewItem {
             label: label.to_string(),
             owner_id: owner,
         };
-        db.execute(NewItem::SQL, item.params().as_slice()).unwrap();
+        db.execute(NewItem::SQL, rusqlite::params_from_iter(item.params()))
+            .unwrap();
     }
     db
 }
@@ -306,9 +346,48 @@ fn compiled_statements_run() {
 }
 
 #[test]
+fn a_field_binds_what_its_hook_gives() {
+    let db = seeded();
+    let name = vec!["Ada".to_string(), "Lovelace".to_string()];
+    let owner = JoinedOwner { name };
+    let params = rusqlite::params_from_iter(owner.params());
+    db.execute(JoinedOwner::SQL, params).unwrap();
+    let last = "SELECT name FROM owners ORDER BY id DESC";
+    let stored: String = db.query_row(last, [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, "Ada Lovelace");
+}
+
+#[test]
+fn lists_bind_whole_and_filter_by_each_value() {
+    let db = seeded();
+    let labelled = |beside: &[&str]| {
+        let beside = beside.iter().map(|label| label.to_string()).collect();
+        let labels = &["cup", "pen"];
+        rows(&db, &Labelled { labels, beside }, |r| r.get::<_, String>(0))
+    };
+    assert_eq!(labelled(&["none", "Ink"]), ["pen"]);
+    // the first is the cup, which nobody owns
+    assert_eq!(labelled(&["cup", "Ink"]), [""; 0]);
+    assert_eq!(labelled(&[]), [""; 0]);
+
+    let nicknamed = Nicknamed {
+        id: vec![1, 9],
+        name: Some(&["Ada", "A"]),
+    };
+    let params = rusqlite::params_from_iter(nicknamed.params());
+    assert_eq!(db.execute(Nicknamed::SQL, params), Ok(1));
+    let stored: String = db
+        .query_row("SELECT name FROM owners", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, r#"["Ada", "A"]"#);
+}
+
+#[test]
 fn written_inserts_run() {
     let db = seeded();
-    let run = |sql: &str, params: Vec<&dyn rusqlite::ToSql>| db.execute(sql, params.as_slice());
+    let run = |sql: &str, params: Vec<Box<dyn rusqlite::ToSql + '_>>| {
+        db.execute(sql, rusqlite::params_from_iter(params))
+    };
     let owners = || -> Vec<(i64, String, i64)> {
         let mut stmt = db.prepare("SELECT * FROM owners ORDER BY id").unwrap();
         let found = stmt.query_map([], |r| r.try_into()).unwrap();
@@ -414,7 +493,7 @@ fn deletes_drop_the_rows_their_fields_and_filters_keep() {
         owner_id: 1,
         but: "pen",
     };
-    let run = || db.execute(Dropped::SQL, dropped.params().as_slice());
+    let run = || db.execute(Dropped::SQL, rusqlite::params_from_iter(dropped.params()));
     assert_eq!(run(), Ok(1));
     assert_eq!(run(), Ok(0));
     let left: i64 = db

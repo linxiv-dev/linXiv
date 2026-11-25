@@ -30,8 +30,9 @@ use crate::endpoint::Endpoint;
 // what runs. `run` is then handed on as `every` (a Select whose fields are the
 // row: no #[row] or #[columns], and no params), `rows` (a GET), `row(noun, param)`
 // (a GET ending in `{param}`, or a change by its last one) or `row` (a change
-// without params). A change has a #[row]: its reply. `reply` names the object
-// that `every` or `rows` come in.
+// without params). A change has a #[row], its reply, or runs as `done { reply }`.
+// `reply` names the object that `every` or `rows` come in. `check`, an expression over `conn` and `p`, comes
+// first: `check |conn, p| { expr } row(noun, param)`.
 // ---------------------------------------------------------------------------
 
 pub(crate) enum OpArg {
@@ -117,7 +118,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     }
 
     let (mut noun, mut verb, mut run, mut remote, mut reply) = (None, None, None, None, None);
-    let mut mutates = None;
+    let (mut mutates, mut check) = (None, None);
     let mut aliases = Vec::new();
     let mut route_aliases = Vec::new();
     let mut mcp_aliases = Vec::new();
@@ -157,6 +158,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                     "run" => &mut run,
                     "remote" => &mut remote,
                     "mutates" => &mut mutates,
+                    "check" => &mut check,
                     "reply" => &mut reply,
                     _ => return Err(syn::Error::new_spanned(key, "unknown #[op] key")),
                 };
@@ -193,6 +195,10 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let mutates = mutates.map(ident_of).transpose()?;
     let mcp = mcp_name(&noun, &verb);
     let is_row = fields_are_row(input);
+    if let (Some(check), Some(_)) = (check, run) {
+        let why = "`check` is for an op without `run`";
+        return Err(syn::Error::new_spanned(check, why));
+    }
     let run = match run {
         Some(syn::Expr::Path(path)) => quote! { fn #path },
         Some(expr) => run_expr(expr),
@@ -210,20 +216,25 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 (true, _) if is_row => quote! { every },
                 (true, Some(param)) if ends => quote! { row(#noun, #param) },
                 (true, _) => quote! { rows },
-                _ if !has_attr(&input.attrs, "row") => {
-                    let why = "a change needs `run =`, or a #[row] to reply with";
-                    return Err(syn::Error::new_spanned(&endpoint.path, why));
-                }
+                _ if !has_attr(&input.attrs, "row") => match reply.take() {
+                    Some(reply) => quote! { done { #reply } },
+                    None => {
+                        let why = "a change needs `run =`, `reply =`, or a #[row] to reply with";
+                        return Err(syn::Error::new_spanned(&endpoint.path, why));
+                    }
+                },
                 (_, Some(param)) => quote! { row(#noun, #param) },
                 (_, None) => quote! { row },
             }
         }
     };
+    let check = check.map(|c| quote! { check |conn, p| { #c } });
     let listed = ["every", "rows"].contains(&run.to_string().as_str());
     let reply = match reply {
         None => quote! {},
         Some(reply) if !listed => {
-            let why = "`reply` is for a list: a GET without `run` that doesn't end in a param";
+            let why = "`reply` is for a list (a GET without `run` that doesn't end in a param) \
+                       or a change without #[row]";
             return Err(syn::Error::new_spanned(reply, why));
         }
         Some(syn::Expr::Struct(s)) if s.fields.len() == 1 && s.rest.is_none() => quote! { #s },
@@ -289,7 +300,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 aliases: [#(#aliases),*],
                 route_aliases: [#(#route_aliases),*],
                 mcp_aliases: [#(#mcp_aliases),*],
-                run: { #run },
+                run: { #check #run },
                 reply: { #reply },
                 path_fields: [#(#path_idents),*],
                 fields: #from Fields { #(#body_idents),* },
@@ -538,6 +549,16 @@ mod op_tests {
                 #[op(POST "/a/{id}/b")] #[table("t")] #[row(R)] struct X { id: i64 } },
                 r#"run : { row ("a" , id) }"#,
             ),
+            (
+                parse_quote! { /// x
+                #[op(POST "/a", check = f(p))] #[table("t")] #[row(R)] struct X { id: i64 } },
+                "run : { check | conn , p | { f (p) } row }",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(POST "/a", reply = R { b: 1 })] #[table("t")] struct X { id: i64 } },
+                "run : { done { R { b : 1 } } } , reply : { }",
+            ),
         ] {
             let out = op(input).unwrap();
             assert!(out.contains(part), "{part} missing from {out}");
@@ -575,6 +596,11 @@ mod op_tests {
                 parse_quote! { /// x
                 #[op(GET "/a")] struct X {} },
                 "run =",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a", run = f, check = g(p))] struct X {} },
+                "without `run`",
             ),
             (
                 parse_quote! { /// x

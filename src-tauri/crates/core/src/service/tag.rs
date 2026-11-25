@@ -2,7 +2,7 @@
 //! Ops that are one statement carry it; the rest is in `storage::queries::tag`.
 
 use clap::Args;
-use junc_opt::{FromRow, Select};
+use junc_opt::{FromRow, Insert, Select};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -101,23 +101,22 @@ struct ActiveProjects {
 }
 
 /// Create a tag; an existing label (any case) returns its id.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/tags", run = create, remote = Write, alias(mcp = create_tag))]
+#[derive(Op, Insert, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/tags", run = {
+         let label = p.label.trim().to_string();
+         if label.is_empty() {
+             return Err(CoreError::Validation("label must not be empty".into()));
+         }
+         Ok(CreatedTag { tag_id: q::tag_fk_for_label(conn, &label)?, label })
+     }, remote = Write, alias(mcp = create_tag))]
+#[table("TAG")]
+#[row(TagDetails)]
+#[set("TAG_FK", "(SELECT TAG_FK FROM TAG WHERE TAG = :label COLLATE NOCASE)")]
+#[on_conflict("TAG_FK", "TAG = TAG")]
 pub struct TagCreate {
     /// Tag label.
+    #[column("TAG")]
     pub label: String,
-}
-
-pub fn create(conn: &mut Connection, p: &TagCreate) -> Result<CreatedTag> {
-    let label = p.label.trim();
-    if label.is_empty() {
-        return Err(CoreError::Validation("label must not be empty".into()));
-    }
-    let tag_id = q::create_tag(conn, label)?;
-    Ok(CreatedTag {
-        tag_id,
-        label: label.to_string(),
-    })
 }
 
 /// A tag's papers and active projects, by label (any case).
@@ -262,18 +261,18 @@ mod tests {
     use crate::storage::{self, db};
 
     fn seeded() -> Connection {
-        let mut conn = db::open_in_memory().unwrap();
+        let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        q::create_tag(&mut conn, "Neural").unwrap();
-        q::create_tag(&mut conn, "RL").unwrap();
-        q::create_tag(&mut conn, "Vision").unwrap();
+        q::tag_fk_for_label(&conn, "Neural").unwrap();
+        q::tag_fk_for_label(&conn, "RL").unwrap();
+        q::tag_fk_for_label(&conn, "Vision").unwrap();
         conn
     }
 
     #[test]
     fn get_by_id_returns_real_row() {
-        let mut conn = seeded();
-        let id = q::create_tag(&mut conn, "Graphs").unwrap();
+        let conn = seeded();
+        let id = q::tag_fk_for_label(&conn, "Graphs").unwrap();
         let got = get(
             &conn,
             &Tag {
@@ -323,7 +322,7 @@ mod tests {
     fn list_all_tags_ordered() {
         let conn = seeded();
         assert_eq!(
-            crate::storage::query::fetch::<TagLabel>(&conn, &[])
+            crate::storage::query::fetch::<TagLabel>(&conn, [])
                 .unwrap()
                 .into_iter()
                 .map(|t| t.label)
@@ -336,20 +335,17 @@ mod tests {
     fn ops_apply_one_rule_on_every_surface() {
         let mut conn = seeded();
         paper::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
-        let label = |l: &str| TagCreate { label: l.into() };
-        assert_eq!(
-            create(&mut conn, &label("  Graphs ")).unwrap().label,
-            "Graphs"
-        );
-        assert!(matches!(
-            create(&mut conn, &label(" ")),
-            Err(CoreError::Validation(_))
-        ));
-
         let db = |job| match job {
             crate::op::Job::Db(run) => run,
             _ => unreachable!(),
         };
+        let mut create = |label: &str| {
+            let label = label.into();
+            db(TagCreate::run(TagCreate { label }))(&mut conn)
+        };
+        assert_eq!(create("  Graphs ").unwrap()["label"], "Graphs");
+        assert!(matches!(create(" "), Err(CoreError::Validation(_))));
+
         let gone = TagDelete { tag_id: 999 };
         let err = db(TagDelete::run(gone))(&mut conn).unwrap_err();
         assert_eq!(err.to_string(), "Tag 999 not found");

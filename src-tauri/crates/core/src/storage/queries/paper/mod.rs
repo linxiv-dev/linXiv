@@ -15,13 +15,12 @@ pub use pdf::{
     mark_pdf_saved, pdf_path_for_source, pdf_path_for_version, set_has_pdf, set_pdf_path,
 };
 pub use read::{
-    existing_source_ids, find_doi_version_candidates, get_all_versions, get_paper, get_paper_by_id,
-    get_papers_by_json_tag, get_papers_by_source_fks, list_papers, list_papers_sorted,
-    paper_counts, version_meta, DoiVersionCandidate, PaperSort, PaperVersionMeta,
+    existing_source_ids, get_paper, get_paper_by_id, get_papers_by_json_tag,
+    get_papers_by_source_fks, paper_counts, DoiVersionCandidate, PaperSort, PaperVersionMeta,
 };
 pub use roots::{
     active_source_fks, ensure_paper_root, get_paper_root, get_source_id, source_fks_by_id,
-    source_ids_by_fk, PaperRoot,
+    PaperRoot,
 };
 pub use trash::{
     deleted_source_ids, hard_delete_paper, is_paper_deleted, list_deleted_papers, restore_paper,

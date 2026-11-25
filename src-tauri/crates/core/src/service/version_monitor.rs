@@ -305,9 +305,16 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].source_id, "arxiv:up");
         assert_eq!(found[0].version, 2);
-        assert_eq!(store::get_all_versions(&conn, "arxiv:up").unwrap().len(), 2);
         assert_eq!(
-            store::get_all_versions(&conn, "arxiv:same").unwrap().len(),
+            crate::test_support::get_all_versions(&conn, "arxiv:up")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            crate::test_support::get_all_versions(&conn, "arxiv:same")
+                .unwrap()
+                .len(),
             1
         );
 
@@ -385,6 +392,11 @@ mod tests {
         assert!(result.is_err());
 
         // The version write ran first but must not have survived the rollback.
-        assert_eq!(store::get_all_versions(&conn, "arxiv:x").unwrap().len(), 1);
+        assert_eq!(
+            crate::test_support::get_all_versions(&conn, "arxiv:x")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

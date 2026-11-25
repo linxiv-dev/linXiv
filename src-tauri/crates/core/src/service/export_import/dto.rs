@@ -1,9 +1,13 @@
 //! Manifest wire model and the archive PDF-name codec.
 
 use chrono::Utc;
+use junc_opt::{FromRow, Select};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{PaperDetails, PaperMetadata};
+use crate::storage::db::or_default;
+use crate::storage::queries::note::of_project;
+use crate::storage::query::DbStatement;
 
 pub(super) const FORMAT_VERSION: i64 = 1;
 
@@ -166,31 +170,45 @@ impl PaperEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+of_project!(NoteEntries, #[table("NOTE")] #[row(NoteEntry)]);
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[table("NOTE")]
 pub struct NoteEntry {
     #[serde(default)]
+    #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = NOTE.SOURCE_FK)")]
     pub paper_source_id: Option<String>,
     #[serde(default)]
+    #[expr("(SELECT p.version FROM papers p WHERE p.paper_id = NOTE.PAPER_ID_FK)")]
     pub paper_version: Option<i64>,
     #[serde(default)]
+    #[from_sql(or_default)]
     pub title: String,
     #[serde(default)]
+    #[column("NOTE")]
+    #[from_sql(or_default)]
     pub content: String,
     /// Stable note identity; None on pre-uuid archives (a fresh one is generated).
     #[serde(default)]
+    #[column("NOTE_UUID")]
     pub uuid: Option<String>,
 }
 
+of_project!(AnnotationEntries, #[table("ANNOTATION")] #[row(AnnotationEntry)]);
+
 /// Archive PDF-annotation record — keyed by source_id like notes. The version the
 /// coords were measured against lives inside the opaque `anchor` JSON.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[table("ANNOTATION")]
 pub struct AnnotationEntry {
+    #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = ANNOTATION.SOURCE_FK)")]
     pub paper_source_id: String,
     pub anchor: String,
     #[serde(default)]
     pub comment: String,
     /// Stable annotation identity; None on pre-uuid archives.
     #[serde(default)]
+    #[column("ANNOTATION_UUID")]
     pub uuid: Option<String>,
 }
 

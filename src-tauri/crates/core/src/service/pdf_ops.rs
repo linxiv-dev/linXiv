@@ -25,7 +25,7 @@ pub struct PdfStorageInfo {
     pub pdf_dir: PathBuf,
 }
 
-fn check_version(version: Option<i64>) -> Result<()> {
+pub(crate) fn check_version(version: Option<i64>) -> Result<()> {
     match version {
         Some(v) if v < 1 => Err(CoreError::Validation(
             "version must be an integer >= 1".into(),

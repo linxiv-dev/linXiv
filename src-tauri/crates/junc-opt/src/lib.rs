@@ -52,8 +52,9 @@ pub fn derive_op(input: TokenStream) -> TokenStream {
     expand(input, op_impl)
 }
 
-// `FIELDS`: the names serde gives the fields, as a request for them lists them.
-#[proc_macro_derive(Fields)]
+// `FIELDS`: the names serde gives the fields. `paths()`: the same as a request
+// lists them, with `field.name` for each name in a `#[nested]` field's type.
+#[proc_macro_derive(Fields, attributes(nested, serde))]
 pub fn derive_fields(input: TokenStream) -> TokenStream {
     expand(input, fields_impl)
 }
@@ -62,7 +63,7 @@ pub fn derive_fields(input: TokenStream) -> TokenStream {
     Select,
     attributes(
         schema, table, dynamic, public, join, columns, row, column, like, nocase, not, order_by,
-        group_by, filter, limit, offset, expr, from_sql, skip
+        group_by, filter, limit, offset, expr, from_sql, to_sql, skip, with, first_of
     )
 )]
 pub fn derive_select(input: TokenStream) -> TokenStream {
@@ -76,6 +77,9 @@ pub fn derive_select(input: TokenStream) -> TokenStream {
         table,
         dynamic,
         row,
+        column,
+        to_sql,
+        skip,
         set,
         from,
         join,
@@ -98,7 +102,9 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
 
 #[proc_macro_derive(
     Update,
-    attributes(schema, table, dynamic, row, column, key, set, filter, or_ignore)
+    attributes(
+        schema, table, dynamic, row, column, key, set, filter, or_ignore, first_of
+    )
 )]
 pub fn derive_update(input: TokenStream) -> TokenStream {
     expand(input, |input| change_impl(input, true))

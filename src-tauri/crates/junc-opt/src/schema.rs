@@ -1,9 +1,9 @@
 use quote::quote;
 use syn::{DeriveInput, Field, LitStr, Type, parse::Result};
 
-use crate::attrs::string_list_attr;
+use crate::attrs::{has_attr, inner, named_fields, string_list_attr};
 use crate::compiled::Term;
-use crate::sql::Written;
+use crate::sql::{Written, named_sql};
 
 // ---- the schema, as the macros see it --------------------------------------
 
@@ -162,20 +162,14 @@ impl ColumnRef {
 fn spelled_kind(ty: &Type) -> Option<(String, Affinity)> {
     let path = match ty {
         Type::Reference(reference) => return spelled_kind(&reference.elem),
+        Type::Slice(list) => return spelled_kind(&list.elem),
         Type::Path(path) => path,
         _ => return None,
     };
     let last = path.path.segments.last()?;
     let name = last.ident.to_string();
     if name == "Vec" || name == "Option" {
-        // judge the type inside the angle brackets
-        let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
-            return None;
-        };
-        let syn::GenericArgument::Type(inner) = args.args.first()? else {
-            return None;
-        };
-        return spelled_kind(inner);
+        return spelled_kind(inner(ty)?);
     }
     let kind = match name.as_str() {
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize"
@@ -257,6 +251,15 @@ impl Schema {
             if pending.len() == before {
                 let error = first_error.unwrap_or_default();
                 return Err(fail(format!("the schema at {shown} didn't load: {error}")));
+            }
+        }
+
+        // a view has no parameters, and what #[with] returns doesn't depend on them
+        if has_attr(&input.attrs, "with") {
+            for (name, with) in named_sql(input, "with", &named_fields(input)?)? {
+                let (name, with) = (quote_ident(&name), with.sql(|_| "NULL".to_string()));
+                db.execute_batch(&format!("CREATE VIEW {name} AS {with}"))
+                    .map_err(bad)?;
             }
         }
 
@@ -623,9 +626,9 @@ mod schema_tests {
 
         let message = select_error(parse_quote! {
             #[table("users")]
-            struct ByIds { id: Vec<i64> }
+            struct ByIds { id: Option<Vec<i64>> }
         });
-        assert!(message.contains("Vec field needs #[dynamic]"), "{message}");
+        assert!(message.contains("can't be an Option"), "{message}");
 
         let message = select_error(parse_quote! {
             #[table("users")]

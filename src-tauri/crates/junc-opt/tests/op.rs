@@ -10,7 +10,7 @@ use ts_rs::TS;
 trait DbStatement {
     const SQL: &'static str;
     type Row;
-    fn params(&self) -> Vec<&dyn rusqlite::ToSql>;
+    fn params(&self) -> Vec<Box<dyn rusqlite::ToSql + '_>>;
 }
 
 macro_rules! register_op {
@@ -92,9 +92,11 @@ fn an_op_without_run_runs_its_select_and_returns_its_fields() {
         id: 2,
         name: "c".into(),
     };
-    let renamed = db.query_row(OwnerRename::SQL, rename.params().as_slice(), |r| {
-        Renamed::try_from(r)
-    });
+    let renamed = db.query_row(
+        OwnerRename::SQL,
+        rusqlite::params_from_iter(rename.params()),
+        |r| Renamed::try_from(r),
+    );
     assert_eq!(renamed.unwrap().name, "c");
     assert!(OwnerRename::op().contains("row(\"owner\",id)"));
     for part in ["noun:\"owner\"", "params:none", "every", "Owners"] {

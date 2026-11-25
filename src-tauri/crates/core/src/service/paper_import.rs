@@ -406,6 +406,8 @@ fn unique_token() -> String {
 mod tests {
     use super::*;
     use crate::service::paper;
+    use crate::service::paper_ops::PaperList;
+    use crate::storage::query::DbCommand;
     use crate::test_support::{db, meta};
     use tempfile::tempdir;
 
@@ -544,9 +546,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, CoreError::TooLarge(_)));
         // Rejected before any DB row or file was written: only the seed remains.
-        assert!(paper::list_papers(&conn, false, None, 0, None)
-            .unwrap()
-            .is_empty());
+        assert!(PaperList::default().rows(&conn).unwrap().is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 
         // Trivial case (existing = 0): a single file bigger than the whole quota.
@@ -572,9 +572,7 @@ mod tests {
         let err = import_pdf(&mut conn, dir.path(), b"junk", None, NO_LIMIT, bad).unwrap_err();
         assert!(matches!(err, CoreError::PdfImport(_)));
         // No paper saved, temp file cleaned up (dir empty).
-        assert!(paper::list_papers(&conn, false, None, 0, None)
-            .unwrap()
-            .is_empty());
+        assert!(PaperList::default().rows(&conn).unwrap().is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -627,12 +625,7 @@ mod tests {
         paper::save_paper_metadata(&mut conn, &meta("arxiv:2308.0001", 1), None).unwrap();
 
         // One paper, not two.
-        assert_eq!(
-            paper::list_papers(&conn, false, None, 0, None)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(PaperList::default().rows(&conn).unwrap().len(), 1);
     }
 
     #[test]
@@ -825,9 +818,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::ProjectNotFound(_)));
-        assert!(paper::list_papers(&conn, false, None, 0, None)
-            .unwrap()
-            .is_empty());
+        assert!(PaperList::default().rows(&conn).unwrap().is_empty());
 
         // Deleted project → ProjectDeleted, also before import work.
         conn.execute(
@@ -846,9 +837,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::ProjectDeleted(_)));
-        assert!(paper::list_papers(&conn, false, None, 0, None)
-            .unwrap()
-            .is_empty());
+        assert!(PaperList::default().rows(&conn).unwrap().is_empty());
 
         // Active project → paper imported AND linked.
         conn.execute(

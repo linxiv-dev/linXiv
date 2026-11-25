@@ -13,19 +13,22 @@ use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::models::PaperDetails;
+use crate::models::{PaperDetails, PaperDetailsAll};
 use crate::op::{register_op, Host, Op};
 use crate::service::db_admin::Db;
 use crate::service::paper::{
-    self, DeletedPaperReceipt, DoiCandidates, FullTextPending, FullTextReceipt, GivenId, PaperRef,
-    PaperSort, RepairFields, SavedSourceIds,
+    self, DeletedPaperReceipt, DoiCandidates, DoiVersionCandidate, FullTextPending,
+    FullTextReceipt, GivenId, PaperRef, PaperSort, PaperVersionMeta, PaperVersionsResponse,
+    RepairFields, SavedSourceIds,
 };
 use crate::service::paper_merge::{self};
+use crate::service::pdf_ops::check_version;
 use crate::service::project::{self, RemovedFromProjects};
-use crate::storage::query::DbStatement;
+use crate::storage::db::list_to_sql;
+use crate::storage::query::{DbCommand, DbStatement};
 
 /// A paper on the wire: its source id (a bare id resolves) or, all digits, its source_fk.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(from = "RawKey")]
 #[schemars(with = "String")]
 pub struct PaperKey(pub String);
@@ -70,17 +73,26 @@ impl PaperKey {
 
 /// The library's papers (latest versions), sorted and paged.
 // By design a bare array on every surface: weblx reads `list` that way.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+// `paper_id` breaks ties so paging is stable. Oldest-first leads with an extra term
+// so undated papers sink; `idx_paper_meta_published_dated` indexes that exact
+// expression: change one and the other must follow.
+#[derive(Op, Select, Args, Default, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/papers", run = list, remote = Read, alias(list), alias(mcp = list_papers))]
+#[op(GET "/api/papers", remote = Read, alias(list), alias(mcp = list_papers))]
+#[dynamic]
+#[table("latest_papers")]
+#[row(PaperDetails)]
+#[filter("source_fk IN (SELECT SOURCE_FK FROM PROJECT_TO_PAPER WHERE PROJECT_FK = :project)")]
 pub struct PaperList {
     /// Most papers to return; all when absent.
     #[arg(long)]
+    #[limit]
     pub limit: Option<i64>,
     /// Papers to skip, for paging.
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
     #[ts(as = "Option<i64>", optional)]
+    #[offset]
     pub offset: i64,
     /// Only papers with this primary category.
     #[arg(long)]
@@ -92,15 +104,26 @@ pub struct PaperList {
     #[arg(long, value_enum, default_value_t = PaperSort::Published)]
     #[serde(default)]
     #[ts(as = "Option<PaperSort>", optional)]
+    #[order_by(
+        (PaperSort::Published, None | Some(SortDir::Desc)) => "published DESC, paper_id DESC",
+        (PaperSort::Published, Some(SortDir::Asc)) =>
+            "(published > '0001-01-01') DESC, published ASC, paper_id ASC",
+        (PaperSort::Added, None | Some(SortDir::Desc)) => "source_fk DESC, paper_id DESC",
+        (PaperSort::Added, Some(SortDir::Asc)) => "source_fk ASC, paper_id ASC",
+        (PaperSort::Title, Some(SortDir::Desc)) => "title COLLATE NOCASE DESC, paper_id DESC",
+        (PaperSort::Title, None | Some(SortDir::Asc)) =>
+            "title COLLATE NOCASE ASC, paper_id ASC",
+    )]
     pub sort: PaperSort,
     /// Sort direction; newest first for dates, A to Z for titles when absent.
     #[arg(long, value_enum)]
     #[serde(default, alias = "desc", deserialize_with = "dir_or_desc")]
+    #[order_by]
     pub dir: Option<SortDir>,
 }
 
 /// [`PaperList`] sort direction.
-#[derive(Clone, Copy, clap::ValueEnum, Deserialize, JsonSchema, TS)]
+#[derive(Clone, Copy, Debug, clap::ValueEnum, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum SortDir {
     Asc,
@@ -122,16 +145,6 @@ fn dir_or_desc<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<So
     }))
 }
 
-pub fn list(conn: &Connection, p: &PaperList) -> Result<Vec<PaperDetails>> {
-    let sort = p.sort;
-    let desc = match p.dir {
-        Some(d) => matches!(d, SortDir::Desc),
-        None => sort.default_desc(),
-    };
-    let (category, offset) = (p.category.as_deref(), p.offset.max(0));
-    paper::list_papers_sorted(conn, true, p.limit, offset, category, p.project, sort, desc)
-}
-
 /// Sorted distinct primary categories across the library.
 #[derive(Op, Select, Serialize, JsonSchema, TS)]
 #[op(GET "/api/categories", remote = Read, alias(categories), alias(mcp = list_categories))]
@@ -147,43 +160,68 @@ pub struct Category {
 }
 
 /// Which of the given stored ids the library holds active, echoed verbatim.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/saved", verb = saved, run = Ok(SavedSourceIds {
-         saved_source_ids: paper::existing_source_ids(conn, &p.source_ids)?,
+         saved_source_ids: p.scalars(conn)?,
      }), remote = Read)]
+#[table("papers")]
+#[columns("source_id")]
+#[filter("source_id IN (SELECT value FROM json_each(:source_ids))")]
+#[group_by("source_id")]
 pub struct PaperSaved {
     /// Stored ids, e.g. "arxiv:2204.12985"; comma-separated in a query string.
     #[arg(required = true, num_args = 1..)]
     #[serde(default, deserialize_with = "crate::op::comma_list")]
     #[ts(as = "Option<Vec<String>>", optional)]
+    #[to_sql(list_to_sql)]
     pub source_ids: Vec<String>,
 }
 
 /// Every stored version of a paper, with full details.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/{source_id}/versions", verb = versions, run = {
-         let source_id = paper::canonical_source_id(conn, &p.source_id);
-         paper::get_all(conn, &PaperRef::source(source_id.clone()))?
-             .ok_or(CoreError::PaperNotFound(source_id))
-     }, remote = Read,
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/papers/{source_id}/versions", verb = versions, run =
+         PaperDetailsAll::of(p.rows(conn)?).ok_or_else(|| {
+             CoreError::PaperNotFound(paper::canonical_source_id(conn, &p.source_id.0))
+         }), remote = Read,
      alias(mcp = get_paper_versions))]
+#[table("papers")]
+#[row(PaperDetails)]
+#[filter(
+    "source_id = (SELECT c.value FROM json_each(:source_id) c \
+     JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
+)]
+#[order_by("version")]
 pub struct PaperVersions {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
-    pub source_id: String,
+    pub source_id: GivenId,
 }
 
 /// A paper's stored versions as scalars, oldest first.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Select, Args, Clone, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/sfk/{paper}/versions", verb = version_list, run = {
          let source_fk = p.paper.source_fk(conn)?;
-         paper::version_listing(conn, &PaperRef::SourceFk(source_fk))?
-             .ok_or_else(|| CoreError::PaperNotFound(p.paper.0.clone()))
+         let versions = PaperVersionList { source_fk, ..p.clone() }.rows(conn)?;
+         match versions.last() {
+             Some(latest) => Ok(PaperVersionsResponse {
+                 source_id: latest.source_id.clone(),
+                 latest_version: latest.version,
+                 versions,
+             }),
+             None => Err(CoreError::PaperNotFound(p.paper.0.clone())),
+         }
      },
      remote = Read)]
+#[table("papers")]
+#[row(PaperVersionMeta)]
+#[order_by("version")]
 pub struct PaperVersionList {
     /// Source id or numeric source_fk.
+    #[skip]
     pub paper: PaperKey,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub source_fk: i64,
 }
 
 /// A paper's details, latest version.
@@ -202,52 +240,89 @@ pub struct PaperGet {
 }
 
 /// A paper by key, at `version` or its latest.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Select, Args, Clone, Default, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(GET "/api/papers/sfk/{paper}", verb = get_version, run = get_version, remote = Read)]
+#[dynamic]
+#[row(PaperDetails)]
 pub struct PaperGetVersion {
     /// Source id or numeric source_fk.
+    #[skip]
     pub paper: PaperKey,
     /// Stored version number (>= 1).
     #[arg(long = "version")]
+    #[column("version")]
+    #[table(Some(_) => "papers", None => "latest_papers")]
     pub version: Option<i64>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub source_id: String,
 }
 
 pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetails> {
-    if p.version.is_some_and(|v| v < 1) {
-        return Err(CoreError::Validation(
-            "version must be an integer >= 1".into(),
-        ));
-    }
+    check_version(p.version)?;
+    let missing = || CoreError::PaperNotFound(p.paper.0.clone());
     let source_fk = p.paper.source_fk(conn)?;
-    let Some(version) = p.version else {
-        return paper::get(conn, &PaperRef::SourceFk(source_fk))?
-            .ok_or_else(|| CoreError::PaperNotFound(p.paper.0.clone()));
-    };
-    let source_id = paper::get_source_id(conn, source_fk)?
-        .ok_or_else(|| CoreError::PaperNotFound(p.paper.0.clone()))?;
-    let key = PaperRef::Source {
+    let source_id = paper::get_source_id(conn, source_fk)?.ok_or_else(missing)?;
+    let found = PaperGetVersion {
         source_id,
-        version: Some(version),
+        ..p.clone()
     };
-    paper::get(conn, &key)?
-        .ok_or_else(|| CoreError::NotFound(format!("Version {version} not stored")))
+    let found = found.rows(conn)?.into_iter().next();
+    found.ok_or_else(|| match p.version {
+        Some(version) => CoreError::NotFound(format!("Version {version} not stored")),
+        None => missing(),
+    })
 }
 
 /// Full-text search over the library: metadata, indexed TeX and notes.
 // By design a bare array: weblx reads `paper search` that way.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+// Each paper's best bm25 score (lower is better) over its TeX, any version's, and its
+// notes; then those whose note has the text anywhere, the newest note first. A CTE keeps
+// bm25() out of min(), which FTS5 refuses; papers_fts holds active roots only.
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/search", verb = search, run = search, remote = Read,
      alias(mcp = search_full_text))]
+#[with(
+    "hits",
+    "SELECT source_id AS paper, 0 AS tier, bm25(papers_fts) AS score, NULL AS noted \
+     FROM papers_fts WHERE papers_fts MATCH :fts \
+     UNION ALL \
+     SELECT r.SOURCE_ID, 0, bm25(notes_fts), NULL FROM notes_fts \
+     JOIN PAPER_ROOTS r ON r.SOURCE_FK = notes_fts.source_fk \
+     WHERE notes_fts MATCH :fts AND r.STATUS = 'active' \
+     UNION ALL \
+     SELECT r.SOURCE_ID, 1, NULL, n.UPDATED_AT FROM NOTE n \
+     JOIN PAPER_ROOTS r ON r.SOURCE_FK = n.SOURCE_FK WHERE r.STATUS = 'active' \
+     AND (n.TITLE LIKE :pattern ESCAPE '\\' OR n.NOTE LIKE :pattern ESCAPE '\\')"
+)]
+#[with(
+    "best",
+    "SELECT paper, min(tier) AS tier, min(score) AS score, max(noted) AS noted \
+     FROM hits GROUP BY paper ORDER BY 2, 3, 4 DESC LIMIT :limit"
+)]
+#[table("latest_papers")]
+#[row(PaperDetails)]
+#[join("best", "best.paper", "latest_papers.source_id")]
+#[order_by("best.tier", "best.score", "best.noted DESC")]
 pub struct PaperSearch {
     /// Query, at least 3 non-whitespace characters.
     #[serde(alias = "query")]
+    #[skip]
     pub q: String,
     /// Most results, 1 to 500.
     #[arg(long, default_value_t = 50)]
     #[serde(default = "search_limit")]
     #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
+    /// `q` in FTS5's syntax.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub fts: String,
+    /// `q` in LIKE's.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub pattern: Option<String>,
 }
 
 fn search_limit() -> i64 {
@@ -341,16 +416,33 @@ pub struct PaperRemoveFromAllProjects {
 }
 
 /// Other papers sharing this paper's DOI: merge candidates.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+// Empty without a DOI. Case-insensitive: sources case DOIs differently.
+// ponytail: unindexed scan; fine at desktop-library scale, add a
+// PAPER_META(DOI) index if this ever profiles hot.
+#[derive(Op, Select, Args, Clone, Default, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/sfk/{paper}/doi-candidates", verb = doi_candidates,
-     run = Ok(DoiCandidates {
-         candidates: paper::find_doi_version_candidates(conn, p.paper.source_fk(conn)?)?,
-         paper_id: p.paper.0.clone(),
-     }), remote = Read, alias(mcp = find_doi_candidates))]
+     run = {
+         let source_fk = p.paper.source_fk(conn)?;
+         Ok(DoiCandidates {
+             candidates: PaperDoiCandidates { source_fk, ..p.clone() }.rows(conn)?,
+             paper_id: p.paper.0.clone(),
+         })
+     }, remote = Read, alias(mcp = find_doi_candidates))]
+#[table("latest_papers")]
+#[row(DoiVersionCandidate)]
+#[filter("source_fk != :source_fk")]
+#[filter(
+    "doi = (SELECT own.doi FROM latest_papers own WHERE own.source_fk = :source_fk \
+     AND own.doi != '') COLLATE NOCASE"
+)]
 pub struct PaperDoiCandidates {
     /// Source id or numeric source_fk.
     #[serde(alias = "paper_id")]
+    #[skip]
     pub paper: PaperKey,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub source_fk: i64,
 }
 
 /// Fetch a paper's full text from its source and index it for full-text search.
@@ -652,8 +744,9 @@ mod tests {
 #[cfg(test)]
 mod wire_tests {
     use crate::models::PaperMetadata;
-    use crate::service::paper::{self, PaperSort};
-    use crate::storage;
+    use crate::service::paper;
+    use crate::service::paper_ops::PaperList;
+    use crate::storage::{self, query::DbCommand};
     use serde_json::json;
 
     /// `paper list` emits `PaperDetails` — pin the exact wire keys so a raw-row
@@ -678,9 +771,7 @@ mod wire_tests {
         paper::save_paper_metadata(&mut conn, &meta, None).unwrap();
         paper::set_full_text(&mut conn, "arxiv:1234.5678", 1, "tex body").unwrap();
 
-        let papers =
-            paper::list_papers_sorted(&conn, true, None, 0, None, None, PaperSort::Published, true)
-                .unwrap();
+        let papers = PaperList::default().rows(&conn).unwrap();
         let row = serde_json::to_value(&papers[0]).unwrap();
         let keys: Vec<&str> = row
             .as_object()

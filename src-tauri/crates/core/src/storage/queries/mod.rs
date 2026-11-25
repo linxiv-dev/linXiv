@@ -18,8 +18,5 @@ pub mod reading_list;
 pub mod rss;
 pub mod search;
 pub mod search_history;
-pub mod search_state;
 pub mod tag;
 pub mod version_check;
-
-pub use search::search_full_text;
