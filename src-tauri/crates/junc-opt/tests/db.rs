@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 const SCHEMA: &str = include_str!("../schema.sql");
 
 // The traits the derives implement (a proc-macro crate can't export them).
+#[allow(dead_code)]
 trait ApiCommand {
+    type Reply;
+    fn headers(&self) -> Vec<(&'static str, String)>;
     fn method(&self) -> &'static str;
     fn url(&self) -> String;
     fn body(&self) -> Option<String>;

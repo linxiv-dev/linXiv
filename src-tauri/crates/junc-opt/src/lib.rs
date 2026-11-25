@@ -15,10 +15,16 @@ use syn::{
 };
 
 // ---------------------------------------------------------------------------
-// HTTP side: derive the method, URL and body of a request.
+// HTTP side: derive the method, URL, headers and body of a request.
 //
 // The struct needs `#[endpoint("/path")]`, and the crate using the derive
 // must have an `ApiCommand` trait in scope.
+//
+// Keys: `host = "https://..."` goes before the path, `reply = Type` is the
+// associated type `Reply` (default `()`). The path may end in a fixed `?key=value`.
+// Fields: `{name}` / `{name..}` fill the path, `#[header("Name")]` is a header,
+// the rest are pairs, named as serde names them. A `Vec` repeats its pair (or
+// header), an `Option` that is `None` has none.
 // ---------------------------------------------------------------------------
 
 // Which HTTP method a derive stands for. GET puts the fields in the URL,
@@ -28,36 +34,48 @@ enum Method {
     Post,
 }
 
-// `attributes(endpoint)` tells the compiler that `#[endpoint(...)]` belongs to
-// this derive, so it doesn't reject it as an unknown attribute.
-#[proc_macro_derive(GET, attributes(endpoint))]
+// `attributes(...)` tells the compiler that `#[endpoint(...)]` and the field
+// attributes belong to this derive, so it doesn't reject them as unknown.
+#[proc_macro_derive(GET, attributes(endpoint, header, serde))]
 pub fn derive_get(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    derive_api(input, Method::Get)
-        .unwrap_or_else(|e| e.to_compile_error())
-        .into()
+    expand(input, |input| derive_api(input, Method::Get))
 }
 
-#[proc_macro_derive(POST, attributes(endpoint))]
+#[proc_macro_derive(POST, attributes(endpoint, header, serde))]
 pub fn derive_post(input: TokenStream) -> TokenStream {
+    expand(input, |input| derive_api(input, Method::Post))
+}
+
+// What every derive comes to: its output, or the compile error instead of it.
+fn expand(
+    input: TokenStream,
+    derive: fn(&DeriveInput) -> Result<proc_macro2::TokenStream>,
+) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    derive_api(input, Method::Post)
+    derive(&input)
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }
 
 // Shared by both derives. Unlike an attribute macro, a derive can't change the
 // struct it's attached to: whatever it returns is added *next to* the struct.
-fn derive_api(input: DeriveInput, method: Method) -> Result<proc_macro2::TokenStream> {
+fn derive_api(input: &DeriveInput, method: Method) -> Result<proc_macro2::TokenStream> {
     let name = &input.ident;
 
     // `#[endpoint("/users/{id}")]`, optionally with the method spelled out
-    let endpoint = Endpoint::find(&input, "endpoint")?;
-    if !endpoint.args.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &endpoint.path,
-            "#[endpoint] takes only METHOD \"/path\"",
-        ));
+    let endpoint = Endpoint::find(input, "endpoint")?;
+    let (mut host, mut reply) = (quote! { "" }, quote! { () });
+    for arg in &endpoint.args {
+        match arg {
+            OpArg::Key(key, value) if key == "host" => host = quote! { #value },
+            OpArg::Key(key, value) if key == "reply" => reply = quote! { #value },
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &endpoint.path,
+                    "#[endpoint] takes only METHOD \"/path\", host = \"..\", reply = Type",
+                ));
+            }
+        }
     }
     let derived = match method {
         Method::Get => "GET",
@@ -71,57 +89,81 @@ fn derive_api(input: DeriveInput, method: Method) -> Result<proc_macro2::TokenSt
             format!("this is a {derived} derive"),
         ));
     }
-    let fields = named_fields(&input)?;
+    let fields = named_fields(input)?;
     let path_fields = endpoint.bind(&fields)?;
 
-    // `{name}` segments are filled from the field of the same name
+    // `{name}` segments are filled from the field of the same name; only a
+    // `{name..}` keeps its slashes
     let path = endpoint.path.value();
-    let url_args = path_fields.iter().map(|f| f.ident.as_ref().unwrap());
+    let url_args = path_fields
+        .iter()
+        .zip(&endpoint.params)
+        .map(|(f, (_, seg))| {
+            let ident = &f.ident;
+            let keep = if seg.ends_with("..}") { "/" } else { "" };
+            quote! { encode(&self.#ident, concat!("-._~!$&'()*+,;=:@", #keep)) }
+        });
     let url_fmt = endpoint
         .params
         .iter()
         .fold(path.clone(), |p, (_, seg)| p.replace(seg, "{}"));
-    let url = quote! { format!(#url_fmt, #(self.#url_args),*) };
+    let url = quote! { format!(concat!("{}", #url_fmt), #host, #(#url_args),*) };
 
-    // One `key=value` pair per remaining field. A field written as `Vec<...>`
-    // repeats its key once per element: `role=admin&role=editor`.
-    let pairs = fields
-        .iter()
-        .filter(|f| !path_fields.iter().any(|p| p.ident == f.ident))
-        .map(|field| {
-            let ident = field.ident.as_ref().unwrap();
-            if is_vec(&field.ty) {
-                quote! {
-                    for value in &self.#ident {
-                        params.push(format!("{}={}", stringify!(#ident), value));
-                    }
-                }
-            } else {
-                quote! {
-                    params.push(format!("{}={}", stringify!(#ident), self.#ident));
-                }
+    // One `key=value` pair or header per remaining field.
+    let (mut pairs, mut headers) = (Vec::new(), Vec::new());
+    for field in &fields {
+        let in_path = path_fields.iter().any(|p| p.ident == field.ident);
+        let header = field.attrs.iter().find(|a| a.path().is_ident("header"));
+        for meta in serde_metas(&field.attrs)? {
+            if !meta.path().is_ident("rename") || in_path || header.is_some() {
+                return Err(syn::Error::new_spanned(
+                    &meta,
+                    "a request reads only `rename`, of a pair",
+                ));
             }
-        });
+        }
+        if in_path {
+            refuse_attr(&field.attrs, "header", "the path takes this field")?;
+            continue;
+        }
+        let ident = field.ident.as_ref().unwrap();
+        let key = wire_name(input, field)?;
+        let push = match header {
+            Some(attr) => {
+                let key: LitStr = attr.parse_args()?;
+                quote! { headers.push((#key, value.to_string())); }
+            }
+            None => quote! { params.push(format!("{}={}", form(#key), form(value))); },
+        };
+        let each = if is_vec(&field.ty) || is_type(&field.ty, "Option") {
+            quote! { for value in &self.#ident { #push } }
+        } else {
+            quote! { { let value = &self.#ident; #push } }
+        };
+        match header {
+            Some(_) => headers.push(each),
+            None => pairs.push(each),
+        }
+    }
 
     // `#( ... )*` repeats its contents once per field
     let params = quote! {
         {
+            #[allow(unused_mut)]
             let mut params: Vec<String> = Vec::new();
             #(#pairs)*
             params.join("&")
         }
     };
 
+    let joint = if path.contains('?') { "&" } else { "?" };
     let body = match method {
         Method::Get => quote! {
             fn method(&self) -> &'static str { "GET" }
             fn url(&self) -> String {
                 let params = #params;
-                if params.is_empty() {
-                    #url
-                } else {
-                    format!("{}?{}", #url, params)
-                }
+                let joint = if params.is_empty() { "" } else { #joint };
+                format!("{}{}{}", #url, joint, params)
             }
             fn body(&self) -> Option<String> { None }
         },
@@ -134,10 +176,32 @@ fn derive_api(input: DeriveInput, method: Method) -> Result<proc_macro2::TokenSt
 
     // The trait itself can't live in this crate (a proc-macro crate may only
     // export macros), so whoever uses the derive must have `ApiCommand` in scope.
+    let (generics, ty_generics, bounds) = input.generics.split_for_impl();
     Ok(quote! {
-        impl ApiCommand for #name {
-            #body
-        }
+        const _: () = {
+            #[allow(unused)]
+            fn encode(value: impl ToString, keep: &str) -> String {
+                let encode = |b: u8| match b as char {
+                    c if c.is_ascii_alphanumeric() || keep.contains(c) => c.to_string(),
+                    _ => format!("%{b:02X}"),
+                };
+                value.to_string().bytes().map(encode).collect()
+            }
+            #[allow(unused)]
+            fn form(value: impl ToString) -> String {
+                encode(value, "*-._ ").replace(' ', "+")
+            }
+            impl #generics ApiCommand for #name #ty_generics #bounds {
+                type Reply = #reply;
+                #body
+                fn headers(&self) -> Vec<(&'static str, String)> {
+                    #[allow(unused_mut)]
+                    let mut headers = Vec::new();
+                    #(#headers)*
+                    headers
+                }
+            }
+        };
     })
 }
 
@@ -161,7 +225,10 @@ impl syn::parse::Parse for Endpoint {
         let path: LitStr = input.parse()?;
         let mut params = Vec::new();
         let mut rest = false;
-        for seg in path.value().split('/') {
+        let text = path.value();
+        // The query is one more segment, which its `?` keeps from being a param.
+        let query = text.find('?').unwrap_or(text.len());
+        for seg in text[..query].split('/').chain([&text[query..]]) {
             if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                 // `{name..}` takes one or more segments; at most one per path
                 let param = inner.strip_suffix("..").unwrap_or(inner);
@@ -320,10 +387,7 @@ impl syn::parse::Parse for OpArg {
 
 #[proc_macro_derive(Op, attributes(op))]
 pub fn derive_op(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    op_impl(&input)
-        .unwrap_or_else(|e| e.to_compile_error())
-        .into()
+    expand(input, op_impl)
 }
 
 fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
@@ -340,6 +404,12 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         .clone()
         .ok_or_else(|| syn::Error::new_spanned(&endpoint.path, "missing METHOD before the path"))?;
     let path = endpoint.path.value();
+    if path.contains('?') {
+        return Err(syn::Error::new_spanned(
+            &endpoint.path,
+            "an op's query is its fields",
+        ));
+    }
     let doc = doc_text(input);
     if doc.is_empty() {
         return Err(syn::Error::new_spanned(
@@ -356,7 +426,10 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         match arg {
             OpArg::Alias(words) => aliases.push(words.iter().map(cli_word).collect::<Vec<_>>()),
             OpArg::RouteAlias(alias) => {
-                if !alias.args.is_empty() || alias.param_names() != endpoint.param_names() {
+                if !alias.args.is_empty()
+                    || alias.path.value().contains('?')
+                    || alias.param_names() != endpoint.param_names()
+                {
                     return Err(syn::Error::new_spanned(
                         &alias.path,
                         "a route alias is one path with the op's own path params",
@@ -546,29 +619,36 @@ fn fields_are_row(input: &DeriveInput) -> bool {
         && Endpoint::find(input, "op").is_ok_and(runs_itself)
 }
 
+// What every `#[serde(...)]` among `attrs` lists.
+fn serde_metas(attrs: &[syn::Attribute]) -> Result<Vec<syn::Meta>> {
+    let mut metas = Vec::new();
+    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        metas.extend(attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)?);
+    }
+    Ok(metas)
+}
+
+// the text in `key = "text"`
+fn meta_text(meta: &syn::Meta) -> Option<String> {
+    match &meta.require_name_value().ok()?.value {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) => Some(s.value()),
+        _ => None,
+    }
+}
+
 fn serde_flatten(field: &Field) -> bool {
-    field.attrs.iter().any(|a| {
-        a.path().is_ident("serde")
-            && a.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
-                .is_ok_and(|metas| metas.iter().any(|m| m.path().is_ident("flatten")))
-    })
+    serde_metas(&field.attrs).is_ok_and(|all| all.iter().any(|m| m.path().is_ident("flatten")))
 }
 
 // Every JSON key serde reads `field` from. What could hide one is an error.
 fn json_keys(input: &DeriveInput, field: &syn::Ident) -> Result<Vec<String>> {
-    let serde = |attrs: &[syn::Attribute]| -> Result<Vec<syn::Meta>> {
-        let mut metas = Vec::new();
-        for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
-            metas.extend(
-                attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)?,
-            );
-        }
-        Ok(metas)
-    };
     let hidden = |meta: &syn::Meta| {
         syn::Error::new_spanned(meta, "`without` can't follow the JSON keys through this")
     };
-    for meta in serde(&input.attrs)? {
+    for meta in serde_metas(&input.attrs)? {
         if !["default", "deny_unknown_fields"]
             .iter()
             .any(|ok| meta.path().is_ident(ok))
@@ -581,30 +661,57 @@ fn json_keys(input: &DeriveInput, field: &syn::Ident) -> Result<Vec<String>> {
         .find(|f| f.ident.as_ref() == Some(field))
         .ok_or_else(|| syn::Error::new_spanned(field, format!("no field `{field}`")))?;
 
-    let mut name = syn::ext::IdentExt::unraw(field).to_string();
-    let mut aliases = Vec::new();
-    for meta in serde(&found.attrs)? {
-        let literal = || match &meta {
-            syn::Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    }),
-                ..
-            }) => Ok(s.value()),
-            _ => Err(hidden(&meta)),
-        };
-        if meta.path().is_ident("rename") {
-            name = literal()?;
-        } else if meta.path().is_ident("alias") {
-            aliases.push(literal()?);
+    let mut keys = vec![wire_name(input, found)?];
+    for meta in serde_metas(&found.attrs)? {
+        if meta.path().is_ident("alias") {
+            keys.push(meta_text(&meta).ok_or_else(|| hidden(&meta))?);
         } else if meta.path().is_ident("flatten") {
             return Err(hidden(&meta));
         }
     }
-    aliases.insert(0, name);
-    Ok(aliases)
+    Ok(keys)
+}
+
+// The name serde gives a field, by `rename` or `rename_all = "camelCase"`.
+fn wire_name(input: &DeriveInput, field: &Field) -> Result<String> {
+    let ident = field.ident.as_ref().expect("a named field");
+    let mut name = syn::ext::IdentExt::unraw(ident).to_string();
+    for meta in serde_metas(&input.attrs)? {
+        if meta.path().is_ident("rename_all") {
+            if meta_text(&meta).as_deref() != Some("camelCase") {
+                return Err(syn::Error::new_spanned(meta, "only \"camelCase\" is read"));
+            }
+            let capital = |w: &str| w[..1].to_uppercase() + &w[1..];
+            let mut words = name.split('_').filter(|w| !w.is_empty());
+            let first = words.next().unwrap_or_default().to_string();
+            name = words.map(capital).fold(first, |name, word| name + &word);
+        }
+    }
+    for meta in serde_metas(&field.attrs)? {
+        if meta.path().is_ident("rename") {
+            let literal = || syn::Error::new_spanned(&meta, "only `rename = \"name\"` is read");
+            name = meta_text(&meta).ok_or_else(literal)?;
+        }
+    }
+    Ok(name)
+}
+
+// `FIELDS`: the names serde gives the fields, as a request for them lists them.
+#[proc_macro_derive(Fields)]
+pub fn derive_fields(input: TokenStream) -> TokenStream {
+    expand(input, fields_impl)
+}
+
+fn fields_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    let fields = named_fields(input)?;
+    let names = fields.iter().map(|f| wire_name(input, f));
+    let names = names.collect::<Result<Vec<_>>>()?;
+    Ok(quote! {
+        impl #name {
+            const FIELDS: &'static [&'static str] = &[#(#names),*];
+        }
+    })
 }
 
 // The struct's doc comment, lines joined by spaces.
@@ -767,10 +874,7 @@ fn mcp_name(noun: &str, verb: &str) -> String {
     )
 )]
 pub fn derive_select(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    select_impl(&input)
-        .unwrap_or_else(|e| e.to_compile_error())
-        .into()
+    expand(input, select_impl)
 }
 
 #[proc_macro_derive(
@@ -789,10 +893,7 @@ pub fn derive_select(input: TokenStream) -> TokenStream {
     )
 )]
 pub fn derive_insert(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    insert_impl(&input)
-        .unwrap_or_else(|e| e.to_compile_error())
-        .into()
+    expand(input, insert_impl)
 }
 
 #[proc_macro_derive(
@@ -800,10 +901,7 @@ pub fn derive_insert(input: TokenStream) -> TokenStream {
     attributes(schema, table, column, expr, from_sql, skip, serde)
 )]
 pub fn derive_from_row(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    from_row_impl(&input)
-        .unwrap_or_else(|e| e.to_compile_error())
-        .into()
+    expand(input, from_row_impl)
 }
 
 #[proc_macro_derive(
@@ -811,18 +909,12 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
     attributes(schema, table, dynamic, row, column, key, set, filter, or_ignore)
 )]
 pub fn derive_update(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    change_impl(&input, true)
-        .unwrap_or_else(|e| e.to_compile_error())
-        .into()
+    expand(input, |input| change_impl(input, true))
 }
 
 #[proc_macro_derive(Delete, attributes(column, row, schema, table, filter))]
 pub fn derive_delete(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    change_impl(&input, false)
-        .unwrap_or_else(|e| e.to_compile_error())
-        .into()
+    expand(input, |input| change_impl(input, false))
 }
 
 fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
@@ -832,7 +924,7 @@ fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         return select_compiled(input, &schema);
     }
     let compiled_only = "is for compiled statements; drop #[dynamic]";
-    for word in ["order_by", "group_by"] {
+    for word in ["order_by", "group_by", "limit"] {
         refuse_attr(&input.attrs, word, compiled_only)?;
     }
     let fields = named_fields(input)?;
@@ -1775,7 +1867,7 @@ fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macro2::TokenSt
 //   #[not]      keep rows that DON'T equal the value (`IS NOT`, NULL-safe)
 // and on the struct, `#[order_by("column", "column DESC", ...)]` and
 // `#[group_by("column", ...)]`. They and #[columns] take any SQL expression
-// too. `#[row((i64, String))]`
+// too. `#[limit(100)]` returns that many rows at most. `#[row((i64, String))]`
 // reads the #[columns] as a tuple. Joins come from the foreign keys: INNER for
 // a filter's table, LEFT for one only returned. #[join] replaces them, INNER as
 // written, and unlike them doesn't make the rows DISTINCT.
@@ -1910,6 +2002,10 @@ fn select_compiled(input: &DeriveInput, schema: &Schema) -> Result<proc_macro2::
             let terms: Vec<String> = terms.iter().map(|term| term.sql.sql(mark)).collect();
             sql.push_str(&format!(" {word} BY {}", terms.join(", ")));
         }
+    }
+    if let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("limit")) {
+        let most: syn::LitInt = attr.parse_args()?;
+        sql.push_str(&format!(" LIMIT {}", most.base10_digits()));
     }
     for (word, index) in limits(&fields) {
         sql.push_str(&format!(" {word} {}", mark(index)));
@@ -2919,13 +3015,13 @@ mod op_tests {
             ),
             (
                 parse_quote! { /// x
-                #[op(DELETE "/a/{id}")] #[table("t")] struct X { id: i64 } },
-                r#"run : { changes ("a" , [id]) }"#,
+                #[op(DELETE "/a/{id}")] #[table("t")] #[row(R)] struct X { id: i64 } },
+                r#"run : { row ("a" , id) }"#,
             ),
             (
                 parse_quote! { /// x
-                #[op(POST "/a/{id}/b")] #[table("t")] struct X { id: i64 } },
-                r#"run : { changes ("a" , []) }"#,
+                #[op(POST "/a/{id}/b")] #[table("t")] #[row(R)] struct X { id: i64 } },
+                r#"run : { row ("a" , id) }"#,
             ),
         ] {
             let out = op(input).unwrap();
@@ -2952,6 +3048,11 @@ mod op_tests {
             ),
             (
                 parse_quote! { /// x
+                #[op(GET "/a?b=c", run = f)] struct X {} },
+                "its fields",
+            ),
+            (
+                parse_quote! { /// x
                 #[op(PUT "/a", run = f)] struct X {} },
                 "verb =",
             ),
@@ -2959,6 +3060,11 @@ mod op_tests {
                 parse_quote! { /// x
                 #[op(GET "/a")] struct X {} },
                 "run =",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(DELETE "/a/{id}")] #[table("t")] struct X { id: i64 } },
+                "a #[row] to reply with",
             ),
             (
                 parse_quote! { /// x
@@ -3010,6 +3116,48 @@ mod op_tests {
         ];
         for (input, expected) in refused {
             let err = op(input).unwrap_err();
+            assert!(err.contains(expected), "{err:?} lacks {expected:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use syn::parse_quote;
+
+    #[test]
+    fn mistaken_requests_are_refused() {
+        let refused: [(DeriveInput, &str); 6] = [
+            (
+                parse_quote! { #[endpoint("/a?b={x}")] struct X { x: u8 } },
+                "bad path segment",
+            ),
+            (
+                parse_quote! { #[endpoint("/a")] #[serde(rename_all = "UPPERCASE")]
+                struct X { x: u8 } },
+                "camelCase",
+            ),
+            (
+                parse_quote! { #[endpoint("/{x}")] struct X { #[serde(rename = "y")] x: u8 } },
+                "of a pair",
+            ),
+            (
+                parse_quote! { #[endpoint("/{x}")] struct X { #[header("Y")] x: u8 } },
+                "the path takes",
+            ),
+            (
+                parse_quote! { #[endpoint("/a")]
+                struct X { #[header("Y")] #[serde(rename = "y")] x: u8 } },
+                "of a pair",
+            ),
+            (
+                parse_quote! { #[endpoint("/a")] struct X { #[serde(default)] x: u8 } },
+                "of a pair",
+            ),
+        ];
+        for (input, expected) in refused {
+            let err = derive_api(&input, Method::Get).unwrap_err().to_string();
             assert!(err.contains(expected), "{err:?} lacks {expected:?}");
         }
     }

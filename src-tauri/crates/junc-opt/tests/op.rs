@@ -15,7 +15,12 @@ trait DbStatement {
 
 macro_rules! register_op {
     (ty: $ty:ident, $($rest:tt)*) => {
-        impl $ty { const OP: &'static str = stringify!($($rest)*); }
+        impl $ty {
+            // without the spaces and line breaks `stringify!` adds
+            fn op() -> String {
+                stringify!($($rest)*).split_whitespace().collect()
+            }
+        }
     };
 }
 
@@ -57,6 +62,7 @@ struct OwnerRename {
 #[op(GET "/api/owners", remote = Read)]
 #[schema("tests/schema_dir")]
 #[table("owners")]
+#[limit(1)]
 struct Owner {
     name: String,
 }
@@ -80,8 +86,8 @@ fn an_op_without_run_runs_its_select_and_returns_its_fields() {
     let mut stmt = db.prepare(Owner::SQL).unwrap();
     let owners = stmt.query_map([], |r| Owner::try_from(r)).unwrap();
     let names: Vec<String> = owners.map(|o| o.unwrap().name).collect();
-    assert_eq!(names[0], "a");
-    assert!(Owner::OP.contains("verb: \"list\"") && Owner::OP.contains("every"));
+    assert_eq!(names, ["a"]);
+    assert!(Owner::op().contains("verb:\"list\"") && Owner::op().contains("every"));
     let rename = OwnerRename {
         id: 2,
         name: "c".into(),
@@ -90,12 +96,12 @@ fn an_op_without_run_runs_its_select_and_returns_its_fields() {
         Renamed::try_from(r)
     });
     assert_eq!(renamed.unwrap().name, "c");
-    assert!(OwnerRename::OP.contains("row(\"owner\", id)"));
-    for part in ["noun: \"owner\"", "params: none", "every", "Owners"] {
+    assert!(OwnerRename::op().contains("row(\"owner\",id)"));
+    for part in ["noun:\"owner\"", "params:none", "every", "Owners"] {
         assert!(
-            OwnerList::OP.contains(part),
+            OwnerList::op().contains(part),
             "{part} missing: {}",
-            OwnerList::OP
+            OwnerList::op()
         );
     }
 }
