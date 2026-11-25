@@ -31,12 +31,11 @@ impl Server {
     pub fn local() -> anyhow::Result<Self> {
         config::init_data_dir()?;
         Ok(Self {
-            host: Host {
-                db: Arc::new(Db::lazy()?),
-                pdf_dir: config::pdf_dir(),
-                vault_dir: config::vault_dir(),
-                remote: false,
-            },
+            host: Host::new(
+                Arc::new(Db::lazy()?),
+                config::pdf_dir(),
+                config::vault_dir(),
+            ),
             wrote: || {},
             tool_router: ops::tools_ops(),
         })
@@ -51,10 +50,7 @@ impl Server {
             }
         }
         Self {
-            host: Host {
-                remote: true,
-                ..host
-            },
+            host: host.remote(),
             wrote,
             tool_router,
         }

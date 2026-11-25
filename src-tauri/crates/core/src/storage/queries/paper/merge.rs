@@ -464,12 +464,12 @@ pub fn merge_paper_roots(
         // durably hold source_id strings with no FK: rewrite the loser's id to
         // the winner's so the mark survives the merge instead of dangling.
         if let Some(json) = SavedIds.scalar::<String>(tx)? {
-            if let Ok(mut ids) = serde_json::from_str::<Vec<String>>(&json) {
+            if let Ok(mut ids) = serde_json::from_str::<Vec<serde_json::Value>>(&json) {
                 let mut seen = std::collections::HashSet::new();
                 for id in ids.iter_mut().filter(|id| **id == plan.loser_id) {
-                    id.clone_from(&plan.winner_id);
+                    *id = plan.winner_id.as_str().into();
                 }
-                ids.retain(|id| seen.insert(id.clone()));
+                ids.retain(|id| seen.insert(id.to_string()));
                 let saved_ids_json = serde_json::to_string(&ids)?;
                 NewSavedIds { saved_ids_json }.execute(tx)?;
             }
@@ -1048,7 +1048,7 @@ mod tests {
         let (w, l) = loaded_fixture(&conn);
         conn.execute(
             "INSERT INTO SEARCH_STATE (ID, CLAUSES_JSON, SOURCE, MAX_RESULTS, RESULTS_JSON, SAVED_IDS_JSON) \
-             VALUES (1, '[]', 'arxiv', 10, '[]', '[\"local:L\",\"arxiv:W\",\"arxiv:other\"]')",
+             VALUES (1, '[]', 'arxiv', 10, '[]', '[\"local:L\",\"arxiv:W\",7,\"arxiv:other\"]')",
             [],
         )
         .unwrap();
@@ -1062,7 +1062,7 @@ mod tests {
             )
             .unwrap();
         // loser rewritten to winner, then deduped against the existing entry.
-        assert_eq!(saved, r#"["arxiv:W","arxiv:other"]"#);
+        assert_eq!(saved, r#"["arxiv:W",7,"arxiv:other"]"#);
     }
 
     #[test]

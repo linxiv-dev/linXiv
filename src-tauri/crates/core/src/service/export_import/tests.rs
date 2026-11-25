@@ -8,6 +8,7 @@ use super::*;
 use crate::error::CoreError;
 use crate::models::{AnnotationIn, NoteIn, PaperMetadata, ProjectIn, Status};
 use crate::service::{annotation, note, paper, project};
+use crate::storage::query::DbCommand;
 use crate::test_support::db;
 use chrono::{NaiveDate, Utc};
 use rusqlite::Connection;
@@ -84,22 +85,19 @@ fn archive_pdf_name_round_trips() {
 
 fn meta(source_id: &str, version: i64, title: &str, tags: &[&str]) -> PaperMetadata {
     PaperMetadata {
-        source_id: source_id.into(),
         version,
-        title: title.into(),
-        authors: vec!["Alice".into()],
-        published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-        updated: None,
-        summary: "sum".into(),
         category: Some("cs.LG".into()),
         categories: Some(vec!["cs.LG".into()]),
-        doi: None,
-        journal_ref: None,
-        comment: None,
         url: Some("http://x".into()),
         tags: (!tags.is_empty()).then(|| tags.iter().map(|t| t.to_string()).collect()),
         source: Some("arxiv".into()),
-        author_orcids: None,
+        ..PaperMetadata::new(
+            source_id,
+            title,
+            vec!["Alice".into()],
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            "sum",
+        )
     }
 }
 
@@ -187,13 +185,11 @@ fn build_and_commit_round_trip_annotations() {
     let new_pid = commit_from_manifest(&mut conn2, &m, &[], OnConflict::Merge, tmp.path())
         .unwrap()
         .project_id;
-    let anns = annotation::get_many(
-        &conn2,
-        &annotation::Annotations {
-            project_fk: Some(new_pid),
-            ..Default::default()
-        },
-    )
+    let anns = annotation::AnnotationList {
+        source_id: None,
+        project_id: Some(new_pid),
+    }
+    .rows(&conn2)
     .unwrap();
     assert_eq!(anns.len(), 1);
     assert_eq!(anns[0].anchor, ANCHOR);
@@ -324,14 +320,7 @@ fn commit_creates_project_links_papers_notes_and_writes_pdf() {
         .project_id;
 
     // Project created with tags + colour from the manifest.
-    let got = project::get(
-        &conn,
-        &project::Project {
-            project_fk: Some(pid),
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let got = project::get(&conn, pid).unwrap().unwrap();
     assert_eq!(got.name, "Imported");
     assert_eq!(got.project_tags, vec!["imported"]);
     assert_eq!(got.color, Some(0x00ff00));
@@ -353,13 +342,11 @@ fn commit_creates_project_links_papers_notes_and_writes_pdf() {
     assert!(p.has_pdf);
 
     // Note imported and pinned.
-    let notes = note::get_many(
-        &conn,
-        &note::Notes {
-            project_fk: Some(pid),
-            ..Default::default()
-        },
-    )
+    let notes = note::NoteList {
+        source_id: None,
+        project_id: Some(pid),
+    }
+    .rows(&conn)
     .unwrap();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].title, "note");
@@ -395,22 +382,18 @@ fn commit_skips_notes_and_annotations_naming_unlisted_papers() {
         .unwrap()
         .project_id;
 
-    let notes = note::get_many(
-        &conn,
-        &note::Notes {
-            project_fk: Some(pid),
-            ..Default::default()
-        },
-    )
+    let notes = note::NoteList {
+        source_id: None,
+        project_id: Some(pid),
+    }
+    .rows(&conn)
     .unwrap();
     assert!(notes.is_empty(), "note on unlisted paper must be skipped");
-    let anns = annotation::get_many(
-        &conn,
-        &annotation::Annotations {
-            project_fk: Some(pid),
-            ..Default::default()
-        },
-    )
+    let anns = annotation::AnnotationList {
+        source_id: None,
+        project_id: Some(pid),
+    }
+    .rows(&conn)
     .unwrap();
     assert!(
         anns.is_empty(),
@@ -440,16 +423,7 @@ fn commit_merge_keeps_existing_metadata_overwrite_replaces_it() {
             .unwrap();
         assert_eq!(p.title, "Stored Title", "merge does not overwrite metadata");
         assert_eq!(
-            project::get(
-                &conn,
-                &project::Project {
-                    project_fk: Some(pid)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .source_fks
-            .len(),
+            project::get(&conn, pid).unwrap().unwrap().source_fks.len(),
             1
         );
     }
@@ -649,14 +623,7 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
         .unwrap()
         .project_id;
 
-    let proj = project::get(
-        &conn2,
-        &project::Project {
-            project_fk: Some(new_pid),
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let proj = project::get(&conn2, new_pid).unwrap().unwrap();
     assert_eq!(proj.name, "Round Trip");
     assert_eq!(proj.source_fks.len(), 1);
 
@@ -675,24 +642,20 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
         Some(imported_pdf.to_string_lossy().as_ref())
     );
 
-    let notes = note::get_many(
-        &conn2,
-        &note::Notes {
-            project_fk: Some(new_pid),
-            ..Default::default()
-        },
-    )
+    let notes = note::NoteList {
+        source_id: None,
+        project_id: Some(new_pid),
+    }
+    .rows(&conn2)
     .unwrap();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].title, "n");
     assert!(notes[0].paper_id_fk.is_some());
-    let orig = note::get_many(
-        &conn,
-        &note::Notes {
-            project_fk: Some(pid),
-            ..Default::default()
-        },
-    )
+    let orig = note::NoteList {
+        source_id: None,
+        project_id: Some(pid),
+    }
+    .rows(&conn)
     .unwrap();
     assert_eq!(notes[0].uuid, orig[0].uuid);
     assert_eq!(notes[0].uuid.len(), 36);
@@ -824,14 +787,7 @@ fn commit_adopts_valid_share_id() {
         .unwrap()
         .project_id;
 
-    let proj = project::get(
-        &conn,
-        &project::Project {
-            project_fk: Some(pid),
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let proj = project::get(&conn, pid).unwrap().unwrap();
     assert_eq!(
         proj.share_id,
         Some(share_id.into()),
@@ -853,14 +809,7 @@ fn commit_rejects_invalid_share_id() {
         let pid = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
             .unwrap()
             .project_id;
-        let proj = project::get(
-            &conn,
-            &project::Project {
-                project_fk: Some(pid),
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let proj = project::get(&conn, pid).unwrap().unwrap();
         assert_eq!(
             proj.share_id, None,
             "invalid share_id '{}' rejected",
@@ -882,14 +831,7 @@ fn commit_rejects_duplicate_share_id() {
     let pid1 = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
         .unwrap()
         .project_id;
-    let proj1 = project::get(
-        &conn,
-        &project::Project {
-            project_fk: Some(pid1),
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let proj1 = project::get(&conn, pid1).unwrap().unwrap();
     assert_eq!(proj1.share_id, Some(share_id.into()));
 
     // Second import with the same manifest (same share_id): adopt fails on the
@@ -898,14 +840,7 @@ fn commit_rejects_duplicate_share_id() {
     let pid2 = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
         .unwrap()
         .project_id;
-    let proj2 = project::get(
-        &conn,
-        &project::Project {
-            project_fk: Some(pid2),
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let proj2 = project::get(&conn, pid2).unwrap().unwrap();
     assert_eq!(
         proj2.share_id, None,
         "second project does not claim the duplicate share_id"

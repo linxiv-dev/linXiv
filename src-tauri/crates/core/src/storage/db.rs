@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{NaiveDate, NaiveDateTime, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Transaction};
 use serde::de::value::Error as NameError;
@@ -11,7 +11,7 @@ use serde::de::{DeserializeOwned, IntoDeserializer};
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::models::Status;
+use crate::models::{parse_date, parse_time, Status};
 use crate::storage::queries::reading_list::ReadingStatus;
 use crate::storage::queries::rss::{FilterAction, FilterField};
 
@@ -77,7 +77,7 @@ pub fn date_to_sql(d: NaiveDate) -> String {
 pub fn date_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDate>> {
     v.as_str_or_null()?
         .map(|s| {
-            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+            parse_date(s.trim())
                 .map_err(|e| FromSqlError::Other(format!("bad DATE {s:?}: {e}").into()))
         })
         .transpose()
@@ -108,7 +108,7 @@ pub fn timestamp_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDateTime
             NaiveDateTime::parse_from_str(&norm, "%Y-%m-%d %H:%M:%S%.f")
                 // Legacy rows are RFC3339 with an offset ("…T03:10:47.041006+00:00"),
                 // which the naive parse rejects as trailing input; re-parse to UTC.
-                .or_else(|_| DateTime::parse_from_rfc3339(t).map(|dt| dt.naive_utc()))
+                .or_else(|_| parse_time(t).map(|dt| dt.naive_utc()))
                 .map_err(|e| FromSqlError::Other(format!("bad TIMESTAMP {s:?}: {e}").into()))
         })
         .transpose()

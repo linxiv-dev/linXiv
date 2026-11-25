@@ -1,36 +1,162 @@
-//! note service — thin delegation over `storage::queries::note`; `conn` first.
-//! The `Note`/`Notes` query objects below are the ONE lookup seam (D17).
+//! Notes on a paper, optionally scoped to a project: the note ops, and the lookups and
+//! writes the rest of the app uses.
+
+use clap::Args;
+use junc_opt::{Select, Update};
+use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::models::{NoteDetails, NoteIn};
-use crate::service::note_ops::{NoteGet, NoteUpdate};
+use crate::op::{register_op, Host, Op};
+use crate::service::paper::GivenId;
+use crate::service::{editor_project as svc_editor, paper as svc_paper, project as svc_project};
+use crate::storage::db::Now;
 use crate::storage::queries::note as q;
-use crate::storage::query::DbStatement;
-use rusqlite::Connection;
+use crate::storage::query::{DbCommand, DbStatement};
 
-/// Single-note lookup key (NOTE_SK); an unset id short-circuits to a None/false result.
-#[derive(Debug, Clone, Default)]
-pub struct Note {
-    pub note_id: Option<i64>,
+pub use q::{delete_note as delete, ids_by_uuid, uuid_taken};
+
+/// The declaration notes and annotations share: a list by paper and/or project.
+// A bare array (weblx reads it); an unknown paper is `[]`.
+macro_rules! scoped_list {
+    ($name:ident, $(#[$($attr:tt)*])*) => {
+        #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+        #[ts(optional_fields = nullable)]
+        #[dynamic]
+        #[filter(
+            "SOURCE_FK = (SELECT r.SOURCE_FK FROM json_each(:source_id) c \
+             JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
+        )]
+        $(#[$($attr)*])*
+        pub struct $name {
+            /// Paper source id; alone it spans the library and every project.
+            #[arg(long = "paper-id")]
+            #[serde(alias = "paper_id")]
+            pub source_id: Option<GivenId>,
+            /// Numeric project id.
+            #[arg(long)]
+            #[column("PROJECT_FK")]
+            #[order_by(Some(_) => "SOURCE_FK, CREATED_AT", None => "CREATED_AT")]
+            pub project_id: Option<i64>,
+        }
+    };
+}
+pub(crate) use scoped_list;
+
+scoped_list!(
+    NoteList,
+    /// List notes, by paper and/or project; neither lists every note.
+    #[op(GET "/api/notes", remote = Read, alias(mcp = list_notes),
+         alias(mcp = get_notes_for_paper), alias(mcp = get_notes_for_project))]
+    #[table("NOTE")]
+    #[row(NoteDetails)]
+);
+
+/// Get one note by id.
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/notes/{note_id}", remote = Read, alias(mcp = get_note))]
+#[table("NOTE")]
+#[row(NoteDetails)]
+pub struct NoteGet {
+    /// Numeric note id.
+    #[column("NOTE_SK")]
+    pub note_id: i64,
 }
 
-/// Multi-note filter. Valid combos: `source_fk` (+ optional `project_fk`/
-/// `all_projects`), `paper_id` alone, or `project_fk` alone. With both
-/// source_fk and project_fk set, source_fk picks the query.
-#[derive(Debug, Clone, Default)]
-pub struct Notes {
-    pub source_fk: Option<i64>,
-    pub paper_id: Option<i64>,
-    pub project_fk: Option<i64>,
-    pub all_projects: bool,
+/// Create a note on a paper in the library; returns the stored row.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+#[op(POST "/api/notes", run = create_on_paper, remote = Write, alias(mcp = create_note))]
+pub struct NoteCreate {
+    /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
+    pub source_id: String,
+    /// Note body.
+    #[arg(default_value = "")]
+    #[serde(default)]
+    #[ts(as = "Option<String>", optional)]
+    pub content: String,
+    /// Note title.
+    #[arg(long, default_value = "")]
+    #[serde(default)]
+    #[ts(as = "Option<String>", optional)]
+    pub title: String,
+    /// Scope the note to this project.
+    #[arg(long)]
+    pub project_id: Option<i64>,
 }
 
-/// Fetch a single note by note_id. `Ok(None)` if absent or note_id unset.
-pub fn get(conn: &Connection, note: &Note) -> Result<Option<NoteDetails>> {
-    match note.note_id {
-        Some(id) => NoteGet { note_id: id }.row(conn),
-        None => Ok(None),
+fn create_on_paper(conn: &Connection, p: &NoteCreate) -> Result<NoteDetails> {
+    if p.source_id.is_empty() {
+        return Err(CoreError::Validation("source_id must not be empty".into()));
     }
+    if let Some(pid) = p.project_id {
+        svc_project::require(conn, pid)?;
+    }
+    let source_fk = svc_paper::resolve_source_fk(conn, &p.source_id)?;
+    create(
+        conn,
+        &NoteIn {
+            source_fk,
+            project_fk: p.project_id,
+            paper_id: None,
+            title: p.title.clone(),
+            content: p.content.clone(),
+            uuid: None,
+        },
+    )
+}
+
+/// Set a note's title and/or content; returns the updated row.
+#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+#[op(PATCH "/api/notes/{note_id}", run = {
+         get_required(conn, p.note_id)?;
+         update(conn, p)?.ok_or_else(|| not_found(p.note_id))
+     }, remote = Write, alias(mcp = update_note))]
+#[table("NOTE")]
+#[row(NoteDetails)]
+#[set("TITLE", "COALESCE(:title, TITLE)")]
+#[set("NOTE", "COALESCE(:content, NOTE)")]
+#[set("UPDATED_AT", ":now")]
+pub struct NoteUpdate {
+    /// Numeric note id.
+    #[key]
+    #[column("NOTE_SK")]
+    pub note_id: i64,
+    /// New title.
+    #[arg(long)]
+    pub title: Option<String>,
+    /// New content.
+    #[arg(long)]
+    pub content: Option<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub now: Now,
+}
+
+/// Delete a note and its vault tree. Permanent: notes have no trash.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/notes/{note_id}", run = delete_with_vault, remote = Write, alias(mcp = delete_note))]
+pub struct NoteDelete {
+    /// Numeric note id.
+    pub note_id: i64,
+}
+
+async fn delete_with_vault(host: Host, p: NoteDelete) -> Result<DeletedNote> {
+    let vault_dir = host.vault_dir.clone();
+    host.blocking(move |conn| {
+        if !svc_editor::delete_note(conn, &vault_dir, p.note_id)? {
+            return Err(not_found(p.note_id));
+        }
+        Ok(DeletedNote {
+            deleted_note_id: p.note_id,
+        })
+    })
+    .await
 }
 
 /// The one "Note {id} not found" error all three surfaces word identically.
@@ -41,60 +167,15 @@ pub fn not_found(note_id: i64) -> CoreError {
 /// `get`, but an absent note is a typed `NotFound` error — the shared missing-note
 /// contract for route/CLI/MCP (404 / exit 1 / invalid-params respectively).
 pub fn get_required(conn: &Connection, note_id: i64) -> Result<NoteDetails> {
-    get(
-        conn,
-        &Note {
-            note_id: Some(note_id),
-        },
-    )?
-    .ok_or_else(|| not_found(note_id))
+    NoteGet { note_id }
+        .row(conn)?
+        .ok_or_else(|| not_found(note_id))
 }
 
 /// Delete-note wire envelope, shared by all three surfaces.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedNote {
     pub deleted_note_id: i64,
-}
-
-/// Every note, CREATED_AT ASC.
-pub fn list_all(conn: &Connection) -> Result<Vec<NoteDetails>> {
-    q::list_all_notes(conn)
-}
-
-/// Fetch notes by filter. Invalid combinations are `Validation` errors.
-/// Use `list_all` to fetch every note unfiltered.
-pub fn get_many(conn: &Connection, notes: &Notes) -> Result<Vec<NoteDetails>> {
-    if notes.paper_id.is_some() && (notes.source_fk.is_some() || notes.project_fk.is_some()) {
-        return Err(CoreError::Validation(
-            "paper_id cannot be combined with source_fk or project_fk".into(),
-        ));
-    }
-    if notes.all_projects && notes.project_fk.is_some() {
-        return Err(CoreError::Validation(
-            "all_projects=True cannot be combined with a specific project_fk".into(),
-        ));
-    }
-    if notes.all_projects && notes.paper_id.is_some() {
-        return Err(CoreError::Validation(
-            "all_projects=True cannot be combined with paper_id".into(),
-        ));
-    }
-    if let Some(source_fk) = notes.source_fk {
-        Ok(q::get_notes(
-            conn,
-            source_fk,
-            notes.project_fk,
-            notes.all_projects,
-        )?)
-    } else if let Some(paper_id) = notes.paper_id {
-        Ok(q::get_notes_by_paper_id(conn, paper_id)?)
-    } else if let Some(project_fk) = notes.project_fk {
-        Ok(q::get_project_notes(conn, project_fk)?)
-    } else {
-        Err(CoreError::Validation(
-            "at least one filter field must be set on Notes".into(),
-        ))
-    }
 }
 
 /// Insert a new note. Returns the created row (the canonical create envelope),
@@ -115,26 +196,6 @@ pub fn create(conn: &Connection, note: &NoteIn) -> Result<NoteDetails> {
     )
 }
 
-/// NOTE_UUID -> NOTE_SK for many uuids in one batched pass.
-pub fn ids_by_uuid(
-    conn: &Connection,
-    uuids: &[String],
-) -> Result<std::collections::HashMap<String, i64>> {
-    q::ids_by_uuid(conn, uuids)
-}
-
-pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
-    q::uuid_taken(conn, uuid)
-}
-
-/// Delete a note by note_id. `false` if absent or note_id unset.
-pub fn delete(conn: &Connection, note: &Note) -> Result<bool> {
-    match note.note_id {
-        Some(id) => Ok(q::delete_note(conn, id)?),
-        None => Ok(false),
-    }
-}
-
 /// Partial update via COALESCE (a `None` field leaves its column unchanged).
 /// Returns the updated row from the UPDATE's RETURNING; `None` if no row matched.
 /// Enforces "at least one of title/content provided".
@@ -151,6 +212,7 @@ pub fn update(conn: &Connection, note: &NoteUpdate) -> Result<Option<NoteDetails
 mod tests {
     use super::*;
     use crate::storage::db::Now;
+    use crate::storage::query::DbCommand;
     use crate::test_support::db;
 
     fn setup() -> Connection {
@@ -186,7 +248,7 @@ mod tests {
         let id = created.note_id;
         assert_eq!(created.title, "t1");
 
-        let got = get(&conn, &Note { note_id: Some(id) }).unwrap().unwrap();
+        let got = NoteGet { note_id: id }.row(&conn).unwrap().unwrap();
         assert_eq!(got.title, "t1");
         assert_eq!(got.project_id, Some(10));
 
@@ -205,12 +267,12 @@ mod tests {
         .unwrap();
         assert_eq!(updated.title, "t1");
         assert_eq!(updated.content, "body2");
-        let got = get(&conn, &Note { note_id: Some(id) }).unwrap().unwrap();
+        let got = NoteGet { note_id: id }.row(&conn).unwrap().unwrap();
         assert_eq!(got.title, "t1");
         assert_eq!(got.content, "body2");
 
-        assert!(delete(&conn, &Note { note_id: Some(id) }).unwrap());
-        assert!(get(&conn, &Note { note_id: Some(id) }).unwrap().is_none());
+        assert!(delete(&conn, id).unwrap());
+        assert!(NoteGet { note_id: id }.row(&conn).unwrap().is_none());
     }
 
     #[test]
@@ -244,13 +306,10 @@ mod tests {
     }
 
     #[test]
-    fn unset_note_id_short_circuits() {
+    fn absent_note_is_none_or_false() {
         let conn = setup();
-        assert!(get(&conn, &Note { note_id: None }).unwrap().is_none());
-        assert!(!delete(&conn, &Note { note_id: None }).unwrap());
-        // absent row also reports false / None, not an error.
-        assert!(get(&conn, &Note { note_id: Some(999) }).unwrap().is_none());
-        assert!(!delete(&conn, &Note { note_id: Some(999) }).unwrap());
+        assert!(NoteGet { note_id: 999 }.row(&conn).unwrap().is_none());
+        assert!(!delete(&conn, 999).unwrap());
     }
 
     #[test]
@@ -267,145 +326,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::Validation(_)));
-    }
-
-    #[test]
-    fn get_many_filters_and_priority() {
-        let conn = setup();
-        // PAPER row so PAPER_ID_FK has a referent.
-        conn.execute(
-            "INSERT INTO PAPER (PAPER_ID, SOURCE_FK, SOURCE_ID, VERSION, TITLE) \
-             VALUES (100, 1, 'arxiv:1', 1, 'T')",
-            [],
-        )
-        .unwrap();
-        create(
-            &conn,
-            &NoteIn {
-                source_fk: 1,
-                title: "lib".into(),
-                content: "x".into(),
-                paper_id: None,
-                project_fk: None,
-                uuid: None,
-            },
-        )
-        .unwrap();
-        create(
-            &conn,
-            &NoteIn {
-                source_fk: 1,
-                title: "proj".into(),
-                content: "y".into(),
-                paper_id: None,
-                project_fk: Some(10),
-                uuid: None,
-            },
-        )
-        .unwrap();
-        create(
-            &conn,
-            &NoteIn {
-                source_fk: 1,
-                title: "pinned".into(),
-                content: "z".into(),
-                paper_id: Some(100),
-                project_fk: None,
-                uuid: None,
-            },
-        )
-        .unwrap();
-
-        // source_fk + no project => library notes (PROJECT_FK NULL).
-        let lib = get_many(
-            &conn,
-            &Notes {
-                source_fk: Some(1),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(lib.len(), 2); // lib + pinned, both PROJECT_FK NULL
-
-        // all_projects => every note for the source.
-        let all = get_many(
-            &conn,
-            &Notes {
-                source_fk: Some(1),
-                all_projects: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(all.len(), 3);
-
-        // project_fk alone.
-        let proj = get_many(
-            &conn,
-            &Notes {
-                project_fk: Some(10),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(proj.len(), 1);
-
-        // paper_id alone.
-        let pinned = get_many(
-            &conn,
-            &Notes {
-                paper_id: Some(100),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(pinned.len(), 1);
-        assert_eq!(pinned[0].title, "pinned");
-
-        // source_fk + paper_id is rejected, not prioritized.
-        let err = get_many(
-            &conn,
-            &Notes {
-                source_fk: Some(1),
-                paper_id: Some(100),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(err, CoreError::Validation(_)));
-    }
-
-    #[test]
-    fn get_many_rejects_bad_combos_and_empty() {
-        let conn = setup();
-        assert!(matches!(
-            get_many(
-                &conn,
-                &Notes {
-                    all_projects: true,
-                    project_fk: Some(10),
-                    ..Default::default()
-                }
-            )
-            .unwrap_err(),
-            CoreError::Validation(_)
-        ));
-        assert!(matches!(
-            get_many(
-                &conn,
-                &Notes {
-                    all_projects: true,
-                    paper_id: Some(1),
-                    ..Default::default()
-                }
-            )
-            .unwrap_err(),
-            CoreError::Validation(_)
-        ));
-        assert!(matches!(
-            get_many(&conn, &Notes::default()).unwrap_err(),
-            CoreError::Validation(_)
-        ));
     }
 
     #[test]
@@ -448,7 +368,13 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(list_all(&conn).unwrap().len(), 3);
+        let all = NoteList {
+            source_id: None,
+            project_id: None,
+        }
+        .rows(&conn)
+        .unwrap();
+        assert_eq!(all.len(), 3);
     }
 
     #[test]
@@ -470,7 +396,7 @@ mod tests {
         .unwrap()
         .note_id;
 
-        let got1 = get(&conn, &Note { note_id: Some(id1) }).unwrap().unwrap();
+        let got1 = NoteGet { note_id: id1 }.row(&conn).unwrap().unwrap();
         assert_eq!(got1.uuid, fixed_uuid);
 
         let id2 = create(
@@ -487,7 +413,7 @@ mod tests {
         .unwrap()
         .note_id;
 
-        let got2 = get(&conn, &Note { note_id: Some(id2) }).unwrap().unwrap();
+        let got2 = NoteGet { note_id: id2 }.row(&conn).unwrap().unwrap();
         assert_ne!(got2.uuid, fixed_uuid);
         assert!(!got2.uuid.is_empty());
 
@@ -507,7 +433,7 @@ mod tests {
         .unwrap()
         .note_id;
 
-        let got3 = get(&conn, &Note { note_id: Some(id3) }).unwrap().unwrap();
+        let got3 = NoteGet { note_id: id3 }.row(&conn).unwrap().unwrap();
         assert_ne!(got3.uuid.to_lowercase(), fixed_uuid);
         assert!(!got3.uuid.is_empty());
     }
@@ -549,7 +475,7 @@ mod tests {
     fn list_filtered_scopes_notes_and_annotations_alike() {
         use crate::models::AnnotationIn;
         use crate::service::annotation as ann;
-        use crate::service::{annotation_ops::AnnotationList, note_ops::NoteList, paper::GivenId};
+        use crate::service::annotation::AnnotationList;
         use crate::storage::query::DbCommand;
 
         const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;

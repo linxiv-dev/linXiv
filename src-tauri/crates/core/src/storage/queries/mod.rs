@@ -10,6 +10,7 @@
 
 pub mod annotation;
 pub mod author;
+pub mod graph;
 pub mod note;
 pub mod paper;
 pub mod project;

@@ -8,24 +8,24 @@
 use std::collections::BTreeMap;
 
 use chrono::{NaiveDate, Utc};
-use junc_opt::GET;
+use junc_opt::{Fields, GET};
 use serde::Deserialize;
 
 use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
-use super::{ByDoi, Env, SourceName};
+use super::{ByDoi, Ctx, Env, SourceName};
 use crate::error::{CoreError, Result};
-use crate::models::{doi_source_id, PaperMetadata, DOI_ID_PREFIX};
+use crate::models::{date_of, doi_source_id, parse_date, PaperMetadata, DOI_ID_PREFIX};
 
 /// A paper at Semantic Scholar, by `DOI:<doi>`.
 #[derive(GET)]
-#[endpoint(GET "/graph/v1/paper/{id..}?fields=title,authors,year,abstract,externalIds,venue,publicationDate,url",
-    host = "https://api.semanticscholar.org", reply = S2Paper)]
+#[endpoint(GET "/graph/v1/paper/{id..}", host = "https://api.semanticscholar.org", reply = S2Paper)]
 struct GetS2Paper {
     id: String,
+    fields: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Fields)]
 #[serde(default, rename_all = "camelCase")]
 struct S2Paper {
     paper_id: Lenient<String>,
@@ -75,8 +75,8 @@ impl S2Paper {
     fn published(&self) -> NaiveDate {
         let exact = self.publication_date.as_deref();
         exact
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-            .or_else(|| NaiveDate::from_ymd_opt((*self.year)? as i32, 1, 1))
+            .and_then(|s| parse_date(s).ok())
+            .or_else(|| date_of((*self.year)?, None, None))
             .unwrap_or_else(|| Utc::now().date_naive())
     }
 
@@ -87,22 +87,17 @@ impl S2Paper {
         let id = self.paper_id.as_deref().unwrap_or_default();
         let url = url.unwrap_or_else(|| format!("https://www.semanticscholar.org/paper/{id}"));
         Some(PaperMetadata {
-            source_id: doi_source_id(doi),
-            version: 1,
-            title: self.title.clone()?,
-            authors: authors.filter(|n| !n.is_empty()).collect(),
-            published: self.published(),
-            updated: None,
-            summary: self.summary.clone().unwrap_or_default(),
             category: self.venue.clone().filter(|v| !v.is_empty()),
-            categories: None,
             doi: Some(doi.to_string()),
-            journal_ref: None,
-            comment: None,
             url: Some(url),
-            tags: None,
             source: Some("semanticscholar".to_string()),
-            author_orcids: None,
+            ..PaperMetadata::new(
+                doi_source_id(doi),
+                self.title.as_deref()?,
+                authors.filter(|n| !n.is_empty()).collect(),
+                self.published(),
+                self.summary.as_deref().unwrap_or_default(),
+            )
         })
     }
 }
@@ -118,7 +113,7 @@ async fn try_source(source: SourceName, id: &str, env: &Env) -> Result<Option<Pa
         Ok(m) => Ok(Some(m)),
         Err(e) if is_ratelimited(&e) => Err(CoreError::BadRequest(format!(
             "{} rate limit reached. Please wait ~60 s and try again.",
-            source.label()
+            source.label
         ))),
         Err(_) => Ok(None),
     }
@@ -130,14 +125,19 @@ async fn try_source(source: SourceName, id: &str, env: &Env) -> Result<Option<Pa
 async fn try_semantic_scholar(doi: &str, env: &Env) -> Result<Option<PaperMetadata>> {
     let request = GetS2Paper {
         id: format!("DOI:{}", http::pct_decode(doi)),
+        fields: S2Paper::FIELDS.join(","),
     };
-    let Ok(found) = http::fetch(&request, &env.data_dir, "Semantic Scholar").await else {
+    let cx = Ctx {
+        data_dir: env.data_dir.clone(),
+        mailto: None,
+    };
+    let Ok(found) = http::fetch(&request, &cx, "Semantic Scholar").await else {
         return Ok(None);
     };
 
     for source in super::all() {
         let id = source
-            .s2_key()
+            .s2_key
             .and_then(|key| found.external_ids.as_ref()?.get(key)?.as_deref());
         if let Some(id) = id {
             if let Some(m) = try_source(*source, id, env).await? {
@@ -149,9 +149,9 @@ async fn try_semantic_scholar(doi: &str, env: &Env) -> Result<Option<PaperMetada
 }
 
 /// DOI lookups whose records are filed under the DOI itself.
-fn filed_by_doi() -> Vec<(SourceName, &'static dyn ByDoi)> {
+fn filed_by_doi() -> Vec<(SourceName, &'static ByDoi)> {
     let mut found = super::by_doi();
-    found.retain(|(s, _)| s.id_prefix() == DOI_ID_PREFIX);
+    found.retain(|(s, _)| s.id_prefix == DOI_ID_PREFIX);
     found
 }
 
@@ -159,11 +159,11 @@ fn filed_by_doi() -> Vec<(SourceName, &'static dyn ByDoi)> {
 pub(crate) async fn search_title(title: &str, limit: u32, env: &Env) -> Vec<PaperMetadata> {
     let mut found = Vec::new();
     for (source, _) in filed_by_doi() {
-        let Some(search) = source.search() else {
+        let Some(search) = &source.search else {
             continue;
         };
-        let sort = search.sorts().first().map_or("", |s| s.value).to_string();
-        let hits = search.run(env.ctx(source), title.into(), limit, sort).await;
+        let sort = search.sorts.first().map_or("", |s| s.value).to_string();
+        let hits = (search.run)(env.ctx(source), title.into(), limit, sort).await;
         found.extend(hits.unwrap_or_default());
     }
     found
@@ -172,7 +172,7 @@ pub(crate) async fn search_title(title: &str, limit: u32, env: &Env) -> Vec<Pape
 /// The refusal when no strategy found the DOI, naming what was asked.
 fn unresolved() -> CoreError {
     let mut names = vec!["Semantic Scholar"];
-    names.extend(filed_by_doi().iter().map(|(s, _)| s.label()));
+    names.extend(filed_by_doi().iter().map(|(s, _)| s.label));
     let mut text = format!(
         "Could not resolve this DOI.\n\
          • Check the DOI is correct\n\
@@ -180,11 +180,10 @@ fn unresolved() -> CoreError {
         names.join(" or ")
     );
     for source in super::all() {
-        if let Some(issuer) = source.doi_issuer() {
+        if let Some(issuer) = &source.doi_issuer {
             text += &format!(
                 "\n• {}-hosted papers use DOIs starting with {}",
-                source.label(),
-                issuer.prefix()
+                source.label, issuer.prefix
             );
         }
     }
@@ -208,7 +207,7 @@ pub async fn resolve_doi(doi: &str, env: &Env) -> Result<PaperMetadata> {
         return Ok(m);
     }
     for (source, lookup) in filed_by_doi() {
-        if let Ok(Some(m)) = lookup.lookup(env.ctx(source), doi.clone()).await {
+        if let Ok(Some(m)) = (lookup.lookup)(env.ctx(source), doi.clone()).await {
             return Ok(m);
         }
     }

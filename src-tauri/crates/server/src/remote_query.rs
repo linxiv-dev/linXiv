@@ -27,6 +27,7 @@ pub use linxiv_core::service::members::{
     load_members, member_list_path, save_members, valid_actor_hex, valid_endpoint_id, Member, Role,
 };
 use linxiv_core::service::pdf_ops;
+use linxiv_core::sources::reply::Lenient;
 
 /// Request cap for role `read` (1 MiB); the transport answers 413 past it.
 pub const MAX_API_REQUEST: usize = 1024 * 1024;
@@ -51,13 +52,16 @@ pub fn pdf_rate_bps() -> u64 {
 
 /// linxiv-api/1 response envelope: `{status, body}` on success, `{status,
 /// detail}` on error.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ApiEnvelope {
     pub status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Of the byte lane's header.
+    #[serde(default, skip_serializing)]
+    pub eta_seconds: Lenient<f64>,
 }
 
 /// Remote Query failure the webview can distinguish: `{kind: "unreachable" |
@@ -134,10 +138,8 @@ pub fn file_member_check() -> MemberCheckFn<Member> {
 ///   `GET /api/feed` among them: its `url=` makes the node fetch an arbitrary
 ///   URL) need Provider Access, which `read` lacks.
 ///
-/// Share dispatch needs no arm here: the handler only ever calls `route()`,
-/// which does not route it (plain 404). `/api/admin/*` is unrouted there too,
-/// but it is named above rather than left to that absence: the headless bin
-/// serves the db backup/import front door under it.
+/// The share and headless ops are `Closed` too. `/api/admin/*` is also denied by name,
+/// so a path no op has is no exception.
 pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str> {
     let raw_path = path.split('?').next().unwrap_or(path);
     let segs = route::split_segments(raw_path);
@@ -174,16 +176,16 @@ fn role_denial(role: Role, method: &str) -> Option<&'static str> {
 
 const TRANSFER_LOG_CAP: usize = 200;
 
-/// `GET /api/admin/transfers` entry `outcome`.
-#[derive(Debug, Clone, Copy, Serialize)]
+/// How a transfer ended.
+#[derive(Debug, Clone, Copy, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum TransferOutcomeKind {
     Delivered,
     Aborted,
 }
 
-/// One `GET /api/admin/transfers` entry.
-#[derive(Debug, Serialize)]
+/// One byte-lane transfer.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct TransferEntry {
     pub seq: u64,
     pub endpoint_id: String,
@@ -280,8 +282,8 @@ fn to_env(env: ApiEnvelope) -> Value {
 fn err_env(status: u16, detail: &str) -> Value {
     to_env(ApiEnvelope {
         status,
-        body: None,
         detail: Some(detail.into()),
+        ..Default::default()
     })
 }
 
@@ -332,7 +334,7 @@ async fn handle(
         Ok(body) => to_env(ApiEnvelope {
             status: 200,
             body: Some(body),
-            detail: None,
+            ..Default::default()
         }),
         Err(e) => err_env(e.status, &e.detail),
     })
@@ -355,7 +357,9 @@ async fn pdf_lane(
         },
     };
     let pdf_dir = state.pdf_dir.clone();
-    let resolved = state.with_conn(|c| pdf_ops::resolve_pdf(c, &pdf_dir, source_id, version));
+    let resolved = state
+        .db
+        .with(|c| pdf_ops::resolve_pdf(c, &pdf_dir, source_id, version));
     let path = match resolved {
         Ok((_, _, path)) => path,
         Err(e) => {
@@ -684,7 +688,8 @@ mod proto_tests {
             "summary": "S",
         }))
         .unwrap();
-        st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
+        st.db
+            .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
             .unwrap();
         let bytes: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
         let name = svc_paper::pdf_on_disk_name("arxiv:2204.12985", 1);
@@ -758,7 +763,8 @@ mod proto_tests {
             "summary": "S",
         }))
         .unwrap();
-        st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
+        st.db
+            .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
             .unwrap();
         let name = svc_paper::pdf_on_disk_name("arxiv:2204.12985", 1);
         std::fs::write(dir.path().join(name), b"%PDF-tiny").unwrap();

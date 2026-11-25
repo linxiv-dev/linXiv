@@ -33,7 +33,8 @@ fn meta(source_id: &str) -> PaperMetadata {
 }
 
 fn save(st: &AppState, source_id: &str) -> String {
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta(source_id), None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta(source_id), None))
         .unwrap()
         .0
 }

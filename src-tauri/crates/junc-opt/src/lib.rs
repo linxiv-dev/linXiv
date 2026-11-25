@@ -309,11 +309,12 @@ impl Endpoint {
 // derived, to a `register_op!` macro the using crate has in scope. That macro
 // decides what an operation becomes, so this crate names none of it.
 //
-// Keys: `run`, `remote = Ident` (default `Closed`), `noun = ident`, `verb = ident`,
+// Keys: `run`, `remote = Ident` (default `Closed`), `mutates = Ident` (by default
+// the macro's choice for the method), `noun = ident`, `verb = ident`,
 // `reply = Name { key }`, and three repeatable back-compat aliases:
-// `alias(word, ...)`, a CLI path of one or more words, `alias("/path")`,
-// a route with the op's own method and path params, and `alias(mcp = name)`,
-// an MCP tool name. `alias(mcp = name, without(field, ...))` is one that lacks
+// `alias(word, ...)`, a CLI path of one or more words, `alias("/path")` or
+// `alias(METHOD "/path")`, a route with the op's own path params, and
+// `alias(mcp = name)`, an MCP tool name. `alias(mcp = name, without(field, ...))` is one that lacks
 // those fields; their JSON keys are handed on with it.
 // Fields: `{name}` / `{name..}` (one or more segments) bind path params;
 // the rest come from the query string on GET, the body otherwise. The types
@@ -347,7 +348,7 @@ impl syn::parse::Parse for OpArg {
         if key == "alias" {
             let inner;
             syn::parenthesized!(inner in input);
-            if inner.peek(LitStr) {
+            if inner.peek(LitStr) || inner.peek2(LitStr) {
                 return Ok(OpArg::RouteAlias(inner.parse()?));
             }
             let usage = "an alias is `alias(word, ...)`, `alias(\"/path\")`, `alias(mcp = name)` \
@@ -419,6 +420,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     }
 
     let (mut noun, mut verb, mut run, mut remote, mut reply) = (None, None, None, None, None);
+    let mut mutates = None;
     let mut aliases = Vec::new();
     let mut route_aliases = Vec::new();
     let mut mcp_aliases = Vec::new();
@@ -435,7 +437,13 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                         "a route alias is one path with the op's own path params",
                     ));
                 }
-                route_aliases.push(&alias.path);
+                let alias_method = alias.method.as_ref().unwrap_or(&method);
+                if (alias_method == "GET") != (method == "GET") {
+                    let why = "its fields come from the query string or the body, not from both";
+                    return Err(syn::Error::new_spanned(alias_method, why));
+                }
+                let path = &alias.path;
+                route_aliases.push(quote! { #alias_method #path });
             }
             OpArg::McpAlias { name, without } => {
                 let name = name.to_string();
@@ -451,6 +459,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                     "verb" => &mut verb,
                     "run" => &mut run,
                     "remote" => &mut remote,
+                    "mutates" => &mut mutates,
                     "reply" => &mut reply,
                     _ => return Err(syn::Error::new_spanned(key, "unknown #[op] key")),
                 };
@@ -484,6 +493,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         Some(r) => ident_of(r)?,
         None => syn::Ident::new("Closed", proc_macro2::Span::call_site()),
     };
+    let mutates = mutates.map(ident_of).transpose()?;
     let mcp = mcp_name(&noun, &verb);
     let is_row = fields_are_row(input);
     let run = match run {
@@ -578,6 +588,7 @@ fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                 mcp: #mcp,
                 doc: #doc,
                 remote: #remote,
+                mutates: [#mutates],
                 aliases: [#(#aliases),*],
                 route_aliases: [#(#route_aliases),*],
                 mcp_aliases: [#(#mcp_aliases),*],
@@ -2943,7 +2954,7 @@ mod op_tests {
             /// Add tags.
             #[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add,
                  run = f, alias(paper_tag, list_all), alias(tags), alias(a, b_c, d),
-                 alias("/api/{source_id}/tags"), alias("/tags/{source_id..}"),
+                 alias("/api/{source_id}/tags"), alias(PUT "/tags/{source_id..}"), mutates = Not,
                  alias(mcp = add_tags_to_paper), alias(mcp = no_tags, without(tags, r#in)))]
             struct AddTags {
                 source_id: String,
@@ -2964,7 +2975,8 @@ mod op_tests {
             r#"noun : "tag""#,
             r#"mcp : "tag_add""#,
             r#"aliases : [["paper-tag" , "list-all"] , ["tags"] , ["a" , "b-c" , "d"]]"#,
-            r#"route_aliases : ["/api/{source_id}/tags" , "/tags/{source_id..}"]"#,
+            r#"route_aliases : [POST "/api/{source_id}/tags" , PUT "/tags/{source_id..}"]"#,
+            "mutates : [Not]",
             r#""add_tags_to_paper" without []"#,
             r#""no_tags" without ["labels" , "tag" , "words" , "in"]"#,
             "remote : Closed",

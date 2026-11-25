@@ -12,6 +12,7 @@
 use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
 use crate::service::paper::pdf_on_disk_name;
+pub use crate::sources::pdf_metadata::extract_pdf_metadata_json;
 use crate::sources::Env;
 use crate::storage::queries::{paper as store, project as proj_store};
 use rusqlite::Connection;
@@ -171,12 +172,6 @@ pub async fn resolve_import_pdf(
     .await
 }
 
-/// PDF bytes → the JSON the out-of-process `pdf-meta` worker prints. Pure and
-/// offline (pdfium only); a front door so the CLI avoids `sources::` (ADR-0010).
-pub fn extract_pdf_metadata_json(bytes: &[u8]) -> String {
-    crate::sources::pdf_metadata::extract_pdf_metadata_json(bytes)
-}
-
 /// The worker's CLI subcommand name — same service front door (ADR-0010) so
 /// `crates/cli` wires its clap command to the exact string core invokes.
 pub use crate::sources::pdf_metadata::PDF_META_SUBCOMMAND;
@@ -270,7 +265,7 @@ pub fn check_pdf_storage_quota(
     let existing = crate::service::files::pdf_storage_bytes(pdf_dir);
     let would_be = existing.saturating_add(incoming_len as u64);
     if would_be > max_total_bytes {
-        return Err(CoreError::PdfTooLarge(format!(
+        return Err(CoreError::TooLarge(format!(
             "Saving this {incoming_len} byte PDF would put total PDF storage at {would_be} bytes, \
              over the {max_total_bytes} byte limit (pdf_save_limit_mb; currently {existing} bytes saved)."
         )));
@@ -547,7 +542,7 @@ mod tests {
             resolver(meta("local:big", 1), None),
         )
         .unwrap_err();
-        assert!(matches!(err, CoreError::PdfTooLarge(_)));
+        assert!(matches!(err, CoreError::TooLarge(_)));
         // Rejected before any DB row or file was written: only the seed remains.
         assert!(paper::list_papers(&conn, false, None, 0, None)
             .unwrap()
@@ -565,7 +560,7 @@ mod tests {
             resolver(meta("local:big", 1), None),
         )
         .unwrap_err();
-        assert!(matches!(err, CoreError::PdfTooLarge(_)));
+        assert!(matches!(err, CoreError::TooLarge(_)));
         assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
     }
 

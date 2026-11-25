@@ -425,7 +425,7 @@ pub fn is_hidden(rules: &[CompiledRule], title: &str, summary: &str, authors: &s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::feed_ops::{FeedRuleDelete, FeedRuleList};
+    use crate::service::feed::{FeedRuleDelete, FeedRuleList};
     use crate::storage;
     use rusqlite::params;
 
@@ -670,7 +670,7 @@ mod tests {
     #[test]
     fn rule_crud_round_trips() {
         let c = conn();
-        let rule = crate::service::feed_ops::FeedRuleCreate {
+        let rule = crate::service::feed::FeedRuleCreate {
             field: FilterField::Title,
             keywords: "quantum".into(),
             action: FilterAction::Deny,

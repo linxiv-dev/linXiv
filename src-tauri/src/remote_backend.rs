@@ -12,8 +12,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use junc_opt::GET;
 use linxiv_core::config::{self, UserSettings};
 use linxiv_core::service::paper::pdf_on_disk_name;
+use linxiv_core::sources::http::ApiCommand;
 use linxiv_p2p::{api, ApiClientError, ByteLane, Connection, Endpoint, EndpointAddr, NodeAddress};
 
 use crate::remote_query::{ApiEnvelope, RemoteError};
@@ -47,7 +49,8 @@ fn parse_backends(v: Option<&Value>) -> Vec<Backend> {
         .unwrap_or_default()
 }
 
-fn load_backends() -> Result<Vec<Backend>, RemoteError> {
+#[tauri::command]
+pub fn remote_backends_list() -> Result<Vec<Backend>, RemoteError> {
     let settings = UserSettings::load().map_err(|e| RemoteError::transport(e.to_string()))?;
     Ok(parse_backends(settings.get(SETTINGS_KEY)))
 }
@@ -66,12 +69,6 @@ fn new_id(existing: &[Backend]) -> String {
         .expect("unbounded id space")
 }
 
-/// `GET`-shaped registry listing.
-#[tauri::command]
-pub fn remote_backends_list() -> Result<Vec<Backend>, RemoteError> {
-    load_backends()
-}
-
 /// Store a backend after validating the pasted address parses. Adding does
 /// not dial — reachability is a per-request question.
 #[tauri::command]
@@ -80,7 +77,7 @@ pub fn remote_backend_add(label: String, address: String) -> Result<Backend, Rem
     address
         .parse::<NodeAddress>()
         .map_err(|e| RemoteError::invalid(format!("not a node address: {e}")))?;
-    let mut list = load_backends()?;
+    let mut list = remote_backends_list()?;
     let backend = Backend {
         id: new_id(&list),
         label,
@@ -100,7 +97,7 @@ pub async fn remote_backend_remove(
     remote: tauri::State<'_, RemoteState>,
     id: String,
 ) -> Result<(), RemoteError> {
-    let mut list = load_backends()?;
+    let mut list = remote_backends_list()?;
     let before = list.len();
     list.retain(|b| b.id != id);
     if list.len() == before {
@@ -237,7 +234,7 @@ async fn resolve(
     share: &ShareState,
     backend_id: &str,
 ) -> Result<(Arc<linxiv_share::ShareNode>, EndpointAddr), RemoteError> {
-    let backend = load_backends()?
+    let backend = remote_backends_list()?
         .into_iter()
         .find(|b| b.id == backend_id)
         .ok_or_else(|| RemoteError::invalid(format!("unknown backend {backend_id:?}")))?;
@@ -257,7 +254,7 @@ async fn resolve(
 /// is denied by the node (403) — remote PDFs go through [`remote_pdf`].
 #[tauri::command]
 pub async fn api_remote(
-    share: tauri::State<'_, ShareState>,
+    share: tauri::State<'_, Arc<ShareState>>,
     remote: tauri::State<'_, RemoteState>,
     backend_id: String,
     req: ApiRequest,
@@ -269,30 +266,22 @@ pub async fn api_remote(
 
 // ── remote PDFs (byte lane + local cache) ───────────────────────────────────
 
-/// `%`-escape all but RFC 3986 unreserved, for the source-id path segment
-/// (old-style ids carry `/`, prefixed ones `:`).
-fn pct_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+/// A paper's PDF, its latest without a version.
+#[derive(GET)]
+#[endpoint(GET "/api/papers/{source_id}/pdf")]
+struct GetPdf<'a> {
+    source_id: &'a str,
+    version: Option<u32>,
 }
 
-/// Byte-lane read deadline: the header's `eta_seconds` doubled plus slack, so a
-/// hung node can't pin the UI forever; a missing or absurd eta gets a flat 10 min.
+/// Byte-lane read deadline: the header's eta doubled plus slack, so a hung node
+/// can't pin the UI forever; a missing or absurd eta gets a flat 10 min.
 fn read_deadline(header: &Value) -> std::time::Duration {
-    #[derive(serde::Deserialize)]
-    struct Header {
-        eta_seconds: f64,
-    }
-    match <Header as serde::Deserialize>::deserialize(header).map(|h| h.eta_seconds) {
-        Ok(eta) if eta.is_finite() && (0.0..86_400.0).contains(&eta) => {
+    match ApiEnvelope::deserialize(header)
+        .ok()
+        .and_then(|h| *h.eta_seconds)
+    {
+        Some(eta) if (0.0..86_400.0).contains(&eta) => {
             std::time::Duration::from_secs_f64(eta * 2.0 + 30.0)
         }
         _ => std::time::Duration::from_secs(600),
@@ -323,10 +312,10 @@ pub async fn fetch_remote_pdf(
     if path.is_file() {
         return Ok(path);
     }
-    let q = version.map(|v| format!("?version={v}")).unwrap_or_default();
+    let get = GetPdf { source_id, version };
     let req = serde_json::to_value(ApiRequest {
-        method: "GET".into(),
-        path: format!("/api/papers/{}/pdf{q}", pct_encode(source_id)),
+        method: get.method().into(),
+        path: get.url(),
         body: None,
     })
     .map_err(|e| RemoteError::transport(e.to_string()))?;
@@ -354,7 +343,7 @@ pub async fn fetch_remote_pdf(
 /// path — the existing path-based viewer machinery takes over from there.
 #[tauri::command]
 pub async fn remote_pdf(
-    share: tauri::State<'_, ShareState>,
+    share: tauri::State<'_, Arc<ShareState>>,
     remote: tauri::State<'_, RemoteState>,
     backend_id: String,
     source_id: String,
@@ -380,7 +369,7 @@ pub async fn remote_pdf(
 /// e2ee contact card); Remote Query admission keys on the transport endpoint id.
 #[tauri::command]
 pub async fn remote_member_code(
-    share: tauri::State<'_, ShareState>,
+    share: tauri::State<'_, Arc<ShareState>>,
 ) -> Result<String, RemoteError> {
     share
         .endpoint_id()
@@ -458,7 +447,10 @@ mod tests {
     /// baked into eta*2+30), so timeout firing is left to tokio's own tests.
     #[test]
     fn read_deadline_scales_with_eta_and_caps_garbage() {
-        let d = |v: Value| read_deadline(&v).as_secs_f64();
+        let d = |mut v: Value| {
+            v["status"] = json!(200);
+            read_deadline(&v).as_secs_f64()
+        };
         assert_eq!(d(json!({"eta_seconds": 10.0})), 50.0);
         assert_eq!(d(json!({"eta_seconds": 0.0})), 30.0);
         // Missing, non-numeric, negative, absurd, or non-finite eta falls
@@ -475,11 +467,20 @@ mod tests {
     }
 
     #[test]
-    fn pct_encode_matches_encodeuricomponent_for_source_ids() {
-        assert_eq!(pct_encode("arxiv:2204.12985"), "arxiv%3A2204.12985");
-        assert_eq!(pct_encode("math-ph/0309136"), "math-ph%2F0309136");
-        assert_eq!(pct_encode("2204.12985"), "2204.12985");
-        assert_eq!(crate::route::pct_decode(&pct_encode("a b/c:d")), "a b/c:d");
+    fn pdf_request_path_reads_back_as_its_source_id() {
+        let url = |source_id, version| GetPdf { source_id, version }.url();
+        assert_eq!(
+            url("math-ph/0309136", Some(2)),
+            "/api/papers/math-ph%2F0309136/pdf?version=2"
+        );
+        assert_eq!(url("2204.12985", None), "/api/papers/2204.12985/pdf");
+        for id in ["arxiv:2204.12985", "a b/c:d"] {
+            let path = url(id, None);
+            assert_eq!(
+                crate::route::split_segments(&path),
+                ["api", "papers", id, "pdf"]
+            );
+        }
     }
 }
 
@@ -571,7 +572,8 @@ mod proto_tests {
             "summary": "S",
         }))
         .unwrap();
-        st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
+        st.db
+            .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
             .unwrap();
         let bytes: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         let served = dir.path().join(pdf_on_disk_name("arxiv:2204.12985", 1));

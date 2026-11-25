@@ -7,7 +7,7 @@ use linxiv_core::sources::{arxiv, crossref, openalex, Ctx};
 fn cx() -> Ctx {
     Ctx {
         data_dir: std::env::temp_dir(),
-        mailto: "me@example.org".into(),
+        mailto: Some("me@example.org".into()),
     }
 }
 

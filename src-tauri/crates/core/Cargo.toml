@@ -41,7 +41,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "t
 # newlines). The native lib is fetched by scripts/fetch_pdfium.sh (D10). thread_safe
 # holds a process-global lock per Pdfium instance lifetime, so extraction binds a
 # short-lived per-call instance (see sources::pdf_metadata::bind_pdfium).
-quick-xml = { version = "0.40", features = ["serialize", "overlapped-lists"] }
+quick-xml = "0.40"
 pdfium-render = { version = "0.8", features = ["thread_safe"] }
 tar = "0.4"
 flate2 = "1"

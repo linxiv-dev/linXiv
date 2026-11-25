@@ -117,7 +117,7 @@ pub async fn run(state: &AppState) {
             continue;
         }
         let now = Instant::now();
-        let next = state.with_conn(|conn| {
+        let next = state.db.with(|conn| {
             if queue.is_empty() {
                 refill(conn, &mut queue);
             }

@@ -4,6 +4,8 @@ use serde_json::Value;
 
 use linxiv_core::service::paper as svc_paper;
 use linxiv_core::service::project as svc_project;
+use linxiv_core::service::project_ops::ProjectDelete;
+use linxiv_core::storage::{db::Now, query::DbStatement};
 
 use crate::route::ApiError;
 use crate::state::AppState;
@@ -46,7 +48,7 @@ use linxiv_core::models::{ProjectIn, Status};
 
 /// Create a project then soft-delete it (trash), returning its id.
 fn trashed_project(st: &AppState) -> i64 {
-    st.with_conn(|conn| {
+    st.db.with(|conn| {
         let id = svc_project::create(
             conn,
             &ProjectIn {
@@ -58,28 +60,20 @@ fn trashed_project(st: &AppState) -> i64 {
             },
         )
         .unwrap();
-        svc_project::delete(
-            conn,
-            &svc_project::Project {
-                project_fk: Some(id),
-            },
-        )
+        ProjectDelete {
+            project_id: id,
+            now: Now,
+        }
+        .row(conn)
         .unwrap();
         id
     })
 }
 
 fn get_status(st: &AppState, id: i64) -> Option<Status> {
-    st.with_conn(|conn| {
-        svc_project::get(
-            conn,
-            &svc_project::Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap()
-    })
-    .map(|d| d.status)
+    st.db
+        .with(|conn| svc_project::get(conn, id).unwrap())
+        .map(|d| d.status)
 }
 
 #[tokio::test]
@@ -111,7 +105,7 @@ async fn project_restore_reactivates_it() {
 #[tokio::test]
 async fn active_project_is_rejected_by_both_trash_endpoints() {
     let st = state();
-    let id = st.with_conn(|conn| {
+    let id = st.db.with(|conn| {
         svc_project::create(
             conn,
             &ProjectIn {
@@ -141,7 +135,7 @@ async fn active_project_is_rejected_by_both_trash_endpoints() {
 async fn force_skips_the_trash_guard() {
     use linxiv_core::models::PaperMetadata;
     let st = state();
-    let id = st.with_conn(|conn| {
+    let id = st.db.with(|conn| {
         svc_project::create(
             conn,
             &ProjectIn {
@@ -163,7 +157,8 @@ async fn force_skips_the_trash_guard() {
         "summary": "S",
     }))
     .unwrap();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None).unwrap());
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None).unwrap());
 
     let proj = format!("/api/trash/projects/{id}");
     assert_eq!(req(&st, "DELETE", &proj).await.unwrap_err().status, 400);
@@ -181,7 +176,9 @@ async fn force_skips_the_trash_guard() {
     assert_eq!(get_status(&st, id), None);
     let v = force(&st, "/api/trash/arxiv:1").await.unwrap();
     assert_eq!(v, json!({ "ok": true, "hard_deleted": "arxiv:1" }));
-    assert!(st.with_conn(|conn| svc_paper::resolve_source_fk(conn, "arxiv:1").is_err()));
+    assert!(st
+        .db
+        .with(|conn| svc_paper::resolve_source_fk(conn, "arxiv:1").is_err()));
     // Missing stays 404 even with force.
     let err = force(&st, "/api/trash/arxiv:1").await.unwrap_err();
     assert_eq!(err.status, 404);
@@ -220,7 +217,8 @@ async fn hard_delete_trashed_paper_without_pdf() {
         "summary": "S",
     }))
     .unwrap();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None).unwrap());
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None).unwrap());
     req(&st, "DELETE", "/api/papers/doi:10.1%2Fx")
         .await
         .unwrap();

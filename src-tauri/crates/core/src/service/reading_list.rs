@@ -19,11 +19,6 @@ use crate::storage::queries::reading_list as q;
 pub use crate::storage::queries::reading_list::ReadingStatus;
 use crate::storage::query::DbStatement;
 
-/// This paper's reading status in the given reading list. `Unread` if unset.
-pub fn get(conn: &Connection, project_fk: i64, source_fk: i64) -> Result<ReadingStatus> {
-    q::get_reading_status(conn, project_fk, source_fk)
-}
-
 /// Set this paper's reading status. `Unread` clears it (row deleted).
 pub fn set(
     conn: &Connection,
@@ -120,6 +115,7 @@ mod tests {
     use super::*;
     use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
+    use q::get_reading_status as get;
 
     fn setup() -> Connection {
         let conn = open_in_memory().unwrap();

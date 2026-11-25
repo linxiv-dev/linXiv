@@ -226,10 +226,11 @@ pub struct ProjectRestore {
 
 /// Add a paper to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/papers", verb = add_paper, run = svc::add_paper(
+#[op(POST "/api/projects/{project_id}/papers", verb = add_paper, run = svc::membership_receipt(
          conn,
          p.project_id,
          &svc_paper::canonical_source_id(conn, &p.source_id),
+         svc::add_papers,
      ),
      remote = Write, alias(mcp = add_paper_to_project))]
 pub struct ProjectAddPaper {
@@ -289,10 +290,11 @@ pub fn add_papers(conn: &Connection, p: &ProjectAddPapers) -> Result<AddedPapers
 /// Remove a paper from a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/papers/{source_id}", verb = remove_paper,
-     run = svc::remove_paper(
+     run = svc::membership_receipt(
          conn,
          p.project_id,
          &svc_paper::canonical_source_id(conn, &p.source_id),
+         svc::remove_papers,
      ), remote = Write, alias(mcp = remove_paper_from_project))]
 pub struct ProjectRemovePaper {
     /// Numeric project id.

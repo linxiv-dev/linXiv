@@ -2,14 +2,16 @@
 
 use std::path::PathBuf;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::config;
 
 /// A member's query role (CONTEXT.md: Member). `None` still grants relay
 /// admission — presence on the list is the relay door, the role is the
 /// query door.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "kebab-case")]
 pub enum Role {
     #[default]
@@ -32,7 +34,7 @@ impl Role {
 /// One Member List entry: an admitted device (p2p endpoint id) + its role,
 /// plus attribution — an optional display name and the journal actor ids the
 /// operator paired with it in the admin panel.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(from = "MemberEntry")]
 pub struct Member {
     pub id: String,
@@ -46,7 +48,7 @@ pub struct Member {
 /// Wire forms: an object (`id` + optional `role`/`name`/`actors`), or a
 /// pre-role bare string, which parses as role `none` — same relay admission,
 /// no query rights.
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
 enum MemberEntry {
     Legacy(String),

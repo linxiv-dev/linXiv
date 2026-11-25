@@ -17,7 +17,7 @@ use crate::recognize::{recognize, RecognizedInput};
 use crate::sources::{self, http, reply};
 
 /// Body ceiling — arXiv daily feeds run ~1 MB; anything bigger is not a feed.
-const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FEED_BYTES: u64 = 2 * 1024 * 1024;
 /// Total fetch budget (connect + redirects + transfer).
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -156,7 +156,7 @@ fn finalize(mut e: FeedEntry) -> FeedEntry {
     e.title = e.title.split_whitespace().collect::<Vec<_>>().join(" ");
     e.summary = sources::all()
         .iter()
-        .fold(e.summary.trim(), |text, s| s.feed_summary(text))
+        .fold(e.summary.trim(), |text, s| (s.feed_summary)(text))
         .to_string();
     e.authors = e.authors.iter().map(|a| decode_latex_accents(a)).collect();
     // Reject non-http(s) links (guard against javascript:/data: URIs).
@@ -229,20 +229,13 @@ struct Guid {
     text: String,
 }
 
+/// Atom has `<name>`s, RSS plain text.
 #[derive(Deserialize)]
 struct Author {
-    #[serde(rename = "$value", default)]
-    parts: Vec<AuthorPart>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum AuthorPart {
-    Name(String),
+    #[serde(default)]
+    name: Vec<String>,
     #[serde(rename = "$text")]
-    Text(String),
-    #[serde(other)]
-    Other,
+    text: String,
 }
 
 impl Item {
@@ -250,7 +243,7 @@ impl Item {
     fn fill(self, e: &mut FeedEntry, link: &mut String, guid: &mut String) {
         for part in self.parts {
             match part {
-                Part::Title(t) => e.title = t,
+                Part::Title(t) if !t.is_empty() => e.title = t,
                 // RSS `<link>` is element text; Atom's is @href (prefer the
                 // alternate/plain link over enclosure/self rels).
                 Part::Link(l) if !l.text.is_empty() => *link = l.text,
@@ -264,15 +257,18 @@ impl Item {
                 {
                     *guid = g.text
                 }
-                Part::Description(t) => e.summary = t,
+                Part::Description(t) if !t.is_empty() => e.summary = t,
                 Part::Content(t) if e.summary.is_empty() => e.summary = t,
-                Part::Author(a) => e.authors.extend(a.names()),
+                Part::Author(a) if a.name.is_empty() && !a.text.is_empty() => {
+                    e.authors.push(a.text)
+                }
+                Part::Author(a) => e.authors.extend(a.name),
                 // `<dc:creator>` holds a comma-separated author list.
                 Part::Creator(t) => {
                     let names = t.split(',').map(str::trim).filter(|s| !s.is_empty());
                     e.authors.extend(names.map(str::to_string));
                 }
-                Part::PubDate(t) => e.published = t,
+                Part::PubDate(t) if !t.is_empty() => e.published = t,
                 Part::Updated(t) if e.published.is_empty() => e.published = t,
                 Part::Group(group) => group.fill(e, link, guid),
                 _ => {}
@@ -281,34 +277,15 @@ impl Item {
     }
 }
 
-impl Author {
-    /// Atom `<name>`s, or else RSS's plain text.
-    fn names(self) -> Vec<String> {
-        let (mut names, mut plain) = (Vec::new(), String::new());
-        for part in self.parts {
-            match part {
-                AuthorPart::Name(name) => names.push(name),
-                AuthorPart::Text(text) => plain += &text,
-                AuthorPart::Other => {}
-            }
-        }
-        if names.is_empty() && !plain.is_empty() {
-            names.push(plain);
-        }
-        names
-    }
-}
-
 /// Parse RSS 2.0 or Atom bytes into a `Feed`; a malformed entry is dropped
 /// (`arxiv::parse_atom` aborts).
 pub fn parse_feed(xml: &[u8]) -> Result<Feed> {
     let (mut title, mut entries) = (String::new(), Vec::new());
-    let leaves = ["title", "description", "summary", "content"];
-    for node in reply::elements(xml, &["item", "entry", "title"], &leaves) {
-        match node {
+    for node in reply::elements(xml, &["item", "entry", "title"]) {
+        match node.ok().and_then(|n| n.read().ok()) {
             // First title outside any item/entry: the channel/feed title.
-            Ok(Node::Title(t)) if title.is_empty() => title = t,
-            Ok(Node::Item(item)) => {
+            Some(Node::Title(t)) if title.is_empty() => title = t,
+            Some(Node::Item(item)) => {
                 let (mut e, mut link, mut guid) = Default::default();
                 item.fill(&mut e, &mut link, &mut guid);
                 // Explicit <link>/Atom @href wins; <guid isPermaLink> is the fallback.
@@ -394,41 +371,14 @@ pub async fn fetch_feed(url: &str, data_dir: &Path) -> Result<Feed> {
 /// source's host follow its policy, so a 429 there is the typed rate-limit error,
 /// never a status here), then stream the body under a cap (Content-Length may lie).
 async fn fetch_body(url: &str, data_dir: &Path) -> Result<Vec<u8>> {
-    let mut resp = http::get_checked(
-        url,
-        &[],
-        |u| async move { assert_feed_url(&u).await },
-        Some(data_dir),
-    )
-    .await?;
-    if !resp.status().is_success() {
-        return Err(CoreError::Upstream(format!(
-            "feed GET {:?} returned {}",
-            resp.url().as_str(),
-            resp.status()
-        )));
-    }
-    if resp
-        .content_length()
-        .is_some_and(|n| n > MAX_FEED_BYTES as u64)
-    {
-        return Err(CoreError::Upstream(format!(
-            "feed larger than {MAX_FEED_BYTES} bytes"
-        )));
-    }
+    let check = |u: String| async move { assert_feed_url(&u).await };
+    let resp = http::get_checked(url, &[], check, Some(data_dir)).await?;
+    let resp = http::ok(resp, |r| {
+        format!("feed GET {:?} returned {}", r.url().as_str(), r.status())
+    })?;
+    let over = CoreError::Upstream(format!("feed larger than {MAX_FEED_BYTES} bytes"));
     let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("feed read body: {e}")))?
-    {
-        if body.len() + chunk.len() > MAX_FEED_BYTES {
-            return Err(CoreError::Upstream(format!(
-                "feed larger than {MAX_FEED_BYTES} bytes"
-            )));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    http::copy_body(resp, &mut body, MAX_FEED_BYTES, over, "feed read body").await?;
     Ok(body)
 }
 
@@ -612,10 +562,11 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_rejects_oversized_body() {
+        let big = vec![b'x'; MAX_FEED_BYTES as usize + 1];
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/big"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; MAX_FEED_BYTES + 1]))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(big))
             .mount(&server)
             .await;
 
@@ -685,6 +636,25 @@ mod tests {
         let titles: Vec<&str> = feed.entries.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, vec!["Good One", "Good Two"]);
         assert_eq!(feed.entries[1].link, "https://example.com/3");
+    }
+
+    #[test]
+    fn odd_elements_keep_their_entry() {
+        let feed = parse_feed(include_bytes!("testdata/feed/rss_odd_item.xml")).unwrap();
+        let [odd, plain] = &feed.entries[..] else {
+            panic!("{feed:?}")
+        };
+        assert_eq!(
+            (odd.title.as_str(), odd.link.as_str()),
+            ("Odd", "https://example.com/1")
+        );
+        assert_eq!(odd.published, "Mon, 15 Jan 2024");
+        assert_eq!(odd.authors, ["Ada Lovelace", "Alan Turing", "Grace Hopper"]);
+        assert_eq!(plain.link, "https://example.com/2?a=1&b=2");
+
+        let (open, close) = ("<a>".repeat(100_000), "</a>".repeat(100_000));
+        let deep = format!("<item><title>T</title>{open}deep{close}</item>");
+        assert_eq!(parse_feed(deep.as_bytes()).unwrap().entries[0].title, "T");
     }
 
     #[test]

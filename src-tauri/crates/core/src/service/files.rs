@@ -285,7 +285,7 @@ pub async fn download_pdf(
     let existing = pdf_storage_bytes(pdf_dir);
     let remaining = max_total_bytes.saturating_sub(existing);
     if remaining == 0 {
-        return Err(CoreError::PdfTooLarge(format!(
+        return Err(CoreError::TooLarge(format!(
             "PDF storage is full: {existing} bytes already saved of the {max_total_bytes} byte total limit (pdf_save_limit_mb)."
         )));
     }
@@ -489,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn download_pdf_rejects_when_total_storage_full_before_any_network() {
-        // Existing PDFs already meet the pdf_save_limit_mb quota → early PdfTooLarge,
+        // Existing PDFs already meet the pdf_save_limit_mb quota → early TooLarge,
         // proven offline: the unresolvable URL would error differently if fetched.
         let dir = tempfile::tempdir().unwrap();
         let pdf_dir = dir.path();
@@ -504,7 +504,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(err, crate::error::CoreError::PdfTooLarge(ref m) if m.contains("full")),
+            matches!(err, crate::error::CoreError::TooLarge(ref m) if m.contains("full")),
             "expected storage-full rejection, got {err}"
         );
         assert!(!pdf_dir.join("2204.00003v1.pdf").exists());

@@ -45,11 +45,12 @@ async fn list_on_empty_db_is_an_empty_array() {
 #[tokio::test]
 async fn list_sorts_pages_and_refuses_unknown_sorts() {
     let st = state();
-    st.with_conn(|conn| {
-        svc_paper::save_paper_metadata(conn, &meta("arxiv:a", None), None)?;
-        svc_paper::save_paper_metadata(conn, &meta("arxiv:b", None), None)
-    })
-    .unwrap();
+    st.db
+        .with(|conn| {
+            svc_paper::save_paper_metadata(conn, &meta("arxiv:a", None), None)?;
+            svc_paper::save_paper_metadata(conn, &meta("arxiv:b", None), None)
+        })
+        .unwrap();
     let ids = |v: Value| -> Vec<String> {
         let rows = v.as_array().unwrap().iter();
         rows.map(|p| p["source_id"].as_str().unwrap().to_string())
@@ -114,12 +115,13 @@ fn meta(source_id: &str, doi: Option<&str>) -> PaperMetadata {
 #[tokio::test]
 async fn saved_reports_active_stored_ids_verbatim() {
     let st = state();
-    st.with_conn(|conn| {
-        svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.12985", None), None)?;
-        svc_paper::save_paper_metadata(conn, &meta("openalex:W123", None), None)?;
-        svc_paper::delete(conn, &PaperRef::source("openalex:W123".to_string()))
-    })
-    .unwrap();
+    st.db
+        .with(|conn| {
+            svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.12985", None), None)?;
+            svc_paper::save_paper_metadata(conn, &meta("openalex:W123", None), None)?;
+            svc_paper::delete(conn, &PaperRef::source("openalex:W123".to_string()))
+        })
+        .unwrap();
 
     // stored -> reported as sent; trashed and never-saved -> absent
     let ids = "arxiv%3A2204.12985,openalex:W123,arxiv:1111.00001";
@@ -148,12 +150,15 @@ async fn merge_maps_guards_to_404_409_and_returns_the_receipt() {
     let st = state();
     let winner = meta("arxiv:W", Some("10.1/x"));
     let loser = meta("local:L", Some("10.1/x"));
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &winner, None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &winner, None))
         .unwrap();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &loser, None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &loser, None))
         .unwrap();
     let sfk_of = |sid: &str| -> i64 {
-        st.with_conn(|conn| svc_paper::resolve_source_fk(conn, sid))
+        st.db
+            .with(|conn| svc_paper::resolve_source_fk(conn, sid))
             .unwrap()
     };
     let (w, l) = (sfk_of("arxiv:W"), sfk_of("local:L"));
@@ -223,7 +228,8 @@ async fn fetch_full_text_rejects_before_reaching_the_network() {
     // An arXiv paper saved without a `/pdf/` URL → refused as unfetchable.
     let mut no_url = meta("arxiv:2", None);
     no_url.source = Some("arxiv".into());
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &no_url, None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &no_url, None))
         .unwrap();
     let err = req(&st, "POST", "/api/papers/arxiv:2/full-text", None)
         .await
@@ -241,7 +247,8 @@ async fn fetch_full_text_rejects_before_reaching_the_network() {
     // import paths and defaults to 'arxiv' for pre-migration rows.
     let mut crossref = meta("doi:10.1/z", None);
     crossref.source = Some("crossref".into());
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &crossref, None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &crossref, None))
         .unwrap();
     let err = req(&st, "POST", "/api/papers/doi:10.1%2Fz/full-text", None)
         .await
@@ -259,9 +266,11 @@ async fn fetch_full_text_rejects_before_reaching_the_network() {
 #[tokio::test]
 async fn fetch_full_text_skips_an_already_indexed_paper() {
     let st = state();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:3", None), None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:3", None), None))
         .unwrap();
-    st.with_conn(|conn| svc_paper::set_full_text(conn, "arxiv:3", 1, "already here"))
+    st.db
+        .with(|conn| svc_paper::set_full_text(conn, "arxiv:3", 1, "already here"))
         .unwrap();
     let out = req(&st, "POST", "/api/papers/arxiv:3/full-text", None)
         .await
@@ -286,9 +295,11 @@ async fn fetch_full_text_skips_an_already_indexed_paper() {
 #[tokio::test]
 async fn paper_responses_omit_the_indexed_full_text() {
     let st = state();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:4", None), None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:4", None), None))
         .unwrap();
-    st.with_conn(|conn| svc_paper::set_full_text(conn, "arxiv:4", 1, "the whole tex body"))
+    st.db
+        .with(|conn| svc_paper::set_full_text(conn, "arxiv:4", 1, "the whole tex body"))
         .unwrap();
 
     let one = req(&st, "GET", "/api/papers/arxiv:4", None).await.unwrap();
@@ -336,15 +347,16 @@ async fn full_text_diff_hunks_replay_from_into_to() {
     let st = state();
     let v1 = "intro\nthe naïve λ-calculus section\nconclusion";
     let v2 = "intro\nthe typed λ-calculus section, revised\nconclusion";
-    st.with_conn(|conn| {
-        svc_paper::save_paper_metadata(conn, &meta("arxiv:9", None), None)?;
-        let mut m2 = meta("arxiv:9", None);
-        m2.version = 2;
-        svc_paper::save_paper_metadata(conn, &m2, None)?;
-        svc_paper::set_full_text(conn, "arxiv:9", 1, v1)?;
-        svc_paper::set_full_text(conn, "arxiv:9", 2, v2)
-    })
-    .unwrap();
+    st.db
+        .with(|conn| {
+            svc_paper::save_paper_metadata(conn, &meta("arxiv:9", None), None)?;
+            let mut m2 = meta("arxiv:9", None);
+            m2.version = 2;
+            svc_paper::save_paper_metadata(conn, &m2, None)?;
+            svc_paper::set_full_text(conn, "arxiv:9", 1, v1)?;
+            svc_paper::set_full_text(conn, "arxiv:9", 2, v2)
+        })
+        .unwrap();
 
     let out = req(
         &st,
@@ -370,7 +382,8 @@ async fn full_text_diff_hunks_replay_from_into_to() {
     assert_eq!(apply_hunks(v2, &back["hunks"]), v1);
 
     // Identical bodies (stored twice) diff to no hunks — not an error.
-    st.with_conn(|conn| svc_paper::set_full_text(conn, "arxiv:9", 2, v1))
+    st.db
+        .with(|conn| svc_paper::set_full_text(conn, "arxiv:9", 2, v1))
         .unwrap();
     let same = req(
         &st,
@@ -388,11 +401,12 @@ async fn full_text_diff_hunks_replay_from_into_to() {
 #[tokio::test]
 async fn full_text_diff_rejects_bad_params_and_missing_text() {
     let st = state();
-    st.with_conn(|conn| {
-        svc_paper::save_paper_metadata(conn, &meta("arxiv:10", None), None)?;
-        svc_paper::set_full_text(conn, "arxiv:10", 1, "only body")
-    })
-    .unwrap();
+    st.db
+        .with(|conn| {
+            svc_paper::save_paper_metadata(conn, &meta("arxiv:10", None), None)?;
+            svc_paper::set_full_text(conn, "arxiv:10", 1, "only body")
+        })
+        .unwrap();
     let diff = |q: &str| format!("/api/papers/arxiv:10/full-text-diff?{q}");
 
     for q in [
@@ -436,19 +450,21 @@ async fn doi_candidates_missing_paper_is_404() {
 async fn doi_candidates_matches_same_doi_across_sources() {
     let st = state();
     let (arxiv_sid, _) = st
-        .with_conn(|conn| {
-            svc_paper::save_paper_metadata(conn, &meta("arxiv:1", Some("10.1/x")), None)
-        })
+        .db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:1", Some("10.1/x")), None))
         .unwrap();
     let (openalex_sid, _) = st
-        .with_conn(|conn| {
+        .db
+        .with(|conn| {
             svc_paper::save_paper_metadata(conn, &meta("openalex:W1", Some("10.1/x")), None)
         })
         .unwrap();
     let arxiv_fk = st
-        .with_conn(|conn| svc_paper::ensure_paper_root(conn, &arxiv_sid))
+        .db
+        .with(|conn| svc_paper::ensure_paper_root(conn, &arxiv_sid))
         .unwrap();
-    st.with_conn(|conn| svc_paper::ensure_paper_root(conn, &openalex_sid))
+    st.db
+        .with(|conn| svc_paper::ensure_paper_root(conn, &openalex_sid))
         .unwrap();
 
     let body = req(
@@ -476,10 +492,9 @@ async fn versions_missing_is_404() {
 #[tokio::test]
 async fn versions_lists_scalars_oldest_first() {
     let st = state();
-    st.with_conn(|conn| {
-        svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.00001", None), None)
-    })
-    .unwrap();
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.00001", None), None))
+        .unwrap();
     let v2: PaperMetadata = serde_json::from_value(json!({
         "source_id": "arxiv:2204.00001",
         "version": 2,
@@ -489,10 +504,12 @@ async fn versions_lists_scalars_oldest_first() {
         "summary": "S",
     }))
     .unwrap();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &v2, None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &v2, None))
         .unwrap();
     let fk = st
-        .with_conn(|conn| svc_paper::ensure_paper_root(conn, "arxiv:2204.00001"))
+        .db
+        .with(|conn| svc_paper::ensure_paper_root(conn, "arxiv:2204.00001"))
         .unwrap();
 
     let body = req(&st, "GET", &format!("/api/papers/sfk/{fk}/versions"), None)
@@ -542,10 +559,9 @@ async fn a_non_numeric_sfk_resolves_as_a_source_id() {
 #[tokio::test]
 async fn paper_versions_aggregates_every_stored_version() {
     let st = state();
-    st.with_conn(|conn| {
-        svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.00002", None), None)
-    })
-    .unwrap();
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.00002", None), None))
+        .unwrap();
     let all = req(&st, "GET", "/api/papers/2204.00002/versions", None)
         .await
         .unwrap();
@@ -563,7 +579,8 @@ async fn paper_versions_aggregates_every_stored_version() {
 #[tokio::test]
 async fn set_text_indexes_a_local_file() {
     let st = state();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("doi:10.1/x", None), None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("doi:10.1/x", None), None))
         .unwrap();
     let file = std::env::temp_dir().join(format!("linxiv-set-text-{}.txt", std::process::id()));
     std::fs::write(&file, "a quasinormal body").unwrap();
@@ -618,12 +635,14 @@ async fn search_whitespace_only_query_is_422() {
 #[tokio::test]
 async fn search_matches_a_hyphenated_query() {
     let st = state();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:5", None), None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:5", None), None))
         .unwrap();
-    st.with_conn(|conn| {
-        svc_paper::set_full_text(conn, "arxiv:5", 1, "an encoder-decoder, state-of-the-art")
-    })
-    .unwrap();
+    st.db
+        .with(|conn| {
+            svc_paper::set_full_text(conn, "arxiv:5", 1, "an encoder-decoder, state-of-the-art")
+        })
+        .unwrap();
 
     for q in ["encoder-decoder", "state-of-the-art", "encoder decoder"] {
         let out = req(&st, "GET", &format!("/api/papers/search?q={q}"), None)
@@ -637,9 +656,11 @@ async fn search_matches_a_hyphenated_query() {
 #[tokio::test]
 async fn search_adversarial_queries_do_not_error() {
     let st = state();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:6", None), None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:6", None), None))
         .unwrap();
-    st.with_conn(|conn| svc_paper::set_full_text(conn, "arxiv:6", 1, "an abc term"))
+    st.db
+        .with(|conn| svc_paper::set_full_text(conn, "arxiv:6", 1, "an abc term"))
         .unwrap();
 
     // %22abc decodes to `"abc` (unterminated quote): still finds the seeded paper.
@@ -681,10 +702,12 @@ async fn repair_bad_date_is_422() {
     let st = state();
     // The date is parsed after the existence check, so the paper must exist
     // to reach it — an absent one answers 404 first (repair_missing_paper_is_404).
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:8", None), None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:8", None), None))
         .unwrap();
     let fk = st
-        .with_conn(|conn| svc_paper::ensure_paper_root(conn, "arxiv:8"))
+        .db
+        .with(|conn| svc_paper::ensure_paper_root(conn, "arxiv:8"))
         .unwrap();
 
     let body = json!({"title":"T","authors":["A"],"published":"not-a-date","summary":"s"});
@@ -698,10 +721,12 @@ async fn repair_bad_date_is_422() {
 async fn repair_validators_reject_blank_title_empty_authors_and_empty_doi() {
     let st = state();
     // svc_paper::repair_paper validates, so the paper must exist to reach it.
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:7", None), None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta("arxiv:7", None), None))
         .unwrap();
     let fk = st
-        .with_conn(|conn| svc_paper::ensure_paper_root(conn, "arxiv:7"))
+        .db
+        .with(|conn| svc_paper::ensure_paper_root(conn, "arxiv:7"))
         .unwrap();
     let path = format!("/api/papers/sfk/{fk}");
 
@@ -767,7 +792,8 @@ async fn full_text_pending_limit_trims_candidates_not_pending() {
         let mut m = meta(sid, None);
         m.source = Some("arxiv".into());
         m.url = Some(format!("http://arxiv.org/pdf/{sid}v1"));
-        st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &m, None))
+        st.db
+            .with(|conn| svc_paper::save_paper_metadata(conn, &m, None))
             .unwrap();
     }
     for (query, listed) in [("", 2), ("?limit=1", 1)] {
@@ -784,7 +810,8 @@ async fn search_tells_an_empty_result_from_a_broken_index() {
     let st = state();
     let path = "/api/papers/search?q=zymurgy";
     assert_eq!(req(&st, "GET", path, None).await.unwrap(), json!([]));
-    st.with_conn(|conn| conn.execute_batch("DROP TABLE papers_fts;"))
+    st.db
+        .with(|conn| conn.execute_batch("DROP TABLE papers_fts;"))
         .unwrap();
     let err = req(&st, "GET", path, None).await.unwrap_err();
     assert_eq!(err.status, 500);

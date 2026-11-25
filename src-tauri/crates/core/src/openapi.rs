@@ -1,5 +1,4 @@
 //! `GET /api/openapi.json`: the OpenAPI 3.1 document, built from the op registry.
-// Share and headless admin routes are hand-written, not ops, so it leaves them out.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
@@ -12,7 +11,7 @@ use serde_json::{Map, Value};
 use ts_rs::TS;
 
 use crate::error::Detail;
-use crate::op::{register_op, Op, OpEntry, Remote, OPS};
+use crate::op::{register_op, Op, OpEntry, Remote, BINARY, OPS};
 
 /// This API as an OpenAPI 3.1 document.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
@@ -118,8 +117,10 @@ struct MediaType {
     schema: Value,
 }
 
-fn json(schema: Value) -> BTreeMap<&'static str, MediaType> {
-    BTreeMap::from([(JSON, MediaType { schema })])
+fn content(schema: Value) -> BTreeMap<&'static str, MediaType> {
+    let binary = schema.get("format").is_some_and(|f| f == BINARY);
+    let kind = if binary { "*/*" } else { JSON };
+    BTreeMap::from([(kind, MediaType { schema })])
 }
 
 /// The document for `ops`: params in serde's deserialize contract, outputs in its serialize one.
@@ -133,14 +134,14 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
     let error = inputs.subschema_for::<Detail>().to_value();
 
     // sorted: link order varies, and schema names are handed out in visit order
-    let mut ops: Vec<(&str, &OpEntry)> = ops
-        .flat_map(|o| o.paths().map(move |path| (path, o)))
+    let mut ops: Vec<(&str, &str, &OpEntry)> = ops
+        .flat_map(|o| o.routes().map(move |(method, path)| (path, method, o)))
         .collect();
-    ops.sort_by_key(|(path, o)| (*path, o.method));
+    ops.sort_by_key(|(path, method, _)| (*path, *method));
     let mut paths: BTreeMap<String, BTreeMap<String, Operation>> = BTreeMap::new();
     let mut shapes: HashMap<String, (String, Vec<String>)> = HashMap::new();
-    for (path, op) in ops {
-        let alias = path != op.path;
+    for (path, method, op) in ops {
+        let alias = (method, path) != (op.method, op.path);
         let (template, mut parameters, request_body) = split_input(op, path, &mut inputs);
         // OpenAPI allows one template per shape: a later op takes the first one's param names
         let names = parameters
@@ -167,14 +168,14 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
                 "200",
                 Response {
                     description: "OK",
-                    content: json((op.output)(&mut outputs).to_value()),
+                    content: content((op.output)(&mut outputs).to_value()),
                 },
             ),
             (
                 "default",
                 Response {
                     description: "Error",
-                    content: json(error.clone()),
+                    content: content(error.clone()),
                 },
             ),
         ]);
@@ -192,7 +193,7 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
         paths
             .entry(template.clone())
             .or_default()
-            .insert(op.method.to_lowercase(), operation);
+            .insert(method.to_lowercase(), operation);
     }
 
     let mut schemas = inputs.take_definitions(true);
@@ -286,7 +287,7 @@ fn split_input(
     }
     let request_body = RequestBody {
         required: needed,
-        content: json(Value::Object(body)),
+        content: content(Value::Object(body)),
     };
     (template, params, Some(request_body))
 }

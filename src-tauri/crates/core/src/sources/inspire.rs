@@ -1,9 +1,7 @@
 //! INSPIRE HEP source: the literature search of inspirehep.net's REST API.
 
-use std::path::Path;
 use std::time::Duration;
 
-use chrono::NaiveDate;
 use junc_opt::GET;
 use serde::Deserialize;
 
@@ -11,8 +9,9 @@ use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
 use super::{given_first, strip_tags, Ctx, HostPolicy, Search, Sort, Source, SOURCES};
 use crate::error::{CoreError, Result};
-use crate::models::{date_min, normalize_orcid, strip_provider_prefix, PaperMetadata};
-use crate::op::BoxFuture;
+use crate::models::{
+    date_min, normalize_orcid, parse_partial_date, strip_provider_prefix, PaperMetadata,
+};
 
 const ID_PREFIX: &str = "inspire:";
 
@@ -21,81 +20,54 @@ const FIELDS: &str = "control_number,titles.title,authors.full_name,authors.ids,
     dois.value,primary_arxiv_category,inspire_categories.term,earliest_date,publication_info";
 
 #[linkme::distributed_slice(SOURCES)]
-static INSPIRE: &'static dyn Source = &Inspire;
+static INSPIRE: Source = Source {
+    search: Some(Search {
+        sorts: SORTS,
+        syntax: None,
+        run: |cx, q, max, sort| {
+            Box::pin(async move {
+                let by = Sort::find(SORTS, &sort).map_or("", |s| s.by);
+                query(&q, max, by, &cx).await
+            })
+        },
+    }),
+    // Documented limit: 15 requests per 5 s per IP.
+    host_policy: Some(HostPolicy::new(
+        &["inspirehep.net"],
+        Duration::from_millis(350),
+    )),
+    ..Source::new(
+        "inspire",
+        "INSPIRE",
+        60,
+        ID_PREFIX,
+        canonical_id,
+        |cx, id| Box::pin(fetch(cx, id)),
+    )
+};
 
-struct Inspire;
-
-impl Source for Inspire {
-    fn name(&self) -> &'static str {
-        "inspire"
+/// The record id in `1124337`, `inspire:1124337` or a literature URL.
+fn canonical_id(id: &str) -> Result<String> {
+    let bare = strip_provider_prefix(id, ID_PREFIX);
+    let bare = match bare.split_once("inspirehep.net/literature/") {
+        Some((_, rest)) => rest.trim_end_matches('/'),
+        None => bare,
+    };
+    if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::Validation(format!(
+            "Invalid INSPIRE record ID: '{id}'"
+        )));
     }
-    fn label(&self) -> &'static str {
-        "INSPIRE"
-    }
-    fn rank(&self) -> u32 {
-        60
-    }
-    fn id_prefix(&self) -> &'static str {
-        ID_PREFIX
-    }
-    /// The record id in `1124337`, `inspire:1124337` or a literature URL.
-    fn canonical_id(&self, id: &str) -> Result<String> {
-        let bare = strip_provider_prefix(id, ID_PREFIX);
-        let bare = match bare.split_once("inspirehep.net/literature/") {
-            Some((_, rest)) => rest.trim_end_matches('/'),
-            None => bare,
-        };
-        if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(CoreError::Validation(format!(
-                "Invalid INSPIRE record ID: '{id}'"
-            )));
-        }
-        Ok(bare.to_string())
-    }
-    fn fetch(&self, cx: Ctx, id: String) -> BoxFuture<Result<PaperMetadata>> {
-        Box::pin(async move {
-            // By search: the single-record endpoint can't select fields.
-            query(&format!("recid:{id}"), 1, "", &cx.data_dir)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on INSPIRE.")))
-        })
-    }
-    fn search(&self) -> Option<&dyn Search> {
-        Some(self)
-    }
-    fn host_policy(&self) -> Option<&dyn HostPolicy> {
-        Some(self)
-    }
+    Ok(bare.to_string())
 }
 
-impl HostPolicy for Inspire {
-    fn hosts(&self) -> &'static [&'static str] {
-        &["inspirehep.net"]
-    }
-    /// Documented limit: 15 requests per 5 s per IP.
-    fn spacing(&self) -> Duration {
-        Duration::from_millis(350)
-    }
-}
-
-impl Search for Inspire {
-    fn sorts(&self) -> &'static [Sort] {
-        SORTS
-    }
-    fn run(
-        &self,
-        cx: Ctx,
-        q: String,
-        max: u32,
-        sort: String,
-    ) -> BoxFuture<Result<Vec<PaperMetadata>>> {
-        Box::pin(async move {
-            let by = Sort::find(SORTS, &sort).map_or("", |s| s.by);
-            query(&q, max, by, &cx.data_dir).await
-        })
-    }
+async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
+    // By search: the single-record endpoint can't select fields.
+    query(&format!("recid:{id}"), 1, "", &cx)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on INSPIRE.")))
 }
 
 /// No `sort` is its relevance order.
@@ -173,14 +145,14 @@ struct Publication {
     artid: Lenient<String>,
 }
 
-async fn query(q: &str, size: u32, sort: &str, data_dir: &Path) -> Result<Vec<PaperMetadata>> {
+async fn query(q: &str, size: u32, sort: &str, cx: &Ctx) -> Result<Vec<PaperMetadata>> {
     let request = Literature {
         q,
         size,
         fields: FIELDS,
         sort: Some(sort).filter(|s| !s.is_empty()),
     };
-    Ok(http::fetch(&request, data_dir, "INSPIRE").await?.papers())
+    Ok(http::fetch(&request, cx, "INSPIRE").await?.papers())
 }
 
 impl Found {
@@ -196,6 +168,7 @@ impl Record {
     fn paper(&self) -> Option<PaperMetadata> {
         let id = (*self.control_number)?;
         let title = strip_tags(&self.titles.first()?.value);
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
         let summary = strip_tags(self.abstracts.first().map_or("", |a| &a.value));
         let (authors, orcids) = self
             .authors
@@ -203,30 +176,24 @@ impl Record {
             .map(|a| (given_first(&a.full_name), a.orcid()))
             .unzip();
         let term = || self.inspire_categories.first().map(|c| c.value.clone());
+        let published = self.earliest_date.as_deref().and_then(parse_partial_date);
         Some(PaperMetadata {
-            source_id: format!("{ID_PREFIX}{id}"),
-            version: 1,
-            title: title.split_whitespace().collect::<Vec<_>>().join(" "),
-            authors,
-            published: self
-                .earliest_date
-                .as_deref()
-                .and_then(partial_date)
-                .unwrap_or_else(date_min),
-            updated: None,
-            summary: summary.trim().to_string(),
             category: self.primary_arxiv_category.first().cloned().or_else(term),
-            categories: None,
             doi: self.dois.first().map(|d| d.value.clone()),
             journal_ref: self
                 .publication_info
                 .first()
                 .and_then(Publication::journal_ref),
-            comment: None,
             url: Some(format!("https://inspirehep.net/literature/{id}")),
-            tags: None,
             source: Some("inspire".into()),
             author_orcids: Some(orcids),
+            ..PaperMetadata::new(
+                format!("{ID_PREFIX}{id}"),
+                title,
+                authors,
+                published.unwrap_or_else(date_min),
+                summary.trim(),
+            )
         })
     }
 }
@@ -236,14 +203,6 @@ impl Author {
         let id = self.ids.each().find(|i| i.schema == "ORCID")?;
         normalize_orcid(id.value.as_deref()?)
     }
-}
-
-/// `YYYY[-MM[-DD]]`; missing parts are 1.
-fn partial_date(s: &str) -> Option<NaiveDate> {
-    let mut parts = s.split('-');
-    let year = parts.next()?.parse().ok()?;
-    let mut part = || parts.next().map_or(Some(1), |p| p.parse().ok());
-    NaiveDate::from_ymd_opt(year, part()?, part()?)
 }
 
 impl Publication {
@@ -266,6 +225,7 @@ impl Publication {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
 
     #[test]
     fn parses_a_search_reply_and_skips_untitled_records() {
@@ -292,8 +252,8 @@ mod tests {
     #[test]
     fn ids_come_in_any_form() {
         for id in ["42", "inspire:42", "https://inspirehep.net/literature/42"] {
-            assert_eq!(Inspire.canonical_id(id).unwrap(), "42");
+            assert_eq!(canonical_id(id).unwrap(), "42");
         }
-        assert!(Inspire.canonical_id("42 or a:x").is_err());
+        assert!(canonical_id("42 or a:x").is_err());
     }
 }

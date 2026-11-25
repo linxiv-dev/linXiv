@@ -26,7 +26,8 @@ fn seed_paper(st: &AppState) {
         "summary": "S",
     }))
     .unwrap();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
         .unwrap();
 }
 
@@ -41,7 +42,7 @@ async fn list_on_empty_db_wraps_empty_array() {
 #[tokio::test]
 async fn list_returns_label_and_paper_count_keys() {
     let st = state();
-    st.with_conn(|conn| {
+    st.db.with(|conn| {
         conn.execute("INSERT INTO TAG (TAG) VALUES ('Used')", []).unwrap();
         conn.execute(
             "INSERT INTO PAPER_ROOTS (SOURCE_ID, STATUS) VALUES ('p1', 'active')",
@@ -189,7 +190,9 @@ async fn paper_tags_reject_an_empty_tag_list() {
 #[tokio::test]
 async fn detail_lists_only_active_projects_with_the_label_nocase() {
     use linxiv_core::models::ProjectIn;
-    use linxiv_core::service::project::{self as svc_project, Project};
+    use linxiv_core::service::project as svc_project;
+    use linxiv_core::service::project_ops::ProjectDelete;
+    use linxiv_core::storage::{db::Now, query::DbStatement};
 
     let st = state();
     fn mk(conn: &mut rusqlite::Connection, name: &str, tags: Vec<String>) -> i64 {
@@ -205,16 +208,15 @@ async fn detail_lists_only_active_projects_with_the_label_nocase() {
         )
         .unwrap()
     }
-    let (tagged, trashed) = st.with_conn(|conn| {
+    let (tagged, trashed) = st.db.with(|conn| {
         let tagged = mk(conn, "kept", vec!["Neural".into()]);
         let trashed = mk(conn, "trashed", vec!["Neural".into()]);
         mk(conn, "untagged", vec![]);
-        svc_project::delete(
-            conn,
-            &Project {
-                project_fk: Some(trashed),
-            },
-        )
+        ProjectDelete {
+            project_id: trashed,
+            now: Now,
+        }
+        .row(conn)
         .unwrap();
         (tagged, trashed)
     });

@@ -63,11 +63,13 @@ async fn list_then_delete_a_managed_pdf() {
         "summary": "S",
     }))
     .unwrap();
-    st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
+    st.db
+        .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
         .unwrap();
     let path = dir.path().join(svc_paper::pdf_on_disk_name("arxiv:1", 1));
     std::fs::write(&path, b"%PDF").unwrap();
-    st.with_conn(|conn| svc_paper::mark_pdf_saved(conn, "arxiv:1", &path.to_string_lossy(), 1))
+    st.db
+        .with(|conn| svc_paper::mark_pdf_saved(conn, "arxiv:1", &path.to_string_lossy(), 1))
         .unwrap();
 
     let listed = get(&st, "/api/pdfs").await.unwrap();

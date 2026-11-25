@@ -11,29 +11,14 @@ use crate::models::AnnotationDetails;
 use crate::storage::db::Now;
 use crate::storage::query::DbStatement;
 
+/// A project's annotations by paper, or (None) the library's project-less ones by age.
 #[derive(Select)]
 #[table("ANNOTATION")]
 #[row(AnnotationDetails)]
-#[filter(":all_projects OR PROJECT_FK IS :project_fk")]
-#[order_by("CREATED_AT")]
-struct AnnotationsOfPaper {
-    source_fk: i64,
-    all_projects: bool,
-    project_fk: Option<i64>,
-}
-
-#[derive(Select)]
-#[table("ANNOTATION")]
-#[row(AnnotationDetails)]
-#[order_by("CREATED_AT")]
-struct AllAnnotations;
-
-#[derive(Select)]
-#[table("ANNOTATION")]
-#[row(AnnotationDetails)]
-#[order_by("SOURCE_FK", "CREATED_AT")]
-struct AnnotationsOfProject {
-    project_fk: i64,
+#[filter("PROJECT_FK IS :project_fk")]
+#[order_by("CASE WHEN :project_fk IS NOT NULL THEN SOURCE_FK END", "CREATED_AT")]
+pub struct AnnotationsOfProject {
+    pub project_fk: Option<i64>,
 }
 
 #[derive(Insert)]
@@ -54,26 +39,6 @@ struct NewAnnotation<'a> {
 #[columns("ANNOTATION_SK")]
 struct IdOfUuid<'a> {
     annotation_uuid: &'a str,
-}
-
-/// Annotations for a paper, 3-way scoped exactly like `note::get_notes`:
-///   * `all_projects` true   → SOURCE_FK only (library + every project)
-///   * `project_id` Some(id)  → `PROJECT_FK = id`
-///   * `project_id` None      → `PROJECT_FK IS NULL` (library only)
-///
-/// Ordered CREATED_AT ASC.
-pub fn get_annotations(
-    conn: &Connection,
-    source_fk: i64,
-    project_id: Option<i64>,
-    all_projects: bool,
-) -> Result<Vec<AnnotationDetails>> {
-    AnnotationsOfPaper {
-        source_fk,
-        all_projects,
-        project_fk: project_id,
-    }
-    .rows(conn)
 }
 
 /// INSERT an annotation, returns the new ANNOTATION_SK. Both timestamps stamped now.
@@ -107,23 +72,20 @@ pub fn uuid_taken(conn: &Connection, annotation_uuid: &str) -> Result<bool> {
     Ok(found.is_some())
 }
 
-/// Every annotation, CREATED_AT ASC.
-pub fn list_all_annotations(conn: &Connection) -> Result<Vec<AnnotationDetails>> {
-    AllAnnotations.rows(conn)
-}
-
-/// All annotations scoped to a project, SOURCE_FK ASC then CREATED_AT ASC.
-/// Feeds the export manifest and the share snapshot.
-pub fn get_project_annotations(
-    conn: &Connection,
-    project_fk: i64,
-) -> Result<Vec<AnnotationDetails>> {
-    AnnotationsOfProject { project_fk }.rows(conn)
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::service::annotation_ops::{AnnotationDelete, AnnotationGet, AnnotationUpdate};
+    use crate::service::annotation::{
+        AnnotationDelete, AnnotationGet, AnnotationList, AnnotationUpdate,
+    };
+    use crate::storage::query::DbCommand;
+
+    fn list_all_annotations(conn: &Connection) -> Result<Vec<AnnotationDetails>> {
+        AnnotationList {
+            source_id: None,
+            project_id: None,
+        }
+        .rows(conn)
+    }
 
     fn get_annotation(conn: &Connection, annotation_id: i64) -> Result<Option<AnnotationDetails>> {
         AnnotationGet { annotation_id }.row(conn)
@@ -203,23 +165,20 @@ mod tests {
         create_annotation(&conn, src, Some(proj), ANCHOR, "proj", None).unwrap();
         create_annotation(&conn, 2, Some(proj), ANCHOR, "other", None).unwrap();
 
-        let lib = get_annotations(&conn, src, None, false).unwrap();
+        let lib = AnnotationsOfProject { project_fk: None }
+            .rows(&conn)
+            .unwrap();
         assert_eq!(lib.len(), 1);
         assert_eq!(lib[0].comment, "lib");
-
-        let all = get_annotations(&conn, src, None, true).unwrap();
-        assert_eq!(all.len(), 2);
-
-        let scoped = get_annotations(&conn, src, Some(proj), false).unwrap();
-        assert_eq!(scoped.len(), 1);
-        assert_eq!(scoped[0].comment, "proj");
 
         assert_eq!(list_all_annotations(&conn).unwrap().len(), 3);
 
         // project annotations across papers, SOURCE_FK ASC.
-        let pa = get_project_annotations(&conn, proj).unwrap();
+        let project_fk = Some(proj);
+        let pa = AnnotationsOfProject { project_fk }.rows(&conn).unwrap();
         assert_eq!(pa.len(), 2);
         assert_eq!(pa[0].source_fk, 1);
+        assert_eq!(pa[0].comment, "proj");
         assert_eq!(pa[1].source_fk, 2);
     }
 

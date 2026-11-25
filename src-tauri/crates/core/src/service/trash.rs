@@ -15,7 +15,7 @@ use crate::error::{CoreError, Result};
 use crate::models::ProjectOut;
 use crate::op::{register_op, Host, Op};
 use crate::service::paper::{self as svc_paper, DeletedPaperDetails, PaperRef};
-use crate::service::project::{self as svc_project, Project};
+use crate::service::project as svc_project;
 use crate::service::project_ops::ProjectRestore;
 use crate::storage::db::{timestamp_from_sql, Now};
 use crate::storage::query::DbStatement;
@@ -178,12 +178,7 @@ pub fn hard_delete_project(
     } else {
         svc_project::require_trashed(conn, p.project_id)?;
     }
-    svc_project::hard_delete(
-        conn,
-        &Project {
-            project_fk: Some(p.project_id),
-        },
-    )?;
+    svc_project::hard_delete(conn, p.project_id)?;
     Ok(HardDeletedProject {
         ok: true,
         hard_deleted_project_id: p.project_id,

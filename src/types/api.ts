@@ -14,8 +14,6 @@ import type {
   AuthorWithCount,
   AuthorWithPapers,
   FilterRule,
-  SyncSkipped,
-  SyncedReceipt,
 } from "./generated";
 
 export type {
@@ -133,6 +131,7 @@ export type {
   MemberCode,
   InviteMinted,
   MembersListing,
+  MemberRole,
   MemberRow,
   PresenceListing,
   PresenceRow,
@@ -147,17 +146,20 @@ export type {
   ShareSettings,
   SyncRole,
   SyncReason,
-  SyncSkipped,
-  SyncedReceipt,
+  SyncReceipt,
+  JoinReply,
+  ReceivedDetail,
+  ReceivedPaper,
 } from "./generated";
 
 // `PUT /api/papers/sfk/{fk}` body; core names it RepairFields.
 export type { RepairFields as PaperRepairBody } from "./generated";
 
-// Author op bodies: the op structs minus their path ids.
-import type { AuthorUpdate, AuthorMerge } from "./generated";
+// Op bodies: the op structs minus their path ids.
+import type { AuthorUpdate, AuthorMerge, ShareInvite } from "./generated";
 export type AuthorUpdateBody = Omit<AuthorUpdate, "author_id">;
 export type AuthorMergeBody = Omit<AuthorMerge, "canonical_id">;
+export type ShareInviteBody = Omit<ShareInvite, "id">;
 
 // History (`/api/history`): change log, per-change diff, restore.
 export type {
@@ -180,10 +182,6 @@ export type SearchResult = SearchResultOut;
 export type Author = AuthorWithCount;
 export type AuthorDetail = AuthorWithPapers;
 export type FeedFilterRule = FilterRule;
-
-// `POST /api/share/{id}/sync` returns one of two generated shapes
-// (share_sync.rs); the union has no Rust struct of its own.
-export type SyncReceipt = SyncSkipped | SyncedReceipt;
 
 // The library views' page of papers; the routes return a bare array, the
 // client wraps it so list and search results share one shape.

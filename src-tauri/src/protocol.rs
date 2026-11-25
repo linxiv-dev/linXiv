@@ -83,8 +83,9 @@ fn serve_local_pdf<R: Runtime>(app: &AppHandle<R>, query: &str) -> Response<Cow<
     let pdf_dir = state.pdf_dir.clone();
     // Pull just the fields out under the DB lock; do the fs stats + read OUTSIDE it
     // so a slow stat can't widen the connection's critical section.
-    let found =
-        state.with_conn(|conn| svc_paper::pdf_ref(conn, &source_id, version).ok().flatten());
+    let found = state
+        .db
+        .with(|conn| svc_paper::pdf_ref(conn, &source_id, version).ok().flatten());
     let Some((sid, ver, pdf_path)) = found else {
         return empty(StatusCode::NOT_FOUND);
     };

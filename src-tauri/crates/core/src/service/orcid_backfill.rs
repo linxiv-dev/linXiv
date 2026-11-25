@@ -165,22 +165,16 @@ mod tests {
 
     fn meta(authors: &[&str], orcids: Option<Vec<Option<&str>>>) -> PaperMetadata {
         PaperMetadata {
-            source_id: "doi:10.1/x".into(),
-            version: 1,
-            title: "T".into(),
-            authors: authors.iter().map(|s| s.to_string()).collect(),
-            published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-            updated: None,
-            summary: "s".into(),
-            category: None,
-            categories: None,
             doi: Some("10.1/x".into()),
-            journal_ref: None,
-            comment: None,
-            url: None,
-            tags: None,
             source: Some("crossref".into()),
             author_orcids: orcids.map(|v| v.into_iter().map(|o| o.map(String::from)).collect()),
+            ..PaperMetadata::new(
+                "doi:10.1/x",
+                "T",
+                authors.iter().map(|s| s.to_string()).collect(),
+                NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                "s",
+            )
         }
     }
 

@@ -14,18 +14,13 @@ use chrono::Utc;
 use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
-use crate::models::{PaperDetails, ProjectDetails, ProjectIn, ProjectUpdateIn, Status};
-use crate::service::project_ops::ProjectDelete;
-use crate::storage::db::{transaction, Now};
-pub use crate::storage::queries::project::Projects;
+use crate::models::{ProjectDetails, ProjectIn, ProjectUpdateIn, Status};
+use crate::storage::db::transaction;
+pub use crate::storage::queries::project::{
+    find_by_share_id, hard_delete_project as hard_delete, release_share_id,
+    remove_paper_from_all_projects, Projects,
+};
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
-use crate::storage::query::DbStatement;
-
-/// Single-project lookup key; an unset `project_fk` short-circuits to a None/no-op result.
-#[derive(Debug, Clone, Default)]
-pub struct Project {
-    pub project_fk: Option<i64>,
-}
 
 // ── Tag helpers ─────────────────────────────────────────────────────────────
 
@@ -91,13 +86,9 @@ fn fill_tags_bulk(conn: &Connection, projects: &mut [ProjectDetails]) -> Result<
 
 // ── Reads + tag/share-id writes ─────────────────────────────────────────────
 
-/// Single project by project_fk (with tags). `None` when project_fk is unset
-/// or no row matches.
-pub fn get(conn: &Connection, project: &Project) -> Result<Option<ProjectDetails>> {
-    let Some(fk) = project.project_fk else {
-        return Ok(None);
-    };
-    pq::get_project(conn, fk, true)?
+/// Single project by project_fk (with tags). `None` when no row matches.
+pub fn get(conn: &Connection, project_fk: i64) -> Result<Option<ProjectDetails>> {
+    pq::get_project(conn, project_fk, true)?
         .map(|p| fill_tags(conn, p))
         .transpose()
 }
@@ -105,13 +96,7 @@ pub fn get(conn: &Connection, project: &Project) -> Result<Option<ProjectDetails
 /// `get` by bare project_fk where absence is `CoreError::ProjectNotFound` —
 /// route 404, CLI exit 1, MCP tool error all word it identically.
 pub fn get_required(conn: &Connection, project_fk: i64) -> Result<ProjectDetails> {
-    get(
-        conn,
-        &Project {
-            project_fk: Some(project_fk),
-        },
-    )?
-    .ok_or(CoreError::ProjectNotFound(project_fk))
+    get(conn, project_fk)?.ok_or(CoreError::ProjectNotFound(project_fk))
 }
 
 /// Existence-only [`get_required`] (same any-status semantics and
@@ -159,17 +144,6 @@ pub fn ensure_share_id(conn: &Connection, project_fk: i64) -> Result<String> {
     ensure_membership_writable(conn, project_fk)?;
     let candidate = uuid::Uuid::new_v4().to_string();
     pq::ensure_share_id(conn, project_fk, &candidate)?.ok_or(CoreError::ProjectNotFound(project_fk))
-}
-
-/// Reverse share lookup: the live (non-trashed) project holding `share_id`.
-pub fn find_by_share_id(conn: &Connection, share_id: &str) -> Result<Option<i64>> {
-    pq::find_by_share_id(conn, share_id)
-}
-
-/// Detach the live (non-trashed) holder of this share_id; the project and the
-/// share both survive. Returns whether one was cleared.
-pub fn release_share_id(conn: &Connection, share_id: &str) -> Result<bool> {
-    Ok(pq::release_share_id(conn, share_id)? > 0)
 }
 
 /// Adopt share_id for this project; errors if another live project claims it.
@@ -369,12 +343,6 @@ pub fn remove_papers(
     Ok(failed)
 }
 
-/// A project's papers for the text exporters, resolved ONE way for every
-/// surface: latest-version rows, newest published first.
-pub fn export_papers(conn: &Connection, source_fks: &[i64]) -> Result<Vec<PaperDetails>> {
-    crate::service::paper::get_by_source_fks(conn, source_fks)
-}
-
 /// Receipt for the single-paper membership ops — one shape for all three
 /// surfaces (`ok` + ids + the project's post-op paper count).
 #[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
@@ -385,26 +353,9 @@ pub struct PaperMembershipReceipt {
     pub paper_count: usize,
 }
 
-/// Add one paper to a project, returning the shared receipt. An id that
-/// resolves to no paper root is `PaperNotFound` (guards per `add_papers`).
-pub fn add_paper(
-    conn: &Connection,
-    project_fk: i64,
-    source_id: &str,
-) -> Result<PaperMembershipReceipt> {
-    membership_receipt(conn, project_fk, source_id, add_papers)
-}
-
-/// Remove one paper from a project — same contract as [`add_paper`].
-pub fn remove_paper(
-    conn: &Connection,
-    project_fk: i64,
-    source_id: &str,
-) -> Result<PaperMembershipReceipt> {
-    membership_receipt(conn, project_fk, source_id, remove_papers)
-}
-
-fn membership_receipt(
+/// Add or remove (`op`) one paper, returning the shared receipt. An id that
+/// resolves to no paper root is `PaperNotFound`.
+pub fn membership_receipt(
     conn: &Connection,
     project_fk: i64,
     source_id: &str,
@@ -440,10 +391,6 @@ pub fn link_imported(conn: &Connection, project_fk: i64, source_ids: &[String]) 
     Ok(())
 }
 
-/// Delete this paper's membership rows across all projects (single transaction).
-/// Returns the PROJECT_FKs it was in.
-pub use crate::storage::queries::project::remove_paper_from_all_projects;
-
 /// `DELETE /api/papers/sfk/{fk}/projects` receipt; MCP emits the same shape.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct RemovedFromProjects {
@@ -453,43 +400,16 @@ pub struct RemovedFromProjects {
 
 // ── Status transitions / trash ──────────────────────────────────────────────────
 
-/// Moves a project to the trash; a no-op if it is absent or `project_fk` is unset.
-pub fn delete(conn: &Connection, project: &Project) -> Result<()> {
-    if let Some(project_id) = project.project_fk {
-        ProjectDelete {
-            project_id,
-            now: Now,
-        }
-        .row(conn)?;
-    }
-    Ok(())
-}
-
 /// Guard for trash-only operations: the project must exist and be soft-deleted.
 /// `restore`/`hard_delete` stay unguarded — `restore` also serves un-archive.
 pub fn require_trashed(conn: &Connection, project_fk: i64) -> Result<()> {
-    let Some(d) = get(
-        conn,
-        &Project {
-            project_fk: Some(project_fk),
-        },
-    )?
-    else {
+    let Some(d) = get(conn, project_fk)? else {
         return Err(CoreError::ProjectNotFound(project_fk));
     };
     if d.status != Status::Deleted {
         return Err(CoreError::BadRequest(format!(
             "Project {project_fk} is not in trash."
         )));
-    }
-    Ok(())
-}
-
-/// Permanent removal (+ associations). No-op if project_fk is unset; the
-/// storage fn no-ops cleanly on an absent project.
-pub fn hard_delete(conn: &mut Connection, project: &Project) -> Result<()> {
-    if let Some(fk) = project.project_fk {
-        pq::hard_delete_project(conn, fk)?;
     }
     Ok(())
 }
@@ -502,8 +422,11 @@ pub fn color_from_hex(hex: &str) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::project_ops::{ProjectArchive, ProjectGet, ProjectList, ProjectRestore};
+    use crate::service::project_ops::{
+        ProjectArchive, ProjectDelete, ProjectGet, ProjectList, ProjectRestore,
+    };
     use crate::service::trash::TrashedProjects;
+    use crate::storage::{db::Now, query::DbStatement};
     use crate::test_support::db;
 
     fn setup() -> Connection {
@@ -533,14 +456,7 @@ mod tests {
         let mut conn = setup();
         let id = create(&mut conn, &pin("Proj", vec![10, 11], vec!["RL", "Vision"])).unwrap();
 
-        let got = get(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.name, "Proj");
         assert_eq!(got.color, Some(255));
         assert_eq!(got.source_fks, vec![10, 11]);
@@ -555,16 +471,16 @@ mod tests {
         // (active-membership semantics, same as source_fks.len()).
         let id = create(&mut conn, &pin("Proj", vec![10, 12], vec![])).unwrap();
 
-        let receipt = add_paper(&conn, id, "arxiv:2").unwrap();
+        let receipt = membership_receipt(&conn, id, "arxiv:2", add_papers).unwrap();
         assert_eq!(
             serde_json::to_string(&receipt).unwrap(),
             format!(r#"{{"ok":true,"project_id":{id},"paper_id":"arxiv:2","paper_count":2}}"#)
         );
-        let receipt = remove_paper(&conn, id, "arxiv:2").unwrap();
+        let receipt = membership_receipt(&conn, id, "arxiv:2", remove_papers).unwrap();
         assert_eq!(receipt.paper_count, 1);
         // Unresolvable id → the typed miss, nothing changed.
         assert!(matches!(
-            add_paper(&conn, id, "arxiv:ghost").unwrap_err(),
+            membership_receipt(&conn, id, "arxiv:ghost", add_papers).unwrap_err(),
             CoreError::PaperNotFound(sid) if sid == "arxiv:ghost"
         ));
     }
@@ -575,13 +491,7 @@ mod tests {
         let id = create(&mut conn, &pin("Proj", vec![], vec![])).unwrap();
         require(&conn, id).unwrap();
         // Any-status, like get_required: a trashed project still resolves.
-        delete(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap();
+        delete(&conn, id).unwrap();
         require(&conn, id).unwrap();
         assert!(matches!(
             require(&conn, 999).unwrap_err(),
@@ -589,8 +499,7 @@ mod tests {
         ));
     }
 
-    fn archive(conn: &Connection, project: &Project) -> Result<()> {
-        let project_id = project.project_fk.unwrap();
+    fn archive(conn: &Connection, project_id: i64) -> Result<()> {
         ProjectArchive {
             project_id,
             now: Now,
@@ -599,8 +508,16 @@ mod tests {
         Ok(())
     }
 
-    fn restore(conn: &Connection, project: &Project) -> Result<()> {
-        let project_id = project.project_fk.unwrap();
+    fn delete(conn: &Connection, project_id: i64) -> Result<()> {
+        ProjectDelete {
+            project_id,
+            now: Now,
+        }
+        .row(conn)?;
+        Ok(())
+    }
+
+    fn restore(conn: &Connection, project_id: i64) -> Result<()> {
         ProjectRestore {
             project_id,
             now: Now,
@@ -620,7 +537,7 @@ mod tests {
         let many = get_many(&conn, &Projects::default()).unwrap();
         assert_eq!(many.len(), 2);
         for p in &many {
-            let single = get(&conn, &Project { project_fk: p.id }).unwrap().unwrap();
+            let single = get(&conn, p.id.unwrap()).unwrap().unwrap();
             assert_eq!(p.source_fks, single.source_fks);
             assert_eq!(p.project_tags, single.project_tags);
         }
@@ -688,14 +605,7 @@ mod tests {
             },
         )
         .unwrap();
-        let got = get(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.name, "P2");
         assert_eq!(got.color, Some(255), "absent color left unchanged");
 
@@ -712,18 +622,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            get(
-                &conn,
-                &Project {
-                    project_fk: Some(id)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .color,
-            None
-        );
+        assert_eq!(get(&conn, id).unwrap().unwrap().color, None);
 
         // Some(Some(7)) → set
         update(
@@ -738,18 +637,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            get(
-                &conn,
-                &Project {
-                    project_fk: Some(id)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .color,
-            Some(7)
-        );
+        assert_eq!(get(&conn, id).unwrap().unwrap().color, Some(7));
     }
 
     #[test]
@@ -767,26 +655,12 @@ mod tests {
         };
 
         update(&mut conn, &with_status(Status::Archived)).unwrap();
-        let got = get(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.status, Status::Archived);
         assert!(got.archived_at.is_some());
 
         update(&mut conn, &with_status(Status::Active)).unwrap();
-        let got = get(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.status, Status::Active);
         assert!(got.archived_at.is_none(), "restore clears archived_at");
         assert_eq!(
@@ -796,18 +670,7 @@ mod tests {
         );
 
         update(&mut conn, &with_status(Status::Deleted)).unwrap();
-        assert_eq!(
-            get(
-                &conn,
-                &Project {
-                    project_fk: Some(id)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .status,
-            Status::Deleted
-        );
+        assert_eq!(get(&conn, id).unwrap().unwrap().status, Status::Deleted);
 
         // deleted project: a non-restore update is rejected …
         assert!(matches!(
@@ -827,18 +690,7 @@ mod tests {
         ));
         // … but a restore (status=Active) is allowed.
         update(&mut conn, &with_status(Status::Active)).unwrap();
-        assert_eq!(
-            get(
-                &conn,
-                &Project {
-                    project_fk: Some(id)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .status,
-            Status::Active
-        );
+        assert_eq!(get(&conn, id).unwrap().unwrap().status, Status::Active);
 
         // missing project → not found
         assert!(matches!(
@@ -874,14 +726,7 @@ mod tests {
             },
         )
         .unwrap();
-        let got = get(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.name, "Renamed");
         assert_eq!(got.project_tags, vec!["keep", "new"]); // drop removed, new added
     }
@@ -899,62 +744,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(failed, vec!["nope"]);
-        assert_eq!(
-            get(
-                &conn,
-                &Project {
-                    project_fk: Some(id)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .source_fks,
-            vec![10]
-        );
+        assert_eq!(get(&conn, id).unwrap().unwrap().source_fks, vec![10]);
 
         // trashed paper (arxiv:3) resolves and the row is written, but project reads
         // hide it (active-only membership), so source_fks stays [10].
         assert!(add_papers(&conn, id, &["arxiv:3".into()])
             .unwrap()
             .is_empty());
-        assert_eq!(
-            get(
-                &conn,
-                &Project {
-                    project_fk: Some(id)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .source_fks,
-            vec![10]
-        );
+        assert_eq!(get(&conn, id).unwrap().unwrap().source_fks, vec![10]);
 
         let failed = remove_papers(&conn, id, &["arxiv:1".into(), "ghost".into()]).unwrap();
         assert_eq!(failed, vec!["ghost"]);
-        assert!(get(
-            &conn,
-            &Project {
-                project_fk: Some(id)
-            }
-        )
-        .unwrap()
-        .unwrap()
-        .source_fks
-        .is_empty());
+        assert!(get(&conn, id).unwrap().unwrap().source_fks.is_empty());
     }
 
     #[test]
     fn membership_guards() {
         let mut conn = setup();
         let id = create(&mut conn, &pin("P", vec![], vec![])).unwrap();
-        delete(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap();
+        delete(&conn, id).unwrap();
         assert!(matches!(
             add_papers(&conn, id, &["arxiv:1".into()]).unwrap_err(),
             CoreError::ProjectDeleted(_)
@@ -971,18 +779,7 @@ mod tests {
         let id = create(&mut conn, &pin("P", vec![], vec![])).unwrap();
         // unresolved id does not error (logged, not returned).
         link_imported(&conn, id, &["arxiv:1".into(), "missing".into()]).unwrap();
-        assert_eq!(
-            get(
-                &conn,
-                &Project {
-                    project_fk: Some(id)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .source_fks,
-            vec![10]
-        );
+        assert_eq!(get(&conn, id).unwrap().unwrap().source_fks, vec![10]);
     }
 
     #[test]
@@ -990,20 +787,8 @@ mod tests {
         let mut conn = setup();
         let p1 = create(&mut conn, &pin("Old", vec![], vec![])).unwrap();
         let p2 = create(&mut conn, &pin("New", vec![], vec![])).unwrap();
-        delete(
-            &conn,
-            &Project {
-                project_fk: Some(p1),
-            },
-        )
-        .unwrap();
-        delete(
-            &conn,
-            &Project {
-                project_fk: Some(p2),
-            },
-        )
-        .unwrap();
+        delete(&conn, p1).unwrap();
+        delete(&conn, p2).unwrap();
         // Backdate p1's trash time so it is "old" and sorts last.
         conn.execute(
             "UPDATE PROJECT SET ARCHIVED_AT = '2000-01-01T00:00:00' WHERE PROJECT_FK = ?1",
@@ -1022,13 +807,7 @@ mod tests {
         let mut conn = setup();
         let a = create(&mut conn, &pin("Active", vec![10, 11], vec!["t"])).unwrap();
         let b = create(&mut conn, &pin("Arch", vec![], vec![])).unwrap();
-        archive(
-            &conn,
-            &Project {
-                project_fk: Some(b),
-            },
-        )
-        .unwrap();
+        archive(&conn, b).unwrap();
         // a note on project a; get_many ignores it.
         conn.execute(
             "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
@@ -1065,8 +844,7 @@ mod tests {
     #[test]
     fn unset_keys_short_circuit_and_color_helpers() {
         let conn = setup();
-        assert!(get(&conn, &Project { project_fk: None }).unwrap().is_none());
-        delete(&conn, &Project { project_fk: None }).unwrap();
+        assert!(get(&conn, 999).unwrap().is_none());
         assert_eq!(crate::models::color_to_hex(0x00ff00), "#00ff00");
         assert_eq!(color_from_hex("#00ff00").unwrap(), 0x00ff00);
     }
@@ -1093,33 +871,15 @@ mod tests {
         assert_eq!(find_by_share_id(&conn, "").unwrap(), None);
 
         // Archived still resolves — the query only excludes STATUS = 'deleted'.
-        archive(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap();
+        archive(&conn, id).unwrap();
         assert_eq!(find_by_share_id(&conn, &share_id).unwrap(), Some(id));
 
         // Trashed disappears, even though SHARE_ID is still on the row.
-        delete(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap();
+        delete(&conn, id).unwrap();
         assert_eq!(find_by_share_id(&conn, &share_id).unwrap(), None);
 
         // ...and comes back on restore.
-        restore(
-            &conn,
-            &Project {
-                project_fk: Some(id),
-            },
-        )
-        .unwrap();
+        restore(&conn, id).unwrap();
         assert_eq!(find_by_share_id(&conn, &share_id).unwrap(), Some(id));
     }
 

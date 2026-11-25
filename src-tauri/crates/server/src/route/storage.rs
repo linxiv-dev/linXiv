@@ -1,4 +1,4 @@
-//! The storage ops (`linxiv_core::service::storage_ops`) through `route()`.
+//! The storage ops (`linxiv_core::service::db_admin`) through `route()`.
 
 use linxiv_core::service::db_admin;
 
@@ -78,7 +78,8 @@ async fn backup_and_restore_scenarios() {
     // Scenario 3: restore happy path
     let backup_path = tmpdir.path().join("snapshot.db");
     state
-        .with_conn(|conn| db_admin::backup(conn, &backup_path))
+        .db
+        .with(|conn| db_admin::backup(conn, &backup_path))
         .unwrap();
     assert!(backup_path.exists());
 
@@ -110,9 +111,9 @@ async fn backup_and_restore_scenarios() {
     .await;
     assert!(result.is_err(), "restore should fail with invalid source");
 
-    let query_result = state.with_conn(|conn| {
-        conn.query_row("SELECT count(*) FROM PAPER", [], |row| row.get::<_, i32>(0))
-    });
+    let query_result = state
+        .db
+        .with(|conn| conn.query_row("SELECT count(*) FROM PAPER", [], |row| row.get::<_, i32>(0)));
     assert!(
         query_result.is_ok(),
         "connection should still be working after restore failure"

@@ -8,22 +8,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use clap::Args;
-use junc_opt::{FromRow, Select};
-use rusqlite::types::{FromSql, FromSqlResult, ValueRef};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::Result;
-use crate::models::{color_to_hex, Status, NO_PUBLISHED_DATE};
+use crate::models::{color_to_hex, Status};
 use crate::op::{register_op, Op};
 use crate::service::paper_ops::Category;
 use crate::service::project::{self, Projects};
 use crate::service::tag::TagLabel;
-use crate::storage::db::list_from_sql;
+use crate::storage::queries::graph::{GraphPapers, PaperAuthor, PaperAuthors};
 use crate::storage::queries::tag::READING_LIST_TAG;
 use crate::storage::query::{self, DbStatement};
+
+pub use crate::storage::queries::graph::{GraphAuthor, GraphPaper};
 
 const DEFAULT_PROJECT_COLOR: &str = "#5b8dee";
 
@@ -38,63 +38,6 @@ pub fn norm_tag(raw: &str) -> String {
 /// The node id for a tag, from its normalized key.
 fn tag_node_id(key: &str) -> String {
     format!("tag::{key}")
-}
-
-/// One paper on the canvas: the latest version of an active root.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
-pub struct GraphPaper {
-    /// Node id — `PAPER_ROOTS.SOURCE_FK` as a string, so every id in the payload is
-    /// one comparable type; [`Self::source_fk`] is the `/library/:sfk` route param.
-    pub id: String,
-    pub source_fk: i64,
-    /// `PAPER_ROOTS.SOURCE_ID` — the vocabulary the project picker speaks.
-    pub source_id: String,
-    /// `PAPER.TITLE` (NOT NULL); an empty string stays empty so the title
-    /// filter can compare it unguarded.
-    pub label: String,
-    pub category: Option<String>,
-    /// Display spellings of this paper's tags, deduped on [`norm_tag`] and resolved
-    /// to the TAG table's casing — the canvas chips, in [`Self::tag_keys`] order.
-    #[from_sql(list_from_sql)]
-    pub tags: Vec<String>,
-    /// [`norm_tag`] of each entry in [`Self::tags`] — what a tag filter row is
-    /// compared against, so the client needs no normalization pass.
-    #[skip]
-    pub tag_keys: Vec<String>,
-    pub has_pdf: bool,
-    /// `PAPER_META.PUBLISHED`, with the [`NO_PUBLISHED_DATE`] sentinel folded to
-    /// `None` so a Date-range filter cannot drop undated papers as year-1 "too old".
-    #[from_sql(graph_date)]
-    pub published: Option<String>,
-    pub url: Option<String>,
-    pub doi: Option<String>,
-    pub summary: Option<String>,
-    /// Ids of the ACTIVE projects holding this paper, ascending.
-    #[skip]
-    pub project_ids: Vec<i64>,
-    /// Lowercased names of this paper's authors — what the Author highlight
-    /// filter substring-matches.
-    #[skip]
-    pub author_keys: Vec<String>,
-}
-
-/// One AUTHOR row linked to at least one paper on the canvas.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
-#[table("AUTHOR")]
-pub struct GraphAuthor {
-    /// `author::<AUTHOR_FK>`.
-    #[expr("'author::' || AUTHOR.AUTHOR_FK")]
-    pub id: String,
-    /// AUTHOR_FK, the `/authors/:id` route param.
-    #[column("AUTHOR_FK")]
-    pub author_id: i64,
-    /// `AUTHOR.AUTHOR_FULL_NAME` — the canonical spelling, so it follows renames
-    /// and merges that `PAPER_META.AUTHORS` does not see.
-    #[column("AUTHOR_FULL_NAME")]
-    pub label: String,
-    /// Papers on THIS canvas joined to this author — the hover inspector's degree line.
-    #[skip]
-    pub paper_count: usize,
 }
 
 /// One tag carried by at least one paper on the canvas.
@@ -146,61 +89,6 @@ pub struct GraphView {
     pub projects: Vec<GraphProject>,
 }
 
-impl GraphView {
-    /// Papers + authors + tags (tests only). Zero means no active paper — never
-    /// "filtered down to nothing".
-    pub fn node_count(&self) -> usize {
-        self.papers.len() + self.authors.len() + self.tags.len()
-    }
-}
-
-/// Paper rows: the latest version of each active root.
-const PAPER_NODES_SQL: &str = "\
-    SELECT CAST(r.SOURCE_FK AS TEXT) AS id, r.SOURCE_FK AS source_fk, r.SOURCE_ID AS source_id, \
-           p.TITLE AS label, p.CATEGORY AS category, \
-           m.TAGS AS tags, p.HAS_PDF AS has_pdf, m.PUBLISHED AS published, \
-           m.URL AS url, m.DOI AS doi, m.SUMMARY AS summary \
-    FROM PAPER_ROOTS r \
-    JOIN PAPER p ON p.SOURCE_FK = r.SOURCE_FK \
-    JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-    WHERE p.VERSION = (SELECT MAX(VERSION) FROM PAPER WHERE SOURCE_FK = r.SOURCE_FK) \
-      AND r.STATUS = 'active' \
-    ORDER BY r.SOURCE_FK";
-
-#[derive(FromRow)]
-#[table("PAPER_ROOTS")]
-struct PaperAuthor {
-    source_fk: i64,
-    #[serde(flatten)]
-    author: GraphAuthor,
-}
-
-/// One row per (latest active paper, linked author), in the paper's own author order,
-/// via PAPER_TO_AUTHOR. `exclude_single_authors` asks `author_paper_counts`, the Authors-page view.
-#[derive(Select)]
-#[table("PAPER_ROOTS")]
-#[row(PaperAuthor)]
-#[join("PAPER", "PAPER.SOURCE_FK", "PAPER_ROOTS.SOURCE_FK")]
-#[join("PAPER_TO_AUTHOR", "PAPER_TO_AUTHOR.PAPER_ID", "PAPER.PAPER_ID")]
-#[join("AUTHOR", "AUTHOR.AUTHOR_FK", "PAPER_TO_AUTHOR.AUTHOR_FK")]
-#[filter("STATUS = 'active' AND AUTHOR_FULL_NAME IS NOT NULL")]
-#[filter(
-    "VERSION = (SELECT MAX(VERSION) FROM PAPER newest \
-     WHERE newest.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)"
-)]
-#[filter(
-    "NOT :exclude_single_authors OR AUTHOR.AUTHOR_FK IN \
-     (SELECT author_fk FROM author_paper_counts WHERE paper_count > 1)"
-)]
-#[order_by(
-    "SOURCE_FK",
-    "PAPER_TO_AUTHOR.AUTHOR_INDEX",
-    "CASE WHEN :exclude_single_authors THEN AUTHOR.AUTHOR_FK END"
-)]
-struct PaperAuthors {
-    exclude_single_authors: bool,
-}
-
 /// The whole Knowledge Graph payload in one answer
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/graph", verb = get, remote = Read,
@@ -215,7 +103,7 @@ pub struct GraphGet {
 
 /// Build the whole `GET /api/graph` answer.
 pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<GraphView> {
-    let mut papers = paper_rows(conn)?;
+    let mut papers = GraphPapers.rows(conn)?;
 
     // Canonical tag spellings, indexed by key. `TagLabel` walks the TAG
     // table, so this answers for tags no paper carries too — the narrowing
@@ -346,18 +234,6 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
     })
 }
 
-fn paper_rows(conn: &Connection) -> Result<Vec<GraphPaper>> {
-    let mut stmt = conn.prepare(PAPER_NODES_SQL)?;
-    let rows = stmt.query_map([], |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// "" and the sentinel read as no date.
-fn graph_date(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
-    let date: Option<String> = FromSql::column_result(v)?;
-    Ok(date.filter(|p| !p.is_empty() && p != NO_PUBLISHED_DATE))
-}
-
 /// `(paper SOURCE_FK -> its authors in author order, every distinct author)`.
 /// A person listed twice on one paper appears once, so one edge per pair.
 type AuthorsByPaper = HashMap<i64, Vec<GraphAuthor>>;
@@ -387,10 +263,18 @@ fn author_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{PaperMetadata, NO_PUBLISHED_DATE};
     use crate::service::author as svc_author;
-    use crate::service::author_ops::AuthorUpdate;
-    use crate::storage::query::DbStatement;
-    use crate::storage::{self, db};
+    use crate::service::author::AuthorUpdate;
+    use crate::service::paper::{self, PaperRef};
+    use crate::service::paper_merge::merge_papers;
+    use crate::storage;
+    use crate::storage::db::{self, list_from_sql};
+
+    /// Papers + authors + tags. Zero means no active paper — never "filtered down to nothing".
+    fn node_count(v: &GraphView) -> usize {
+        v.papers.len() + v.authors.len() + v.tags.len()
+    }
 
     /// AUTHOR_FK for `name`, matched COLLATE NOCASE like `author_fk_for_name`.
     fn find_author_fk(conn: &Connection, name: &str) -> Option<i64> {
@@ -491,7 +375,7 @@ mod tests {
         assert_eq!(v.papers.len(), 1);
         assert_eq!(v.authors.len(), 2);
         assert_eq!(v.tags.len(), 2);
-        assert_eq!(v.node_count(), 5);
+        assert_eq!(node_count(&v), 5);
 
         let paper = &v.papers[0];
         assert_eq!(paper.id, sfk.to_string());
@@ -663,6 +547,75 @@ mod tests {
         assert_eq!(edge_count(&v, &b.to_string(), &id), 1);
     }
 
+    /// Repair and merge rewrite SOURCE_ID, which `latest_papers` finds the newest by.
+    #[test]
+    fn repaired_and_merged_roots_stay_one_newest_node_with_its_authors() {
+        let mut conn = conn();
+        let meta = |sid: &str, v: i64, author: &str| PaperMetadata {
+            version: v,
+            ..PaperMetadata::new(
+                sid,
+                format!("{sid} v{v}"),
+                vec![author.into()],
+                Default::default(),
+                "s",
+            )
+        };
+        for m in [
+            meta("arxiv:1", 1, "Old One"),
+            meta("arxiv:1", 2, "Ada"),
+            meta("arxiv:2", 1, "Bob"),
+            meta("local:3", 1, "Cy"),
+            meta("local:3", 3, "Dee"),
+            meta("arxiv:4", 1, "Eve"),
+        ] {
+            paper::save_paper_metadata(&mut conn, &m, None).unwrap();
+        }
+        paper::delete(&mut conn, &PaperRef::source("arxiv:4".into())).unwrap();
+        // "id | title | authors" per node, then every author node.
+        let canvas = |conn: &Connection| {
+            let v = graph_view(conn, false).unwrap();
+            let node = |p: &GraphPaper| {
+                format!(
+                    "{} | {} | {}",
+                    p.source_id,
+                    p.label,
+                    p.author_keys.join(", ")
+                )
+            };
+            let mut rows: Vec<String> = v.papers.iter().map(node).collect();
+            let mut authors: Vec<&str> = v.authors.iter().map(|a| a.label.as_str()).collect();
+            authors.sort_unstable();
+            rows.push(authors.join(", "));
+            rows
+        };
+        assert_eq!(
+            canvas(&conn),
+            [
+                "arxiv:1 | arxiv:1 v2 | ada",
+                "arxiv:2 | arxiv:2 v1 | bob",
+                "local:3 | local:3 v3 | dee",
+                "Ada, Bob, Dee",
+            ]
+        );
+
+        // Root 1 under a new id; root 3's v3 becomes root 2's newest.
+        let fk = paper::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
+        paper::repair_paper(&mut conn, fk, &meta("arxiv:9", 2, "Ada")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (winner, loser) = ("arxiv:2".into(), "local:3".into());
+        let (winner, loser) = (PaperRef::source(winner), PaperRef::source(loser));
+        merge_papers(&mut conn, dir.path(), &winner, &loser).unwrap();
+        assert_eq!(
+            canvas(&conn),
+            [
+                "arxiv:9 | arxiv:9 v2 | ada",
+                "arxiv:2 | local:3 v3 | dee",
+                "Ada, Dee",
+            ]
+        );
+    }
+
     #[test]
     fn exclude_single_authors_keeps_only_multi_paper_people() {
         let conn = conn();
@@ -732,7 +685,7 @@ mod tests {
     fn empty_db_is_an_empty_view() {
         let conn = conn();
         let v = graph_view(&conn, false).unwrap();
-        assert_eq!(v.node_count(), 0);
+        assert_eq!(node_count(&v), 0);
         assert!(v.papers.is_empty());
         assert!(v.authors.is_empty());
         assert!(v.tags.is_empty());

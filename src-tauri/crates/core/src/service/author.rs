@@ -1,13 +1,261 @@
-//! Author service — thin orchestration over `storage::queries::author`.
+//! Authors: the author ops over `storage::queries::author`, and the lookups they share.
 //! DB-touching fns take `conn` first. D17: `get(Author)` / `get_many(Authors)`
 //! are the ONE lookup seam; no narrower forwarding wrappers.
 
+use std::collections::HashSet;
+
+use clap::Args;
+use junc_opt::{Delete, FromRow, Select, Update};
+use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
 use crate::error::{CoreError, Result};
-use crate::models::{AuthorIn, AuthorWithPapers, BasicAuthorDetails};
-use crate::service::author_ops::{AuthorDelete, DeletedAuthor};
+use crate::models::{
+    AuthorMergeResponse, AuthorWithCount, AuthorWithPapers, BasicAuthorDetails, OkReceipt,
+};
+use crate::op::{register_op, Op};
+use crate::service::paper::{self, PaperRef};
 use crate::storage::queries::author as store;
 use crate::storage::query::DbStatement;
-use rusqlite::Connection;
+
+pub use store::{
+    create_author as create, link_author_to_paper, merge_authors as merge, orcid_merge_candidates,
+    paper_author_orcids,
+};
+
+fn not_found(author_id: i64) -> CoreError {
+    CoreError::NotFound(format!("Author {author_id} not found"))
+}
+
+fn by_id(author_id: i64) -> Author {
+    Author {
+        author_id: Some(author_id),
+        ..Default::default()
+    }
+}
+
+fn require(conn: &Connection, author_id: i64) -> Result<()> {
+    get(conn, &by_id(author_id))?
+        .map(|_| ())
+        .ok_or_else(|| not_found(author_id))
+}
+
+/// Authors with their active-paper counts.
+// By design the floor differs: the CLI lists paperless authors (weblx deletes them),
+// the route and MCP hide them (trash-linked or orphaned rows, ADR-0009).
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/authors", remote = Read, alias(mcp = list_authors))]
+#[table("AUTHOR")]
+#[row(AuthorWithCount)]
+#[join(
+    "author_paper_counts",
+    "author_paper_counts.author_fk",
+    "AUTHOR.AUTHOR_FK"
+)]
+#[filter("paper_count >= :min_papers")]
+#[order_by(
+    "AUTHOR_LAST IS NULL",
+    "AUTHOR_LAST",
+    "AUTHOR_FIRST IS NULL",
+    "AUTHOR_FIRST"
+)]
+pub struct AuthorList {
+    /// Fewest active papers an author needs to be listed.
+    #[arg(long, default_value_t = 0)]
+    #[serde(default = "one")]
+    #[ts(as = "Option<i64>", optional)]
+    pub min_papers: i64,
+}
+
+fn one() -> i64 {
+    1
+}
+
+/// An author's details with a preview of their papers.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/authors/{author_id}", remote = Read, alias(mcp = get_author),
+     run = detail(conn, p.author_id))]
+pub struct AuthorGet {
+    /// Numeric author id.
+    pub author_id: i64,
+}
+
+fn detail(conn: &Connection, author_id: i64) -> Result<AuthorWithPapers> {
+    get_with_papers(conn, author_id)?.ok_or_else(|| not_found(author_id))
+}
+
+/// Likely duplicates of an author: same ORCID, then same full name (case-insensitive).
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/authors/{author_id}/merge-candidates", verb = merge_candidates,
+     run = merge_candidates, remote = Read)]
+pub struct AuthorMergeCandidates {
+    /// Numeric author id.
+    pub author_id: i64,
+}
+
+pub fn merge_candidates(conn: &Connection, p: &AuthorMergeCandidates) -> Result<MergeCandidates> {
+    let found = get(conn, &by_id(p.author_id))?.ok_or_else(|| not_found(p.author_id))?;
+    let candidates = orcid_merge_candidates(conn, p.author_id)?;
+    let mut name_candidates = match found.full_name {
+        Some(name) => get_many(
+            conn,
+            &Authors {
+                name: Some(vec![name]),
+                ..Default::default()
+            },
+        )?,
+        None => Vec::new(),
+    };
+    // An author matching both buckets surfaces once, as an ORCID match.
+    let taken: HashSet<i64> = candidates
+        .iter()
+        .map(|c| c.author_id)
+        .chain([p.author_id])
+        .collect();
+    name_candidates.retain(|c| !taken.contains(&c.author_id));
+    name_candidates.sort_by_key(|c| c.author_id);
+    Ok(MergeCandidates {
+        candidates,
+        name_candidates,
+        author_id: p.author_id,
+    })
+}
+
+/// Update an author's fields; at least one is required.
+#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+#[op(PATCH "/api/authors/{author_id}", run = update, remote = Write, alias(mcp = update_author))]
+#[table("AUTHOR")]
+#[set(
+    "AUTHOR_FULL_NAME",
+    "COALESCE(NULLIF(:full_name, ''), AUTHOR_FULL_NAME)"
+)]
+#[set("AUTHOR_FIRST", "COALESCE(NULLIF(:first_name, ''), AUTHOR_FIRST)")]
+#[set("AUTHOR_LAST", "COALESCE(NULLIF(:last_name, ''), AUTHOR_LAST)")]
+#[set("AUTHOR_ORCID", "COALESCE(NULLIF(:orcid, ''), AUTHOR_ORCID)")]
+pub struct AuthorUpdate {
+    /// Numeric author id.
+    #[key]
+    #[column("AUTHOR_FK")]
+    pub author_id: i64,
+    /// New full name.
+    #[arg(long)]
+    pub full_name: Option<String>,
+    /// New first name.
+    #[arg(long)]
+    pub first_name: Option<String>,
+    /// New last name.
+    #[arg(long)]
+    pub last_name: Option<String>,
+    /// New ORCID identifier.
+    #[arg(long)]
+    pub orcid: Option<String>,
+}
+
+/// [`AuthorUpdate`] reply: the updated detail and its id.
+#[derive(Debug, Serialize, JsonSchema, TS)]
+pub struct AuthorUpdated {
+    #[serde(flatten)]
+    pub detail: AuthorWithPapers,
+    pub updated_author_id: i64,
+}
+
+pub fn update(conn: &Connection, p: &AuthorUpdate) -> Result<AuthorUpdated> {
+    require(conn, p.author_id)?;
+    if [&p.full_name, &p.first_name, &p.last_name, &p.orcid]
+        .iter()
+        .all(|f| f.is_none())
+    {
+        return Err(CoreError::Validation(
+            "at least one of full_name, first_name, last_name, or orcid must be provided".into(),
+        ));
+    }
+    p.execute(conn)?;
+    Ok(AuthorUpdated {
+        detail: detail(conn, p.author_id)?,
+        updated_author_id: p.author_id,
+    })
+}
+
+/// Delete an author; blocked while it is linked to papers.
+#[derive(Op, Delete, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/authors/{author_id}", run = delete, remote = Write, alias(mcp = delete_author))]
+#[table("AUTHOR")]
+#[row(DeletedAuthor)]
+pub struct AuthorDelete {
+    /// Numeric author id.
+    #[column("AUTHOR_FK")]
+    pub author_id: i64,
+}
+
+/// [`AuthorDelete`] reply.
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("AUTHOR")]
+pub struct DeletedAuthor {
+    #[column("AUTHOR_FK")]
+    pub deleted_author_id: i64,
+}
+
+/// Merge duplicate authors into one, re-pointing their papers; absent ids merge to nothing.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/authors/{canonical_id}/merge", verb = merge, run = {
+         require(conn, p.canonical_id)?;
+         let merged_ids = merge(conn, p.canonical_id, &p.duplicate_ids)?;
+         Ok(AuthorMergeResponse {
+             detail: detail(conn, p.canonical_id)?,
+             canonical_id: p.canonical_id,
+             merged_ids,
+         })
+     }, remote = Write, alias(mcp = merge_authors))]
+pub struct AuthorMerge {
+    /// The author that survives.
+    pub canonical_id: i64,
+    /// Authors folded into it and deleted.
+    #[arg(required = true, num_args = 1..)]
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<i64>>")]
+    pub duplicate_ids: Vec<i64>,
+}
+
+fn require_paper(conn: &Connection, paper_id: i64) -> Result<()> {
+    paper::get(conn, &PaperRef::Id(paper_id))?
+        .map(|_| ())
+        .ok_or_else(|| CoreError::NotFound(format!("Paper {paper_id} not found")))
+}
+
+/// Attach one paper to an author without merging authors; relinking is a no-op.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/authors/{author_id}/papers/{paper_id}", verb = link_paper, run = {
+         require(conn, p.author_id)?;
+         require_paper(conn, p.paper_id)?;
+         link_author_to_paper(conn, p.author_id, p.paper_id, None)?;
+         Ok(OkReceipt { ok: true })
+     }, remote = Write)]
+pub struct AuthorLinkPaper {
+    /// Numeric author id.
+    pub author_id: i64,
+    /// Any stored version's paper id.
+    pub paper_id: i64,
+}
+
+/// Detach a paper (every stored version) from an author; an absent link is a no-op.
+#[derive(Op, Delete, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/authors/{author_id}/papers/{paper_id}", verb = unlink_paper,
+     run = { require(conn, p.author_id)?; require_paper(conn, p.paper_id)?; p.execute(conn)?; Ok(OkReceipt { ok: true }) }, remote = Write)]
+#[table("PAPER_TO_AUTHOR")]
+#[filter(
+    "PAPER_ID IN (SELECT paper_id FROM papers WHERE source_id = \
+     (SELECT source_id FROM papers WHERE paper_id = :paper_id))"
+)]
+pub struct AuthorUnlinkPaper {
+    /// Numeric author id.
+    #[column("AUTHOR_FK")]
+    pub author_id: i64,
+    /// Any stored version's paper id.
+    pub paper_id: i64,
+}
 
 // ── query objects ───────────────────────────────────────────────────────────
 
@@ -95,24 +343,6 @@ pub fn get_many(conn: &Connection, authors: &Authors) -> Result<Vec<BasicAuthorD
 
 // ── writes ──────────────────────────────────────────────────────────────────
 
-/// Create an author row, returning the new AUTHOR_FK.
-pub fn create(conn: &Connection, author: &AuthorIn) -> Result<i64> {
-    store::create_author(
-        conn,
-        &author.full_name,
-        author.first_name.as_deref(),
-        author.last_name.as_deref(),
-        author.orcid.as_deref(),
-    )
-}
-
-/// Merge one or more duplicate authors into `canonical_id`, re-pointing their
-/// papers (deduped) and deleting the duplicate rows. Returns the ids actually
-/// merged (excludes `canonical_id` itself). See `store::merge_authors`.
-pub fn merge(conn: &mut Connection, canonical_id: i64, duplicate_ids: &[i64]) -> Result<Vec<i64>> {
-    store::merge_authors(conn, canonical_id, duplicate_ids)
-}
-
 /// Delete an author; `Conflict` while it is linked to papers.
 pub fn delete(conn: &Connection, author: &AuthorDelete) -> Result<DeletedAuthor> {
     let links = store::count_paper_links(conn, author.author_id)?;
@@ -127,36 +357,7 @@ pub fn delete(conn: &Connection, author: &AuthorDelete) -> Result<DeletedAuthor>
 
 // ── PAPER_TO_AUTHOR links ───────────────────────────────────────────────────
 
-/// Attach one paper↔author link — the light-touch alternative to `merge` when
-/// only a single paper is misfiled. Idempotent: re-linking a pair is a no-op.
-pub fn link_author_to_paper(
-    conn: &Connection,
-    author_id: i64,
-    paper_id: i64,
-    author_index: Option<i64>,
-) -> Result<()> {
-    store::link_author_to_paper(conn, author_id, paper_id, author_index)
-}
-
 // ── derived reads ───────────────────────────────────────────────────────────
-
-/// Batched `get_paper_authors` projected to ORCIDs: each paper's author ORCIDs
-/// in AUTHOR_INDEX order, keyed by PAPER_ID (papers without author links absent).
-pub fn paper_author_orcids(
-    conn: &Connection,
-    paper_ids: &[i64],
-) -> Result<std::collections::HashMap<i64, Vec<Option<String>>>> {
-    store::paper_author_orcids(conn, paper_ids)
-}
-
-/// Other authors sharing this author's ORCID — likely-duplicate suggestions for
-/// the merge UI. Empty if the author has no ORCID.
-pub fn orcid_merge_candidates(
-    conn: &Connection,
-    author_id: i64,
-) -> Result<Vec<BasicAuthorDetails>> {
-    store::orcid_merge_candidates(conn, author_id)
-}
 
 /// The author-detail composite (`AuthorWithPapers`) all three surfaces emit:
 /// base fields + `paper_count` + `papers` previews. `Ok(None)` if absent.
@@ -176,7 +377,6 @@ pub fn get_with_papers(conn: &Connection, author_id: i64) -> Result<Option<Autho
 mod tests {
     use super::store::{count_paper_links, get_paper_authors, get_paper_previews};
     use super::*;
-    use crate::service::author_ops::{update, AuthorList, AuthorUnlinkPaper, AuthorUpdate};
     use crate::test_support::db;
     use rusqlite::params;
 
@@ -204,24 +404,13 @@ mod tests {
             params![pid],
         )
         .unwrap();
-        let bob = create(
-            conn,
-            &AuthorIn {
-                full_name: "Bob Stone".into(),
-                first_name: Some("Bob".into()),
-                last_name: Some("Stone".into()),
-                orcid: None,
-            },
-        )
-        .unwrap();
+        let bob = create(conn, "Bob Stone", Some("Bob"), Some("Stone"), None).unwrap();
         let alice = create(
             conn,
-            &AuthorIn {
-                full_name: "Alice Cole".into(),
-                first_name: Some("Alice".into()),
-                last_name: Some("Cole".into()),
-                orcid: Some("0000-1".into()),
-            },
+            "Alice Cole",
+            Some("Alice"),
+            Some("Cole"),
+            Some("0000-1"),
         )
         .unwrap();
         link_author_to_paper(conn, bob, pid, Some(0)).unwrap();
@@ -356,16 +545,7 @@ mod tests {
     #[test]
     fn create_update_delete() {
         let conn = db();
-        let id = create(
-            &conn,
-            &AuthorIn {
-                full_name: "Jane Doe".into(),
-                first_name: None,
-                last_name: None,
-                orcid: None,
-            },
-        )
-        .unwrap();
+        let id = create(&conn, "Jane Doe", None, None, None).unwrap();
         assert!(id > 0);
 
         let mut patch = AuthorUpdate {

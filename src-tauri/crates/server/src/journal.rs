@@ -104,17 +104,19 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
         Some(a) => save_as(dir, sp, a),
         None => save(dir, sp),
     };
-    let projects =
-        match state.with_conn(|c| project_svc::get_many(c, &project_svc::Projects::default())) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("journal: project list: {e}");
-                return;
-            }
-        };
+    let projects = match state
+        .db
+        .with(|c| project_svc::get_many(c, &project_svc::Projects::default()))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("journal: project list: {e}");
+            return;
+        }
+    };
     for p in projects.iter().filter(|p| p.status != Status::Deleted) {
         let Some(fk) = p.id else { continue };
-        let res = state.with_conn(|c| {
+        let res = state.db.with(|c| {
             build_project_snapshot(c, fk, project_doc_id(fk)).and_then(|sp| persist(&sp))
         });
         if let Err(e) = res {
@@ -139,7 +141,9 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
             }
         }
     }
-    let res = state.with_conn(|c| build_library_snapshot(c).and_then(|sp| persist(&sp)));
+    let res = state
+        .db
+        .with(|c| build_library_snapshot(c).and_then(|sp| persist(&sp)));
     if let Err(e) = res {
         eprintln!("journal: library: {e}");
     }
@@ -152,7 +156,7 @@ mod tests {
     use linxiv_core::models::{NoteIn, PaperIn, ProjectIn};
     use linxiv_core::service::history::{restore_library, restore_project, LIBRARY_DOC};
     use linxiv_core::service::{note as note_svc, paper as paper_svc};
-    use linxiv_core::storage;
+    use linxiv_core::storage::{self, query::DbCommand};
     use linxiv_share::doc_history;
     use tempfile::TempDir;
 
@@ -216,7 +220,7 @@ mod tests {
 
         // Mutate: unlink a paper, add a note, edit the seed note's body (its
         // UPDATED_AT is now newer than the snapshot — restore must still win).
-        state.with_conn(|c| {
+        state.db.with(|c| {
             project_svc::remove_papers(c, pid, &["arxiv:1".to_string()]).unwrap();
             let fk2 = paper_svc::ensure_paper_root(c, "arxiv:2").unwrap();
             note_svc::create(
@@ -231,20 +235,18 @@ mod tests {
                 },
             )
             .unwrap();
-            let seed_note = note_svc::get_many(
-                c,
-                &note_svc::Notes {
-                    project_fk: Some(pid),
-                    ..Default::default()
-                },
-            )
+            let seed_note = note_svc::NoteList {
+                source_id: None,
+                project_id: Some(pid),
+            }
+            .rows(c)
             .unwrap()
             .into_iter()
             .find(|n| n.title == "seed note")
             .unwrap();
             note_svc::update(
                 c,
-                &linxiv_core::service::note_ops::NoteUpdate {
+                &linxiv_core::service::note::NoteUpdate {
                     now: linxiv_core::storage::db::Now,
                     note_id: seed_note.note_id,
                     title: None,
@@ -261,33 +263,36 @@ mod tests {
         let bogus = "0".repeat(64);
         assert_eq!(
             state
-                .with_conn(|c| restore_project(c, dir.path(), pid, &bogus))
+                .db
+                .with(|c| restore_project(c, dir.path(), pid, &bogus))
                 .unwrap_err()
                 .http_status(),
             404
         );
 
         let removed = state
-            .with_conn(|c| restore_project(c, dir.path(), pid, &log[0].hash))
+            .db
+            .with(|c| restore_project(c, dir.path(), pid, &log[0].hash))
             .unwrap();
         assert_eq!(removed.notes, 1, "the later note is removed");
 
         let p = state
-            .with_conn(|c| project_svc::get_required(c, pid))
+            .db
+            .with(|c| project_svc::get_required(c, pid))
             .unwrap();
         let fk1 = state
-            .with_conn(|c| paper_svc::ensure_paper_root(c, "arxiv:1"))
+            .db
+            .with(|c| paper_svc::ensure_paper_root(c, "arxiv:1"))
             .unwrap();
         assert!(p.source_fks.contains(&fk1), "unlinked paper is re-linked");
         let notes = state
-            .with_conn(|c| {
-                note_svc::get_many(
-                    c,
-                    &note_svc::Notes {
-                        project_fk: Some(pid),
-                        ..Default::default()
-                    },
-                )
+            .db
+            .with(|c| {
+                note_svc::NoteList {
+                    source_id: None,
+                    project_id: Some(pid),
+                }
+                .rows(c)
             })
             .unwrap();
         assert_eq!(notes.len(), 1);
@@ -326,7 +331,7 @@ mod tests {
 
         let member = "ab".repeat(32);
         attribute_remote_write(&state, dir.path(), &member, || async {
-            state.with_conn(|c| {
+            state.db.with(|c| {
                 paper_svc::upsert(
                     c,
                     &PaperIn {
@@ -370,7 +375,7 @@ mod tests {
         assert_eq!(log.len(), 1);
 
         // Trash one paper, add a new one.
-        state.with_conn(|c| {
+        state.db.with(|c| {
             paper_svc::delete(c, &paper_svc::PaperRef::source("arxiv:1".to_string())).unwrap();
             paper_svc::upsert(
                 c,
@@ -394,14 +399,15 @@ mod tests {
         write_all(&state, dir.path());
 
         state
-            .with_conn(|c| restore_library(c, dir.path(), &log[0].hash))
+            .db
+            .with(|c| restore_library(c, dir.path(), &log[0].hash))
             .unwrap();
         let deleted = |c: &mut rusqlite::Connection, sid: &str| {
             storage::queries::paper::is_paper_deleted(c, sid).unwrap()
         };
-        assert!(!state.with_conn(|c| deleted(c, "arxiv:1")), "untrashed");
+        assert!(!state.db.with(|c| deleted(c, "arxiv:1")), "untrashed");
         assert!(
-            state.with_conn(|c| deleted(c, "arxiv:3")),
+            state.db.with(|c| deleted(c, "arxiv:3")),
             "later addition trashed"
         );
     }

@@ -26,8 +26,8 @@ path = "src/bin/headless.rs"
 
 [dependencies]
 linxiv-core = { path = "../core" }
-# The share node (p2p transport) plus core's share documents, reached via the
-# share dispatcher; its docs live under the share dir.
+# The share node (p2p transport) plus core's share documents; its docs live
+# under the share dir.
 linxiv-share = { path = "../share", features = ["auth-keyhive", "sync-beelay"] }
 # The op tools, for the headless node's POST /mcp.
 linxiv-mcp = { path = "../mcp" }
@@ -41,6 +41,9 @@ serde = { version = "1", features = ["derive"] }
 # TS derives on the route request structs + the ts_bindings generator (moved
 # here from core: it sees every crate's wire types).
 ts-rs = { version = "12", features = ["chrono-impl"] }
+# What an op's params derive beside `Op` (its CLI subcommand and schemas); core's versions.
+clap = { version = "4.6", features = ["derive"] }
+schemars = "1.2"
 # preserve_order: response envelopes are pinned key-for-key (see route/mod.rs).
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }

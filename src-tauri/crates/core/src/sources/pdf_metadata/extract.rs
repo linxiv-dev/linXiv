@@ -160,7 +160,7 @@ fn extract_from_doc(doc: &PdfDocument) -> Extracted {
 
     let doi = extract_doi(&first_page);
     let ids = sources::ids()
-        .filter_map(|(s, ids)| Some((s.id_kind(), Some(ids.in_text(&first_page)?))))
+        .filter_map(|(s, ids)| Some((s.id_kind(), Some((ids.in_text)(&first_page)?))))
         .collect();
 
     if title.is_none() && !first_page.is_empty() {

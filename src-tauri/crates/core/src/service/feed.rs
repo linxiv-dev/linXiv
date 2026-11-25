@@ -3,27 +3,149 @@
 //! (`read_page`), and the dismissal/rule mutations. Callers sequence
 //! fetch → apply → read; the split exists so no DB lock is held across the await.
 //! The per-URL fetch throttle lives here too, so every long-lived surface shares it.
+//! The feed ops come first: the window, dismissals, filter rules.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::NaiveDateTime;
+use chrono::{DateTime, NaiveDateTime};
+use clap::Args;
+use junc_opt::{Delete, Insert, Select};
 use rusqlite::Connection;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use ts_rs::TS;
 
-use crate::sources::reply::{Each, Lenient};
-
+use crate::config;
 use crate::error::{CoreError, Result};
-use crate::service::feed_ops::{FeedRuleCreate, FeedRuleList};
+use crate::models::{parse_time, OkReceipt};
+use crate::op::{register_op, Host, Op};
+use crate::sources::reply::{Each, Lenient};
 use crate::sources::{feed as src_feed, pdf_link, stored_id};
-use crate::storage::queries::paper;
-use crate::storage::queries::rss;
+use crate::storage::queries::{paper, rss};
 use crate::storage::query::DbStatement;
 
-pub use crate::storage::queries::rss::{FilterAction, FilterField, FilterRule};
+pub use crate::storage::queries::rss::{prune_dismissed, FilterAction, FilterField, FilterRule};
+
+/// Fetch a feed URL (at most once per 5 minutes per URL), merge it into the cached window, return the filtered page.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/feed", verb = get, run = get, remote = Provider, alias(mcp = get_feed))]
+pub struct FeedGet {
+    /// Feed URL, http(s) only, e.g. https://rss.arxiv.org/rss/cs.LG.
+    pub url: String,
+}
+
+/// Also the headless bin's poll pass. A failed fetch serves the cached window when there is one.
+pub async fn get(host: Host, p: FeedGet) -> Result<FeedResponse> {
+    let url = p.url.trim();
+    if url.is_empty() {
+        return Err(CoreError::Validation("url is required".into()));
+    }
+    let (due, mut title) = throttle_state(url);
+    let days = retention_days();
+    let mut fetch_err = None;
+    if due {
+        if let Err(e) = host.db.with(|c| prune_dismissed(c, days)) {
+            eprintln!("[linxiv] feed: prune_dismissed failed: {e}");
+        }
+        // data_dir carries the shared rate-limit stamps. No throttle entry on
+        // failure, so the next call retries instead of waiting out the TTL.
+        match fetch(url, &config::data_dir()).await {
+            Ok(f) => {
+                host.db.with(|c| apply_fetch(c, url, &f.entries, days))?;
+                record_fetched(url, &f.title);
+                title = f.title;
+            }
+            Err(e) => {
+                eprintln!("[linxiv] feed: fetch failed for {url}: {e}");
+                fetch_err = Some(e);
+            }
+        }
+    }
+    let page = host.db.with(|c| read_page(c, url, days))?;
+    page.into_response(title, fetch_err)
+}
+
+/// Hide a feed entry (this version), or block the whole paper with `permanent`.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/feed/dismiss", verb = dismiss, remote = Write, alias(mcp = dismiss_feed_entry),
+     run = {
+         dismiss(conn, &p.source_id, p.version, p.permanent)?;
+         Ok(OkReceipt { ok: true })
+     })]
+pub struct FeedDismiss {
+    /// The entry's `source_id`, e.g. arxiv:2204.12985; a bare id resolves.
+    // `arxiv_id` is an alias for one release.
+    #[serde(alias = "arxiv_id")]
+    pub source_id: String,
+    /// The entry's version.
+    #[arg(long)]
+    pub version: i64,
+    /// Block every version of the paper, not just this one.
+    #[arg(long)]
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub permanent: bool,
+}
+
+/// Undo a dismiss; takes the fields the dismiss sent.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/feed/undismiss", verb = undismiss, remote = Write,
+     run = {
+         undismiss(conn, &p.entry.source_id, p.entry.version, p.entry.permanent)?;
+         Ok(OkReceipt { ok: true })
+     })]
+pub struct FeedUndismiss {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub entry: FeedDismiss,
+}
+
+/// List the feed auto-filter rules.
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/feed/rules", noun = feed_rule, remote = Read, reply = FeedRulesResponse { rules },
+     alias(feed, rules, list), alias(mcp = list_feed_rules))]
+#[table("RSS_FILTER_RULE")]
+#[row(FilterRule)]
+#[order_by("RULE_ID")]
+pub struct FeedRuleList {}
+
+/// Add a feed auto-filter rule: keywords matched against a field, DENY (default) or ALLOW.
+#[derive(Op, Insert, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/feed/rules", noun = feed_rule, remote = Write, run = create_rule(conn, p),
+     alias(feed, rules, add), alias(mcp = create_feed_rule))]
+#[table("RSS_FILTER_RULE")]
+#[row(CreatedFeedRule)]
+pub struct FeedRuleCreate {
+    /// Entry field the keywords match against.
+    #[arg(long, value_enum)]
+    pub field: FilterField,
+    /// Comma-separated keywords.
+    #[arg(long)]
+    pub keywords: String,
+    /// What to do with a matching entry.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    #[ts(optional, as = "Option<FilterAction>")]
+    pub action: FilterAction,
+}
+
+/// Delete a feed auto-filter rule by id.
+#[derive(Op, Delete, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/feed/rules/{rule_id}", noun = feed_rule, remote = Write,
+     run = match p.execute(conn)? {
+         0 => Err(CoreError::NotFound("no such rule".into())),
+         _ => Ok(OkReceipt { ok: true }),
+     },
+     alias(feed, rules, delete), alias(mcp = delete_feed_rule))]
+#[table("RSS_FILTER_RULE")]
+pub struct FeedRuleDelete {
+    /// Numeric rule id.
+    pub rule_id: i64,
+}
 
 /// Minimum gap between upstream fetches of the same URL.
 const CACHE_TTL: Duration = Duration::from_secs(300);
@@ -122,9 +244,10 @@ pub struct CreatedFeedRule {
 /// Parse a feed entry's `published` string (RSS is RFC 822, Atom is RFC 3339).
 /// `None` if neither parses -- caller then falls back to `FETCHED_AT`.
 fn parse_published(s: &str) -> Option<NaiveDateTime> {
-    chrono::DateTime::parse_from_rfc2822(s)
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(s))
-        .map(|dt| dt.naive_utc())
+    DateTime::parse_from_rfc2822(s)
+        .map(|t| t.to_utc())
+        .or_else(|_| parse_time(s))
+        .map(|t| t.naive_utc())
         .ok()
 }
 
@@ -150,17 +273,11 @@ fn to_cache_entry(entry: &src_feed::FeedEntry) -> Option<rss::CacheEntry> {
 
 /// Alias for one release: an entry cached before `source_id` has the old key alone.
 fn read_old_key(entry: &mut Value) {
-    let Some(entry) = entry.as_object_mut() else {
-        return;
-    };
-    if entry.contains_key("source_id") {
-        return;
+    if let Some(entry) = entry.as_object_mut() {
+        let old = entry.get("arxiv_id").and_then(Value::as_str);
+        let old = old.map(|id| format!("arxiv:{id}"));
+        entry.entry("source_id").or_insert(old.into());
     }
-    let source_id = match entry.get("arxiv_id") {
-        Some(Value::String(id)) => Value::String(format!("arxiv:{id}")),
-        _ => Value::Null,
-    };
-    entry.insert("source_id".into(), source_id);
 }
 
 /// What the page reads of a cached entry, which it serves as it is.
@@ -212,11 +329,6 @@ pub fn apply_fetch(
     rss::merge_cache_entries(conn, url, fresh)?;
     rss::prune_cache_entries(conn, url, retention_days)?;
     Ok(())
-}
-
-/// Drop dismissed-paper bookkeeping older than the retention window.
-pub fn prune_dismissed(conn: &Connection, retention_days: i64) -> Result<()> {
-    rss::prune_dismissed(conn, retention_days)
 }
 
 /// The read model: the cached window with blocks, dismissals, and filter
@@ -344,7 +456,6 @@ pub fn undismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> 
 mod tests {
     use super::*;
     use crate::op::{Job, Op};
-    use crate::service::feed_ops::FeedRuleDelete;
     use crate::storage::{init_db, open_in_memory};
 
     fn conn() -> Connection {
@@ -428,22 +539,14 @@ mod tests {
         let url = "https://example.com/feed";
         for sid in ["arxiv:1111.00001", "arxiv:2222.00002"] {
             let meta = PaperMetadata {
-                source_id: sid.into(),
-                version: 1,
-                title: "T".into(),
-                authors: vec!["Alice".into()],
-                published: chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-                updated: None,
-                summary: "s".into(),
-                category: None,
-                categories: None,
-                doi: None,
-                journal_ref: None,
-                comment: None,
-                url: None,
-                tags: None,
                 source: Some("arxiv".into()),
-                author_orcids: None,
+                ..PaperMetadata::new(
+                    sid,
+                    "T",
+                    vec!["Alice".into()],
+                    chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                    "s",
+                )
             };
             svc_paper::save_paper_metadata(&mut c, &meta, None).unwrap();
         }
@@ -520,7 +623,7 @@ mod tests {
         let id = create_rule(&c, &rule("llm")).unwrap().rule_id;
         let mut delete = || match FeedRuleDelete::run(FeedRuleDelete { rule_id: id }) {
             Job::Db(run) => run(&mut c),
-            Job::Host(_) => unreachable!(),
+            _ => unreachable!(),
         };
         delete().unwrap();
         assert!(matches!(delete(), Err(CoreError::NotFound(_))));

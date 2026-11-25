@@ -7,7 +7,7 @@
 //! Dates/datetimes serialize as ISO strings. LIST columns (categories/authors/
 //! tags) are `Vec<String>` here — JSON-string (de)serialization is storage's concern.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, ParseResult, Utc};
 use junc_opt::FromRow;
 use rusqlite::types::{FromSqlResult, ValueRef};
 use schemars::JsonSchema;
@@ -73,6 +73,35 @@ pub(crate) fn date_min() -> NaiveDate {
     NaiveDate::from_ymd_opt(1, 1, 1).expect("0001-01-01 is a valid date")
 }
 
+/// A `YYYY-MM-DD` date.
+pub(crate) fn parse_date(s: &str) -> ParseResult<NaiveDate> {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+}
+
+/// `YYYY[-MM[-DD]]`; what it lacks is 1.
+pub(crate) fn parse_partial_date(s: &str) -> Option<NaiveDate> {
+    let mut parts = s.splitn(3, '-');
+    let year = parts.next()?.parse().ok()?;
+    let mut part = || parts.next().map_or(Some(1), |p| p.parse().ok());
+    date_of(year, Some(part()?), Some(part()?))
+}
+
+/// The date of its parts; a missing month or day is 1, one that can't be is `None`.
+pub(crate) fn date_of(year: i64, month: Option<i64>, day: Option<i64>) -> Option<NaiveDate> {
+    let part = |p: Option<i64>| p.unwrap_or(1).try_into().ok();
+    NaiveDate::from_ymd_opt(year.try_into().ok()?, part(month)?, part(day)?)
+}
+
+/// What an import without a date gets.
+pub(crate) fn date_unknown() -> NaiveDate {
+    NaiveDate::from_ymd_opt(1900, 1, 1).expect("1900-01-01 is a valid date")
+}
+
+/// An RFC 3339 time.
+pub fn parse_time(s: &str) -> ParseResult<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s).map(|t| t.to_utc())
+}
+
 // ---------------------------------------------------------------------------
 // PaperMetadata — normalized, source-agnostic record
 // ---------------------------------------------------------------------------
@@ -113,6 +142,36 @@ pub struct PaperMetadata {
     /// where the source didn't carry one. crossref/openalex + import set it.
     #[serde(default)]
     pub author_orcids: Option<Vec<Option<String>>>,
+}
+
+impl PaperMetadata {
+    /// Version 1 of a paper, with what every paper has.
+    pub fn new(
+        source_id: impl Into<String>,
+        title: impl Into<String>,
+        authors: Vec<String>,
+        published: NaiveDate,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            source_id: source_id.into(),
+            version: 1,
+            title: title.into(),
+            authors,
+            published,
+            updated: None,
+            summary: summary.into(),
+            category: None,
+            categories: None,
+            doi: None,
+            journal_ref: None,
+            comment: None,
+            url: None,
+            tags: None,
+            source: None,
+            author_orcids: None,
+        }
+    }
 }
 
 /// Strip an `http(s)://orcid.org/` prefix + trailing slash/query/fragment,
@@ -602,27 +661,14 @@ pub struct TagDetails {
 // Service input DTOs
 // ---------------------------------------------------------------------------
 
-/// D16 UNSET sentinel deserializer. Maps a JSON field's three states onto
-/// `Option<Option<T>>`: ABSENT -> `None` (unchanged), `null` -> `Some(None)`
-/// (clear), value -> `Some(Some(v))`. Pair with `#[serde(default, ...)]` so an
-/// absent key yields `None`.
-fn de_unset<'de, T, D>(de: D) -> std::result::Result<Option<Option<T>>, D::Error>
+/// D16 UNSET sentinel: an `Option` field that is `None` only when absent. A `null` reads as
+/// the inner type, so it clears an `Option` and is an error elsewhere. Pair with `#[serde(default, ...)]`.
+pub fn given<'de, T, D>(de: D) -> std::result::Result<Option<T>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Ok(Some(Option::<T>::deserialize(de)?))
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct AuthorIn {
-    pub full_name: String,
-    #[serde(default)]
-    pub first_name: Option<String>,
-    #[serde(default)]
-    pub last_name: Option<String>,
-    #[serde(default)]
-    pub orcid: Option<String>,
+    T::deserialize(de).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -685,7 +731,7 @@ pub struct ProjectUpdateIn {
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default, deserialize_with = "de_unset")]
+    #[serde(default, deserialize_with = "given")]
     pub color: Option<Option<i32>>,
     #[serde(default)]
     pub project_tags: Option<Vec<String>>,
@@ -748,24 +794,7 @@ mod tests {
     }
 
     fn meta(source_id: &str, published: NaiveDate) -> PaperMetadata {
-        PaperMetadata {
-            source_id: source_id.into(),
-            version: 1,
-            title: "T".into(),
-            authors: vec!["A".into()],
-            published,
-            updated: None,
-            summary: "S".into(),
-            category: None,
-            categories: None,
-            doi: None,
-            journal_ref: None,
-            comment: None,
-            url: None,
-            tags: None,
-            source: None,
-            author_orcids: None,
-        }
+        PaperMetadata::new(source_id, "T", vec!["A".into()], published, "S")
     }
 
     #[test]

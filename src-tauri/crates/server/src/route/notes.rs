@@ -1,4 +1,4 @@
-//! The note ops (`linxiv_core::service::note_ops`) through `route()`.
+//! The note ops (`linxiv_core::service::note`) through `route()`.
 
 use linxiv_core::service::paper as svc_paper;
 use serde_json::json;
@@ -8,7 +8,8 @@ use crate::state::AppState;
 
 /// Notes attach to a paper already in the library, so tests seed its root.
 fn seed_paper(st: &AppState, source_id: &str) {
-    st.with_conn(|conn| svc_paper::ensure_paper_root(conn, source_id))
+    st.db
+        .with(|conn| svc_paper::ensure_paper_root(conn, source_id))
         .unwrap();
 }
 
@@ -157,7 +158,8 @@ async fn create_on_unknown_paper_is_404_and_creates_no_root() {
     .unwrap_err();
     assert_eq!(err.status, 404);
     assert!(st
-        .with_conn(|conn| svc_paper::get_paper_root(conn, "arxiv:404"))
+        .db
+        .with(|conn| svc_paper::get_paper_root(conn, "arxiv:404"))
         .unwrap()
         .is_none());
 }
