@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use linxiv_core::error::CoreError;
 use linxiv_core::sources::http;
+use linxiv_core::sources::pdf_metadata::sha256;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
@@ -426,9 +427,7 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<(), String> {
     let Some(hex) = expected.strip_prefix("sha256:") else {
         return Err(format!("Unrecognized digest format: {expected}"));
     };
-    use sha2::{Digest, Sha256};
-    let actual = format!("{:x}", Sha256::digest(bytes));
-    if actual.eq_ignore_ascii_case(hex) {
+    if sha256(bytes).eq_ignore_ascii_case(hex) {
         Ok(())
     } else {
         Err("Downloaded package does not match the release's checksum".to_string())
@@ -527,11 +526,19 @@ pub async fn apply_linux_package_update() -> Result<(), String> {
 pub struct MpcClientStatus {
     pub id: &'static str,
     pub name: &'static str,
+    #[serde(flatten)]
+    pub registration: Registration,
+}
+
+/// What this machine has of a client and its config of linxiv, read live, never cached.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct Registration {
     /// `true` when linxiv is registered in the client's current config file.
     pub installed: bool,
     /// `true` when the client application appears to be present on this machine.
     pub available: bool,
-    /// `true` when the registered command is gone from disk; needs reinstall.
+    /// `true` when the registered command is an absolute path gone from disk (deleted
+    /// sidecar, dead AppImage mount, moved checkout) or none; needs reinstall.
     pub stale: bool,
     /// `true` when the config file exists but is not parseable JSON, so
     /// `installed`/`stale` default to `false`. Needs manual repair.
@@ -761,7 +768,7 @@ impl McpClient {
     // until a bug report shows that combination in the wild.
     fn config(&self, roots: &Roots) -> Result<PathBuf, String> {
         let paths = roots.paths(&self.configs);
-        let registered = |p: &&PathBuf| registration_state(p, self.servers).0;
+        let registered = |p: &&PathBuf| registration_state(p, self.servers).installed;
         let placed = |p: &&PathBuf| p.parent().is_some_and(Path::exists);
         let found = paths.iter().find(registered);
         let found = found.or_else(|| paths.iter().find(placed));
@@ -769,13 +776,16 @@ impl McpClient {
         found.ok_or("APPDATA not set".to_string())
     }
 
-    /// [`registration_state`] of the config that has linxiv, else of all of them.
-    fn registration(&self, roots: &Roots) -> (bool, bool, bool) {
+    /// [`registration_state`] of the first config that has linxiv, else of one that
+    /// can't be read, if any.
+    fn registration(&self, roots: &Roots) -> Registration {
         let paths = roots.paths(&self.configs);
         let states = paths.iter().map(|p| registration_state(p, self.servers));
-        let states: Vec<_> = states.collect();
-        let registered = states.iter().find(|s| s.0).copied();
-        registered.unwrap_or((false, false, states.iter().any(|s| s.2)))
+        let state = states.min_by_key(|s| (!s.installed, !s.config_error));
+        Registration {
+            available: roots.paths(&self.markers).iter().any(|p| p.exists()),
+            ..state.unwrap_or_default()
+        }
     }
 }
 
@@ -818,14 +828,12 @@ fn write_mcp_config(path: &Path, value: &serde_json::Value) -> Result<(), String
     linxiv_core::service::files::replace(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
-/// `(installed, stale, config_error)`: installed when the `linxiv` entry is in
-/// the config (read live, never cached); stale when its command is an absolute
-/// path missing on disk (deleted sidecar, dead AppImage mount, moved checkout)
-/// — non-absolute commands are assumed live. `config_error` flags unparseable
-/// JSON, kept distinct from "never installed" so a broken file gets repaired.
-fn registration_state(path: &Path, key: &str) -> (bool, bool, bool) {
+/// A command that isn't an absolute path is assumed live. A broken file is kept
+/// distinct from "never installed" so it gets repaired.
+fn registration_state(path: &Path, key: &str) -> Registration {
+    let mut state = Registration::default();
     if !path.exists() {
-        return (false, false, false);
+        return state;
     }
     let config = match read_mcp_config(path) {
         Ok(c) => c,
@@ -835,18 +843,20 @@ fn registration_state(path: &Path, key: &str) -> (bool, bool, bool) {
                 path.display(),
                 e
             );
-            return (false, false, true);
+            state.config_error = true;
+            return state;
         }
     };
     let Some(entry) = config.get(key).and_then(|s| s.get(MCP_SERVER)) else {
-        return (false, false, false);
+        return state;
     };
+    state.installed = true;
     // An entry without a runnable command cannot work.
-    let stale = McpEntry::deserialize(entry).map_or(true, |McpEntry { command, .. }| {
+    state.stale = McpEntry::deserialize(entry).map_or(true, |McpEntry { command, .. }| {
         let path = Path::new(&command);
         command.trim().is_empty() || path.is_absolute() && !path.exists()
     });
-    (true, stale, false)
+    state
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -862,18 +872,13 @@ pub fn list_mcp_clients() -> Vec<MpcClientStatus> {
             eprintln!("[linxiv] list_mcp_clients: {e}, marking all clients unavailable")
         })
         .ok();
-    let clients = MCP_CLIENTS.iter().map(|c| {
-        let state = roots.as_ref().map(|r| c.registration(r));
-        let (installed, stale, config_error) = state.unwrap_or_default();
-        let markers = roots.as_ref().map(|r| r.paths(&c.markers));
-        MpcClientStatus {
-            id: c.id,
-            name: c.name,
-            installed,
-            available: markers.unwrap_or_default().iter().any(|p| p.exists()),
-            stale,
-            config_error,
-        }
+    let clients = MCP_CLIENTS.iter().map(|c| MpcClientStatus {
+        id: c.id,
+        name: c.name,
+        registration: roots
+            .as_ref()
+            .map(|r| c.registration(r))
+            .unwrap_or_default(),
     });
     clients.collect()
 }
@@ -950,12 +955,6 @@ pub fn uninstall_mcp(client_id: String) -> Result<(), String> {
     }
 
     write_mcp_config(&config_path, &config)
-}
-
-/// Check whether the `"linxiv"` MCP entry exists in a client's config file.
-#[tauri::command]
-pub fn is_mcp_installed(client_id: String) -> bool {
-    mcp_target(&client_id).is_ok_and(|(client, p)| registration_state(&p, client.servers).0)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1174,10 +1173,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("mcp.json");
 
+        let live = Registration {
+            installed: true,
+            ..Default::default()
+        };
+        let stale = Registration {
+            installed: true,
+            stale: true,
+            ..Default::default()
+        };
+
         // No config file at all.
         assert_eq!(
             registration_state(&cfg, "mcpServers"),
-            (false, false, false)
+            Registration::default()
         );
 
         // Registered against a live binary (this test executable).
@@ -1186,7 +1195,7 @@ mod tests {
         write(serde_json::json!({
             "mcpServers": { "linxiv": { "command": me.to_string_lossy(), "args": [] } }
         }));
-        assert_eq!(registration_state(&cfg, "mcpServers"), (true, false, false));
+        assert_eq!(registration_state(&cfg, "mcpServers"), live);
 
         // Registered against a since-deleted binary (old sidecar path shape).
         let gone = dir
@@ -1196,26 +1205,26 @@ mod tests {
         write(serde_json::json!({
             "mcpServers": { "linxiv": { "command": gone.to_string_lossy() } }
         }));
-        assert_eq!(registration_state(&cfg, "mcpServers"), (true, true, false));
+        assert_eq!(registration_state(&cfg, "mcpServers"), stale);
 
         // Bare command name resolves via PATH; not checkable, assumed live.
         write(serde_json::json!({
             "mcpServers": { "linxiv": { "command": "linxiv-mcp" } }
         }));
-        assert_eq!(registration_state(&cfg, "mcpServers"), (true, false, false));
+        assert_eq!(registration_state(&cfg, "mcpServers"), live);
 
         // Entry with no command cannot run.
         write(serde_json::json!({ "mcpServers": { "linxiv": { "args": [] } } }));
-        assert_eq!(registration_state(&cfg, "mcpServers"), (true, true, false));
+        assert_eq!(registration_state(&cfg, "mcpServers"), stale);
 
         // VS Code shape lives under "servers", invisible under "mcpServers".
         write(serde_json::json!({
             "servers": { "linxiv": { "type": "stdio", "command": gone.to_string_lossy() } }
         }));
-        assert_eq!(registration_state(&cfg, "servers"), (true, true, false));
+        assert_eq!(registration_state(&cfg, "servers"), stale);
         assert_eq!(
             registration_state(&cfg, "mcpServers"),
-            (false, false, false)
+            Registration::default()
         );
     }
 
@@ -1262,7 +1271,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("mcp.json");
         std::fs::write(&cfg, "{ not valid json").unwrap();
-        assert_eq!(registration_state(&cfg, "mcpServers"), (false, false, true));
+        let broken = Registration {
+            config_error: true,
+            ..Default::default()
+        };
+        assert_eq!(registration_state(&cfg, "mcpServers"), broken);
     }
 
     #[test]
@@ -1310,8 +1323,7 @@ mod tests {
     fn digest_verification() {
         let bytes = b"hello world";
         // Round-trip our own hasher; a hand-typed hex could just be wrong.
-        use sha2::{Digest, Sha256};
-        let matching = format!("sha256:{:x}", Sha256::digest(bytes));
+        let matching = format!("sha256:{}", sha256(bytes));
         assert!(verify_digest(bytes, &matching).is_ok());
 
         let wrong = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
