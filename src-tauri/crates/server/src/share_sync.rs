@@ -38,10 +38,7 @@ pub enum SyncDirection {
 /// nothing retries. Unreadable settings publish nothing.
 pub fn reading_opt_in() -> bool {
     match UserSettings::load() {
-        Ok(s) => s
-            .get("share_presence_reading")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        Ok(s) => s.read("share_presence_reading").unwrap_or(false),
         Err(e) => {
             eprintln!("share sync: settings unreadable, presence reading off: {e}");
             false

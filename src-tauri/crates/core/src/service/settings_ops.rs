@@ -67,17 +67,15 @@ pub async fn patch(_: Host, p: SettingsPatch) -> Result<OkReceipt> {
 
 /// Set a setting value; replies `{key: stored}`
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(PUT "/api/settings/{key}", noun = settings, verb = update, run = update)]
+#[op(PUT "/api/settings/{key}", noun = settings, verb = update, run = {
+         let parsed = UserSettings::load()?.set_from_str(p.key.clone(), p.value)?;
+         Ok(Map::from_iter([(p.key, parsed)]))
+     })]
 pub struct SettingsUpdate {
     /// Setting key.
     pub key: String,
     /// New value (JSON-parsed if valid JSON, else string)
     pub value: String,
-}
-
-pub async fn update(_: Host, p: SettingsUpdate) -> Result<Map<String, Value>> {
-    let parsed = UserSettings::load()?.set_from_str(p.key.clone(), p.value)?;
-    Ok(Map::from_iter([(p.key, parsed)]))
 }
 
 /// Set an allowlisted env key for this process and persist it to settings

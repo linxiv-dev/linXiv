@@ -5,34 +5,12 @@ use junc_opt::{Delete, Insert, Select, Update};
 use rusqlite::{Connection, Transaction};
 
 use crate::error::Result;
-use crate::storage::db::{list_to_sql, transaction};
+use crate::storage::db::transaction;
 use crate::storage::query::DbStatement;
 
 // papers_fts is keyed by rowid == PAPER_ID, one row per version with text;
 // source_id/version are UNINDEXED (display/join only).
 // init_db always creates papers_fts, so a DELETE/INSERT against it cannot miss.
-
-/// A read of the rows the backfill works on: latest-version active papers with no
-/// full text whose id prefix and URL marker match one `served` pair.
-/// GLOB, not LIKE: LIKE is ASCII-case-insensitive.
-macro_rules! backfill {
-    ($name:ident, $(#[$($read:tt)*])*) => {
-        #[derive(Select)]
-        #[table("latest_papers")]
-        $(#[$($read)*])*
-        #[filter("COALESCE(downloaded_source, 0) = 0")]
-        #[filter(
-            "EXISTS (WITH pair AS MATERIALIZED (SELECT (value ->> 0) || '*' AS ids, \
-             '*' || (value ->> 1) || '*' AS urls FROM json_each(:served)) \
-             SELECT 1 FROM pair WHERE source_id GLOB ids AND url GLOB urls)"
-        )]
-        struct $name {
-            served: String,
-        }
-    };
-}
-backfill!(Backfill, #[columns("source_id")] #[order_by("+published", "source_id")]);
-backfill!(BackfillCount, #[columns("COUNT(*)")]);
 
 #[derive(Insert)]
 #[table("papers_fts")]
@@ -86,24 +64,6 @@ struct HasFullText<'a> {
 struct FullText<'a> {
     source_id: &'a str,
     version: i64,
-}
-
-/// SOURCE_IDs of those rows, oldest-published first. Ids ONLY: `list_papers`
-/// would build a `PaperDetails` per row, materialising the whole library just to
-/// filter it out.
-pub fn full_text_backfill_candidates(
-    conn: &Connection,
-    served: &[(&str, &str)],
-) -> Result<Vec<String>> {
-    let served = list_to_sql(served);
-    Backfill { served }.scalars(conn)
-}
-
-/// How many papers `full_text_backfill_candidates` would return, without
-/// materialising an id per row — the backlog readout polls this.
-pub fn full_text_backfill_count(conn: &Connection, served: &[(&str, &str)]) -> Result<i64> {
-    let served = list_to_sql(served);
-    Ok(BackfillCount { served }.scalar(conn)?.unwrap_or(0))
 }
 
 /// Re-derive a lineage's FTS rows from `paper_index_text` (dropped when the

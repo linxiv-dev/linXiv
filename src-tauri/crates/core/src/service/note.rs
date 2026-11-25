@@ -2,8 +2,10 @@
 //! The `Note`/`Notes` query objects below are the ONE lookup seam (D17).
 
 use crate::error::{CoreError, Result};
-use crate::models::{NoteDetails, NoteIn, NoteUpdateIn};
+use crate::models::{NoteDetails, NoteIn};
+use crate::service::note_ops::{NoteGet, NoteUpdate};
 use crate::storage::queries::note as q;
+use crate::storage::query::DbStatement;
 use rusqlite::Connection;
 
 /// Single-note lookup key (NOTE_SK); an unset id short-circuits to a None/false result.
@@ -26,7 +28,7 @@ pub struct Notes {
 /// Fetch a single note by note_id. `Ok(None)` if absent or note_id unset.
 pub fn get(conn: &Connection, note: &Note) -> Result<Option<NoteDetails>> {
     match note.note_id {
-        Some(id) => Ok(q::get_note(conn, id)?),
+        Some(id) => NoteGet { note_id: id }.row(conn),
         None => Ok(None),
     }
 }
@@ -95,28 +97,6 @@ pub fn get_many(conn: &Connection, notes: &Notes) -> Result<Vec<NoteDetails>> {
     }
 }
 
-/// Notes for an optional paper and/or project — the CLI/MCP `list` scoping rule.
-/// A paper with no project filter spans the library and every project
-/// (`all_projects`); neither filter set lists everything.
-pub fn list_filtered(
-    conn: &Connection,
-    source_fk: Option<i64>,
-    project_fk: Option<i64>,
-) -> Result<Vec<NoteDetails>> {
-    if source_fk.is_none() && project_fk.is_none() {
-        return list_all(conn);
-    }
-    get_many(
-        conn,
-        &Notes {
-            source_fk,
-            project_fk,
-            all_projects: source_fk.is_some() && project_fk.is_none(),
-            ..Default::default()
-        },
-    )
-}
-
 /// Insert a new note. Returns the created row (the canonical create envelope),
 /// straight from the INSERT's RETURNING — no re-SELECT.
 pub fn create(conn: &Connection, note: &NoteIn) -> Result<NoteDetails> {
@@ -158,23 +138,19 @@ pub fn delete(conn: &Connection, note: &Note) -> Result<bool> {
 /// Partial update via COALESCE (a `None` field leaves its column unchanged).
 /// Returns the updated row from the UPDATE's RETURNING; `None` if no row matched.
 /// Enforces "at least one of title/content provided".
-pub fn update(conn: &Connection, note: &NoteUpdateIn) -> Result<Option<NoteDetails>> {
+pub fn update(conn: &Connection, note: &NoteUpdate) -> Result<Option<NoteDetails>> {
     if note.title.is_none() && note.content.is_none() {
         return Err(CoreError::Validation(
             "at least one of title or content must be provided".into(),
         ));
     }
-    q::patch_note(
-        conn,
-        note.note_id,
-        note.title.as_deref(),
-        note.content.as_deref(),
-    )
+    note.row(conn)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::db::Now;
     use crate::test_support::db;
 
     fn setup() -> Connection {
@@ -218,7 +194,8 @@ mod tests {
         // returned row is the post-update state.
         let updated = update(
             &conn,
-            &NoteUpdateIn {
+            &NoteUpdate {
+                now: Now,
                 note_id: id,
                 title: None,
                 content: Some("body2".into()),
@@ -281,7 +258,8 @@ mod tests {
         let conn = setup();
         let err = update(
             &conn,
-            &NoteUpdateIn {
+            &NoteUpdate {
+                now: Now,
                 note_id: 1,
                 title: None,
                 content: None,
@@ -571,6 +549,8 @@ mod tests {
     fn list_filtered_scopes_notes_and_annotations_alike() {
         use crate::models::AnnotationIn;
         use crate::service::annotation as ann;
+        use crate::service::{annotation_ops::AnnotationList, note_ops::NoteList, paper::GivenId};
+        use crate::storage::query::DbCommand;
 
         const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
         let conn = setup();
@@ -600,17 +580,31 @@ mod tests {
             .unwrap();
         }
 
-        // Paper with no project filter spans library + every project.
-        assert_eq!(list_filtered(&conn, Some(1), None).unwrap().len(), 2);
-        assert_eq!(ann::list_filtered(&conn, Some(1), None).unwrap().len(), 2);
-        // Paper + project narrows to that project on both.
-        assert_eq!(list_filtered(&conn, Some(1), Some(10)).unwrap().len(), 1);
-        assert_eq!(
-            ann::list_filtered(&conn, Some(1), Some(10)).unwrap().len(),
-            1
-        );
-        // Neither filter lists everything.
-        assert_eq!(list_filtered(&conn, None, None).unwrap().len(), 2);
-        assert_eq!(ann::list_filtered(&conn, None, None).unwrap().len(), 2);
+        let notes = |source_id: Option<&str>, project_id| {
+            let source_id = source_id.map(|id| GivenId(id.into()));
+            let list = NoteList {
+                source_id,
+                project_id,
+            };
+            list.rows(&conn).unwrap().len()
+        };
+        let anns = |source_id: Option<&str>, project_id| {
+            let source_id = source_id.map(|id| GivenId(id.into()));
+            let list = AnnotationList {
+                source_id,
+                project_id,
+            };
+            list.rows(&conn).unwrap().len()
+        };
+        let counts: [&dyn Fn(Option<&str>, Option<i64>) -> usize; 2] = [&notes, &anns];
+        for count in counts {
+            // Paper with no project filter spans library + every project.
+            assert_eq!(count(Some("arxiv:1"), None), 2);
+            // Paper + project narrows to that project on both.
+            assert_eq!(count(Some("arxiv:1"), Some(10)), 1);
+            // Neither filter lists everything; an unknown paper nothing.
+            assert_eq!(count(None, None), 2);
+            assert_eq!(count(Some("ghost"), None), 0);
+        }
     }
 }

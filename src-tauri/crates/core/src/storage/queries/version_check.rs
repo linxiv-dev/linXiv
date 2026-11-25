@@ -2,7 +2,7 @@
 //! PAPER_ROOTS root: LAST_CHECKED_AT + un-acknowledged NEW_VERSION flag). The
 //! poll pass itself lives in `service::version_monitor`; this module owns the SQL.
 
-use junc_opt::{FromRow, Insert, Select, Update};
+use junc_opt::{FromRow, Insert, Select};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -55,18 +55,6 @@ struct StaleRoots {
     limit: i64,
 }
 
-#[derive(Select)]
-#[table("VERSION_CHECK")]
-#[row(NewVersion)]
-#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
-#[join("PAPER", "PAPER.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
-#[filter("PAPER.VERSION = NEW_VERSION AND STATUS = 'active'")]
-#[order_by("LAST_CHECKED_AT DESC")]
-struct NewVersions {
-    #[limit]
-    limit: i64,
-}
-
 #[derive(Insert)]
 #[table("VERSION_CHECK")]
 #[set("LAST_CHECKED_AT", "datetime('now')")]
@@ -78,15 +66,6 @@ struct NewVersions {
 struct Check {
     source_fk: i64,
     new_version: Option<i64>,
-}
-
-#[derive(Update)]
-#[table("VERSION_CHECK")]
-#[set("NEW_VERSION", "NULL")]
-#[filter("NEW_VERSION IS NOT NULL")]
-struct Acknowledged {
-    #[key]
-    source_fk: i64,
 }
 
 /// The stalest `limit` active roots in the `prefixes` namespaces: never-checked
@@ -115,20 +94,12 @@ pub fn record_check(conn: &Connection, source_fk: i64, new_version: Option<i64>)
     Ok(())
 }
 
-/// Papers with an un-acknowledged newly-found version (the badge/list surface).
-pub fn list_new_versions(conn: &Connection) -> Result<Vec<NewVersion>> {
-    NewVersions { limit: 100 }.rows(conn)
-}
-
-/// Clear the new-version flag for one root (user dismissed / viewed it).
-/// Returns false when there was nothing to clear.
-pub fn ack(conn: &Connection, source_fk: i64) -> Result<bool> {
-    Ok(Acknowledged { source_fk }.execute(conn)? > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::paper::GivenId;
+    use crate::service::version_monitor::VersionAck;
+    use crate::service::version_monitor::VersionNew;
     use crate::storage::{self, db};
     use rusqlite::params;
 
@@ -157,6 +128,13 @@ mod tests {
             .into_iter()
             .map(|c| c.source_id)
             .collect()
+    }
+
+    fn ack(conn: &Connection, source_fk: i64) -> Result<bool> {
+        let root = "SELECT SOURCE_ID FROM PAPER_ROOTS WHERE SOURCE_FK = ?1";
+        let source_id = conn.query_row(root, [source_fk], |r| r.get(0));
+        let source_id = GivenId(source_id.unwrap_or_default());
+        Ok(VersionAck { source_id }.execute(conn)? > 0)
     }
 
     /// The `GLOB 'arxiv:*'` filter is an ANCHORED, CASE-SENSITIVE prefix match —
@@ -359,7 +337,7 @@ mod tests {
         )
         .unwrap();
 
-        let got = list_new_versions(&conn).unwrap();
+        let got = VersionNew { limit: 100 }.rows(&conn).unwrap();
         assert_eq!(
             got.iter().map(|n| n.source_id.as_str()).collect::<Vec<_>>(),
             vec!["arxiv:b", "arxiv:a"],
@@ -386,7 +364,7 @@ mod tests {
         record_check(&conn, fk, Some(2)).unwrap();
         assert!(ack(&conn, fk).unwrap());
         assert!(!ack(&conn, fk).unwrap(), "second ack is a no-op");
-        assert!(list_new_versions(&conn).unwrap().is_empty());
+        assert!(VersionNew { limit: 100 }.rows(&conn).unwrap().is_empty());
         assert!(!ack(&conn, 9999).unwrap(), "unknown root");
     }
 

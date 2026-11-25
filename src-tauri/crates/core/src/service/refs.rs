@@ -141,7 +141,7 @@ fn resolve_one(conn: &Connection, r: &str) -> Result<RefResolution> {
 /// Paste it into notes; check it later with `ref resolve`.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/papers/{source_id}/ref", noun = paper, verb = r#ref, run = get_ref, remote = Read)]
+#[op(GET "/api/papers/{source_id}/ref", noun = paper, verb = r#ref, run = paper_ref(conn, &p.source_id, p.version), remote = Read)]
 pub struct PaperRefGet {
     /// Paper source id (e.g. "arxiv:2204.12985").
     #[serde(alias = "paper_id")]
@@ -152,23 +152,15 @@ pub struct PaperRefGet {
     pub version: Option<i64>,
 }
 
-fn get_ref(conn: &Connection, p: &PaperRefGet) -> Result<PaperRefOut> {
-    paper_ref(conn, &p.source_id, p.version)
-}
-
 /// Verify citation refs: each is current, stale (newer version stored), unknown or malformed.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/refs/resolve", verb = resolve, run = resolve, remote = Read,
+#[op(GET "/api/refs/resolve", verb = resolve, run = resolve_refs(conn, &p.refs), remote = Read,
      alias(mcp = resolve_refs))]
 pub struct RefResolve {
     /// Handles `linxiv://paper/{source_fk}?v={version}`, comma-separated in a query.
     #[arg(required = true, num_args = 1..)]
     #[serde(deserialize_with = "comma_list")]
     pub refs: Vec<String>,
-}
-
-fn resolve(conn: &Connection, p: &RefResolve) -> Result<Vec<RefResolution>> {
-    resolve_refs(conn, &p.refs)
 }
 
 #[cfg(test)]

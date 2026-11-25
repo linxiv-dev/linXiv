@@ -515,7 +515,7 @@ pub fn repair_paper(
 mod tests {
     use super::super::testutil::{count, meta, seed};
     use super::super::*;
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::storage::{db::open_in_memory, init_db, query::DbStatement};
     use chrono::NaiveDate;
     use rusqlite::Connection;
 
@@ -634,15 +634,14 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        crate::storage::queries::author::update_author(
-            &conn,
-            alice_fk,
-            None,
-            None,
-            None,
-            Some("0000-7"),
-        )
-        .unwrap();
+        let edit = crate::service::author_ops::AuthorUpdate {
+            author_id: alice_fk,
+            full_name: None,
+            first_name: None,
+            last_name: None,
+            orcid: Some("0000-7".into()),
+        };
+        edit.execute(&conn).unwrap();
 
         // Re-save with both names respelled: old spellings become paperless.
         let mut m2 = meta("arxiv:X", 1);

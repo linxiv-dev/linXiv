@@ -3,14 +3,13 @@
 //! Callers must pass a connection from `storage::db::open`/`open_in_memory` —
 //! SOURCE_FK → PAPER_ROOTS ON DELETE CASCADE needs their foreign_keys PRAGMA.
 
-use chrono::Utc;
-use junc_opt::{Delete, Insert, Select, Update};
+use junc_opt::{Insert, Select};
 use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::AnnotationDetails;
-use crate::storage::db::timestamp_to_sql;
-use crate::storage::query::{DbCommand, DbStatement};
+use crate::storage::db::Now;
+use crate::storage::query::DbStatement;
 
 #[derive(Select)]
 #[table("ANNOTATION")]
@@ -21,13 +20,6 @@ struct AnnotationsOfPaper {
     source_fk: i64,
     all_projects: bool,
     project_fk: Option<i64>,
-}
-
-#[derive(Select)]
-#[table("ANNOTATION")]
-#[row(AnnotationDetails)]
-struct AnnotationById {
-    annotation_sk: i64,
 }
 
 #[derive(Select)]
@@ -46,31 +38,15 @@ struct AnnotationsOfProject {
 
 #[derive(Insert)]
 #[table("ANNOTATION")]
+#[set("CREATED_AT", ":now")]
+#[set("UPDATED_AT", ":now")]
 struct NewAnnotation<'a> {
     source_fk: i64,
     project_fk: Option<i64>,
     anchor: &'a str,
     comment: &'a str,
     annotation_uuid: &'a str,
-    created_at: &'a str,
-    updated_at: &'a str,
-}
-
-#[derive(Update)]
-#[dynamic]
-#[table("ANNOTATION")]
-struct ChangedAnnotation<'a> {
-    #[key]
-    annotation_sk: i64,
-    comment: &'a str,
-    anchor: Option<&'a str>,
-    updated_at: &'a str,
-}
-
-#[derive(Delete)]
-#[table("ANNOTATION")]
-struct DeletedAnnotation {
-    annotation_sk: i64,
+    now: Now,
 }
 
 #[derive(Select)]
@@ -100,11 +76,6 @@ pub fn get_annotations(
     .rows(conn)
 }
 
-/// Single annotation by ANNOTATION_SK, None if absent.
-pub fn get_annotation(conn: &Connection, annotation_sk: i64) -> Result<Option<AnnotationDetails>> {
-    AnnotationById { annotation_sk }.row(conn)
-}
-
 /// INSERT an annotation, returns the new ANNOTATION_SK. Both timestamps stamped now.
 /// `uuid` None generates a fresh v4; Some preserves an imported identity.
 pub fn create_annotation(
@@ -115,7 +86,6 @@ pub fn create_annotation(
     comment: &str,
     uuid: Option<&str>,
 ) -> Result<i64> {
-    let now = timestamp_to_sql(Utc::now().naive_utc());
     let uuid = uuid
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -125,32 +95,10 @@ pub fn create_annotation(
         anchor,
         comment,
         annotation_uuid: &uuid,
-        created_at: &now,
-        updated_at: &now,
+        now: Now,
     }
     .execute(conn)?;
     Ok(conn.last_insert_rowid())
-}
-
-/// Update the comment, and the anchor when given; false if no row matched.
-pub fn patch_annotation(
-    conn: &Connection,
-    annotation_sk: i64,
-    comment: &str,
-    anchor: Option<&str>,
-) -> Result<bool> {
-    let changed = ChangedAnnotation {
-        annotation_sk,
-        comment,
-        anchor,
-        updated_at: &timestamp_to_sql(Utc::now().naive_utc()),
-    };
-    Ok(changed.execute(conn)? > 0)
-}
-
-/// Hard-delete one annotation row; false if absent.
-pub fn delete_annotation(conn: &Connection, annotation_sk: i64) -> Result<bool> {
-    Ok(DeletedAnnotation { annotation_sk }.execute(conn)? > 0)
 }
 
 /// True if some annotation already has this UUID.
@@ -175,6 +123,27 @@ pub fn get_project_annotations(
 
 #[cfg(test)]
 mod tests {
+    use crate::service::annotation_ops::{AnnotationDelete, AnnotationGet, AnnotationUpdate};
+
+    fn get_annotation(conn: &Connection, annotation_id: i64) -> Result<Option<AnnotationDetails>> {
+        AnnotationGet { annotation_id }.row(conn)
+    }
+
+    fn patch_annotation(conn: &Connection, annotation_id: i64, comment: &str) -> Result<bool> {
+        let (comment, anchor) = (comment.into(), None);
+        let patch = AnnotationUpdate {
+            annotation_id,
+            comment,
+            anchor,
+            now: Now,
+        };
+        Ok(patch.row(conn)?.is_some())
+    }
+
+    fn delete_annotation(conn: &Connection, annotation_id: i64) -> Result<bool> {
+        Ok(AnnotationDelete { annotation_id }.row(conn)?.is_some())
+    }
+
     use super::*;
     use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
@@ -209,14 +178,14 @@ mod tests {
         assert!(got.created_at.is_some());
 
         // patch edits the comment.
-        assert!(patch_annotation(&conn, id, "edited", None).unwrap());
+        assert!(patch_annotation(&conn, id, "edited").unwrap());
         assert_eq!(
             get_annotation(&conn, id).unwrap().unwrap().comment,
             "edited"
         );
 
         // patch/delete of an absent row report false.
-        assert!(!patch_annotation(&conn, 999, "x", None).unwrap());
+        assert!(!patch_annotation(&conn, 999, "x").unwrap());
         assert!(!delete_annotation(&conn, 999).unwrap());
 
         assert!(delete_annotation(&conn, id).unwrap());

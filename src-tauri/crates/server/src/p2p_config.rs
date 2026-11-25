@@ -108,10 +108,8 @@ pub fn relay_setting() -> RelaySetting {
     let Ok(settings) = config::UserSettings::load() else {
         return RelaySetting::Default;
     };
-    let relay_only = settings
-        .get("p2p_relay_only")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let relay_only = settings.read("p2p_relay_only").unwrap_or(false);
+    let text = |key| settings.read(key).filter(|t: &String| !t.is_empty());
     let missing_or_default = || {
         if relay_only {
             RelaySetting::RequireCustomButMissing
@@ -119,19 +117,10 @@ pub fn relay_setting() -> RelaySetting {
             RelaySetting::Default
         }
     };
-    let Some(url) = settings
-        .get("p2p_relay_url")
-        .and_then(|v| v.as_str())
-        .filter(|u| !u.is_empty())
-    else {
+    let Some(url) = text("p2p_relay_url") else {
         return missing_or_default();
     };
-    let token = settings
-        .get("p2p_relay_auth_token")
-        .and_then(|v| v.as_str())
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
-    match linxiv_share::CustomRelay::parse(url, token) {
+    match linxiv_share::CustomRelay::parse(&url, text("p2p_relay_auth_token")) {
         Ok(relay) => RelaySetting::Custom(relay),
         Err(e) => {
             eprintln!("warning: invalid p2p_relay_url {url:?}: {e}");

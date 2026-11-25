@@ -9,19 +9,15 @@ mod roots;
 mod trash;
 mod write;
 
-pub use fts::{
-    full_text_backfill_candidates, full_text_backfill_count, get_full_text, has_full_text,
-    set_full_text,
-};
+pub use fts::{get_full_text, has_full_text, set_full_text};
 pub use merge::{merge_paper_roots, merge_plan, MergePlan, MergeStats, VersionAction};
 pub use pdf::{
     mark_pdf_saved, pdf_path_for_source, pdf_path_for_version, set_has_pdf, set_pdf_path,
 };
 pub use read::{
-    existing_source_ids, find_doi_version_candidates, get_all_versions, get_categories, get_paper,
-    get_paper_by_id, get_papers_by_json_tag, get_papers_by_source_fks, list_papers,
-    list_papers_sorted, list_pdf_papers, paper_counts, version_meta, DoiVersionCandidate,
-    PaperSort, PaperVersionMeta,
+    existing_source_ids, find_doi_version_candidates, get_all_versions, get_paper, get_paper_by_id,
+    get_papers_by_json_tag, get_papers_by_source_fks, list_papers, list_papers_sorted,
+    paper_counts, version_meta, DoiVersionCandidate, PaperSort, PaperVersionMeta,
 };
 pub use roots::{
     active_source_fks, ensure_paper_root, get_paper_root, get_source_id, source_fks_by_id,

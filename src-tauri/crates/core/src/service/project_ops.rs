@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use clap::Args;
+use junc_opt::{FromRow, Select, Update};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,10 +13,12 @@ use crate::error::{CoreError, Result};
 use crate::models::{ProjectIn, ProjectOut, ProjectUpdateIn, Status};
 use crate::op::{register_op, Op};
 use crate::service::paper as svc_paper;
-use crate::service::project::{self as svc, PaperMembershipReceipt, Project, Projects};
+use crate::service::project::{self as svc};
 use crate::service::tag::clean_tags;
 use crate::service::trash::RestoredProject;
+use crate::storage::db::Now;
 use crate::storage::queries::project as pq;
+use crate::storage::query::DbStatement;
 
 /// `--status` parser: `Status: FromStr` owns the message.
 fn status_arg(s: &str) -> Result<Status> {
@@ -41,49 +44,34 @@ fn parse_color(hex: &str) -> Result<Option<i32>> {
         .map_err(|_| CoreError::Validation("Invalid color_hex".into()))
 }
 
-fn by_id(project_id: i64) -> Project {
-    Project {
-        project_fk: Some(project_id),
-    }
-}
-
 fn out(conn: &Connection, project_id: i64) -> Result<ProjectOut> {
-    svc::to_out(conn, svc::get_required(conn, project_id)?)
+    let found = ProjectGet { project_id }.row(conn)?;
+    found.ok_or(CoreError::ProjectNotFound(project_id))
 }
 
 /// List projects; no status lists active and archived.
 // Differs by design: a bare array (weblx reads it).
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/projects", run = list, remote = Read, alias(mcp = list_projects))]
+#[op(GET "/api/projects", remote = Read, alias(mcp = list_projects))]
+#[table("PROJECT")]
+#[row(ProjectOut)]
+#[filter("CASE WHEN :status IS NULL THEN STATUS <> 'deleted' ELSE STATUS = :status END")]
 pub struct ProjectList {
     /// active, archived, or deleted
     #[arg(long, value_parser = status_arg)]
     pub status: Option<Status>,
 }
 
-pub fn list(conn: &Connection, p: &ProjectList) -> Result<Vec<ProjectOut>> {
-    let mut projects = svc::get_many(
-        conn,
-        &Projects {
-            status: p.status,
-            ..Default::default()
-        },
-    )?;
-    projects.retain(|d| d.id.is_some() && (p.status.is_some() || d.status != Status::Deleted));
-    svc::to_out_many(conn, projects)
-}
-
 /// Get one project by id.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/projects/{project_id}", run = get, remote = Read, alias(mcp = get_project))]
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/projects/{project_id}", remote = Read, alias(mcp = get_project))]
+#[table("PROJECT")]
+#[row(ProjectOut)]
 pub struct ProjectGet {
     /// Numeric project id.
+    #[column("PROJECT_FK")]
     pub project_id: i64,
-}
-
-pub fn get(conn: &Connection, p: &ProjectGet) -> Result<ProjectOut> {
-    out(conn, p.project_id)
 }
 
 /// Create a project; returns the stored row.
@@ -160,76 +148,89 @@ pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
 }
 
 /// [`ProjectDelete`] reply.
-#[derive(Debug, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("PROJECT")]
 pub struct DeletedProject {
+    #[column("PROJECT_FK")]
     pub deleted_project_id: i64,
     /// Old name of `deleted_project_id`, kept for one release.
     #[ts(skip)]
+    #[column("PROJECT_FK")]
     pub deleted: i64,
 }
 
 /// Soft-delete a project (moves it to the trash).
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/projects/{project_id}", run = delete, remote = Write,
+#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/projects/{project_id}", remote = Write,
      alias(mcp = delete_project))]
+#[table("PROJECT")]
+#[row(DeletedProject)]
+#[set("STATUS", "'deleted'")]
+#[set("UPDATED_AT", ":now")]
+#[set("ARCHIVED_AT", ":now")]
 pub struct ProjectDelete {
     /// Numeric project id.
+    #[key]
+    #[column("PROJECT_FK")]
     pub project_id: i64,
-}
-
-pub fn delete(conn: &Connection, p: &ProjectDelete) -> Result<DeletedProject> {
-    svc::require(conn, p.project_id)?;
-    svc::delete(conn, &by_id(p.project_id))?;
-    Ok(DeletedProject {
-        deleted_project_id: p.project_id,
-        deleted: p.project_id,
-    })
+    #[arg(skip)]
+    #[serde(skip)]
+    pub now: Now,
 }
 
 /// [`ProjectArchive`] reply.
-#[derive(Debug, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("PROJECT")]
 pub struct ArchivedProject {
+    #[column("PROJECT_FK")]
     pub archived_project_id: i64,
 }
 
 /// Archive a project (read-only, still listed).
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/archive", verb = archive, run = archive, remote = Write,
+#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/projects/{project_id}/archive", verb = archive, remote = Write,
      alias(mcp = archive_project))]
+#[table("PROJECT")]
+#[row(ArchivedProject)]
+#[set("STATUS", "'archived'")]
+#[set("UPDATED_AT", ":now")]
+#[set("ARCHIVED_AT", ":now")]
 pub struct ProjectArchive {
     /// Numeric project id.
+    #[key]
+    #[column("PROJECT_FK")]
     pub project_id: i64,
-}
-
-pub fn archive(conn: &Connection, p: &ProjectArchive) -> Result<ArchivedProject> {
-    svc::require(conn, p.project_id)?;
-    svc::archive(conn, &by_id(p.project_id))?;
-    Ok(ArchivedProject {
-        archived_project_id: p.project_id,
-    })
+    #[arg(skip)]
+    #[serde(skip)]
+    pub now: Now,
 }
 
 /// Restore an archived or deleted project to active.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/restore", verb = restore, run = restore, remote = Write,
+#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/projects/{project_id}/restore", verb = restore, remote = Write,
      alias(mcp = restore_project))]
+#[table("PROJECT")]
+#[row(RestoredProject)]
+#[set("STATUS", "'active'")]
+#[set("UPDATED_AT", ":now")]
+#[set("ARCHIVED_AT", "NULL")]
 pub struct ProjectRestore {
     /// Numeric project id.
+    #[key]
+    #[column("PROJECT_FK")]
     pub project_id: i64,
-}
-
-pub fn restore(conn: &Connection, p: &ProjectRestore) -> Result<RestoredProject> {
-    svc::require(conn, p.project_id)?;
-    svc::restore(conn, &by_id(p.project_id))?;
-    Ok(RestoredProject {
-        ok: true,
-        restored_project_id: p.project_id,
-    })
+    #[arg(skip)]
+    #[serde(skip)]
+    pub now: Now,
 }
 
 /// Add a paper to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/papers", verb = add_paper, run = add_paper,
+#[op(POST "/api/projects/{project_id}/papers", verb = add_paper, run = svc::add_paper(
+         conn,
+         p.project_id,
+         &svc_paper::canonical_source_id(conn, &p.source_id),
+     ),
      remote = Write, alias(mcp = add_paper_to_project))]
 pub struct ProjectAddPaper {
     /// Numeric project id.
@@ -237,11 +238,6 @@ pub struct ProjectAddPaper {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
     pub source_id: String,
-}
-
-pub fn add_paper(conn: &Connection, p: &ProjectAddPaper) -> Result<PaperMembershipReceipt> {
-    let sid = svc_paper::canonical_source_id(conn, &p.source_id);
-    svc::add_paper(conn, p.project_id, &sid)
 }
 
 /// [`ProjectAddPapers`] reply: partial success, unknown ids land in `failed`.
@@ -293,18 +289,17 @@ pub fn add_papers(conn: &Connection, p: &ProjectAddPapers) -> Result<AddedPapers
 /// Remove a paper from a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/papers/{source_id}", verb = remove_paper,
-     run = remove_paper, remote = Write, alias(mcp = remove_paper_from_project))]
+     run = svc::remove_paper(
+         conn,
+         p.project_id,
+         &svc_paper::canonical_source_id(conn, &p.source_id),
+     ), remote = Write, alias(mcp = remove_paper_from_project))]
 pub struct ProjectRemovePaper {
     /// Numeric project id.
     pub project_id: i64,
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
     pub source_id: String,
-}
-
-pub fn remove_paper(conn: &Connection, p: &ProjectRemovePaper) -> Result<PaperMembershipReceipt> {
-    let sid = svc_paper::canonical_source_id(conn, &p.source_id);
-    svc::remove_paper(conn, p.project_id, &sid)
 }
 
 /// A project's tags, after any change.
@@ -317,23 +312,22 @@ pub struct ProjectTags {
 /// List a project's tags.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/projects/{project_id}/tags", noun = tag, verb = list_project,
-     run = project_tags, remote = Read, alias(mcp = get_project_tags))]
+     run = Ok(ProjectTags {
+         project_id: p.project_id,
+         tags: out(conn, p.project_id)?.project_tags,
+     }), remote = Read, alias(mcp = get_project_tags))]
 pub struct ProjectTagList {
     /// Numeric project id.
     pub project_id: i64,
 }
 
-pub fn project_tags(conn: &Connection, p: &ProjectTagList) -> Result<ProjectTags> {
-    Ok(ProjectTags {
-        project_id: p.project_id,
-        tags: svc::get_required(conn, p.project_id)?.project_tags,
-    })
-}
-
 /// Add tags to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/tags", noun = tag, verb = add_project,
-     run = add_project_tags, remote = Write, alias(mcp = add_tags_to_project))]
+     run = Ok(ProjectTags {
+         project_id: p.project_id,
+         tags: svc::add_project_tags(conn, p.project_id, &clean_tags(&p.tags)?)?,
+     }), remote = Write, alias(mcp = add_tags_to_project))]
 pub struct ProjectTagAdd {
     /// Numeric project id.
     pub project_id: i64,
@@ -342,30 +336,17 @@ pub struct ProjectTagAdd {
     pub tags: Vec<String>,
 }
 
-pub fn add_project_tags(conn: &mut Connection, p: &ProjectTagAdd) -> Result<ProjectTags> {
-    let tags = svc::add_project_tags(conn, p.project_id, &clean_tags(&p.tags)?)?;
-    Ok(ProjectTags {
-        project_id: p.project_id,
-        tags,
-    })
-}
-
 /// Remove tags from a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/tags", noun = tag, verb = remove_project,
-     run = remove_project_tags, remote = Write, alias(mcp = remove_tags_from_project))]
+     run = Ok(ProjectTags {
+         project_id: p.project_id,
+         tags: svc::remove_project_tags(conn, p.project_id, &clean_tags(&p.tags)?)?,
+     }), remote = Write, alias(mcp = remove_tags_from_project))]
 pub struct ProjectTagRemove {
     /// Numeric project id.
     pub project_id: i64,
     /// Tag labels.
     #[arg(required = true, num_args = 1..)]
     pub tags: Vec<String>,
-}
-
-pub fn remove_project_tags(conn: &mut Connection, p: &ProjectTagRemove) -> Result<ProjectTags> {
-    let tags = svc::remove_project_tags(conn, p.project_id, &clean_tags(&p.tags)?)?;
-    Ok(ProjectTags {
-        project_id: p.project_id,
-        tags,
-    })
 }

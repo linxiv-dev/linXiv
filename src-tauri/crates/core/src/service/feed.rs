@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
 use rusqlite::Connection;
+use serde::Deserialize;
 use serde_json::Value;
 
+use crate::sources::reply::{Each, Lenient};
+
 use crate::error::{CoreError, Result};
-use crate::service::feed_ops::FeedRuleList;
+use crate::service::feed_ops::{FeedRuleCreate, FeedRuleList};
 use crate::sources::{feed as src_feed, pdf_link, stored_id};
 use crate::storage::queries::paper;
 use crate::storage::queries::rss;
@@ -110,7 +113,8 @@ pub struct FeedResponse {
     pub saved_arxiv_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS, junc_opt::FromRow)]
+#[table("RSS_FILTER_RULE")]
 pub struct CreatedFeedRule {
     pub rule_id: i64,
 }
@@ -159,14 +163,26 @@ fn read_old_key(entry: &mut Value) {
     entry.insert("source_id".into(), source_id);
 }
 
-fn source_id(entry: &Value) -> Option<&str> {
-    entry.get("source_id").and_then(|id| id.as_str())
+/// What the page reads of a cached entry, which it serves as it is.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Cached {
+    title: Lenient<String>,
+    summary: Lenient<String>,
+    authors: Each<String>,
+    /// Stored id + version, when its link was a source's.
+    source_id: Lenient<String>,
+    version: Lenient<i64>,
 }
 
-/// Stored id + version of a cached entry, when its link was a source's.
-fn entry_identity(entry: &Value) -> (Option<String>, Option<i64>) {
-    let version = entry.get("version").and_then(|v| v.as_i64());
-    (source_id(entry).map(String::from), version)
+impl Cached {
+    fn of(entry: &Value) -> Self {
+        Self::deserialize(entry).unwrap_or_default()
+    }
+
+    fn version(&self) -> Option<(&str, i64)> {
+        Some((self.source_id.as_deref()?, (*self.version)?))
+    }
 }
 
 /// Async phase: fetch the feed over the network and reduce it to cache rows.
@@ -220,8 +236,9 @@ pub fn read_page(conn: &mut Connection, url: &str, retention_days: i64) -> Resul
 
 /// Computed on read: not part of what the cache holds.
 fn add_pdf_url(entry: &mut Value) {
-    let (source_id, version) = entry_identity(entry);
-    let link = source_id.zip(version).and_then(|(id, v)| pdf_link(&id, v));
+    let link = Cached::of(entry)
+        .version()
+        .and_then(|(id, v)| pdf_link(id, v));
     if let Some(entry) = entry.as_object_mut() {
         entry.insert("pdf_url".into(), link.into());
     }
@@ -244,49 +261,41 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
     let rules = rss::compile_rules(FeedRuleList {}.rows(&tx).unwrap_or_default());
 
     entries.retain(|entry| {
-        let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("");
-        let summary = entry.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-        let authors = entry
-            .get("authors")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let (source_id, version) = entry_identity(entry);
-
-        if source_id.as_ref().is_some_and(|sid| blocked.contains(sid)) {
+        let e = Cached::of(entry);
+        let title = e.title.as_deref().unwrap_or_default();
+        let summary = e.summary.as_deref().unwrap_or_default();
+        let authors: Vec<&str> = e.authors.each().map(String::as_str).collect();
+        if e.source_id
+            .as_ref()
+            .is_some_and(|sid| blocked.contains(sid))
+        {
             return false;
         }
-        if let (Some(sid), Some(v)) = (&source_id, version) {
-            if dismissed_versions.contains(&(sid.clone(), v)) {
+        if let Some((sid, v)) = e.version() {
+            if dismissed_versions.contains(&(sid.to_string(), v)) {
                 return false;
             }
         }
-        !rss::is_hidden(&rules, title, summary, &authors)
+        !rss::is_hidden(&rules, title, summary, &authors.join(", "))
     });
     // Truncate after filtering, not before, so hidden entries don't eat
     // into the 200 the client gets to see.
     entries.truncate(200);
 
     // Record each survivor as seen, separately from the (pure) filter above.
-    for entry in entries.iter() {
-        let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("");
-        let (source_id, version) = entry_identity(entry);
-        if let (Some(sid), Some(v)) = (&source_id, version) {
+    let survivors: Vec<Cached> = entries.iter().map(Cached::of).collect();
+    for e in &survivors {
+        let title = e.title.as_deref().unwrap_or_default();
+        if let Some((sid, v)) = e.version() {
             if let Err(e) = rss::upsert_seen(&tx, sid, v, title) {
                 eprintln!("[linxiv] feed upsert_seen failed: source_id={sid}, error={e}");
             }
         }
     }
 
-    let source_ids: Vec<String> = entries
-        .iter()
-        .filter_map(source_id)
-        .map(String::from)
+    let source_ids: Vec<String> = survivors
+        .into_iter()
+        .filter_map(|e| e.source_id.0)
         .collect();
     let stored: std::collections::HashSet<String> =
         match paper::existing_source_ids(&tx, &source_ids) {
@@ -316,23 +325,19 @@ pub fn dismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Re
     rss::dismiss(conn, &stored_id(id), version, permanent)
 }
 
+/// The rule's keywords can't be blank.
+pub fn create_rule(conn: &Connection, rule: &FeedRuleCreate) -> Result<CreatedFeedRule> {
+    if rule.keywords.trim().is_empty() {
+        return Err(CoreError::Validation("keywords is required".into()));
+    }
+    Ok(rule
+        .row(conn)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?)
+}
+
 /// Undo a `dismiss` made with the same arguments.
 pub fn undismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Result<()> {
     rss::undismiss(conn, &stored_id(id), version, permanent)
-}
-
-/// Create an auto-filter rule. Field/action validity is the type's job
-/// (deserialization rejects unknown variants); only keywords needs checking.
-pub fn create_rule(
-    conn: &Connection,
-    field: FilterField,
-    keywords: &str,
-    action: FilterAction,
-) -> Result<i64> {
-    if keywords.trim().is_empty() {
-        return Err(CoreError::Validation("keywords is required".into()));
-    }
-    rss::create_rule(conn, field, keywords, action)
 }
 
 #[cfg(test)]
@@ -503,11 +508,16 @@ mod tests {
     #[test]
     fn create_rule_requires_keywords() {
         let mut c = conn();
+        let rule = |keywords: &str| FeedRuleCreate {
+            field: FilterField::Title,
+            keywords: keywords.into(),
+            action: FilterAction::Deny,
+        };
         assert!(matches!(
-            create_rule(&c, FilterField::Title, "  ", FilterAction::Deny),
+            create_rule(&c, &rule("  ")),
             Err(CoreError::Validation(_))
         ));
-        let id = create_rule(&c, FilterField::Title, "llm", FilterAction::Deny).unwrap();
+        let id = create_rule(&c, &rule("llm")).unwrap().rule_id;
         let mut delete = || match FeedRuleDelete::run(FeedRuleDelete { rule_id: id }) {
             Job::Db(run) => run(&mut c),
             Job::Host(_) => unreachable!(),

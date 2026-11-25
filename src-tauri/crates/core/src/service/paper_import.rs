@@ -201,28 +201,6 @@ pub fn commit_import_pdf(
     )
 }
 
-/// Both phases against one directly-held connection (the CLI's shape — no mutex
-/// to keep the await out of).
-pub async fn import_pdf_default(
-    conn: &mut Connection,
-    pdf_dir: &Path,
-    content: &[u8],
-    project_id: Option<i64>,
-    max_total_bytes: u64,
-    data_dir: &Path,
-) -> Result<PaperImportResult> {
-    precheck_import_pdf(conn, project_id)?;
-    let resolved = resolve_import_pdf(pdf_dir, content, max_total_bytes, data_dir).await?;
-    commit_import_pdf(
-        conn,
-        pdf_dir,
-        content,
-        project_id,
-        max_total_bytes,
-        resolved,
-    )
-}
-
 /// `POST /api/papers/import/bibtex` receipt; all three surfaces emit it.
 /// Counts DISTINCT roots, not input entries — `saved_count == source_ids.len()`.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
@@ -814,25 +792,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_pdf_default_uses_real_resolver_and_mints_local_root() {
+    async fn import_pdf_uses_real_resolver_and_mints_local_root() {
         // Wiring: resolve first (an empty but parseable PDF yields no arXiv/DOI/
         // title, so enrichment makes no network call), then mint a local:<sha>.
         let mut conn = db();
         let dir = tempdir().unwrap();
         let data_dir = tempdir().unwrap();
-        let res = import_pdf_default(
-            &mut conn,
-            dir.path(),
-            b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+        let content = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
               2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
               3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>endobj\n\
-              trailer<</Root 1 0 R>>\n%%EOF\n",
-            None,
-            NO_LIMIT,
-            data_dir.path(),
-        )
-        .await
-        .unwrap();
+              trailer<</Root 1 0 R>>\n%%EOF\n";
+        precheck_import_pdf(&conn, None).unwrap();
+        let resolved = resolve_import_pdf(dir.path(), content, NO_LIMIT, data_dir.path());
+        let resolved = resolved.await.unwrap();
+        let res =
+            commit_import_pdf(&mut conn, dir.path(), content, None, NO_LIMIT, resolved).unwrap();
         assert!(res.source_id.starts_with("local:"));
         let p = paper::get(&conn, &paper::PaperRef::source(res.source_id.clone()))
             .unwrap()

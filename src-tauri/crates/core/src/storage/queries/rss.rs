@@ -12,7 +12,7 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::error::Result;
-use crate::storage::db::{enum_from_sql, EnumSql};
+use crate::storage::db::enum_from_sql;
 use crate::storage::query::DbStatement;
 
 #[derive(Insert)]
@@ -94,14 +94,6 @@ struct CachedEntries<'a> {
     days: i64,
     #[limit]
     limit: i64,
-}
-
-#[derive(Insert)]
-#[table("RSS_FILTER_RULE")]
-struct NewRule<'a> {
-    field: EnumSql<FilterField>,
-    keywords: &'a str,
-    action: EnumSql<FilterAction>,
 }
 
 #[derive(Update)]
@@ -356,21 +348,6 @@ pub struct FilterRule {
     #[from_sql(enum_from_sql)]
     pub action: FilterAction,
     pub enabled: bool,
-}
-
-pub fn create_rule(
-    conn: &Connection,
-    field: FilterField,
-    keywords: &str,
-    action: FilterAction,
-) -> Result<i64> {
-    NewRule {
-        field: EnumSql(field),
-        keywords,
-        action: EnumSql(action),
-    }
-    .execute(conn)?;
-    Ok(conn.last_insert_rowid())
 }
 
 fn field_value<'a>(
@@ -697,7 +674,12 @@ mod tests {
     #[test]
     fn rule_crud_round_trips() {
         let c = conn();
-        let id = create_rule(&c, FilterField::Title, "quantum", FilterAction::Deny).unwrap();
+        let rule = crate::service::feed_ops::FeedRuleCreate {
+            field: FilterField::Title,
+            keywords: "quantum".into(),
+            action: FilterAction::Deny,
+        };
+        let id = rule.row(&c).unwrap().unwrap().rule_id;
         let rules = FeedRuleList {}.rows(&c).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].rule_id, id);

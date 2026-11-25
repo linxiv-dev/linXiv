@@ -464,20 +464,13 @@ pub fn merge_paper_roots(
         // durably hold source_id strings with no FK: rewrite the loser's id to
         // the winner's so the mark survives the merge instead of dangling.
         if let Some(json) = SavedIds.scalar::<String>(tx)? {
-            if let Ok(serde_json::Value::Array(ids)) = serde_json::from_str(&json) {
-                let mut out: Vec<serde_json::Value> = Vec::with_capacity(ids.len());
-                for v in ids {
-                    let mapped = match v.as_str() {
-                        Some(s) if s == plan.loser_id => {
-                            serde_json::Value::String(plan.winner_id.clone())
-                        }
-                        _ => v,
-                    };
-                    if !out.contains(&mapped) {
-                        out.push(mapped);
-                    }
+            if let Ok(mut ids) = serde_json::from_str::<Vec<String>>(&json) {
+                let mut seen = std::collections::HashSet::new();
+                for id in ids.iter_mut().filter(|id| **id == plan.loser_id) {
+                    id.clone_from(&plan.winner_id);
                 }
-                let saved_ids_json = serde_json::Value::Array(out).to_string();
+                ids.retain(|id| seen.insert(id.clone()));
+                let saved_ids_json = serde_json::to_string(&ids)?;
                 NewSavedIds { saved_ids_json }.execute(tx)?;
             }
         }

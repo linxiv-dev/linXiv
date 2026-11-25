@@ -14,7 +14,7 @@ use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::op::{register_op, Host, Op};
+use crate::op::{register_op, Op};
 use crate::service::export_import::valid_share_id;
 use crate::service::history::{self, journal_dir, project_doc_id, LIBRARY_DOC};
 use crate::service::members::{self, Member};
@@ -26,71 +26,49 @@ use crate::share_doc::{
 
 /// This device's journal actor; the GUI asks its own node, never a remote one.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/history/actor", verb = actor, remote = Read, run = actor)]
+#[op(GET "/api/history/actor", verb = actor, remote = Read, run = Ok(DeviceActor { actor: device_actor_hex(&config::data_dir()) }))]
 pub struct HistoryActor {}
-
-async fn actor(_: Host, _: HistoryActor) -> Result<DeviceActor> {
-    Ok(DeviceActor {
-        actor: device_actor_hex(&config::data_dir()),
-    })
-}
 
 /// Change log of the library journal.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/history/library", verb = library, remote = Read, run = library)]
+#[op(GET "/api/history/library", verb = library, remote = Read, run = timeline(&journal_dir(), LIBRARY_DOC))]
 pub struct HistoryLibrary {}
-
-async fn library(_: Host, _: HistoryLibrary) -> Result<Timeline> {
-    timeline(&journal_dir(), LIBRARY_DOC)
-}
 
 /// What one library change did.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/history/library/diff", verb = library_diff, remote = Read, run = library_diff)]
+#[op(GET "/api/history/library/diff", verb = library_diff, remote = Read, run = host.blocking(move |c| diff_at(c, &journal_dir(), LIBRARY_DOC, &p.at)).await)]
 pub struct HistoryLibraryDiff {
     /// Change hash.
     #[arg(long)]
     pub at: String,
 }
 
-async fn library_diff(host: Host, p: HistoryLibraryDiff) -> Result<HistoryDiff> {
-    let dir = journal_dir();
-    host.blocking(move |c| diff_at(c, &dir, LIBRARY_DOC, &p.at))
-        .await
-}
-
 /// Restore the library to its state as of one change.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/history/library/restore", verb = library_restore, remote = Write,
-     run = library_restore)]
+     run = host
+         .blocking(move |c| history::restore_library(c, &journal_dir(), &p.to))
+         .await
+         .map(RestoredToChange::from))]
 pub struct HistoryLibraryRestore {
     /// Change hash to restore to (state as of that change, inclusive).
     #[arg(long)]
     pub to: String,
 }
 
-async fn library_restore(host: Host, p: HistoryLibraryRestore) -> Result<RestoredToChange> {
-    let dir = journal_dir();
-    host.blocking(move |c| history::restore_library(c, &dir, &p.to))
-        .await
-        .map(Into::into)
-}
-
 /// Change log of one project's journal.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/history/project/{project_id}", verb = project, remote = Read, run = project)]
+#[op(GET "/api/history/project/{project_id}", verb = project, remote = Read, run = timeline(&journal_dir(), &project_doc_id(p.project_id)))]
 pub struct HistoryProject {
     pub project_id: i64,
-}
-
-async fn project(_: Host, p: HistoryProject) -> Result<Timeline> {
-    timeline(&journal_dir(), &project_doc_id(p.project_id))
 }
 
 /// What one project change did.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/project/{project_id}/diff", verb = project_diff, remote = Read,
-     run = project_diff)]
+     run = host
+         .blocking(move |c| diff_at(c, &journal_dir(), &project_doc_id(p.project_id), &p.at))
+         .await)]
 pub struct HistoryProjectDiff {
     pub project_id: i64,
     /// Change hash.
@@ -98,17 +76,13 @@ pub struct HistoryProjectDiff {
     pub at: String,
 }
 
-async fn project_diff(host: Host, p: HistoryProjectDiff) -> Result<HistoryDiff> {
-    let dir = journal_dir();
-    let doc_id = project_doc_id(p.project_id);
-    host.blocking(move |c| diff_at(c, &dir, &doc_id, &p.at))
-        .await
-}
-
 /// Restore a project to its state as of one change.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/history/project/{project_id}/restore", verb = project_restore,
-     remote = Write, run = project_restore)]
+     remote = Write, run = host
+         .blocking(move |c| history::restore_project(c, &journal_dir(), p.project_id, &p.to))
+         .await
+         .map(RestoredToChange::from))]
 pub struct HistoryProjectRestore {
     pub project_id: i64,
     /// Change hash to restore to (state as of that change, inclusive).
@@ -116,39 +90,24 @@ pub struct HistoryProjectRestore {
     pub to: String,
 }
 
-async fn project_restore(host: Host, p: HistoryProjectRestore) -> Result<RestoredToChange> {
-    let dir = journal_dir();
-    host.blocking(move |c| history::restore_project(c, &dir, p.project_id, &p.to))
-        .await
-        .map(Into::into)
-}
-
 /// Change log of one share's doc.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/history/share/{share_id}", verb = share, remote = Read, run = share)]
+#[op(GET "/api/history/share/{share_id}", verb = share, remote = Read, run = timeline(&share_doc_dir(&p.share_id)?, &p.share_id))]
 pub struct HistoryShare {
     pub share_id: String,
-}
-
-async fn share(_: Host, p: HistoryShare) -> Result<Timeline> {
-    timeline(&share_doc_dir(&p.share_id)?, &p.share_id)
 }
 
 /// What one change to a share's doc did.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/history/share/{share_id}/diff", verb = share_diff, remote = Read,
-     run = share_diff)]
+     run = host
+         .blocking(move |c| diff_at(c, &share_doc_dir(&p.share_id)?, &p.share_id, &p.at))
+         .await)]
 pub struct HistoryShareDiff {
     pub share_id: String,
     /// Change hash.
     #[arg(long)]
     pub at: String,
-}
-
-async fn share_diff(host: Host, p: HistoryShareDiff) -> Result<HistoryDiff> {
-    let dir = share_doc_dir(&p.share_id)?;
-    host.blocking(move |c| diff_at(c, &dir, &p.share_id, &p.at))
-        .await
 }
 
 /// `GET /api/history/actor`: this device's journal actor (None before init).

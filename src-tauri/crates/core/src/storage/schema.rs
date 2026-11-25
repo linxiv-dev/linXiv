@@ -44,6 +44,7 @@ const TABLE_DDL: &[&str] = &[
 // migrations, so on a legacy DB run_migrations MUST precede this — see init_db.
 const VIEW_DDL: &[&str] = &[
     include_str!("../../schema/views/author_paper_counts.sql"),
+    include_str!("../../schema/views/visible_tags.sql"),
     include_str!("../../schema/views/papers.sql"),
     // After papers.sql: paper_index_text selects from `papers`. Carries the
     // papers_fts sync triggers, which read it — see the file header for why
@@ -323,7 +324,8 @@ mod tests {
                 "deleted_papers",
                 "latest_papers",
                 "paper_index_text",
-                "papers"
+                "papers",
+                "visible_tags"
             ]
         );
     }

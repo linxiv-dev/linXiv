@@ -3887,8 +3887,11 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rusqlite",
+ "schemars 1.2.1",
  "sea-query",
+ "serde",
  "syn 2.0.117",
+ "ts-rs",
 ]
 
 [[package]]
@@ -5862,6 +5865,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2474bd2e5029e7ccb6abb2ba48cf2383a333851dedf495901544281590c7da7f"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]

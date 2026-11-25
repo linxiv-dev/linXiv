@@ -9,12 +9,14 @@
 
 use chrono::{NaiveDate, NaiveDateTime};
 use junc_opt::FromRow;
+use rusqlite::types::{FromSqlResult, ValueRef};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::storage::db::{
-    color_from_sql, date_from_sql, enum_from_sql, list_from_sql, or_default, timestamp_from_sql,
+    color_from_sql, count_from_sql, date_from_sql, enum_from_sql, list_from_sql, or_default,
+    timestamp_from_sql,
 };
 
 // ---------------------------------------------------------------------------
@@ -53,6 +55,14 @@ pub fn local_source_id(hash: &str) -> String {
 /// mid-string), else return the id unchanged.
 pub fn strip_provider_prefix<'a>(source_id: &'a str, prefix: &str) -> &'a str {
     source_id.strip_prefix(prefix).unwrap_or(source_id)
+}
+
+pub fn color_to_hex(color: i32) -> String {
+    format!("#{color:06x}")
+}
+
+fn color_hex_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
+    Ok(color_from_sql(v)?.map(color_to_hex))
 }
 
 /// The `0001-01-01` sentinel marking "no published date": smallest date, so it
@@ -318,21 +328,6 @@ pub struct AuthorWithCount {
     pub paper_count: i64,
 }
 
-/// A tag label with its distinct *active*-paper count, for the Tags index table.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
-#[table("TAG")]
-pub struct TagWithCount {
-    #[column("TAG")]
-    pub label: String,
-    #[expr(
-        "(SELECT COUNT(DISTINCT p.SOURCE_FK) FROM PAPER_TO_TAG ptt \
-         JOIN PAPER p ON p.PAPER_ID = ptt.PAPER_ID \
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = p.SOURCE_FK \
-         WHERE ptt.TAG_FK = TAG.TAG_FK AND r.STATUS = 'active')"
-    )]
-    pub paper_count: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, FromRow)]
 #[table("latest_papers")]
 pub struct AuthorPaperPreview {
@@ -431,23 +426,50 @@ pub struct ProjectDetails {
 
 // SERIALIZER 3 — ProjectOut: the one project wire shape, emitted identically by
 // the route, the CLI and MCP (ADR-0011 scope). `ProjectDetails` itself is
-// deliberately NOT Serialize so no surface can bypass this shape. Built only by
-// `service::project::to_out{,_many}`: `source_fks` → namespaced `source_ids`,
-// `color` → `color_hex`.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+// deliberately NOT Serialize so no surface can bypass this shape: `source_fks` →
+// namespaced `source_ids`, `color` → `color_hex`.
+#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[table("PROJECT")]
 pub struct ProjectOut {
     /// Never null: `ProjectDetails.id` is optional only because that struct
-    /// doubles as the pre-insert shape; `to_out` refuses a row without an id.
+    /// doubles as the pre-insert shape.
+    #[column("PROJECT_FK")]
     pub id: i64,
     pub name: String,
+    #[from_sql(or_default)]
     pub description: String,
+    #[column("COLOR")]
+    #[from_sql(color_hex_from_sql)]
     pub color_hex: Option<String>,
+    // Linked tags always carry a label in practice; nulls are dropped.
+    #[expr(
+        "(SELECT json_group_array(t.TAG ORDER BY t.TAG) FROM PROJECT_TO_TAG ptt \
+         JOIN TAG t ON t.TAG_FK = ptt.TAG_FK \
+         WHERE ptt.PROJECT_FK = PROJECT.PROJECT_FK AND t.TAG IS NOT NULL)"
+    )]
+    #[from_sql(list_from_sql)]
     pub project_tags: Vec<String>,
+    #[expr(
+        "(SELECT json_group_array(r.SOURCE_ID ORDER BY ptp.PROJECT_TO_PAPER_FK) \
+         FROM PROJECT_TO_PAPER ptp JOIN PAPER_ROOTS r ON r.SOURCE_FK = ptp.SOURCE_FK \
+         WHERE ptp.PROJECT_FK = PROJECT.PROJECT_FK AND r.STATUS = 'active')"
+    )]
+    #[from_sql(list_from_sql)]
     pub source_ids: Vec<String>,
+    #[expr(
+        "(SELECT COUNT(*) FROM PROJECT_TO_PAPER ptp \
+         JOIN PAPER_ROOTS r ON r.SOURCE_FK = ptp.SOURCE_FK \
+         WHERE ptp.PROJECT_FK = PROJECT.PROJECT_FK AND r.STATUS = 'active')"
+    )]
+    #[from_sql(count_from_sql)]
     pub paper_count: usize,
+    #[from_sql(enum_from_sql)]
     pub status: Status,
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
+    #[from_sql(timestamp_from_sql)]
     pub archived_at: Option<NaiveDateTime>,
     pub share_id: Option<String>,
 }
@@ -562,16 +584,6 @@ pub struct AnnotationIn {
     pub uuid: Option<String>,
 }
 
-/// PATCH DTO. `anchor: None` keeps the stored anchor; `Some` replaces it
-/// (validated), so the UI can recolor a highlight in place.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnnotationUpdateIn {
-    pub annotation_id: i64,
-    pub comment: String,
-    #[serde(default)]
-    pub anchor: Option<String>,
-}
-
 // ---------------------------------------------------------------------------
 // Tag
 // ---------------------------------------------------------------------------
@@ -625,17 +637,6 @@ pub struct NoteIn {
     /// None = generate a fresh uuid at insert; Some = preserve (import path).
     #[serde(default)]
     pub uuid: Option<String>,
-}
-
-/// title/content can never be cleared, so absent and null both mean "unchanged"
-/// (plain `Option`, no UNSET). Service enforces at least one provided.
-#[derive(Debug, Clone, Deserialize)]
-pub struct NoteUpdateIn {
-    pub note_id: i64,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

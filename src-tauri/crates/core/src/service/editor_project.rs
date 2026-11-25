@@ -331,23 +331,29 @@ pub fn delete_note(conn: &rusqlite::Connection, vault_dir: &Path, note_id: i64) 
 /// List editor projects, newest first, optionally scoped to a linXiv project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/editor/projects", remote = Read, run = list)]
+#[op(GET "/api/editor/projects", remote = Read, run = Ok(EditorProjectsResponse { projects: list_projects(conn, p.project_id)? }))]
 pub struct EditorList {
     /// Only projects in this linXiv project.
     #[arg(long)]
     pub project_id: Option<i64>,
 }
 
-fn list(conn: &rusqlite::Connection, p: &EditorList) -> Result<EditorProjectsResponse> {
-    Ok(EditorProjectsResponse {
-        projects: list_projects(conn, p.project_id)?,
-    })
-}
-
 /// Create an editor project: a note plus its scaffolded vault.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/editor/projects", remote = Write, run = create)]
+#[op(POST "/api/editor/projects", remote = Write, run = {
+         // Only "" is a 422; whitespace passes and is sanitized to "Untitled".
+         if p.project_name.is_empty() {
+             let message = "project_name must not be empty";
+             return Err(CoreError::Validation(message.into()));
+         }
+         let vault_dir = host.vault_dir.clone();
+         let (name, main_file) = (p.project_name, p.main_file);
+         host.blocking(move |c| {
+             let source_id = p.source_id.as_deref();
+             create_project(c, &vault_dir, &name, &main_file, source_id, p.project_id)
+         }).await
+     })]
 pub struct EditorCreate {
     /// Project name; empty is refused, whitespace becomes "Untitled".
     pub project_name: String,
@@ -368,39 +374,16 @@ fn default_main_file() -> String {
     "main.tex".to_string()
 }
 
-async fn create(host: Host, p: EditorCreate) -> Result<CreatedProject> {
-    // Only "" is a 422; whitespace passes and is sanitized to "Untitled".
-    if p.project_name.is_empty() {
-        return Err(CoreError::Validation(
-            "project_name must not be empty".into(),
-        ));
-    }
-    let vault_dir = host.vault_dir.clone();
-    host.blocking(move |conn| {
-        create_project(
-            conn,
-            &vault_dir,
-            &p.project_name,
-            &p.main_file,
-            p.source_id.as_deref(),
-            p.project_id,
-        )
-    })
-    .await
-}
-
 /// The doc the editor opens: main file and project name.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/editor/projects/{note_id}/doc", verb = doc, remote = Read, run = doc)]
+#[op(GET "/api/editor/projects/{note_id}/doc", verb = doc, remote = Read, run = {
+         let vault_dir = host.vault_dir.clone();
+         host.blocking(move |c| get_doc(c, &vault_dir, p.note_id))
+             .await?
+             .ok_or_else(|| CoreError::NotFound("Editor project not found".into()))
+     })]
 pub struct EditorDoc {
     pub note_id: i64,
-}
-
-async fn doc(host: Host, p: EditorDoc) -> Result<DocOpenPayload> {
-    let vault_dir = host.vault_dir.clone();
-    host.blocking(move |conn| get_doc(conn, &vault_dir, p.note_id))
-        .await?
-        .ok_or_else(|| CoreError::NotFound("Editor project not found".into()))
 }
 
 /// Run one filesystem op inside an editor project's vault.

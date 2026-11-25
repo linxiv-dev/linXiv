@@ -27,12 +27,23 @@ pub use {clap, linkme, rusqlite::Connection, serde_json::Value};
 pub static OPS: [OpEntry];
 
 /// A declared operation: built from the request, then run by a door.
-pub trait Op: Sized + Send + 'static {
+pub trait Op {
+    /// The op's struct, or [`NoParams`] when its fields are the row it returns.
+    type Params: Send + 'static;
     /// The declared path or alias that matched, the request's segments, raw query and JSON body.
-    fn from_route(path: &str, segs: &[&str], query: &str, body: Option<&Value>) -> Result<Self>;
+    fn from_route(
+        path: &str,
+        segs: &[&str],
+        query: &str,
+        body: Option<&Value>,
+    ) -> Result<Self::Params>;
     /// The work this op does.
-    fn run(self) -> Job;
+    fn run(p: Self::Params) -> Job;
 }
+
+// No doc comment: clap and schemars would show it for every such op.
+#[derive(clap::Args, serde::Deserialize, JsonSchema, TS)]
+pub struct NoParams {}
 
 /// Who may call an op over iroh Remote Query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -253,11 +264,15 @@ impl TsDecls {
         if !self.seen.insert(TypeId::of::<T>()) {
             return;
         }
-        // only a derived type has a path; `decl` panics on the others
+        // only a derived type has a path; `ident` and `decl` panic on others. One
+        // renamed to the type it is (`string`) needs no declaration.
         if T::output_path().is_some() {
-            let (name, decl) = (T::ident(&self.cfg), T::decl(&self.cfg));
-            if let Some(other) = self.decls.insert(name.clone(), decl.clone()) {
-                assert_eq!(other, decl, "two types export the name {name}");
+            let name = T::ident(&self.cfg);
+            if T::inline(&self.cfg) != name {
+                let decl = T::decl(&self.cfg);
+                if let Some(other) = self.decls.insert(name.clone(), decl.clone()) {
+                    assert_eq!(other, decl, "two types export the name {name}");
+                }
             }
         }
         T::visit_dependencies(self);
@@ -426,20 +441,20 @@ pub fn route_job<T: Op>(
     query: &str,
     body: Option<&Value>,
 ) -> Result<Job> {
-    T::from_route(path, segs, query, body).map(Op::run)
+    T::from_route(path, segs, query, body).map(T::run)
 }
 
 #[doc(hidden)]
-pub fn args_job<T: Op + DeserializeOwned>(args: Value) -> Result<Job> {
-    T::deserialize(args)
-        .map(Op::run)
+pub fn args_job<T: Op<Params: DeserializeOwned>>(args: Value) -> Result<Job> {
+    <T::Params as serde::Deserialize>::deserialize(args)
+        .map(T::run)
         .map_err(|e| CoreError::Validation(e.to_string()))
 }
 
 #[doc(hidden)]
-pub fn cli_job<T: Op + clap::FromArgMatches>(m: &clap::ArgMatches) -> Result<Job> {
-    T::from_arg_matches(m)
-        .map(Op::run)
+pub fn cli_job<T: Op<Params: clap::FromArgMatches>>(m: &clap::ArgMatches) -> Result<Job> {
+    <T::Params as clap::FromArgMatches>::from_arg_matches(m)
+        .map(T::run)
         .map_err(|e| CoreError::Validation(e.to_string()))
 }
 
@@ -539,6 +554,14 @@ pub fn json_arg<T: DeserializeOwned>(s: &str) -> std::result::Result<T, String> 
     serde_json::from_str(s).map_err(|e| e.to_string())
 }
 
+/// "Note 5 not found": no row for this param.
+#[doc(hidden)]
+pub fn not_found(noun: &str, param: &dyn std::fmt::Display) -> CoreError {
+    let mut noun = noun.replace('-', " ");
+    noun[..1].make_ascii_uppercase();
+    CoreError::NotFound(format!("{noun} {param} not found"))
+}
+
 /// Path param `name` of `path`, read from `segs` (a `{name..}` param joins its segments).
 #[doc(hidden)]
 pub fn path_param<T: std::str::FromStr>(path: &str, segs: &[&str], name: &str) -> Result<T> {
@@ -558,34 +581,97 @@ pub fn path_param<T: std::str::FromStr>(path: &str, segs: &[&str], name: &str) -
         .map_err(|_| CoreError::Validation(format!("Invalid path parameter: {raw:?}")))
 }
 
+/// [`Run`] as a value of what `#[derive(Op)]` hands on: a function, an expression
+/// that is a `Result`, or the op's own statement.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! op_run {
+    ($ty:ident, $p:path, [], fn $run:path) => { $run };
+    ($ty:ident, $p:path, [], conn |$conn:ident, $a:ident| $e:expr) => {
+        |$conn: &mut $crate::op::Connection, $a: &$p| -> $crate::error::Result<_> {
+            let _ = (&$conn, $a);
+            $e
+        }
+    };
+    ($ty:ident, $p:path, [], host |$host:ident, $a:ident| $e:expr) => {
+        |$host: $crate::op::Host, $a: $p| async move {
+            let _ = (&$host, &$a);
+            let out: $crate::error::Result<_> = $e;
+            out
+        }
+    };
+    ($ty:ident, $p:path, [$($w:ident { $key:ident })?], every) => {
+        |conn: &$crate::op::Connection| {
+            $crate::storage::query::fetch::<$ty>(conn, &[])$(.map(|$key| $w { $key }))?
+        }
+    };
+    ($ty:ident, $p:path, [$($w:ident { $key:ident })?], rows) => {
+        |conn: &$crate::op::Connection, p: &$p| {
+            #[allow(unused_imports)]
+            use $crate::storage::query::{DbCommand as _, DbStatement as _};
+            p.rows(conn)$(.map(|$key| $w { $key }))?
+        }
+    };
+    ($ty:ident, $p:path, [], row($noun:literal, $param:ident)) => {
+        |conn: &$crate::op::Connection, p: &$p| {
+            $crate::storage::query::DbStatement::row(p, conn)?
+                .ok_or_else(|| $crate::op::not_found($noun, &p.$param))
+        }
+    };
+    ($ty:ident, $p:path, [], row) => {
+        |conn: &$crate::op::Connection, p: &$p| {
+            $crate::storage::query::DbStatement::row(p, conn)?
+                .ok_or_else(|| $crate::error::CoreError::Internal("no row came back".into()))
+        }
+    };
+}
+
 /// What `#[derive(Op)]` expands to: the `Op` impl and the registry entry.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! register_op {
+    (ty: $ty:ident, params: own, $($rest:tt)*) => {
+        $crate::register_op! { @ $ty, $ty, $($rest)* }
+    };
+    (ty: $ty:ident, params: none, $($rest:tt)*) => {
+        $crate::register_op! { @ $ty, $crate::op::NoParams, $($rest)* }
+    };
     (
-        ty: $ty:ident, method: $method:ident, path: $path:literal,
+        @ $ty:ident, $params:path, method: $method:ident, path: $path:literal,
         noun: $noun:literal, verb: $verb:literal, mcp: $mcp:literal, doc: $doc:literal,
         remote: $remote:ident, aliases: [$([$($aw:literal),+]),*],
         route_aliases: [$($ap:literal),*], mcp_aliases: [$($ma:literal without [$($mw:literal),*]),*],
-        run: $run:expr,
+        run: { $($run:tt)* }, reply: { $($reply:ident { $key:ident })? },
         path_fields: [$($pf:ident),*], fields: $from:ident $fields:ident { $($ff:ident),* },
         flattened: [$($flat:ty),*],
     ) => {
+        $(
+            #[derive(::serde::Serialize, ::schemars::JsonSchema, ::ts_rs::TS)]
+            struct $reply {
+                $key: Vec<<$ty as $crate::storage::query::DbStatement>::Row>,
+            }
+        )?
+
+        type Params = $params;
         impl $crate::op::Op for $ty {
+            type Params = Params;
             fn from_route(
                 _path: &str,
                 _segs: &[&str],
                 query: &str,
                 body: Option<&$crate::op::Value>,
-            ) -> $crate::error::Result<Self> {
+            ) -> $crate::error::Result<Params> {
                 let _fields: $fields = $crate::op::input::$from(query, body)?;
-                Ok($ty {
+                Ok(Params {
                     $($pf: $crate::op::path_param(_path, _segs, stringify!($pf))?,)*
                     $($ff: _fields.$ff,)*
                 })
             }
-            fn run(self) -> $crate::op::Job {
-                $crate::op::Run::<$ty, _, _>::job($run, self)
+            fn run(p: Params) -> $crate::op::Job {
+                $crate::op::Run::<Params, _, _>::job(
+                    $crate::op_run!($ty, Params, [$($reply { $key })?], $($run)*),
+                    p,
+                )
             }
         }
 
@@ -602,15 +688,21 @@ macro_rules! register_op {
             mcp_aliases: &[$(($ma, &[$($mw),*])),*],
             doc: $doc,
             remote: $crate::op::Remote::$remote,
-            input: |g| g.root_schema_for::<$ty>(),
-            output: |g| $crate::op::output_schema::<$ty, _, _>($run, g),
+            input: |g| g.root_schema_for::<Params>(),
+            output: |g| {
+                let run = $crate::op_run!($ty, Params, [$($reply { $key })?], $($run)*);
+                $crate::op::output_schema::<Params, _, _>(run, g)
+            },
             route: $crate::op::route_job::<$ty>,
             call: $crate::op::args_job::<$ty>,
-            cli_args: <$ty as $crate::op::clap::Args>::augment_args,
+            cli_args: |c| <Params as $crate::op::clap::Args>::augment_args(
+                c.about($doc.trim_end_matches('.')),
+            ),
             cli_call: $crate::op::cli_job::<$ty>,
-            takes_path: $crate::op::takes_path::<$ty>,
+            takes_path: $crate::op::takes_path::<Params>,
             ts: |out| {
-                $crate::op::op_types::<$ty, _, _>($run, out);
+                let run = $crate::op_run!($ty, Params, [$($reply { $key })?], $($run)*);
+                $crate::op::op_types::<Params, _, _>(run, out);
                 // ts-rs inlines these instead of referencing them
                 $(out.add::<$flat>();)*
             },
@@ -646,6 +738,62 @@ mod tests {
         let want: Vec<&str> = pattern(path).collect();
         assert!(spans(&want, 3).is_none());
         assert_eq!(spans(&want, 4).unwrap()[2], (2, 3));
+    }
+
+    /// An op whose fields are its row takes no params, through either door.
+    #[test]
+    fn a_row_op_runs_from_the_registry() {
+        let mut conn = crate::test_support::db();
+        conn.execute("INSERT INTO TAG (TAG) VALUES ('b'), ('a')", [])
+            .unwrap();
+        let op = find("GET", &["api", "tag-labels"]).unwrap();
+        let empty = Value::Object(Default::default());
+        for job in [op.job(&[], "", None), (op.op.call)(empty)] {
+            let Ok(Job::Db(run)) = job else { panic!() };
+            assert_eq!(run(&mut conn).unwrap(), serde_json::json!(["a", "b"]));
+        }
+    }
+
+    /// A change with a #[row] replies with it, by the last param wherever the path has it.
+    #[test]
+    fn a_change_replies_with_its_row() {
+        let mut conn = crate::test_support::db();
+        conn.execute("INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (1, 'p')", [])
+            .unwrap();
+        let mut post = |id: &str, verb: &str| {
+            let segs = ["api", "projects", id, verb];
+            match find("POST", &segs).unwrap().job(&segs, "", None) {
+                Ok(Job::Db(run)) => run(&mut conn).map_err(|e| e.to_string()),
+                _ => panic!(),
+            }
+        };
+        let archived = serde_json::json!({"archived_project_id": 1});
+        assert_eq!(post("1", "archive"), Ok(archived));
+        let restored = serde_json::json!({"ok": true, "restored_project_id": 1});
+        assert_eq!(post("1", "restore"), Ok(restored));
+        assert_eq!(post("9", "archive"), Err("Project 9 not found".into()));
+    }
+
+    /// A type that stands for a string is one in the schemas and in TypeScript.
+    #[test]
+    fn string_types_are_inline_strings() {
+        let op = |segs: &[&str]| find("GET", segs).unwrap().op;
+        let mut g = SchemaGenerator::default();
+        let labels = (op(&["api", "tag-labels"]).output)(&mut g).to_value();
+        let strings = serde_json::json!({"type": "array", "items": {"type": "string"}});
+        assert_eq!(labels, strings);
+        let paper = op(&["api", "papers", "arxiv:1"]);
+        let input = (paper.input)(&mut g).to_value();
+        let id = &input["properties"]["source_id"];
+        assert_eq!(id["type"], "string");
+        assert!(id["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Paper source id"));
+        let mut ts = TsDecls::new(ts_rs::Config::default());
+        (paper.ts)(&mut ts);
+        assert!(ts.decls["PaperGet"].contains("source_id: string"));
+        assert!(!ts.decls.contains_key("string"));
     }
 
     /// Two ops claiming one route, CLI leaf or MCP tool would silently hide one.

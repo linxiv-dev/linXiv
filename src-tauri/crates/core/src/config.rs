@@ -5,6 +5,7 @@ use std::env;
 use std::path::PathBuf;
 
 use directories::BaseDirs;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::error::{CoreError, Result};
@@ -65,7 +66,7 @@ pub(crate) fn mailto_setting(key: &str) -> String {
         Ok(v) if !v.is_empty() => v,
         _ => UserSettings::load()
             .ok()
-            .and_then(|s| s.get(key).and_then(Value::as_str).map(String::from))
+            .and_then(|s| s.read(key))
             .unwrap_or_default(),
     }
 }
@@ -106,6 +107,11 @@ impl UserSettings {
     /// Override value if set, else the bundled default. `None` if the key exists nowhere.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.overrides.get(key).or_else(|| self.defaults.get(key))
+    }
+
+    /// `get`, as a `T`; `None` when it is of another type.
+    pub fn read<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        T::deserialize(self.get(key)?).ok()
     }
 
     /// The effective settings: defaults with overrides layered on top.
@@ -162,9 +168,8 @@ impl UserSettings {
     /// a hand-edited settings file can't disable the cap.
     pub fn pdf_save_limit_bytes(&self) -> u64 {
         let mb = self
-            .get("pdf_save_limit_mb")
-            .and_then(Value::as_i64)
-            .filter(|&v| v > 0)
+            .read("pdf_save_limit_mb")
+            .filter(|&v: &i64| v > 0)
             .unwrap_or(1024) as u64;
         mb.saturating_mul(1024 * 1024)
     }
@@ -172,8 +177,7 @@ impl UserSettings {
     /// Days `RSS_CACHE_ENTRY` rows are kept; also floors `rss::prune_dismissed`'s VER and
     /// DOI cutoffs, so a dismissal outlives the entry it hides. Defaults to 30.
     pub fn rss_cache_retention_days(&self) -> i64 {
-        self.get("rss_cache_retention_days")
-            .and_then(Value::as_i64)
+        self.read("rss_cache_retention_days")
             .filter(|&v| v > 0)
             .unwrap_or(30)
     }
@@ -181,8 +185,7 @@ impl UserSettings {
     /// Whether `resolve_from_extracted` may make its one lookup to confirm a text-scanned
     /// arXiv id/DOI as dedupe identity. Does not gate enrichment. Defaults true.
     pub fn pdf_import_verify_identity_enabled(&self) -> bool {
-        self.get("pdf_import_verify_identity_enabled")
-            .and_then(Value::as_bool)
+        self.read("pdf_import_verify_identity_enabled")
             .unwrap_or(true)
     }
 }

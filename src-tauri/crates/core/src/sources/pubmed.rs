@@ -5,13 +5,10 @@ use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate};
 use junc_opt::GET;
-use quick_xml::events::Event;
-use quick_xml::Reader;
 use serde::Deserialize;
 
-use super::feed::{attr, handle_general_ref_event};
 use super::http::{self, ApiCommand};
-use super::reply::Lenient;
+use super::reply::{self, Lenient};
 use super::{Ctx, HostPolicy, Search, Sort, Source, SOURCES};
 use crate::error::{CoreError, Result};
 use crate::models::{date_min, normalize_orcid, strip_provider_prefix, PaperMetadata};
@@ -146,166 +143,196 @@ async fn records(ids: &str, data_dir: &Path) -> Result<Vec<PaperMetadata>> {
     parse(&http::body(resp, "PubMed").await?)
 }
 
-/// An element still open: its name, the one attribute read off it, its text so far.
-struct Open {
-    name: String,
-    kind: String,
-    text: String,
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct PubmedArticle {
+    medline_citation: Citation,
+    pubmed_data: PubmedData,
 }
 
-#[derive(Default)]
-struct Article {
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Citation {
+    #[serde(rename = "PMID")]
     pmid: String,
+    article: Article,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Article {
+    article_title: String,
+    journal: Journal,
+    #[serde(rename = "Abstract")]
+    summary: Abstract,
+    #[serde(rename = "ELocationID")]
+    locations: Vec<Labelled>,
+    author_list: Authors,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Journal {
     title: String,
-    journal: String,
-    doi: Option<String>,
-    parts: Vec<String>,
-    authors: Vec<(String, Option<String>)>,
-    given: String,
-    family: String,
-    collective: String,
-    orcid: Option<String>,
+    journal_issue: Issue,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Issue {
+    pub_date: PubDate,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct PubDate {
     year: String,
     month: String,
     day: String,
+    medline_date: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Abstract {
+    abstract_text: Vec<Labelled>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Authors {
+    author: Vec<Author>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Author {
+    fore_name: String,
+    last_name: String,
+    collective_name: String,
+    identifier: Vec<Labelled>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct PubmedData {
+    article_id_list: Ids,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Ids {
+    article_id: Vec<Labelled>,
+}
+
+/// Text and the attribute that says what it is.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Labelled {
+    #[serde(
+        rename = "@EIdType",
+        alias = "@IdType",
+        alias = "@Label",
+        alias = "@Source"
+    )]
+    kind: String,
+    #[serde(rename = "$text")]
+    text: String,
+}
+
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parse an `efetch` reply: one record per `<PubmedArticle>` with a PMID and a title.
 fn parse(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
-    let mut reader = Reader::from_reader(xml);
-    let mut buf = Vec::new();
-    let mut open: Vec<Open> = Vec::new();
-    let mut cur = Article::default();
+    let leaves = ["ArticleTitle", "AbstractText"];
+    let articles = reply::elements::<PubmedArticle>(xml, &["PubmedArticle"], &leaves);
     let mut out = Vec::new();
-    loop {
-        let event = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| CoreError::Upstream(format!("PubMed bad XML: {e}")))?;
-        match event {
-            Event::Start(e) => {
-                let kind = [&b"EIdType"[..], b"IdType", b"Label", b"Source"];
-                open.push(Open {
-                    name: String::from_utf8_lossy(e.name().as_ref()).into_owned(),
-                    kind: kind.iter().find_map(|k| attr(&e, k)).unwrap_or_default(),
-                    text: String::new(),
-                });
-            }
-            Event::Text(e) => {
-                if let (Some(top), Ok(t)) = (open.last_mut(), e.decode()) {
-                    top.text.push_str(&t);
-                }
-            }
-            Event::GeneralRef(e) => {
-                if let Some(top) = open.last_mut() {
-                    handle_general_ref_event(&e, &mut top.text);
-                }
-            }
-            Event::End(_) => {
-                let path: Vec<&str> = open.iter().skip(2).map(|o| o.name.as_str()).collect();
-                let path = path.join("/");
-                let Some(done) = open.pop() else { continue };
-                if done.name == "PubmedArticle" {
-                    out.extend(std::mem::take(&mut cur).finish());
-                } else {
-                    cur.set(&path, &done);
-                }
-                // Inline markup (`<i>`, `<sup>`) is part of the text around it.
-                if let Some(parent) = open.last_mut() {
-                    parent.text.push_str(&done.text);
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
+    for article in articles {
+        let article = article.map_err(|e| CoreError::Upstream(format!("PubMed bad XML: {e}")))?;
+        out.extend(article.paper());
     }
     Ok(out)
 }
 
-impl Article {
-    /// Take one closed element, by its path under `<PubmedArticle>`.
-    fn set(&mut self, path: &str, e: &Open) {
-        let text = e.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let path = path.strip_prefix("MedlineCitation/").unwrap_or(path);
-        match path.strip_prefix("Article/").unwrap_or(path) {
-            "PMID" => self.pmid = text,
-            "ArticleTitle" => self.title = text,
-            "Journal/Title" => self.journal = text,
-            "Journal/JournalIssue/PubDate/Year" => self.year = text,
-            "Journal/JournalIssue/PubDate/Month" => self.month = text,
-            "Journal/JournalIssue/PubDate/Day" => self.day = text,
-            // "2014 Nov-Dec" or "2014-2015"
-            "Journal/JournalIssue/PubDate/MedlineDate" => {
-                let mut words = text.split([' ', '-']);
-                self.year = words.next().unwrap_or_default().to_string();
-                self.month = words.next().unwrap_or_default().to_string();
-            }
-            "Abstract/AbstractText" if e.kind.is_empty() => self.parts.push(text),
-            "Abstract/AbstractText" => self.parts.push(format!("{}: {text}", e.kind)),
-            "ELocationID" if e.kind == "doi" => self.doi = Some(text),
-            "PubmedData/ArticleIdList/ArticleId" if e.kind == "doi" => {
-                self.doi.get_or_insert(text);
-            }
-            "AuthorList/Author/ForeName" => self.given = text,
-            "AuthorList/Author/LastName" => self.family = text,
-            "AuthorList/Author/CollectiveName" => self.collective = text,
-            "AuthorList/Author/Identifier" if e.kind == "ORCID" => {
-                self.orcid = normalize_orcid(&text);
-            }
-            "AuthorList/Author" => {
-                let given = std::mem::take(&mut self.given);
-                let family = std::mem::take(&mut self.family);
-                let person = format!("{given} {family}").trim().to_string();
-                let name = [std::mem::take(&mut self.collective), person]
-                    .into_iter()
-                    .find(|n| !n.is_empty());
-                let orcid = self.orcid.take();
-                self.authors.extend(name.map(|n| (n, orcid)));
-            }
-            _ => {}
-        }
+impl Author {
+    fn name_and_orcid(&self) -> Option<(String, Option<String>)> {
+        let person = format!("{} {}", self.fore_name, self.last_name);
+        let names = [&self.collective_name, &person].map(|n| words(n));
+        let mut orcids = self.identifier.iter().rev();
+        let orcid = orcids.find(|i| i.kind == "ORCID");
+        Some((
+            names.into_iter().find(|n| !n.is_empty())?,
+            orcid.and_then(|i| normalize_orcid(&words(&i.text))),
+        ))
     }
+}
 
-    fn finish(self) -> Option<PaperMetadata> {
-        if self.pmid.is_empty() || self.title.is_empty() {
+impl PubmedArticle {
+    fn paper(&self) -> Option<PaperMetadata> {
+        let article = &self.medline_citation.article;
+        let (pmid, title) = (&self.medline_citation.pmid, words(&article.article_title));
+        if pmid.is_empty() || title.is_empty() {
             return None;
         }
-        let published = self.date().unwrap_or_else(date_min);
         // MEDLINE titles end with a period.
-        let title = match self.title.strip_suffix('.') {
+        let title = match title.strip_suffix('.') {
             Some(t) if !t.ends_with('.') => t.to_string(),
-            _ => self.title,
+            _ => title,
         };
-        let (authors, orcids) = self.authors.into_iter().unzip();
+        let authors = article.author_list.author.iter();
+        let (authors, orcids) = authors.filter_map(Author::name_and_orcid).unzip();
+        let parts = article.summary.abstract_text.iter();
+        let parts: Vec<_> = parts
+            .map(|p| match words(&p.text) {
+                text if p.kind.is_empty() => text,
+                text => format!("{}: {text}", p.kind),
+            })
+            .collect();
+        let dois = article.locations.iter().rev();
+        let mut dois = dois.chain(&self.pubmed_data.article_id_list.article_id);
         Some(PaperMetadata {
-            source_id: format!("{ID_PREFIX}{}", self.pmid),
+            source_id: format!("{ID_PREFIX}{pmid}"),
             version: 1,
             title,
             authors,
-            published,
+            published: article.journal.journal_issue.pub_date.date(),
             updated: None,
-            summary: self.parts.join("\n\n"),
-            category: Some(self.journal).filter(|j| !j.is_empty()),
+            summary: parts.join("\n\n"),
+            category: Some(words(&article.journal.title)).filter(|j| !j.is_empty()),
             categories: None,
-            doi: self.doi,
+            doi: dois.find(|d| d.kind == "doi").map(|d| words(&d.text)),
             journal_ref: None,
             comment: None,
-            url: Some(format!("https://pubmed.ncbi.nlm.nih.gov/{}/", self.pmid)),
+            url: Some(format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/")),
             tags: None,
             source: Some("pubmed".into()),
             author_orcids: Some(orcids),
         })
     }
+}
 
+impl PubDate {
     /// A month is a number or a name; what is missing is 1.
-    fn date(&self) -> Option<NaiveDate> {
-        let month = match self.month.parse() {
-            Ok(m) => m,
-            Err(_) => self.month.get(..3).map_or(1, month_number),
+    fn date(&self) -> NaiveDate {
+        // "2014 Nov-Dec" or "2014-2015"
+        let mut medline = self.medline_date.split([' ', '-']);
+        let mut part = |exact: &'_ str| match self.medline_date.as_str() {
+            "" => exact.to_string(),
+            _ => medline.next().unwrap_or_default().to_string(),
         };
-        let first = NaiveDate::from_ymd_opt(self.year.parse().ok()?, month, 1)?;
+        let (year, month) = (part(&self.year), part(&self.month));
+        let month = match month.parse() {
+            Ok(m) => m,
+            Err(_) => month.get(..3).map_or(1, month_number),
+        };
+        let first = year.parse().ok();
+        let Some(first) = first.and_then(|y| NaiveDate::from_ymd_opt(y, month, 1)) else {
+            return date_min();
+        };
         let day = self.day.parse().ok().and_then(|d| first.with_day(d));
-        Some(day.unwrap_or(first))
+        day.unwrap_or(first)
     }
 }
 

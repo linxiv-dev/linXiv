@@ -849,11 +849,15 @@ fn registration_state(path: &Path, key: &str) -> (bool, bool, bool) {
     let Some(entry) = config.get(key).and_then(|s| s.get("linxiv")) else {
         return (false, false, false);
     };
-    let stale = match entry.get("command").and_then(|c| c.as_str()) {
-        Some(cmd) if cmd.trim().is_empty() => true,
-        Some(cmd) => Path::new(cmd).is_absolute() && !Path::new(cmd).exists(),
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        command: String,
+    }
+    let stale = match <Entry as serde::Deserialize>::deserialize(entry) {
+        Ok(Entry { command: cmd }) if cmd.trim().is_empty() => true,
+        Ok(Entry { command: cmd }) => Path::new(&cmd).is_absolute() && !Path::new(&cmd).exists(),
         // An entry without a runnable command cannot work.
-        None => true,
+        Err(_) => true,
     };
     (true, stale, false)
 }

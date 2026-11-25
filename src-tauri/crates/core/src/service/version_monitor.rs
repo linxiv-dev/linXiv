@@ -11,6 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Args;
+use junc_opt::{Select, Update};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -19,14 +20,16 @@ use ts_rs::TS;
 use crate::error::{CoreError, Result};
 use crate::models::{OkReceipt, PaperMetadata};
 use crate::op::{register_op, Host, Op};
+use crate::service::paper::{resolve_source_fk, GivenId};
 use crate::service::source::ctx;
 use crate::sources;
 use crate::storage::db::transaction;
 use crate::storage::queries::paper as store;
 use crate::storage::queries::version_check;
 pub use crate::storage::queries::version_check::{
-    ack, list_new_versions, record_check, Candidate, NewVersion, MAX_VERSION_CHECK_BATCH,
+    record_check, Candidate, NewVersion, MAX_VERSION_CHECK_BATCH,
 };
+use crate::storage::query::DbStatement;
 
 /// Papers polled per pass when the caller gives no limit.
 pub const DEFAULT_LIMIT: i64 = 20;
@@ -67,11 +70,6 @@ pub struct VersionCheckResponse {
     pub new_versions: Vec<NewVersion>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
-pub struct NewVersionsResponse {
-    pub new_versions: Vec<NewVersion>,
-}
-
 /// The stalest `limit` papers of the sources that have versions.
 pub fn stale_candidates(conn: &Connection, limit: i64) -> Result<Vec<Candidate>> {
     let prefixes: Vec<&str> = sources::all()
@@ -101,16 +99,6 @@ pub async fn fetch_latest(candidates: &[Candidate]) -> Result<Vec<PaperMetadata>
         }
     }
     Ok(fetched)
-}
-
-/// Clear one paper's new-version flag; `NotFound` (404) when nothing was flagged.
-pub fn ack_flagged(conn: &Connection, source_fk: i64) -> Result<OkReceipt> {
-    if !ack(conn, source_fk)? {
-        return Err(CoreError::NotFound(
-            "no new version flagged for this paper".into(),
-        ));
-    }
-    Ok(OkReceipt { ok: true })
 }
 
 /// Process one candidate: for active, resolvable roots save any newer version and
@@ -207,37 +195,64 @@ pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> 
 }
 
 /// List papers with an unacknowledged new version
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/versions/new", noun = version, verb = new, run = list_new, remote = Read,
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/versions/new", noun = version, verb = new, remote = Read,
+     reply = NewVersionsResponse { new_versions },
      alias(versions, new), alias(mcp = list_new_versions))]
-pub struct VersionNew {}
+#[table("VERSION_CHECK")]
+#[row(NewVersion)]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
+#[join("PAPER", "PAPER.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
+#[filter("PAPER.VERSION = NEW_VERSION AND STATUS = 'active'")]
+#[order_by("LAST_CHECKED_AT DESC")]
+pub struct VersionNew {
+    #[arg(skip = most_listed())]
+    #[serde(skip, default = "most_listed")]
+    #[limit]
+    pub limit: i64,
+}
 
-pub fn list_new(conn: &Connection) -> Result<NewVersionsResponse> {
-    Ok(NewVersionsResponse {
-        new_versions: list_new_versions(conn)?,
-    })
+fn most_listed() -> i64 {
+    100
 }
 
 /// Clear the new-version flag on one paper
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/versions/ack", noun = version, verb = ack, run = ack_op, remote = Write,
+#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/versions/ack", noun = version, verb = ack, remote = Write,
+     run = {
+         resolve_source_fk(conn, &p.source_id.0)?;
+         match p.execute(conn)? {
+             0 => Err(CoreError::NotFound("no new version flagged for this paper".into())),
+             _ => Ok(OkReceipt { ok: true }),
+         }
+     },
      alias(versions, ack), alias(mcp = ack_version))]
+#[table("VERSION_CHECK")]
+#[set("NEW_VERSION", "NULL")]
+#[filter("NEW_VERSION IS NOT NULL")]
+#[filter(
+    "SOURCE_FK = (SELECT r.SOURCE_FK FROM json_each(:source_id) c \
+     JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
+)]
 pub struct VersionAck {
     /// Paper source id (e.g. arxiv:2204.12985).
     #[serde(alias = "paper_id")]
-    pub source_id: String,
-}
-
-pub fn ack_op(conn: &Connection, p: &VersionAck) -> Result<OkReceipt> {
-    ack_flagged(
-        conn,
-        crate::service::paper::resolve_source_fk(conn, &p.source_id)?,
-    )
+    #[ts(as = "String")]
+    pub source_id: GivenId,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ack(conn: &Connection, source_id: &str) -> bool {
+        let source_id = GivenId(source_id.into());
+        VersionAck { source_id }.execute(conn).unwrap() > 0
+    }
+
+    fn new_listed(conn: &Connection) -> Result<Vec<NewVersion>> {
+        VersionNew { limit: 100 }.rows(conn)
+    }
     use crate::test_support::{db, meta};
 
     fn save(conn: &mut Connection, source_id: &str, version: i64) {
@@ -312,16 +327,16 @@ mod tests {
         assert_eq!(next[0].source_id, "arxiv:fresh");
 
         // The discovery is listed until acked; a later no-news pass keeps it.
-        let listed = list_new_versions(&conn).unwrap();
+        let listed = new_listed(&conn).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].source_id, "arxiv:up");
         assert_eq!(listed[0].version, 2);
         record_check(&conn, fk(&conn, "arxiv:up"), None).unwrap();
-        assert_eq!(list_new_versions(&conn).unwrap().len(), 1);
+        assert_eq!(new_listed(&conn).unwrap().len(), 1);
 
-        assert!(ack(&conn, fk(&conn, "arxiv:up")).unwrap());
-        assert!(list_new_versions(&conn).unwrap().is_empty());
-        assert!(!ack(&conn, fk(&conn, "arxiv:up")).unwrap());
+        assert!(ack(&conn, "arxiv:up"));
+        assert!(new_listed(&conn).unwrap().is_empty());
+        assert!(!ack(&conn, "arxiv:up"));
     }
 
     #[test]

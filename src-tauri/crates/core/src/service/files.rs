@@ -195,12 +195,12 @@ pub struct SavedPdf {
     pub source_id: String,
     pub source_fk: i64,
     pub title: String,
-    /// The paper's latest version, from `list_pdf_papers`.
+    /// The paper's latest version, from `PdfList`.
     pub version: i64,
     pub size_bytes: u64,
 }
 
-/// Saved-PDF listing rows from `paper::list_pdf_papers` output: stat each paper's
+/// Saved-PDF listing rows from `PdfList` output: stat each paper's
 /// on-disk PDF (dropping rows whose file is missing), sorted size desc then source_id
 /// asc. Uncapped; `pdf list` takes an optional limit.
 pub fn saved_pdf_sizes(pdf_dir: &Path, papers: Vec<crate::models::PaperDetails>) -> Vec<SavedPdf> {

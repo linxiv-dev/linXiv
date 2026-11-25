@@ -1,34 +1,19 @@
-//! arXiv provider: quick-xml Atom parse of export.arxiv.org, normalized into
+//! arXiv provider: the Atom feeds of export.arxiv.org, normalized into
 //! `models::PaperMetadata`. Plan §5.4.
-//!
-//! Field mapping:
-//!   <id>                       -> source_id/version via `parse_arxiv_id`
-//!   <title>                    -> title (whitespace-collapsed)
-//!   <author><name>             -> authors
-//!   <published>/<updated>      -> published / updated (date only)
-//!   <summary>                  -> summary
-//!   <arxiv:primary_category>   -> category   (term attr)
-//!   <category term=..>         -> categories
-//!   <arxiv:doi> | link@doi     -> doi        (bare arxiv:doi preferred)
-//!   <arxiv:journal_ref>        -> journal_ref
-//!   <arxiv:comment>            -> comment
-//!   <link title="pdf">         -> url
 
 use std::path::Path;
 use std::time::Duration;
 
 use chrono::NaiveDate;
 use junc_opt::GET;
-use quick_xml::events::Event;
-use quick_xml::Reader;
+use serde::Deserialize;
 
 use crate::error::{CoreError, Result};
 use crate::models::{strip_namespace, strip_provider_prefix, PaperMetadata};
 use crate::op::BoxFuture;
-use crate::sources::feed::{attr, local};
 use crate::sources::http::{self, ApiCommand};
 use crate::sources::{
-    arxiv_downloads, Block, Ctx, DoiIssuer, FullText, HostPolicy, Ids, Pdfs, QuerySyntax,
+    arxiv_downloads, reply, Block, Ctx, DoiIssuer, FullText, HostPolicy, Ids, Pdfs, QuerySyntax,
     QueryWord, Search, Sort, Source, Versions, SOURCES,
 };
 use tracing::warn;
@@ -151,21 +136,51 @@ pub fn parse_arxiv_id(entry_id: &str) -> (String, i64) {
 // Atom parse
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Entry {
-    entry_id: String,
+    id: String,
     title: String,
     summary: String,
     published: String,
     updated: String,
-    authors: Vec<String>,
-    categories: Vec<String>,
-    category: Option<String>,
-    doi_bare: Option<String>,
-    doi_link: Option<String>,
+    author: Vec<Author>,
+    category: Vec<Category>,
+    primary_category: Option<Category>,
+    doi: Option<String>,
+    link: Vec<Link>,
     journal_ref: Option<String>,
     comment: Option<String>,
-    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Category {
+    #[serde(rename = "@term")]
+    term: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    #[serde(rename = "@title")]
+    title: Option<String>,
+    #[serde(rename = "@href")]
+    href: Option<String>,
+}
+
+impl Entry {
+    /// The target of its last link with that title.
+    fn link(&self, title: &str) -> Option<String> {
+        let mut links = self.link.iter().rev();
+        links
+            .find(|l| l.title.as_deref() == Some(title))?
+            .href
+            .clone()
+    }
 }
 
 fn parse_date(s: &str) -> Result<chrono::NaiveDate> {
@@ -175,25 +190,26 @@ fn parse_date(s: &str) -> Result<chrono::NaiveDate> {
 }
 
 fn finalize(b: Entry) -> Result<PaperMetadata> {
-    let (source_id, version) = parse_arxiv_id(&b.entry_id);
+    let (source_id, version) = parse_arxiv_id(&b.id);
+    let (pdf, doi) = (b.link("pdf"), b.link("doi"));
     Ok(PaperMetadata {
         source_id,
         version,
         title: b.title.split_whitespace().collect::<Vec<_>>().join(" "),
-        authors: b.authors,
+        authors: b.author.into_iter().filter_map(|a| a.name).collect(),
         published: parse_date(&b.published)?,
-        updated: if b.updated.trim().is_empty() {
+        updated: if b.updated.is_empty() {
             None
         } else {
             Some(parse_date(&b.updated)?)
         },
-        summary: b.summary.trim().to_string(),
-        category: b.category,
-        categories: Some(b.categories),
-        doi: b.doi_bare.or(b.doi_link),
+        summary: b.summary,
+        category: b.primary_category.and_then(|c| c.term),
+        categories: Some(b.category.into_iter().filter_map(|c| c.term).collect()),
+        doi: b.doi.or(doi),
         journal_ref: b.journal_ref,
         comment: b.comment,
-        url: b.url,
+        url: pdf,
         tags: None,
         source: Some("arxiv".to_string()),
         author_orcids: None,
@@ -201,120 +217,24 @@ fn finalize(b: Entry) -> Result<PaperMetadata> {
 }
 
 /// Parse an arXiv Atom feed into one `PaperMetadata` per `<entry>`.
-/// Pure + sync — the highest-risk parser, fixture-tested below.
 pub fn parse_atom(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
-    let mut reader = Reader::from_reader(xml);
-    let mut buf = Vec::new();
     let mut out = Vec::new();
-    let mut cur: Option<Entry> = None;
-    let mut in_author = false;
-    let mut text = String::new();
     let mut last_err: Option<CoreError> = None;
-
-    loop {
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| CoreError::Upstream(format!("arXiv XML parse: {e}")))?;
-        match ev {
-            Event::Start(e) | Event::Empty(e) => {
-                let name = e.name();
-                let n = name.as_ref();
-                let l = local(n);
-                if l == b"entry" {
-                    cur = Some(Entry::default());
-                } else if let Some(b) = cur.as_mut() {
-                    match l {
-                        // primary_category/category/link carry data in attributes (Start or Empty tags)
-                        b"primary_category" => b.category = attr(&e, b"term"),
-                        b"category" => {
-                            if let Some(t) = attr(&e, b"term") {
-                                b.categories.push(t);
-                            }
-                        }
-                        b"link" => match attr(&e, b"title").as_deref() {
-                            Some("pdf") => b.url = attr(&e, b"href"),
-                            Some("doi") => b.doi_link = attr(&e, b"href"),
-                            _ => {}
-                        },
-                        b"author" => in_author = true,
-                        _ => {}
-                    }
-                }
-                text.clear();
+    for entry in reply::elements::<Entry>(xml, &["entry"], &["title", "summary"]) {
+        let entry = entry.map_err(|e| CoreError::Upstream(format!("arXiv XML parse: {e}")))?;
+        let id = entry.id.clone();
+        match finalize(entry) {
+            Ok(metadata) => out.push(metadata),
+            Err(e) => {
+                warn!("Skipping malformed arXiv entry {id:?}: {e}");
+                last_err = Some(e);
             }
-            Event::Text(e) => {
-                if cur.is_some() {
-                    match e.decode() {
-                        Ok(t) => text.push_str(&t),
-                        Err(err) => {
-                            warn!("arXiv XML text decode failed: {}", err);
-                        }
-                    }
-                }
-            }
-            // quick-xml emits entities (`&amp;`, `&#38;`) as their own events.
-            Event::GeneralRef(e) => {
-                if cur.is_some() {
-                    match e.resolve_char_ref() {
-                        Ok(Some(c)) => text.push(c),
-                        Ok(None) => match e.decode() {
-                            Ok(name) => match quick_xml::escape::resolve_predefined_entity(&name) {
-                                Some(s) => text.push_str(s),
-                                None => warn!("Unknown XML entity: &{};", name),
-                            },
-                            Err(err) => warn!("arXiv XML entity decode failed: {}", err),
-                        },
-                        Err(err) => warn!("arXiv XML char ref resolution failed: {}", err),
-                    }
-                }
-            }
-            Event::End(e) => {
-                let name = e.name();
-                let n = name.as_ref();
-                let l = local(n);
-                if let Some(b) = cur.as_mut() {
-                    if in_author && l == b"name" {
-                        b.authors.push(text.trim().to_string());
-                    } else if l == b"author" {
-                        in_author = false;
-                    } else {
-                        match l {
-                            b"id" => b.entry_id = text.trim().to_string(),
-                            b"title" => b.title = text.clone(),
-                            b"published" => b.published = text.trim().to_string(),
-                            b"updated" => b.updated = text.trim().to_string(),
-                            b"summary" => b.summary = text.clone(),
-                            b"journal_ref" => b.journal_ref = Some(text.trim().to_string()),
-                            b"comment" => b.comment = Some(text.trim().to_string()),
-                            b"doi" => b.doi_bare = Some(text.trim().to_string()),
-                            _ => {}
-                        }
-                    }
-                }
-                if l == b"entry" {
-                    if let Some(b) = cur.take() {
-                        let entry_id = b.entry_id.clone();
-                        match finalize(b) {
-                            Ok(metadata) => out.push(metadata),
-                            Err(e) => {
-                                warn!("Skipping malformed arXiv entry {entry_id:?}: {}", e);
-                                last_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    if out.is_empty() {
-        if let Some(e) = last_err {
-            return Err(e);
         }
     }
-    Ok(out)
+    match last_err {
+        Some(e) if out.is_empty() => Err(e),
+        _ => Ok(out),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -16,14 +16,14 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::Result;
-use crate::models::{Status, NO_PUBLISHED_DATE};
+use crate::models::{color_to_hex, Status, NO_PUBLISHED_DATE};
 use crate::op::{register_op, Op};
-use crate::service::paper as svc_paper;
+use crate::service::paper_ops::Category;
 use crate::service::project::{self, Projects};
-use crate::service::tag as svc_tag;
+use crate::service::tag::TagLabel;
 use crate::storage::db::list_from_sql;
 use crate::storage::queries::tag::READING_LIST_TAG;
-use crate::storage::query::DbStatement;
+use crate::storage::query::{self, DbStatement};
 
 const DEFAULT_PROJECT_COLOR: &str = "#5b8dee";
 
@@ -104,7 +104,7 @@ pub struct GraphTag {
     pub id: String,
     /// [`norm_tag`] of the label — the key a tag filter row matches on.
     pub key: String,
-    /// `TAG.TAG`, the spelling the Tags page shows; a tag `list_all_tags` omits
+    /// `TAG.TAG`, the spelling the Tags page shows; a tag `TagLabel` omits
     /// (the reading-list marker) keeps the paper's own casing.
     pub label: String,
     pub paper_count: usize,
@@ -203,7 +203,8 @@ struct PaperAuthors {
 
 /// The whole Knowledge Graph payload in one answer
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/graph", verb = get, run = get, remote = Read)]
+#[op(GET "/api/graph", verb = get, remote = Read,
+     run = graph_view(conn, p.exclude_single_authors))]
 pub struct GraphGet {
     /// Drop authors linked to only one paper.
     #[arg(long)]
@@ -212,20 +213,16 @@ pub struct GraphGet {
     pub exclude_single_authors: bool,
 }
 
-pub fn get(conn: &Connection, p: &GraphGet) -> Result<GraphView> {
-    graph_view(conn, p.exclude_single_authors)
-}
-
 /// Build the whole `GET /api/graph` answer.
 pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<GraphView> {
     let mut papers = paper_rows(conn)?;
 
-    // Canonical tag spellings, indexed by key. `list_all_tags` walks the TAG
+    // Canonical tag spellings, indexed by key. `TagLabel` walks the TAG
     // table, so this answers for tags no paper carries too — the narrowing
     // below is what keeps those out of the payload.
-    let canonical: HashMap<String, String> = svc_tag::list_all_tags(conn)?
+    let canonical: HashMap<String, String> = query::fetch::<TagLabel>(conn, &[])?
         .into_iter()
-        .map(|l| (norm_tag(&l), l.trim().to_string()))
+        .map(|t| (norm_tag(&t.label), t.label.trim().to_string()))
         .collect();
 
     // paper SOURCE_FK -> its active project ids.
@@ -323,7 +320,7 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
                 name: p.name,
                 color: p
                     .color
-                    .map(project::color_to_hex)
+                    .map(color_to_hex)
                     .unwrap_or_else(|| DEFAULT_PROJECT_COLOR.to_string()),
                 tags: p
                     .project_tags
@@ -341,7 +338,10 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
         authors,
         tags,
         edges,
-        categories: svc_paper::get_categories(conn)?,
+        categories: query::fetch::<Category>(conn, &[])?
+            .into_iter()
+            .map(|c| c.category)
+            .collect(),
         projects,
     })
 }
@@ -388,7 +388,8 @@ fn author_rows(
 mod tests {
     use super::*;
     use crate::service::author as svc_author;
-    use crate::storage::queries::author as store_author;
+    use crate::service::author_ops::AuthorUpdate;
+    use crate::storage::query::DbStatement;
     use crate::storage::{self, db};
 
     /// AUTHOR_FK for `name`, matched COLLATE NOCASE like `author_fk_for_name`.
@@ -537,7 +538,7 @@ mod tests {
     #[test]
     fn tag_the_tag_table_cannot_answer_for_keeps_the_papers_spelling() {
         let conn = conn();
-        // `list_all_tags` filters the reading-list marker out, so no
+        // `TagLabel` filters the reading-list marker out, so no
         // canonical spelling comes back for it.
         seed_paper(&conn, "arxiv:1", "[]", r#"["Reading-List"]"#);
         let v = graph_view(&conn, false).unwrap();
@@ -626,7 +627,14 @@ mod tests {
         let fk = find_author_fk(&conn, "A Lovelace").unwrap();
         // PATCH /api/authors/{id} rewrites the AUTHOR row only — PAPER_META.AUTHORS
         // keeps caching the old spelling, which a name-keyed graph rendered instead.
-        store_author::update_author(&conn, fk, Some("Ada Lovelace"), None, None, None).unwrap();
+        let rename = AuthorUpdate {
+            author_id: fk,
+            full_name: Some("Ada Lovelace".into()),
+            first_name: None,
+            last_name: None,
+            orcid: None,
+        };
+        rename.execute(&conn).unwrap();
 
         let v = graph_view(&conn, false).unwrap();
         assert_eq!(v.authors.len(), 1, "still one person: {:?}", v.authors);
