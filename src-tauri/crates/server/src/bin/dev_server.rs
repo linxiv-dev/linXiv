@@ -37,8 +37,8 @@ async fn main() {
 
 async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let label = format!("{} {}", req.method(), req.uri());
-    let api_req = match http::read_request(req).await {
-        Ok(r) => r,
+    let (state, api_req) = match http::read_request(&state, req).await {
+        Ok(read) => read,
         Err(e) => {
             eprintln!("[dev shim] {label} -> {}: {}", e.status, e.detail);
             return http::api_response(Err(e));

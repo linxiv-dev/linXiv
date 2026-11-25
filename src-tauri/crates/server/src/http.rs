@@ -1,18 +1,21 @@
 //! HTTP shell shared by the dev shim and headless bin. Bodies: over [`MAX_BODY`]
 //! 413, not JSON 400, JSON not fitting the route's type 422 (router).
 
+use std::sync::Arc;
+
 use axum::{
     body::{Body, Bytes},
     extract::Request,
-    http::{header, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
 
 use linxiv_core::error::Detail;
-use linxiv_core::op::Reply;
+use linxiv_core::op::{self, Headers, Reply};
 
-use crate::route::{ApiError, ApiRequest};
+use crate::route::{split_segments, ApiError, ApiRequest};
+use crate::state::AppState;
 
 /// Base64 file uploads ride the JSON body, so allow a large request body.
 pub const MAX_BODY: usize = 200 * 1024 * 1024;
@@ -37,20 +40,34 @@ pub fn api_response(result: Result<Reply, ApiError>) -> Response {
     match result {
         Ok(Reply::Json(value)) => json(StatusCode::OK, &value),
         Ok(Reply::File(file)) => {
-            let mut resp =
-                ([(header::CONTENT_TYPE, file.content_type)], file.bytes).into_response();
-            let saved = file
-                .name
-                .and_then(|name| format!("attachment; filename=\"{name}\"").parse().ok());
-            resp.headers_mut()
-                .extend(saved.map(|v| (header::CONTENT_DISPOSITION, v)));
+            let mut resp = Response::new(Body::from(file.bytes));
+            *resp.headers_mut() = header_map(&file.headers);
+            *resp.status_mut() = status(file.status);
             resp
         }
-        Err(e) => detail(
-            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            e.detail,
-        ),
+        Err(e) => detail(status(e.status), e.detail),
     }
+}
+
+fn status(code: u16) -> StatusCode {
+    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// `headers` as an op holds them.
+pub fn op_headers(headers: &HeaderMap) -> Headers {
+    let plain = |(k, v): (&HeaderName, &HeaderValue)| (k.to_string(), v.as_bytes().to_vec());
+    headers.iter().map(plain).collect()
+}
+
+/// An op's headers, less any that HTTP can't carry.
+pub fn header_map(headers: &Headers) -> HeaderMap {
+    let typed = |(k, v): &(String, Vec<u8>)| {
+        Some((
+            k.parse::<HeaderName>().ok()?,
+            HeaderValue::from_bytes(v).ok()?,
+        ))
+    };
+    headers.iter().filter_map(typed).collect()
 }
 
 /// The whole body; over `limit` is a 413 [`ApiError`], unreadable a 400.
@@ -68,24 +85,38 @@ pub async fn read_bytes(body: Body, limit: usize) -> Result<Bytes, ApiError> {
     })
 }
 
-/// The request as an `ApiRequest`; an unreadable body is a 413 or 400 [`ApiError`].
-pub async fn read_request(req: Request) -> Result<ApiRequest, ApiError> {
-    let method = req.method().as_str().to_string();
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_default();
-    let bytes = read_bytes(req.into_body(), MAX_BODY).await?;
-    let body = if bytes.is_empty() {
-        None
-    } else {
-        Some(
-            serde_json::from_slice(&bytes)
-                .map_err(|e| ApiError::new(400, format!("request body is not valid JSON: {e}")))?,
-        )
+/// The request as an `ApiRequest`, and `state` with the [`op::Request`] its op may read; an
+/// unreadable body is a 413 or 400 [`ApiError`].
+pub async fn read_request(
+    state: &AppState,
+    req: Request,
+) -> Result<(AppState, ApiRequest), ApiError> {
+    let (mut parts, body) = req.into_parts();
+    parts.headers.remove(header::AUTHORIZATION);
+    let method = parts.method.to_string();
+    let path = parts.uri.path_and_query();
+    let path = path.map(|pq| pq.as_str().to_string()).unwrap_or_default();
+    let segs = split_segments(parts.uri.path());
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let raw = op::find(&method, &segs).is_some_and(|found| found.op.method == op::ANY);
+    let bytes = read_bytes(body, MAX_BODY).await?;
+    let mut request = op::Request {
+        method: method.clone(),
+        uri: parts.uri.to_string(),
+        headers: op_headers(&parts.headers),
+        body: Vec::new(),
     };
-    Ok(ApiRequest { method, path, body })
+    let mut body = None;
+    if raw {
+        request.body = bytes.into();
+    } else if !bytes.is_empty() {
+        let json = serde_json::from_slice(&bytes);
+        body = Some(
+            json.map_err(|e| ApiError::new(400, format!("request body is not valid JSON: {e}")))?,
+        );
+    }
+    let state = state.clone().with(Arc::new(request));
+    Ok((state, ApiRequest { method, path, body }))
 }
 
 #[cfg(test)]
@@ -100,20 +131,24 @@ mod tests {
             .unwrap()
     }
 
+    async fn read(body: &'static str) -> Result<(AppState, ApiRequest), ApiError> {
+        read_request(&crate::route::testutil::state(), post(body)).await
+    }
+
     #[tokio::test]
     async fn reads_method_path_query_and_json() {
-        let r = read_request(post(r#"{"name":"P"}"#)).await.ok().unwrap();
+        let (_, r) = read(r#"{"name":"P"}"#).await.ok().unwrap();
         assert_eq!(
             (r.method.as_str(), r.path.as_str()),
             ("POST", "/api/projects?x=1")
         );
         assert_eq!(r.body.unwrap()["name"], "P");
-        assert!(read_request(post("")).await.ok().unwrap().body.is_none());
+        assert!(read("").await.ok().unwrap().1.body.is_none());
     }
 
     #[tokio::test]
     async fn malformed_json_is_400() {
-        let e = read_request(post(r#"{"name": "#)).await.err().unwrap();
+        let e = read(r#"{"name": "#).await.err().unwrap();
         assert_eq!(e.status, 400);
         assert!(
             e.detail.starts_with("request body is not valid JSON"),

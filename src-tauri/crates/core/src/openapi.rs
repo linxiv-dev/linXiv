@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use ts_rs::TS;
 
 use crate::error::Detail;
-use crate::op::{register_op, Op, OpEntry, Remote, BINARY, OPS};
+use crate::op::{register_op, FileOut, Op, OpEntry, Remote, ANY, BINARY, OPS};
 
 /// This API as an OpenAPI 3.1 document.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
@@ -193,7 +193,7 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
         paths
             .entry(template.clone())
             .or_default()
-            .insert(method.to_lowercase(), operation);
+            .insert(listed(method), operation);
     }
 
     let mut schemas = inputs.take_definitions(true);
@@ -266,6 +266,13 @@ fn split_input(
     }
     required.retain(|r| r.as_str().is_some_and(|r| props.contains_key(r)));
 
+    if op.method == ANY {
+        let request_body = RequestBody {
+            required: false,
+            content: content(g.subschema_for::<FileOut>().to_value()),
+        };
+        return (template, params, Some(request_body));
+    }
     if op.method == "GET" {
         for (name, schema) in props {
             let needed = required.iter().any(|r| *r == *name);
@@ -290,6 +297,14 @@ fn split_input(
         content: content(Value::Object(body)),
     };
     (template, params, Some(request_body))
+}
+
+/// The document's key for a method; it has none for [`ANY`], so that is the one with a body.
+fn listed(method: &str) -> String {
+    match method {
+        ANY => "post".into(),
+        _ => method.to_lowercase(),
+    }
 }
 
 /// A path with its params blanked: `/api/tags/{}`.
