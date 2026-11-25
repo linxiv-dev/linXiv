@@ -11,7 +11,6 @@ pub mod schema;
 
 pub use backup::{restore, validate_backup_source};
 pub use db::{open, open_in_memory};
-pub use import_merge::{import_merge, ImportReport};
 
 use std::fs::File;
 
@@ -21,11 +20,12 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 
+/// DB_VERSION rows, newest first.
 #[derive(Select)]
 #[table("DB_VERSION")]
 #[columns("VERSION")]
 #[order_by("VERSION_FK DESC")]
-struct Versions;
+pub struct Versions;
 
 /// Any user table besides the bookkeeping ones — distinguishes a fresh install
 /// (nothing to back up) from an existing DB about to be migrated.
@@ -67,11 +67,6 @@ fn init_lock(conn: &Connection) -> Result<Option<File>> {
     Ok(Some(file))
 }
 
-/// Last DB_VERSION row; `None` on a fresh DB or one predating the table.
-pub fn last_db_version(conn: &Connection) -> Option<String> {
-    Versions.scalar(conn).ok().flatten()
-}
-
 /// Full startup init, FK-safe order: pre-schema dedup → tables → idempotent
 /// migrations → views. Migrations MUST precede views (views select columns the
 /// migrations add); the PROJECT_TO_PAPER dedup MUST precede tables (after
@@ -90,7 +85,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     migrations::schema_migration_events_table(conn)?;
 
     let target = env!("CARGO_PKG_VERSION");
-    let from = last_db_version(conn);
+    // `None` on a fresh DB or one predating the table.
+    let from = Versions.scalar::<String>(conn).ok().flatten();
     let pending = from.as_deref() != Some(target);
     // Backup failure aborts the run: migrating without the recovery point is
     // the exact failure mode this exists to prevent.
@@ -226,7 +222,10 @@ mod tests {
             .unwrap();
         assert_eq!(v, "0.1.2");
         // Success stamped DB_VERSION, so the next launch is a quiet no-op.
-        assert_eq!(last_db_version(&conn).as_deref(), Some(target));
+        assert_eq!(
+            Versions.scalar::<String>(&conn).unwrap().as_deref(),
+            Some(target)
+        );
         init_db(&conn).unwrap();
         assert_eq!(event_count(&conn), 1);
         assert_eq!(
@@ -266,7 +265,7 @@ mod tests {
         assert_eq!(status, "failed-unrestored");
         assert!(std::path::Path::new(&report.expect("failed upgrade keeps its copy")).exists());
         assert_eq!(
-            last_db_version(&conn).as_deref(),
+            Versions.scalar::<String>(&conn).unwrap().as_deref(),
             Some("0.1.2"),
             "a failed upgrade must not stamp DB_VERSION"
         );

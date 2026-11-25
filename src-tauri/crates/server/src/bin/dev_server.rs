@@ -36,7 +36,7 @@ async fn dispatch(State(state): State<Host>, req: Request) -> Response {
             return http::api_response(Err(e));
         }
     };
-    let result = reply(&state, api_req).await;
+    let result = reply(state, api_req).await;
     if let Err(e) = &result {
         eprintln!("[dev shim] {label} -> {}: {}", e.status, e.detail);
     }

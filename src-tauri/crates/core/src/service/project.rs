@@ -15,6 +15,7 @@ pub use crate::storage::queries::project::{
     remove_paper_from_all_projects, ChangedProject, Projects,
 };
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
+pub use crate::storage::query::DbCommand;
 use crate::storage::query::DbStatement;
 
 // ── Tag helpers ─────────────────────────────────────────────────────────────
@@ -331,7 +332,6 @@ mod tests {
         ProjectArchive, ProjectDelete, ProjectGet, ProjectList, ProjectRestore,
     };
     use crate::service::trash::TrashedProjects;
-    use crate::storage::query::DbCommand;
     use crate::storage::{db::Now, query::DbStatement};
     use crate::test_support::db;
 
@@ -411,6 +411,38 @@ mod tests {
             require(&conn, 999).unwrap_err(),
             CoreError::ProjectNotFound(999)
         ));
+    }
+
+    #[test]
+    fn create_reports_the_name_first_update_the_color() {
+        use crate::service::project_ops::{create, update, ProjectCreate, ProjectUpdate};
+        let mut conn = setup();
+        let id = made(&mut conn, "Proj", vec![], vec![]).unwrap();
+        let (name, color_hex) = (" ".to_string(), Some("#zz".to_string()));
+        let made_err = create(
+            &mut conn,
+            &ProjectCreate {
+                name: name.clone(),
+                description: String::new(),
+                color_hex: color_hex.clone(),
+                project_tags: vec![],
+            },
+        )
+        .unwrap_err();
+        assert!(made_err.to_string().contains("name cannot be blank"));
+        let updated_err = update(
+            &mut conn,
+            &ProjectUpdate {
+                project_id: id,
+                name: Some(name),
+                description: None,
+                color_hex,
+                project_tags: None,
+                status: None,
+            },
+        )
+        .unwrap_err();
+        assert!(updated_err.to_string().contains("Invalid color_hex"));
     }
 
     fn archive(conn: &Connection, project_id: i64) -> Result<()> {

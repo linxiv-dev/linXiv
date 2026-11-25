@@ -67,12 +67,11 @@ pub enum FsOp {
 pub struct DirEntry {
     pub name: String,
     /// The guest re-joins each basename to the parent.
-    #[schemars(with = "String")]
     #[ts(inline)]
     pub kind: EntryKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
     File,

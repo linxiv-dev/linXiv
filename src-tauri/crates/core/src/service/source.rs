@@ -10,8 +10,8 @@
 //! through `service::paper::save_paper_metadata`.
 //!
 //! The source ops list, search and fetch over any registered source, and resolve and save
-//! DOIs. Any 5xx-class source failure is a 502 ([`CoreError::Upstream`]); 4xx errors (not
-//! found, bad input) keep theirs.
+//! DOIs. `sources::http` makes any failed request a 502 ([`CoreError::Upstream`]); 4xx errors
+//! (not found, bad input) keep theirs.
 
 use chrono::NaiveDate;
 use clap::{ArgAction, Args};
@@ -23,71 +23,20 @@ use ts_rs::TS;
 use crate::error::{CoreError, Result};
 use crate::models::{DoiSaveResponse, PaperMetadata, SearchResultOut};
 use crate::op::{register_op, up_to, Host, Op};
+use crate::service::import_ops::MAX_PDF_BYTES;
 use crate::service::{files, paper};
-use crate::sources::http::assert_host_allowed;
-use crate::sources::{doi_resolve, Ctx, Env, QuerySyntax, Sort, SourceName};
+pub use crate::sources::http::pct_decode;
+use crate::sources::http::{self, assert_host_allowed};
+use crate::sources::{doi_resolve, Env, Sort, SourceName};
 use crate::{config, sources};
-
-/// What one source is and can do.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
-pub struct SourceInfo {
-    /// The `source` value every other op takes.
-    pub name: &'static str,
-    pub label: &'static str,
-    /// Used when no source is named.
-    pub default: bool,
-    /// Namespace of its stored ids.
-    pub id_prefix: &'static str,
-    /// Settings key of its contact address, if it takes one.
-    pub mailto_key: Option<&'static str>,
-    /// Null when it has no keyword search.
-    pub search: Option<SearchInfo>,
-    /// `version check` polls its papers.
-    pub versions: bool,
-    /// `paper full-text` can fetch its papers' text.
-    pub full_text: bool,
-    /// Its PDF links stream through the app.
-    pub pdfs: bool,
-    /// The `kind` that `paper recognize` gives its ids; null when it can't tell them.
-    pub id_kind: Option<String>,
-    /// It looks papers up by DOI.
-    pub by_doi: bool,
-    /// What the DOIs it issues start with, if it issues any.
-    pub doi_prefix: Option<&'static str>,
-}
-
-/// How one source's keyword search works.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
-pub struct SearchInfo {
-    pub sorts: &'static [Sort],
-    /// Null when it takes plain keywords only.
-    pub syntax: Option<QuerySyntax>,
-}
 
 /// Every paper source and what it can do.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/sources", run = list, remote = Read)]
 pub struct SourceList {}
 
-pub fn list(_: &Connection) -> Result<Vec<SourceInfo>> {
-    let info = |s: &SourceName| SourceInfo {
-        name: s.name,
-        label: s.label,
-        default: *s == SourceName::default(),
-        id_prefix: s.id_prefix,
-        mailto_key: s.mailto_key,
-        search: s.search.as_ref().map(|s| SearchInfo {
-            sorts: s.sorts,
-            syntax: s.syntax,
-        }),
-        versions: s.versions.is_some(),
-        full_text: s.full_text.is_some(),
-        pdfs: s.pdfs.is_some(),
-        id_kind: s.ids.as_ref().map(|_| s.id_kind()),
-        by_doi: s.by_doi.is_some(),
-        doi_prefix: s.doi_issuer.as_ref().map(|d| d.prefix),
-    };
-    Ok(sources::all().iter().map(info).collect())
+pub fn list(_: &Connection) -> Result<Vec<&'static sources::Source>> {
+    Ok(sources::all().iter().map(|s| &**s).collect())
 }
 
 /// [`SourceFetch`] reply.
@@ -164,15 +113,6 @@ impl From<PaperMetadata> for OldFetchKeys {
     }
 }
 
-/// Keep a source's 4xx errors; anything else is an upstream failure (502).
-fn upstream(e: CoreError) -> CoreError {
-    if e.http_status() < 500 {
-        e
-    } else {
-        CoreError::Upstream(e.to_string())
-    }
-}
-
 fn required<'a>(name: &str, value: &'a str) -> Result<&'a str> {
     match value.trim() {
         "" => Err(CoreError::Validation(format!("{name} must not be empty"))),
@@ -227,9 +167,7 @@ pub async fn search(_: Host, p: SourceSearch) -> Result<Vec<SearchResultOut>> {
         .ok_or_else(|| CoreError::Validation(format!("{} has no keyword search.", source.label)))?;
     let sort = Sort::find(search.sorts, &p.sort)
         .ok_or_else(|| CoreError::Validation(format!("Invalid sort value: {:?}", p.sort)))?;
-    let results = (search.run)(ctx(source), query.into(), most as u32, sort)
-        .await
-        .map_err(upstream)?;
+    let results = (search.run)(env().ctx(source), query.into(), most as u32, sort).await?;
     Ok(results.into_iter().map(SearchResultOut::from).collect())
 }
 
@@ -255,7 +193,7 @@ pub struct SourceFetch {
 
 pub async fn fetch(host: Host, p: SourceFetch) -> Result<FetchedPaper> {
     let id = required("source_id", &p.source_id)?;
-    let meta = env().fetch(p.source, id).await.map_err(upstream)?;
+    let meta = env().fetch(p.source, id).await?;
     let stored = match p.save {
         // Idempotent (INSERT OR IGNORE): re-fetching a stored paper can't conflict.
         true => Some(
@@ -335,22 +273,22 @@ pub(crate) fn env() -> Env {
     }
 }
 
-pub(crate) fn ctx(source: SourceName) -> Ctx {
-    env().ctx(source)
-}
-
-/// GET a PDF link through the source that serves its host; any other host is refused.
-pub async fn pdf(url: &str) -> Result<reqwest::Response> {
+/// A PDF link's bytes, through the source that serves its host; any other host is
+/// refused, as is a failed status or a body past `MAX_PDF_BYTES` (`TooLarge`).
+pub async fn pdf(url: &str) -> Result<Vec<u8>> {
     let served = sources::all()
         .iter()
         .filter_map(|s| s.pdfs.as_ref())
         .find(|p| assert_host_allowed(url, p.hosts).is_ok());
-    match served {
-        Some(p) => (p.get)(url.into()).await,
-        None => Err(CoreError::BadRequest(format!(
-            "no source serves PDFs from {url:?}"
-        ))),
-    }
+    let Some(p) = served else {
+        let no = format!("no source serves PDFs from {url:?}");
+        return Err(CoreError::BadRequest(no));
+    };
+    let resp = http::ok((p.get)(url.into()).await?, |_| String::new())?;
+    let mut bytes = Vec::new();
+    let over = CoreError::TooLarge(String::new());
+    http::copy_body(resp, &mut bytes, MAX_PDF_BYTES, over, "").await?;
+    Ok(bytes)
 }
 
 /// Every record the DOI lookups hold for one DOI, plus whether any lookup
@@ -359,7 +297,7 @@ pub async fn pdf(url: &str) -> Result<reqwest::Response> {
 pub async fn orcid_records_for_doi(doi: &str) -> (Vec<PaperMetadata>, bool) {
     let mut results = Vec::new();
     for (source, lookup) in sources::by_doi() {
-        results.push((lookup.lookup)(ctx(source), doi.into()).await);
+        results.push((lookup.lookup)(env().ctx(source), doi.into()).await);
     }
     fold_doi_results(results)
 }
@@ -436,11 +374,5 @@ mod tests {
         };
         assert_eq!(reply(None), (false, "pubmed:42".into()));
         assert_eq!(reply(Some("doi:10.1/x")), (true, "doi:10.1/x".into()));
-    }
-
-    #[test]
-    fn upstream_keeps_4xx_and_turns_the_rest_into_502() {
-        assert_eq!(upstream(CoreError::NotFound("x".into())).http_status(), 404);
-        assert_eq!(upstream(CoreError::Internal("x".into())).http_status(), 502);
     }
 }

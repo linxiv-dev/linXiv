@@ -25,9 +25,7 @@ use linxiv_core::op::{Host, Op, Remote};
 pub use linxiv_core::service::members::{
     load_members, member_list_path, save_members, valid_actor_hex, valid_endpoint_id, Member, Role,
 };
-use linxiv_core::service::pdf_ops::{self, GetPdf, PdfPath, VERSION_RULE};
-use linxiv_core::sources::http::ApiCommand;
-use linxiv_core::sources::reply::Lenient;
+use linxiv_core::service::pdf_ops::{self, ApiCommand, GetPdf, Lenient, PdfPath, VERSION_RULE};
 
 /// Request cap for role `read` (1 MiB); the transport answers 413 past it.
 pub const MAX_API_REQUEST: usize = 1024 * 1024;
@@ -35,18 +33,6 @@ pub const MAX_API_REQUEST: usize = 1024 * 1024;
 /// Request cap for role `read-write`: `file_b64` PDF imports cap at 100 MiB,
 /// ~133 MiB as base64 plus envelope headroom.
 pub const MAX_API_REQUEST_RW: usize = 150 * 1024 * 1024;
-
-/// `LINXIV_PDF_RATE_BPS` default: ~5 MB/s per member.
-pub const DEFAULT_PDF_RATE_BPS: u64 = 5_000_000;
-
-/// Per-member byte-lane pacing knob, from the environment.
-pub fn pdf_rate_bps() -> u64 {
-    std::env::var("LINXIV_PDF_RATE_BPS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&r| r > 0)
-        .unwrap_or(DEFAULT_PDF_RATE_BPS)
-}
 
 // --- wire types (shared with the app's remote_backend client half) ---------
 
@@ -142,8 +128,7 @@ pub fn file_member_check() -> MemberCheckFn<Member> {
 /// so a path no op has is no exception.
 pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str> {
     let (segs, _) = route::split_path(path);
-    let s: Vec<&str> = segs.iter().map(String::as_str).collect();
-    if let Some(found) = linxiv_core::op::find(method, &s) {
+    if let Some(found) = linxiv_core::op::find(method, &segs) {
         match found.op.remote {
             Remote::Closed => return Some("op is not served remotely"),
             Remote::Provider if !role.provider_access() => {
@@ -173,7 +158,30 @@ fn role_denial(role: Role, method: &str) -> Option<&'static str> {
 
 // --- transfer log -----------------------------------------------------------
 
-const TRANSFER_LOG_CAP: usize = 200;
+const RING_LOG_CAP: usize = 200;
+
+/// The newest entries of a log, and the number of the last one.
+pub struct RingLog<T> {
+    pub seq: u64,
+    pub entries: VecDeque<T>,
+}
+
+impl<T> Default for RingLog<T> {
+    fn default() -> Self {
+        let (seq, entries) = Default::default();
+        Self { seq, entries }
+    }
+}
+
+impl<T> RingLog<T> {
+    pub fn push(&mut self, seq: u64, entry: T) {
+        self.seq = self.seq.max(seq);
+        if self.entries.len() >= RING_LOG_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+}
 
 /// How a transfer ended.
 #[derive(Debug, Clone, Copy, Serialize, schemars::JsonSchema, ts_rs::TS)]
@@ -195,32 +203,23 @@ pub struct TransferEntry {
 /// Recent byte-lane outcomes — the sender's own view of each transfer (there
 /// is no application-level receipt by design).
 /// ponytail: in-memory only, resets on restart; persist if audit matters.
-#[derive(Default)]
-pub struct TransferLog {
-    seq: u64,
-    entries: VecDeque<TransferEntry>,
-}
+pub type TransferLog = RingLog<TransferEntry>;
 
 impl TransferLog {
-    pub fn push(&mut self, endpoint_id: &str, outcome: TransferOutcome) {
-        self.seq += 1;
-        if self.entries.len() >= TRANSFER_LOG_CAP {
-            self.entries.pop_front();
-        }
+    pub fn record(&mut self, endpoint_id: &str, outcome: TransferOutcome) {
+        let seq = self.seq + 1;
         let (outcome, bytes) = match outcome {
             TransferOutcome::Delivered { bytes } => (TransferOutcomeKind::Delivered, bytes),
             TransferOutcome::Aborted { sent } => (TransferOutcomeKind::Aborted, sent),
         };
-        self.entries.push_back(TransferEntry {
-            seq: self.seq,
-            endpoint_id: endpoint_id.to_string(),
+        let endpoint_id = endpoint_id.to_string();
+        let entry = TransferEntry {
+            seq,
+            endpoint_id,
             outcome,
             bytes,
-        });
-    }
-
-    pub fn entries(&self) -> &VecDeque<TransferEntry> {
-        &self.entries
+        };
+        self.push(seq, entry);
     }
 }
 
@@ -305,14 +304,11 @@ async fn handle(
     // (no newline, no bytes) — the client's byte-lane reader handles both.
     let (segs, query) = route::split_path(&req.path);
     let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    let is_get_pdf = |source_id: &&str| {
-        let get = GetPdf {
-            source_id,
-            version: None,
-        };
-        req.method == get.method() && segs == route::split_segments(&get.url())
-    };
-    if segs.iter().any(is_get_pdf) {
+    let version = None;
+    let get = segs.get(2).map(|source_id| GetPdf { source_id, version });
+    if get
+        .is_some_and(|get| req.method == get.method() && segs == route::split_segments(&get.url()))
+    {
         return match PdfPath::from_route(PdfPath::ROUTE.1, &segs, query, None) {
             Ok(p) => pdf_lane(state, p, &member.id, rate_bps, active).await,
             // Only `version` can fail to read.
@@ -350,12 +346,8 @@ async fn pdf_lane(
     rate_bps: u64,
     active: &Arc<Mutex<HashMap<String, u64>>>,
 ) -> ApiResponse {
-    let pdf_dir = state.pdf_dir.clone();
-    let resolved = state
-        .db
-        .with(|c| pdf_ops::resolve_pdf(c, &pdf_dir, &source_id, version));
-    let path = match resolved {
-        Ok((_, _, path)) => path,
+    let path = match pdf_ops::resolve_pdf(state, &source_id, version) {
+        Ok(found) => found.path,
         Err(e) => {
             let e = route::ApiError::from(e);
             return ApiResponse::Json(err_env(e.status, &e.detail));
@@ -513,7 +505,7 @@ mod proto_tests {
             state,
             member_check,
             Arc::new(move |peer: &str| k.lock().unwrap().push(peer.to_string())),
-            Arc::new(move |peer: &str, outcome| t.lock().unwrap().push(peer, outcome)),
+            Arc::new(move |peer: &str, outcome| t.lock().unwrap().record(peer, outcome)),
             RATE,
         );
         let server = Endpoint::builder(presets::Minimal).bind().await.unwrap();
@@ -712,14 +704,14 @@ mod proto_tests {
         // The sender logs Delivered after its own finish(), which races our
         // read completing; poll briefly like the p2p crate's lane test.
         for _ in 0..50 {
-            if !node.transfers.lock().unwrap().entries().is_empty() {
+            if !node.transfers.lock().unwrap().entries.is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         {
             let transfers = node.transfers.lock().unwrap();
-            let entry = transfers.entries().back().expect("a logged transfer");
+            let entry = transfers.entries.back().expect("a logged transfer");
             let entry = serde_json::to_value(entry).unwrap();
             assert_eq!(entry["endpoint_id"], ep.id().to_string());
             assert_eq!(entry["outcome"], "delivered");
@@ -733,7 +725,7 @@ mod proto_tests {
                 .unwrap();
         assert_eq!(header["status"], 404, "got {header}");
         assert_eq!(lane.size(), 0);
-        assert_eq!(node.transfers.lock().unwrap().entries().len(), 1);
+        assert_eq!(node.transfers.lock().unwrap().entries.len(), 1);
         node.router.shutdown().await.unwrap();
     }
 
@@ -776,7 +768,7 @@ mod proto_tests {
             // transfer_log decrements before it logs) so admissions never
             // legitimately overlap.
             for _ in 0..50 {
-                if node.transfers.lock().unwrap().entries().len() as u64 == done {
+                if node.transfers.lock().unwrap().entries.len() as u64 == done {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;

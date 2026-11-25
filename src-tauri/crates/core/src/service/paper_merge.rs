@@ -30,7 +30,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// What a completed merge did — the receipt all three surfaces emit.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct MergeReceipt {
     pub winner_source_fk: i64,
     pub winner_source_id: String,
@@ -77,8 +77,12 @@ pub fn merge_papers(
     // ── FS phase: reversible renames only ───────────────────────────────────
     let mut renames: Vec<(i64, String)> = Vec::new();
     let mut done: Vec<DoneRename> = Vec::new();
-    let mut pdfs_adopted = 0usize;
-    let mut pdfs_missing = 0usize;
+    let mut receipt = MergeReceipt {
+        winner_source_fk: plan.winner_fk,
+        winner_source_id: plan.winner_id.clone(),
+        merged_source_id: plan.loser_id.clone(),
+        ..Default::default()
+    };
 
     // Canonical managed dir; None (unresolvable) makes every path external.
     let managed = fs::canonicalize(pdf_dir).ok();
@@ -91,7 +95,7 @@ pub fn merge_papers(
         let from = Path::new(from_str);
         let to = pdf_dir.join(pdf_on_disk_name(&plan.winner_id, version));
         if !from.is_file() {
-            pdfs_missing += 1;
+            receipt.pdfs_missing += 1;
             return Ok(()); // absent from `renames` → DB clears the pointer
         }
         let inside_managed = managed.as_deref().is_some_and(|m| {
@@ -105,7 +109,7 @@ pub fn merge_papers(
         if !inside_managed || (from != to.as_path() && to.exists()) {
             renames.push((version, from_str.to_owned()));
             if adopt {
-                pdfs_adopted += 1;
+                receipt.pdfs_adopted += 1;
             }
             return Ok(());
         }
@@ -122,7 +126,7 @@ pub fn merge_papers(
         }
         renames.push((version, to.to_string_lossy().into_owned()));
         if adopt {
-            pdfs_adopted += 1;
+            receipt.pdfs_adopted += 1;
         }
         Ok(())
     };
@@ -150,7 +154,7 @@ pub fn merge_papers(
     }
 
     // ── DB phase ────────────────────────────────────────────────────────────
-    let moved = match store::merge_paper_roots(conn, &plan, &renames) {
+    receipt.moved = match store::merge_paper_roots(conn, &plan, &renames) {
         Ok(moved) => moved,
         Err(e) => {
             return Err(fold_undo_failures(e, undo_renames(pdf_dir, &done)));
@@ -158,8 +162,6 @@ pub fn merge_papers(
     };
 
     // ── Post-commit: irreversible deletions last, best-effort ───────────────
-    let mut pdfs_deleted = 0usize;
-    let mut pdfs_kept_external = 0usize;
     for action in &plan.actions {
         if let VersionAction::Collapse {
             version,
@@ -175,29 +177,20 @@ pub fn merge_papers(
                 .as_deref()
                 .is_some_and(|wp| wp != p.as_str() && Path::new(wp).is_file());
             if !Path::new(p).is_file() {
-                pdfs_missing += 1;
+                receipt.pdfs_missing += 1;
             } else if winner_has_other_copy {
                 if crate::service::files::delete_pdf(pdf_dir, p) {
-                    pdfs_deleted += 1;
+                    receipt.pdfs_deleted += 1;
                 } else {
                     // Outside the managed dir: never deleted, reported instead.
-                    pdfs_kept_external += 1;
+                    receipt.pdfs_kept_external += 1;
                 }
             }
         }
     }
 
-    Ok(MergeReceipt {
-        winner_source_fk: plan.winner_fk,
-        winner_source_id: plan.winner_id,
-        merged_source_id: plan.loser_id,
-        moved,
-        pdfs_renamed: done.len(),
-        pdfs_adopted,
-        pdfs_deleted,
-        pdfs_kept_external,
-        pdfs_missing,
-    })
+    receipt.pdfs_renamed = done.len();
+    Ok(receipt)
 }
 
 /// Reverse the FS phase, reporting what could NOT be restored (the caller

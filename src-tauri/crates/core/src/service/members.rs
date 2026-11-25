@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::config;
@@ -35,7 +35,6 @@ impl Role {
 /// plus attribution — an optional display name and the journal actor ids the
 /// operator paired with it in the admin panel.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(remote = "Self")]
 pub struct Member {
     pub id: String,
     #[serde(default)]
@@ -47,31 +46,14 @@ pub struct Member {
     pub actors: Vec<String>,
 }
 
-impl Serialize for Member {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        Member::serialize(self, s)
-    }
-}
-
-/// Wire forms: an object (`id` + optional `role`/`name`/`actors`), or a
+/// An entry of the file: an object (`id` + optional `role`/`name`/`actors`), or a
 /// pre-role bare string, which parses as role `none` — same relay admission,
 /// no query rights.
-impl<'de> Deserialize<'de> for Member {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum MemberEntry {
-            Legacy(String),
-            Full(#[serde(deserialize_with = "Member::deserialize")] Member),
-        }
-        Ok(match MemberEntry::deserialize(d)? {
-            MemberEntry::Legacy(id) => Member {
-                id,
-                ..Default::default()
-            },
-            MemberEntry::Full(member) => member,
-        })
-    }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MemberEntry {
+    Legacy(String),
+    Full(Member),
 }
 
 /// 64 hex chars — an iroh endpoint id (ed25519 public key).
@@ -100,8 +82,16 @@ pub fn load_members() -> Result<Vec<Member>, String> {
 }
 
 fn parse_members(s: &str) -> Result<Vec<Member>, String> {
-    serde_json::from_str(s)
-        .map_err(|e| format!("relay_allowlist.json is unparseable ({e}); fix or delete it"))
+    let entries: Vec<MemberEntry> = serde_json::from_str(s)
+        .map_err(|e| format!("relay_allowlist.json is unparseable ({e}); fix or delete it"))?;
+    let member = |entry| match entry {
+        MemberEntry::Legacy(id) => Member {
+            id,
+            ..Default::default()
+        },
+        MemberEntry::Full(member) => member,
+    };
+    Ok(entries.into_iter().map(member).collect())
 }
 
 /// Always writes the object form — a legacy file upgrades on first save.
@@ -127,10 +117,10 @@ mod tests {
         let id_a = "aa".repeat(32);
         let id_b = "bb".repeat(32);
         // Legacy bare strings => role none.
-        let legacy: Vec<Member> = serde_json::from_str(&format!(r#"["{id_a}","{id_b}"]"#)).unwrap();
+        let legacy = parse_members(&format!(r#"["{id_a}","{id_b}"]"#)).unwrap();
         assert_eq!(legacy, vec![m(&id_a, Role::None), m(&id_b, Role::None)]);
         // New objects, role optional (defaults to none), mixed with legacy.
-        let mixed: Vec<Member> = serde_json::from_str(&format!(
+        let mixed = parse_members(&format!(
             r#"[{{"id":"{id_a}","role":"read-write"}},{{"id":"{id_b}"}},"cc"]"#
         ))
         .unwrap();
@@ -150,7 +140,7 @@ mod tests {
         );
         assert_eq!(json[2], serde_json::json!({"id": "cc", "role": "none"}));
         // Attribution fields parse and round trip.
-        let named: Vec<Member> = serde_json::from_str(&format!(
+        let named = parse_members(&format!(
             r#"[{{"id":"{id_a}","role":"read","name":"Ada","actors":["dd{}"]}}]"#,
             "ee".repeat(15)
         ))

@@ -13,8 +13,8 @@ use crate::endpoint::Endpoint;
 // derived, to a `register_op!` macro the using crate has in scope. That macro
 // decides what an operation becomes, so this crate names none of it.
 //
-// Keys: `run`, `remote = Ident` (default `Closed`), `mutates = Ident` (by default
-// the macro's choice for the method), `noun = ident`, `verb = ident`,
+// Keys: `run`, `remote = Ident` (default `Closed`), `mutates = expr` (an opt-out
+// from what the macro derives from the method), `noun = ident`, `verb = ident`,
 // `reply = Name { key }`, and three repeatable back-compat aliases:
 // `alias(word, ...)`, a CLI path of one or more words, `alias("/path")` or
 // `alias(METHOD "/path")`, a route with the op's own path params, and
@@ -196,7 +196,6 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         Some(r) => ident_of(r)?,
         None => syn::Ident::new("Closed", proc_macro2::Span::call_site()),
     };
-    let mutates = mutates.map(ident_of).transpose()?;
     let mcp = mcp_name(&noun, &verb);
     let is_row = fields_are_row(input);
     if let (Some(given), Some(_)) = (check.or(missing), run) {
@@ -471,7 +470,7 @@ mod op_tests {
             /// Add tags.
             #[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add,
                  run = f, alias(paper_tag, list_all), alias(tags), alias(a, b_c, d),
-                 alias("/api/{source_id}/tags"), alias(PUT "/tags/{source_id..}"), mutates = Not,
+                 alias("/api/{source_id}/tags"), alias(PUT "/tags/{source_id..}"), mutates = false,
                  alias(mcp = add_tags_to_paper), alias(mcp = no_tags, without(tags, r#in)))]
             struct AddTags {
                 source_id: String,
@@ -493,7 +492,7 @@ mod op_tests {
             r#"mcp : "tag_add""#,
             r#"aliases : [["paper-tag" , "list-all"] , ["tags"] , ["a" , "b-c" , "d"]]"#,
             r#"route_aliases : [POST "/api/{source_id}/tags" , PUT "/tags/{source_id..}"]"#,
-            "mutates : [Not]",
+            "mutates : [false]",
             r#""add_tags_to_paper" without []"#,
             r#""no_tags" without ["labels" , "tag" , "words" , "in"]"#,
             "remote : Closed",

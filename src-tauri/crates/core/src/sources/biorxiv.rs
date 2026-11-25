@@ -24,15 +24,18 @@ const SERVERS: &[&str] = &["biorxiv", "medrxiv"];
 #[linkme::distributed_slice(SOURCES)]
 static BIORXIV: Source = Source {
     // It documents no limit.
-    host_policy: Some(HostPolicy::new(&[host_of(HOST)], Duration::from_secs(1))),
-    ..Source::new(
-        "biorxiv",
-        "bioRxiv",
-        50,
-        ID_PREFIX,
-        canonical_id,
-        |cx, id| Box::pin(fetch(cx, id)),
-    )
+    host_policy: Some(HostPolicy {
+        hosts: &[host_of(HOST)],
+        spacing: Duration::from_secs(1),
+        ..HostPolicy::DEFAULT
+    }),
+    name: "biorxiv",
+    label: "bioRxiv",
+    rank: 50,
+    id_prefix: ID_PREFIX,
+    canonical_id,
+    fetch: |cx, id| Box::pin(fetch(cx, id)),
+    ..Source::DEFAULT
 };
 
 /// The DOI, from a DOI, its link or a stored id; a `v2` suffix is dropped.

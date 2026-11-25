@@ -58,9 +58,6 @@ tower-http = { version = "0.6", features = ["compression-gzip"] }
 rusqlite = "0.40"
 # Date parse/format parity with core's NaiveDate fields in router arms.
 chrono = "0.4"
-# File-upload routes carry bytes as base64 in the JSON `api` body (the webview
-# can't put a multipart body through `invoke`).
-base64 = "0.22"
 # p2p key-store DEK (write-enforcement spec §8): OS keychain storage. The
 # secret-service backend is the pure-Rust zbus one so no C dbus lib is needed.
 keyring = { version = "3", features = [
@@ -88,6 +85,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 zbus = { version = "4", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
+# Uploads are base64 in the JSON body.
+base64 = "0.22"
 # Feed-refresh tests mock the arXiv endpoint; the feature lets the SSRF guard
 # admit the wiremock loopback host (core's own cfg!(test) doesn't reach here).
 linxiv-core = { path = "../core", features = ["allow-private-feeds"] }

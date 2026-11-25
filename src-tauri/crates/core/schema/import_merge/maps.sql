@@ -1,24 +1,7 @@
--- Ids in src to ids here, once the roots, authors, tags and projects are in.
-CREATE TABLE map.root_map AS
-    SELECT s.SOURCE_FK AS src_fk, d.SOURCE_FK AS dst_fk
-    FROM src.PAPER_ROOTS s JOIN main.PAPER_ROOTS d ON d.SOURCE_ID = s.SOURCE_ID;
-CREATE TABLE map.author_map AS
-    SELECT s.AUTHOR_FK AS src_id,
-           (SELECT MIN(d.AUTHOR_FK) FROM main.AUTHOR d
-             WHERE d.AUTHOR_FULL_NAME = s.AUTHOR_FULL_NAME COLLATE NOCASE) AS dst_id
-    FROM src.AUTHOR s WHERE s.AUTHOR_FULL_NAME IS NOT NULL;
-CREATE TABLE map.tag_map AS
-    SELECT s.TAG_FK AS src_id, d.TAG_FK AS dst_id
-    FROM src.TAG s JOIN main.TAG d ON d.TAG = s.TAG COLLATE NOCASE;
-CREATE TABLE map.project_map AS SELECT * FROM (
-    SELECT s.PROJECT_FK AS src_id,
-           COALESCE(
-             CASE WHEN s.IS_READING_LIST = 1 THEN
-               (SELECT MIN(d.PROJECT_FK) FROM main.PROJECT d
-                 WHERE d.IS_READING_LIST = 1 AND d.STATUS != 'deleted') END,
-             (SELECT MIN(d.PROJECT_FK) FROM main.PROJECT d
-               WHERE d.NAME = s.NAME COLLATE NOCASE
-                 AND d.STATUS != 'deleted'
-                 AND d.IS_READING_LIST = s.IS_READING_LIST)
-           ) AS dst_id
-    FROM src.PROJECT s WHERE s.STATUS != 'deleted') WHERE dst_id IS NOT NULL;
+-- Ids in src to ids here, filled by import_merge once the rows they point at are in.
+CREATE TABLE map.root_map (src_fk INTEGER, dst_fk INTEGER);
+CREATE TABLE map.author_map (src_id INTEGER, dst_id INTEGER);
+CREATE TABLE map.tag_map (src_id INTEGER, dst_id INTEGER);
+CREATE TABLE map.project_map (src_id INTEGER, dst_id INTEGER);
+CREATE TABLE map.paper_map (src_id INTEGER, dst_id INTEGER);
+CREATE INDEX map.idx_paper_map_src_id ON paper_map (src_id);

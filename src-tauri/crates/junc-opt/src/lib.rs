@@ -4,7 +4,7 @@
 //! - `Op`: the server side: what runs it, and the names it is served under.
 //! - `Select` / `Insert`: the database statement it runs, checked against the
 //!   schema (and its public/private columns) while compiling.
-//! - `Attach`: `ATTACH` (and `DETACH`) of a database the schema attaches too.
+//! - `DbFile`: `ATTACH` (and `DETACH`) or `VACUUM INTO` of a database the schema has.
 
 extern crate proc_macro;
 
@@ -23,7 +23,7 @@ use attrs::fields_impl;
 use endpoint::derive_api;
 use op::op_impl;
 use row::from_row_impl;
-use sql::{attach_impl, change_impl, insert_impl, select_impl};
+use sql::{change_impl, db_file_impl, insert_impl, select_impl};
 
 // `attributes(...)` tells the compiler that `#[endpoint(...)]` and the field
 // attributes belong to this derive, so it doesn't reject them as unknown.
@@ -115,7 +115,7 @@ pub fn derive_delete(input: TokenStream) -> TokenStream {
     expand(input, |input| change_impl(input, false))
 }
 
-#[proc_macro_derive(Attach, attributes(schema, attach))]
-pub fn derive_attach(input: TokenStream) -> TokenStream {
-    expand(input, attach_impl)
+#[proc_macro_derive(DbFile, attributes(schema, attach, vacuum_into))]
+pub fn derive_db_file(input: TokenStream) -> TokenStream {
+    expand(input, db_file_impl)
 }

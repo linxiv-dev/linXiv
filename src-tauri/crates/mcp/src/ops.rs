@@ -10,7 +10,7 @@ use rmcp::ErrorData;
 use serde_json::Value;
 
 use linxiv_core::error::CoreError;
-use linxiv_core::op::{Job, Mutates, OpTool, Reply, OPS};
+use linxiv_core::op::{Job, OpTool, Reply, OPS};
 
 use crate::Server;
 
@@ -29,7 +29,7 @@ pub(crate) fn tools_ops() -> ToolRouter<Server> {
                         job => job.exec(host).await.and_then(Reply::json),
                     }
                     .map_err(guard_err)?;
-                    if op.mutates != Mutates::Nothing {
+                    if op.mutates {
                         wrote();
                     }
                     let text = ContentBlock::text(out.to_string());

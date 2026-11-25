@@ -181,68 +181,123 @@ fn after_tag(s: &str) -> Option<&str> {
     }
 }
 
-/// A paper source, declared as one literal over [`Source::new`].
+/// What one source is and can do.
+// Declared as one literal over [`Source::DEFAULT`].
+#[derive(Serialize, JsonSchema, TS)]
+#[serde(rename = "SourceInfo")]
+#[ts(rename = "SourceInfo")]
 pub struct Source {
-    /// Its name on every surface, lowercase.
+    /// The `source` value every other op takes.
+    // Its name on every surface, lowercase.
     pub name: &'static str,
-    /// Its name as people write it.
+    // Its name as people write it.
     pub label: &'static str,
-    /// Place in lists, lowest first (link order varies).
+    /// Used when no source is named.
+    // Place in lists, lowest first (link order varies); the lowest is the default.
+    #[serde(rename = "default", serialize_with = "lowest")]
+    #[schemars(with = "bool")]
+    #[ts(as = "bool")]
     pub rank: u32,
-    /// Namespace of the ids it stores, e.g. `openalex:`.
+    /// Namespace of its stored ids.
     pub id_prefix: &'static str,
-    /// An id as this source's API takes it; refuses what can't be one.
+    // An id as this source's API takes it; refuses what can't be one.
+    #[serde(skip)]
     pub canonical_id: fn(&str) -> Result<String>,
-    /// One paper by canonical id; a miss is an error.
+    // One paper by canonical id; a miss is an error.
+    #[serde(skip)]
     pub fetch: fn(Ctx, String) -> BoxFuture<Result<PaperMetadata>>,
-    /// Settings key of the contact address the user may set for it.
+    /// Settings key of its contact address, if it takes one.
     pub mailto_key: Option<&'static str>,
+    /// Null when it has no keyword search.
     pub search: Option<Search>,
+    /// `version check` polls its papers.
+    #[serde(serialize_with = "is_some")]
+    #[schemars(with = "bool")]
+    #[ts(as = "bool")]
     pub versions: Option<Versions>,
+    /// `paper full-text` can fetch its papers' text.
+    #[serde(serialize_with = "is_some")]
+    #[schemars(with = "bool")]
+    #[ts(as = "bool")]
     pub full_text: Option<FullText>,
-    pub by_doi: Option<ByDoi>,
-    pub doi_issuer: Option<DoiIssuer>,
-    pub ids: Option<Ids>,
-    /// The bare id behind an exported BibTeX key, in which `.` and `/` became `_`.
-    pub id_of_bib_key: fn(&str) -> Option<String>,
-    /// A feed entry's summary without the boilerplate this source's feeds add.
-    pub feed_summary: fn(&str) -> &str,
-    /// Its ids' key in Semantic Scholar's `externalIds`.
-    pub s2_key: Option<&'static str>,
+    /// Its PDF links stream through the app.
+    #[serde(serialize_with = "is_some")]
+    #[schemars(with = "bool")]
+    #[ts(as = "bool")]
     pub pdfs: Option<Pdfs>,
+    /// The `kind` that `paper recognize` gives its ids; null when it can't tell them.
+    #[serde(rename = "id_kind", serialize_with = "kind_of")]
+    #[schemars(with = "Option<String>")]
+    #[ts(as = "Option<String>")]
+    pub ids: Option<Ids>,
+    /// It looks papers up by DOI.
+    #[serde(serialize_with = "is_some")]
+    #[schemars(with = "bool")]
+    #[ts(as = "bool")]
+    pub by_doi: Option<ByDoi>,
+    /// What the DOIs it issues start with, if it issues any.
+    #[serde(rename = "doi_prefix", serialize_with = "prefix_of")]
+    #[schemars(with = "Option<String>")]
+    #[ts(as = "Option<String>")]
+    pub doi_issuer: Option<DoiIssuer>,
+    // The bare id behind an exported BibTeX key, in which `.` and `/` became `_`.
+    #[serde(skip)]
+    pub id_of_bib_key: fn(&str) -> Option<String>,
+    // A feed entry's summary without the boilerplate this source's feeds add.
+    #[serde(skip)]
+    pub feed_summary: fn(&str) -> &str,
+    // Its ids' key in Semantic Scholar's `externalIds`.
+    #[serde(skip)]
+    pub s2_key: Option<&'static str>,
+    #[serde(skip)]
     pub host_policy: Option<HostPolicy>,
 }
 
+type Ser<S> = std::result::Result<<S as Serializer>::Ok, <S as Serializer>::Error>;
+
+fn lowest<S: Serializer>(rank: &u32, s: S) -> Ser<S> {
+    s.serialize_bool(*rank == SourceName::default().rank)
+}
+
+fn is_some<T, S: Serializer>(part: &Option<T>, s: S) -> Ser<S> {
+    s.serialize_bool(part.is_some())
+}
+
+/// The kind of the registered source whose `ids` these are.
+fn kind_of<S: Serializer>(ids: &Option<Ids>, s: S) -> Ser<S> {
+    let source = all().iter().find(|n| std::ptr::eq(&n.ids, ids));
+    ids.as_ref()
+        .and(source)
+        .map(SourceName::id_kind)
+        .serialize(s)
+}
+
+fn prefix_of<S: Serializer>(issuer: &Option<DoiIssuer>, s: S) -> Ser<S> {
+    issuer.as_ref().map(|d| d.prefix).serialize(s)
+}
+
 impl Source {
-    pub const fn new(
-        name: &'static str,
-        label: &'static str,
-        rank: u32,
-        id_prefix: &'static str,
-        canonical_id: fn(&str) -> Result<String>,
-        fetch: fn(Ctx, String) -> BoxFuture<Result<PaperMetadata>>,
-    ) -> Self {
-        Self {
-            name,
-            label,
-            rank,
-            id_prefix,
-            canonical_id,
-            fetch,
-            mailto_key: None,
-            search: None,
-            versions: None,
-            full_text: None,
-            by_doi: None,
-            doi_issuer: None,
-            ids: None,
-            id_of_bib_key: |key| (!key.contains('_')).then(|| key.to_string()),
-            feed_summary: |summary| summary,
-            s2_key: None,
-            pdfs: None,
-            host_policy: None,
-        }
-    }
+    /// No parts; a source's literal names its own over `..Source::DEFAULT`.
+    pub const DEFAULT: Self = Self {
+        name: "",
+        label: "",
+        rank: 0,
+        id_prefix: "",
+        canonical_id: |id| Ok(id.to_string()),
+        fetch: |_, id| Box::pin(async move { Err(CoreError::NotFound(id)) }),
+        mailto_key: None,
+        search: None,
+        versions: None,
+        full_text: None,
+        by_doi: None,
+        doi_issuer: None,
+        ids: None,
+        id_of_bib_key: |key| (!key.contains('_')).then(|| key.to_string()),
+        feed_summary: |summary| summary,
+        s2_key: None,
+        pdfs: None,
+        host_policy: None,
+    };
 }
 
 /// Newest versions of stored papers.
@@ -323,16 +378,15 @@ pub struct HostPolicy {
 }
 
 impl HostPolicy {
-    pub const fn new(hosts: &'static [&'static str], spacing: Duration) -> Self {
-        Self {
-            hosts,
-            spacing,
-            mirror: None,
-            user_agent: http::GENERIC_USER_AGENT,
-            rate_limited: returned_429,
-            blocked: None,
-        }
-    }
+    /// No hosts; a policy names its own over `..HostPolicy::DEFAULT`.
+    pub const DEFAULT: Self = Self {
+        hosts: &[],
+        spacing: Duration::ZERO,
+        mirror: None,
+        user_agent: http::GENERIC_USER_AGENT,
+        rate_limited: returned_429,
+        blocked: None,
+    };
 }
 
 fn returned_429(source: &Source, _: &str) -> String {
@@ -346,12 +400,17 @@ pub struct Block {
     pub message: &'static str,
 }
 
-/// Keyword search at one source.
+/// How one source's keyword search works.
+#[derive(Serialize, JsonSchema, TS)]
+#[serde(rename = "SearchInfo")]
+#[ts(rename = "SearchInfo")]
 pub struct Search {
     pub sorts: &'static [Sort],
-    /// Structured query syntax, for a query builder.
+    /// Null when it takes plain keywords only.
+    // Structured query syntax, for a query builder.
     pub syntax: Option<QuerySyntax>,
-    /// Up to so many papers for a query; the sort is one of `sorts`.
+    // Up to so many papers for a query; the sort is one of `sorts`.
+    #[serde(skip)]
     pub run: fn(Ctx, String, u32, &'static Sort) -> BoxFuture<Result<Vec<PaperMetadata>>>,
 }
 
@@ -397,20 +456,6 @@ pub struct Sort {
 }
 
 impl Sort {
-    pub const fn new(
-        value: &'static str,
-        label: &'static str,
-        by: &'static str,
-        order: &'static str,
-    ) -> Self {
-        Self {
-            value,
-            label,
-            by,
-            order,
-        }
-    }
-
     pub fn find(sorts: &'static [Sort], value: &str) -> Option<&'static Sort> {
         sorts.iter().find(|s| s.value == value)
     }

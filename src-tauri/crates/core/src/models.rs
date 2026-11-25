@@ -95,9 +95,23 @@ pub(crate) fn date_of(year: i64, month: Option<i64>, day: Option<i64>) -> Option
     NaiveDate::from_ymd_opt(year.try_into().ok()?, part(month)?, part(day)?)
 }
 
-/// What an import without a date gets.
-pub(crate) fn date_unknown() -> NaiveDate {
-    NaiveDate::from_ymd_opt(1900, 1, 1).expect("1900-01-01 is a valid date")
+/// Each 4-digit window of `s` as a year, in order: "D:20210315" starts 2021, 0210.
+pub(crate) fn years(s: &str) -> impl Iterator<Item = i32> + '_ {
+    let digits = |w: &&[u8]| w.iter().all(u8::is_ascii_digit);
+    let value = |w: &[u8]| w.iter().fold(0, |y, d| y * 10 + i32::from(d - b'0'));
+    s.as_bytes().windows(4).filter(digits).map(value)
+}
+
+/// The date of its parts, less an impossible day or month; 1900-01-01 if there is no such year.
+pub(crate) fn date_or_unknown(
+    year: Option<i64>,
+    month: Option<i64>,
+    day: Option<i64>,
+) -> NaiveDate {
+    [(month, day), (month, None), (None, None)]
+        .into_iter()
+        .find_map(|(month, day)| date_of(year?, month, day))
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1900, 1, 1).expect("1900-01-01 is a valid date"))
 }
 
 /// An RFC 3339 time.

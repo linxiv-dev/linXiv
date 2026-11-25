@@ -4138,7 +4138,6 @@ dependencies = [
  "directories",
  "flate2",
  "http",
- "indexmap 2.14.0",
  "junc-opt",
  "linkme",
  "pdfium-render",

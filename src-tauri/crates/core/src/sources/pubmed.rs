@@ -25,13 +25,18 @@ static PUBMED: Source = Source {
         run: |cx, query, max, sort| Box::pin(search(cx, query, max, sort)),
     }),
     // Documented limit: 3 requests per second per IP without an API key.
-    host_policy: Some(HostPolicy::new(
-        &[host_of(HOST)],
-        Duration::from_millis(350),
-    )),
-    ..Source::new("pubmed", "PubMed", 40, ID_PREFIX, canonical_id, |cx, id| {
-        Box::pin(fetch(cx, id))
-    })
+    host_policy: Some(HostPolicy {
+        hosts: &[host_of(HOST)],
+        spacing: Duration::from_millis(350),
+        ..HostPolicy::DEFAULT
+    }),
+    name: "pubmed",
+    label: "PubMed",
+    rank: 40,
+    id_prefix: ID_PREFIX,
+    canonical_id,
+    fetch: |cx, id| Box::pin(fetch(cx, id)),
+    ..Source::DEFAULT
 };
 
 /// The PMID in `123`, `pubmed:123` or a PubMed URL.
@@ -68,8 +73,18 @@ async fn search(
 }
 
 const SORTS: &[Sort] = &[
-    Sort::new("relevance", "Relevance", "relevance", ""),
-    Sort::new("newest", "Newest", "pub_date", ""),
+    Sort {
+        value: "relevance",
+        label: "Relevance",
+        by: "relevance",
+        order: "",
+    },
+    Sort {
+        value: "newest",
+        label: "Newest",
+        by: "pub_date",
+        order: "",
+    },
 ];
 
 #[derive(GET)]

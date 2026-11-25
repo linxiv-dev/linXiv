@@ -10,11 +10,12 @@ use std::path::Path;
 use linxiv_core::models::Status;
 pub use linxiv_core::service::history::journal_dir;
 use linxiv_core::service::history::{build_library_snapshot, project_doc_id};
-use linxiv_core::service::project as project_svc;
-use linxiv_core::storage::query::DbCommand;
+use linxiv_core::service::project::{self as project_svc, DbCommand};
 use linxiv_share::{build_project_snapshot, doc_ids, doc_path, save, save_as, SharedProject};
 
 use linxiv_core::op::Host;
+
+use crate::share_sync::{next_sync_due_on, INTERVAL_SYNC_PERIOD, NUDGE_DEBOUNCE};
 
 static NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -23,26 +24,15 @@ pub fn nudge() {
     NUDGE.notify_one();
 }
 
-/// Sleep until the next journal pass is due: a debounced nudge, or the
-/// interval (same cadence constants as share sync).
-async fn next_due() {
-    crate::share_sync::next_sync_due_on(
-        &NUDGE,
-        crate::share_sync::INTERVAL_SYNC_PERIOD,
-        crate::share_sync::NUDGE_DEBOUNCE,
-    )
-    .await;
-}
-
 /// Journal loop: one pass now, then on every nudge (debounced) or interval
-/// tick. Spawned UNCONDITIONALLY by every front door: history/undo must work
+/// tick, at share sync's cadence. Spawned UNCONDITIONALLY by every front door: history/undo must work
 /// with p2p unbound, unlike the share-sync loop, which gates on the node.
 pub async fn run(host: Host) {
     loop {
         let _g = PASS_LOCK.lock().await;
         write_all(&host, &journal_dir());
         drop(_g);
-        next_due().await;
+        next_sync_due_on(&NUDGE, INTERVAL_SYNC_PERIOD, NUDGE_DEBOUNCE).await;
     }
 }
 

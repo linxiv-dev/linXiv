@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use linxiv_core::error::CoreError;
-use linxiv_core::op::{Host, Mutates, Reply};
-use linxiv_core::sources::http::pct_decode;
+use linxiv_core::op::{Host, Reply};
+use linxiv_core::service::source::pct_decode;
 
 #[cfg(test)]
 mod annotations; // annotation ops through route()
@@ -93,20 +93,16 @@ impl From<CoreError> for ApiError {
 }
 
 pub async fn route(state: &Host, req: ApiRequest) -> Result<Value, ApiError> {
-    Ok(reply(state, req).await?.json()?)
-}
-
-/// [`route`] for a door that can send a file too.
-pub async fn reply(state: &Host, req: ApiRequest) -> Result<Reply, ApiError> {
-    route_on(state.clone(), req).await
+    Ok(reply(state.clone(), req).await?.json()?)
 }
 
 /// [`route`] for an iroh Remote Query peer: ops may not read or write server paths.
 pub async fn route_remote(state: &Host, req: ApiRequest) -> Result<Value, ApiError> {
-    Ok(route_on(state.clone().remote(), req).await?.json()?)
+    Ok(reply(state.clone().remote(), req).await?.json()?)
 }
 
-async fn route_on(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
+/// [`route`] for a door that can send a file too.
+pub async fn reply(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
     let res = route_inner(host, &req).await;
     if let Err(e) = &res {
         // Annotation errors log at any status: their 4xxs (anchor/source_id
@@ -125,14 +121,14 @@ async fn route_on(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
 /// Every route is a declared op (`linxiv_core::op::OPS`).
 async fn route_inner(host: Host, req: &ApiRequest) -> Result<Reply, ApiError> {
     let (segs, raw_query) = split_path(&req.path);
-    let s: Vec<&str> = segs.iter().map(String::as_str).collect();
-    let found = linxiv_core::op::find(&req.method, &s).ok_or_else(ApiError::not_routed)?;
-    let job = found.job(&s, raw_query, req.body.as_ref())?;
+    let found = linxiv_core::op::find(&req.method, &segs).ok_or_else(ApiError::not_routed)?;
+    let job = found.job(&segs, raw_query, req.body.as_ref())?;
     let out = job.exec(host).await?;
-    match found.op.mutates {
-        Mutates::Nothing => {}
-        Mutates::Library => crate::share_sync::nudge_write(),
-        Mutates::Share => crate::share_sync::nudge(),
+    // A share change is due a sync pass even if no mirrored data changed.
+    match found.op.noun {
+        _ if !found.op.mutates => {}
+        "share" => crate::share_sync::nudge(),
+        _ => crate::share_sync::nudge_write(),
     }
     Ok(out)
 }

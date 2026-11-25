@@ -80,6 +80,8 @@ pub fn client() -> reqwest::Client {
                 // Per-read, not total: a slow-but-steady large PDF stream must not be killed.
                 .read_timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
+                // Each test has its own runtime: a kept connection may outlive the one it runs on.
+                .pool_max_idle_per_host(if cfg!(test) { 0 } else { usize::MAX })
                 .build()
                 .expect("reqwest client build")
         })
@@ -375,7 +377,7 @@ pub(crate) async fn find<C: ApiCommand>(cmd: &C, cx: &Ctx, what: &str) -> Result
 }
 
 /// The reply a response holds; any status but a success is an error.
-pub async fn reply<T: DeserializeOwned>(resp: reqwest::Response, what: &str) -> Result<T> {
+pub(crate) async fn reply<T: DeserializeOwned>(resp: reqwest::Response, what: &str) -> Result<T> {
     decode(&body(resp, what).await?).map_err(|e| CoreError::Upstream(format!("{what} failed: {e}")))
 }
 
@@ -395,7 +397,7 @@ pub(crate) async fn body(resp: reqwest::Response, what: &str) -> Result<Vec<u8>>
 }
 
 /// The response; any status but a success is an error, which `failed` words.
-pub fn ok(
+pub(crate) fn ok(
     resp: reqwest::Response,
     failed: impl FnOnce(&reqwest::Response) -> String,
 ) -> Result<reqwest::Response> {
@@ -432,7 +434,7 @@ pub(crate) async fn save_body(
 
 /// Stream a body into `out`; past `max` bytes it is the error `over`. The length it
 /// declares may lie. `reading` names the reads in an error.
-pub async fn copy_body(
+pub(crate) async fn copy_body(
     mut resp: reqwest::Response,
     out: &mut (impl AsyncWrite + Unpin),
     max: u64,

@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use junc_opt::{Attach, Insert, Select, Update};
+use junc_opt::{DbFile, Delete, Insert, Select, Update};
 use rusqlite::{Connection, Transaction};
 use serde::Serialize;
 
@@ -55,14 +55,14 @@ pub fn import_merge(conn: &mut Connection, src: &Path) -> Result<ImportReport> {
 }
 
 /// The DB merged from.
-#[derive(Attach)]
+#[derive(DbFile)]
 #[attach("src")]
 struct Src<'a> {
     file: &'a str,
 }
 
 /// The id maps.
-#[derive(Attach)]
+#[derive(DbFile)]
 #[attach("map")]
 struct Maps;
 
@@ -262,6 +262,80 @@ struct LostPath {
     paper_id: i64,
 }
 
+/// Roots both DBs have.
+#[derive(Insert)]
+#[table("map.root_map")]
+#[from("src.PAPER_ROOTS")]
+#[set("src_fk", "SOURCE_FK")]
+#[set(
+    "dst_fk",
+    "(SELECT d.SOURCE_FK FROM main.PAPER_ROOTS d WHERE d.SOURCE_ID = PAPER_ROOTS.SOURCE_ID)"
+)]
+#[filter("EXISTS (SELECT 1 FROM main.PAPER_ROOTS d WHERE d.SOURCE_ID = PAPER_ROOTS.SOURCE_ID)")]
+struct RootMap;
+
+#[derive(Insert)]
+#[table("map.author_map")]
+#[from("src.AUTHOR")]
+#[set("src_id", "AUTHOR_FK")]
+#[set(
+    "dst_id",
+    "(SELECT MIN(d.AUTHOR_FK) FROM main.AUTHOR d \
+     WHERE d.AUTHOR_FULL_NAME = AUTHOR.AUTHOR_FULL_NAME COLLATE NOCASE)"
+)]
+#[filter("AUTHOR_FULL_NAME IS NOT NULL")]
+struct AuthorMap;
+
+#[derive(Insert)]
+#[table("map.tag_map")]
+#[from("src.TAG")]
+#[set("src_id", "TAG_FK")]
+#[set(
+    "dst_id",
+    "(SELECT d.TAG_FK FROM main.TAG d WHERE d.TAG = TAG.TAG COLLATE NOCASE)"
+)]
+#[filter("EXISTS (SELECT 1 FROM main.TAG d WHERE d.TAG = TAG.TAG COLLATE NOCASE)")]
+struct TagMap;
+
+/// Live projects only; the reading list maps onto the live one here.
+#[derive(Insert)]
+#[table("map.project_map")]
+#[from("src.PROJECT")]
+#[set("src_id", "PROJECT_FK")]
+#[set(
+    "dst_id",
+    "COALESCE(\
+       CASE WHEN IS_READING_LIST = 1 THEN \
+         (SELECT MIN(d.PROJECT_FK) FROM main.PROJECT d \
+           WHERE d.IS_READING_LIST = 1 AND d.STATUS != 'deleted') END, \
+       (SELECT MIN(d.PROJECT_FK) FROM main.PROJECT d \
+         WHERE d.NAME = PROJECT.NAME COLLATE NOCASE AND d.STATUS != 'deleted' \
+           AND d.IS_READING_LIST = PROJECT.IS_READING_LIST))"
+)]
+#[filter("STATUS != 'deleted'")]
+struct ProjectMap;
+
+/// Projects with no match here.
+#[derive(Delete)]
+#[table("map.project_map")]
+#[filter("dst_id IS NULL")]
+struct UnmatchedProjects;
+
+#[derive(Insert)]
+#[table("map.paper_map")]
+#[from("src.PAPER")]
+#[set("src_id", "PAPER_ID")]
+#[set(
+    "dst_id",
+    "(SELECT d.PAPER_ID FROM main.PAPER d \
+     WHERE d.SOURCE_ID = PAPER.SOURCE_ID AND d.VERSION = PAPER.VERSION)"
+)]
+#[filter(
+    "EXISTS (SELECT 1 FROM main.PAPER d \
+     WHERE d.SOURCE_ID = PAPER.SOURCE_ID AND d.VERSION = PAPER.VERSION)"
+)]
+struct PaperMap;
+
 fn merge_attached(tx: &Transaction) -> Result<ImportReport> {
     // the rows the others' ids point at, then the maps from the source's ids
     let mut report = ImportReport {
@@ -272,8 +346,13 @@ fn merge_attached(tx: &Transaction) -> Result<ImportReport> {
         ..Default::default()
     };
     tx.execute_batch(include_str!("../../schema/import_merge/maps.sql"))?;
+    RootMap.execute(tx)?;
+    AuthorMap.execute(tx)?;
+    TagMap.execute(tx)?;
+    ProjectMap.execute(tx)?;
+    UnmatchedProjects.execute(tx)?;
     report.papers = Papers.execute(tx)?;
-    tx.execute_batch(include_str!("../../schema/import_merge/paper_map.sql"))?;
+    PaperMap.execute(tx)?;
     report.paper_meta = PaperMeta.execute(tx)?;
     report.paper_links = AuthorLinks.execute(tx)? + TagLinks.execute(tx)?;
     report.project_links =

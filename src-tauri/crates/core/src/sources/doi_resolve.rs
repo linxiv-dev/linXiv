@@ -4,6 +4,7 @@
 //!   3. the DOI lookups (`Source::by_doi`) of sources that file papers by DOI
 //! NON-NEGOTIABLE: a source's 429 in strategy 1 or in 2's id branch is
 //! RE-RAISED as a user-facing error, never swallowed into the fallback chain.
+//! Only a host with a `HostPolicy` produces one (`SourceRateLimited`).
 
 use std::collections::BTreeMap;
 
@@ -240,13 +241,11 @@ mod tests {
     /// Every wording of arXiv's 429 is re-raised; an id with 429 in it is no 429.
     #[tokio::test]
     async fn only_a_429_is_raised() {
-        static ASKED: Source = Source::new(
-            "asked",
-            "Asked",
-            0,
-            "asked:",
-            |id| Ok(id.into()),
-            |_, id| {
+        static ASKED: Source = Source {
+            name: "asked",
+            label: "Asked",
+            id_prefix: "asked:",
+            fetch: |_, id| {
                 let arxiv = crate::sources::of_id("arxiv:").unwrap();
                 let wording = arxiv.host_policy.as_ref().unwrap().rate_limited;
                 Box::pin(async move {
@@ -256,7 +255,8 @@ mod tests {
                     })
                 })
             },
-        );
+            ..Source::DEFAULT
+        };
         let dir = tempfile::tempdir().unwrap();
         for (id, raised) in [("", true), ("Rate exceeded", true), ("2401.04290", false)] {
             let got = try_source(SourceName(&ASKED), id, &env(dir.path())).await;

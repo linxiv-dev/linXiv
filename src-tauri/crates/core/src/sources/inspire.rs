@@ -26,18 +26,18 @@ static INSPIRE: Source = Source {
         run: |cx, q, max, sort| Box::pin(async move { query(&q, max, sort.by, &cx).await }),
     }),
     // Documented limit: 15 requests per 5 s per IP.
-    host_policy: Some(HostPolicy::new(
-        &[host_of(HOST)],
-        Duration::from_millis(350),
-    )),
-    ..Source::new(
-        "inspire",
-        "INSPIRE",
-        60,
-        ID_PREFIX,
-        canonical_id,
-        |cx, id| Box::pin(fetch(cx, id)),
-    )
+    host_policy: Some(HostPolicy {
+        hosts: &[host_of(HOST)],
+        spacing: Duration::from_millis(350),
+        ..HostPolicy::DEFAULT
+    }),
+    name: "inspire",
+    label: "INSPIRE",
+    rank: 60,
+    id_prefix: ID_PREFIX,
+    canonical_id,
+    fetch: |cx, id| Box::pin(fetch(cx, id)),
+    ..Source::DEFAULT
 };
 
 /// The record id in `1124337`, `inspire:1124337` or a literature URL.
@@ -57,9 +57,24 @@ async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
 
 /// No `sort` is its relevance order.
 const SORTS: &[Sort] = &[
-    Sort::new("relevance", "Relevance", "", ""),
-    Sort::new("newest", "Newest", "mostrecent", ""),
-    Sort::new("citations", "Most cited", "mostcited", ""),
+    Sort {
+        value: "relevance",
+        label: "Relevance",
+        by: "",
+        order: "",
+    },
+    Sort {
+        value: "newest",
+        label: "Newest",
+        by: "mostrecent",
+        order: "",
+    },
+    Sort {
+        value: "citations",
+        label: "Most cited",
+        by: "mostcited",
+        order: "",
+    },
 ];
 
 #[derive(GET)]

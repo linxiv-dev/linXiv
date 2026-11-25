@@ -10,7 +10,6 @@
 //! settings (`p2p_relay_url` / `p2p_relay_auth_token` / `p2p_relay_only`):
 //! set via `PATCH /api/settings`, then `POST /api/share/relay/reconnect`.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,20 +22,18 @@ use axum::{
     Router,
 };
 
-use base64::Engine;
 use clap::Args;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use linxiv_core::error::{CoreError, Result};
-use linxiv_core::op::{self, op_state, register_op, FileOut, Host, Op};
+use linxiv_core::op::{self, op_state, register_op, FileIn, FileOut, Host, Op};
 use linxiv_core::service::{db_admin, feed};
-use linxiv_core::storage::ImportReport;
 use linxiv_server::http::{self, detail, MAX_BODY};
 use linxiv_server::remote_query::{
-    self, load_members, relay_allow, save_members, valid_endpoint_id, Member, Role, TransferEntry,
-    TransferLog,
+    self, load_members, relay_allow, save_members, valid_endpoint_id, Member, RingLog, Role,
+    TransferEntry, TransferLog,
 };
 use linxiv_server::route::share::ShareState;
 use linxiv_server::route::{reply, share};
@@ -302,14 +299,18 @@ async fn install_remote_query(state: Host, share: &ShareState, node: Arc<Node>) 
         log.relay.lock().unwrap().push(Some(peer), false, "api");
     });
     let transfer: linxiv_p2p::TransferLogFn = Arc::new(move |peer: &str, outcome| {
-        node.transfers.lock().unwrap().push(peer, outcome);
+        node.transfers.lock().unwrap().record(peer, outcome);
     });
+    // Per-member byte-lane pacing knob; ~5 MB/s by default.
+    let rate_bps = std::env::var("LINXIV_PDF_RATE_BPS").ok();
+    let rate_bps = rate_bps.and_then(|v| v.parse().ok()).filter(|&r| r > 0);
+    let rate_bps = rate_bps.unwrap_or(5_000_000);
     let proto = remote_query::build_api_proto(
         state,
         remote_query::file_member_check(),
         knock,
         transfer,
-        remote_query::pdf_rate_bps(),
+        rate_bps,
     );
     share
         .install_api(Arc::new(move |node| {
@@ -366,8 +367,6 @@ fn spawn_feed_poll(state: Host) {
 // file denies everyone. Relay admission is presence-based; the role only
 // governs Remote Query Mode rights.
 
-const RELAY_LOG_CAP: usize = 200;
-
 /// Rotate the on-disk audit file past this size (one `.1` generation kept),
 /// so a hammered public node can't grow it without bound.
 const RELAY_LOG_FILE_CAP: u64 = 5 * 1024 * 1024;
@@ -395,8 +394,7 @@ fn open_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// "api"), appended as JSONL under the data dir so the trail survives
 /// restarts; the in-memory tail serves the admin route.
 struct RelayLog {
-    seq: u64,
-    entries: VecDeque<RelayLogEntry>,
+    recent: RingLog<RelayLogEntry>,
     /// Append handle; `None` when the file can't be opened (warned once at
     /// startup) — the in-memory log keeps working.
     file: Option<std::fs::File>,
@@ -413,8 +411,7 @@ impl RelayLog {
     /// Open (or create) the JSONL audit file and seed the in-memory tail +
     /// `seq` from it, so restarts continue the sequence instead of resetting.
     fn open(path: std::path::PathBuf) -> Self {
-        let mut seq = 0;
-        let mut entries = VecDeque::new();
+        let mut recent = RingLog::default();
         // Rotated generation first, so a restart right after rotation still
         // shows the recent tail, not just the few post-rotation entries.
         let rotated = std::fs::read_to_string(path.with_extension("jsonl.1")).unwrap_or_default();
@@ -424,11 +421,7 @@ impl RelayLog {
             .chain(current.lines())
             .filter_map(|l| serde_json::from_str::<RelayLogEntry>(l).ok())
         {
-            seq = seq.max(e.seq);
-            if entries.len() >= RELAY_LOG_CAP {
-                entries.pop_front();
-            }
-            entries.push_back(e);
+            recent.push(e.seq, e);
         }
         let mut file = open_append(&path)
             .map_err(|e| eprintln!("warning: access log {} unwritable: {e}", path.display()))
@@ -441,18 +434,13 @@ impl RelayLog {
                 let _ = f.write_all(b"\n");
             }
         }
-        Self {
-            seq,
-            entries,
-            file,
-            path,
-        }
+        Self { recent, file, path }
     }
 
     fn push(&mut self, endpoint_id: Option<&str>, allowed: bool, source: &str) {
-        self.seq += 1;
+        let seq = self.recent.seq + 1;
         let entry = RelayLogEntry {
-            seq: self.seq,
+            seq,
             at: chrono::Utc::now().to_rfc3339(),
             endpoint_id: endpoint_id.map(clean_log_id),
             allowed,
@@ -487,17 +475,14 @@ impl RelayLog {
                 self.file = None;
             }
         }
-        if self.entries.len() >= RELAY_LOG_CAP {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(entry);
+        self.recent.push(seq, entry);
     }
 }
 
 /// Whether iroh-relay may admit the endpoint its `X-Iroh-NodeId` or `X-Iroh-Endpoint-Id`
 /// header names.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/relay-access", noun = relay, verb = access, mutates = Nothing, run = relay_access)]
+#[op(POST "/api/relay-access", noun = relay, verb = access, mutates = false, run = relay_access)]
 struct RelayAccess {}
 
 // text/plain `true`/`false`, never JSON: the relay string-matches the body.
@@ -515,7 +500,7 @@ async fn relay_access(host: Host, _: RelayAccess) -> Result<FileOut> {
 
 /// The node's admin page.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/admin", noun = admin, verb = page, run = admin_page)]
+#[op(GET "/admin", verb = page, run = admin_page)]
 struct AdminPage {}
 
 async fn admin_page(_: Host, _: AdminPage) -> Result<FileOut> {
@@ -529,7 +514,7 @@ op_state!(Mcp);
 
 /// The op tools over MCP.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(ANY "/mcp", noun = mcp, verb = call, mutates = Nothing, run = mcp)]
+#[op(ANY "/mcp", verb = call, run = mcp)]
 struct McpCall {}
 
 // rmcp's own statuses and headers. The service is stateless and replies in JSON, so its body ends.
@@ -560,7 +545,7 @@ struct EntriesResponse<T> {
 
 /// Every member this node's relay and Remote Query admit.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/admin/relay/members", noun = member, verb = list, run = members)]
+#[op(GET "/api/admin/relay/members", noun = member, run = members)]
 struct MemberList {}
 
 async fn members(_: Host, _: MemberList) -> Result<MembersResponse> {
@@ -579,22 +564,17 @@ fn edit_members(host: &Host, edit: impl FnOnce(&mut Vec<Member>)) -> Result<Memb
     Ok(MembersResponse { members })
 }
 
-// `mutates = Nothing` here and on the removal: no share carries the Member List.
 /// Add a member, or change one. What isn't given stays.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/admin/relay/members", noun = member, verb = set, mutates = Nothing,
-     run = set_member)]
+#[op(POST "/api/admin/relay/members", noun = member, verb = set, run = set_member)]
 struct MemberUpsertBody {
     endpoint_id: String,
     #[arg(skip)]
-    #[serde(default)]
     role: Option<Role>,
     #[arg(long)]
-    #[serde(default)]
     name: Option<String>,
     /// Journal actors of this member; a list replaces the stored one.
     #[arg(long)]
-    #[serde(default)]
     actors: Option<Vec<String>>,
 }
 
@@ -640,8 +620,7 @@ async fn set_member(host: Host, p: MemberUpsertBody) -> Result<MembersResponse> 
 
 /// Remove a member.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/admin/relay/members/{id}", noun = member, verb = remove, mutates = Nothing,
-     run = remove_member)]
+#[op(DELETE "/api/admin/relay/members/{id}", noun = member, verb = remove, run = remove_member)]
 struct MemberRemove {
     id: String,
 }
@@ -659,18 +638,18 @@ struct RelayLogGet {}
 
 async fn relay_log(host: Host, _: RelayLogGet) -> Result<EntriesResponse<RelayLogEntry>> {
     let node = host.state::<Node>()?;
-    let entries = node.relay.lock().unwrap().entries.clone().into();
+    let entries = node.relay.lock().unwrap().recent.entries.clone().into();
     Ok(EntriesResponse { entries })
 }
 
 /// Recent PDF transfers to members.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/admin/transfers", noun = transfer, verb = list, run = transfers)]
+#[op(GET "/api/admin/transfers", noun = transfer, run = transfers)]
 struct TransferList {}
 
 async fn transfers(host: Host, _: TransferList) -> Result<EntriesResponse<TransferEntry>> {
     let node = host.state::<Node>()?;
-    let entries = node.transfers.lock().unwrap().entries().clone().into();
+    let entries = node.transfers.lock().unwrap().entries.clone().into();
     Ok(EntriesResponse { entries })
 }
 
@@ -729,7 +708,7 @@ struct ActorsList {
 
 /// Every journal actor seen in this node's docs, to pair with members.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/admin/actors", noun = actor, verb = list, run = actors)]
+#[op(GET "/api/admin/actors", noun = actor, run = actors)]
 struct ActorList {}
 
 // ponytail: full doc scan per request; cache per-dir mtimes if doc counts ever make
@@ -786,7 +765,7 @@ async fn node_address(host: Host, _: NodeAddressGet) -> Result<NodeAddressRespon
         .endpoint_id()
         .await
         .ok_or_else(|| CoreError::Conflict("share node is not bound".into()))?;
-    let p2p_config::RelaySetting::Custom(relay) = p2p_config::relay_setting() else {
+    let Ok(Some(relay)) = p2p_config::relay_setting() else {
         return Err(CoreError::Conflict(
             "node-address needs a configured relay (p2p_relay_url)".into(),
         ));
@@ -805,14 +784,6 @@ async fn node_address(host: Host, _: NodeAddressGet) -> Result<NodeAddressRespon
 // so the whole data layer (`core::service::db_admin`) is driven over the
 // browser: a snapshot downloads, a `.db` file uploads. Both are blocking
 // multi-hundred-MB file operations, so both run on a blocking thread.
-
-/// Would this base64 string decode to more than `limit` bytes? Checked BEFORE
-/// decoding (the `route/uploads.rs` idiom), so a doomed upload never
-/// materializes hundreds of MB just to be thrown away. `len/4*3` is the
-/// decoded-size upper bound.
-fn decoded_len_over(file_b64: &str, limit: usize) -> bool {
-    file_b64.len() / 4 * 3 > limit
-}
 
 /// Download name of a snapshot: UTC-stamped, so successive
 /// snapshots don't collide in the operator's download folder.
@@ -835,7 +806,7 @@ enum DbImportMode {
 #[derive(Serialize, Debug, JsonSchema, TS)]
 struct DbImportResponse {
     mode: DbImportMode,
-    report: Option<ImportReport>,
+    report: Option<db_admin::ImportReport>,
 }
 
 /// A snapshot of the library database.
@@ -874,15 +845,18 @@ struct DbImportBody {
 /// `validate_backup_source` runs before the live library is touched, so a junk upload is
 /// a 400 that changes nothing.
 async fn db_import(host: Host, b: DbImportBody) -> Result<DbImportResponse> {
-    if decoded_len_over(&b.file_b64, MAX_BODY) {
+    let file = FileIn {
+        path: None,
+        file_b64: Some(b.file_b64),
+    };
+    // Before decoding: a doomed upload never materializes hundreds of MB.
+    if file.size()? > MAX_BODY as u64 {
         return Err(CoreError::TooLarge(format!(
             "snapshot exceeds the {} MB limit",
             MAX_BODY / 1024 / 1024
         )));
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&b.file_b64)
-        .map_err(|e| CoreError::BadRequest(format!("invalid base64: {e}")))?;
+    let bytes = file.read(&host)?;
     let mode = b.mode;
     tokio::task::spawn_blocking(move || {
         let dir = tempfile::tempdir().map_err(|e| CoreError::Internal(format!("temp dir: {e}")))?;
@@ -914,7 +888,7 @@ async fn dispatch(State(ctx): State<Ctx>, mut req: Request) -> Response {
         return rejection;
     }
     let result = match http::read_request(&ctx.state, req).await {
-        Ok((state, api_req)) => reply(&state, api_req).await,
+        Ok((state, api_req)) => reply(state, api_req).await,
         Err(e) => Err(e),
     };
     http::api_response(result)
@@ -953,13 +927,11 @@ async fn status(host: Host, _: NodeStatus) -> Result<StatusResponse> {
     let relay = match p2p_config::relay_setting() {
         // Named, not bare "default": the admin page renders this verbatim and
         // "default" alone reads as "unset" rather than "iroh's public relays".
-        p2p_config::RelaySetting::Default => "default (iroh public relays)".to_string(),
-        p2p_config::RelaySetting::RequireCustomButMissing => "require-custom-missing".into(),
+        Ok(None) => "default (iroh public relays)".to_string(),
+        Err(_) => "require-custom-missing".into(),
         // `CustomRelay` also carries the auth token, so report the URL setting
         // it was parsed from — never the relay struct itself.
-        p2p_config::RelaySetting::Custom(_) => {
-            text("p2p_relay_url").unwrap_or_else(|| "default".into())
-        }
+        Ok(Some(_)) => text("p2p_relay_url").unwrap_or_else(|| "default".into()),
     };
     // Reuse the share listings; a failed listing degrades to null counts.
     let hosted = share::shared_rows(&host, &share).ok();
@@ -1153,10 +1125,10 @@ mod tests {
         log.push(None, true, "api");
         drop(log);
         let mut reopened = super::RelayLog::open(path);
-        assert_eq!(reopened.entries.len(), 2);
-        assert_eq!(reopened.seq, 2);
+        assert_eq!(reopened.recent.entries.len(), 2);
+        assert_eq!(reopened.recent.seq, 2);
         reopened.push(Some("bb"), true, "relay");
-        assert_eq!(reopened.entries.back().unwrap().seq, 3);
+        assert_eq!(reopened.recent.entries.back().unwrap().seq, 3);
     }
 
     /// A restart right after rotation still seeds the tail (and seq) from the
@@ -1171,8 +1143,8 @@ mod tests {
         drop(log);
         std::fs::rename(&path, path.with_extension("jsonl.1")).unwrap();
         let reopened = super::RelayLog::open(path);
-        assert_eq!(reopened.entries.len(), 2);
-        assert_eq!(reopened.seq, 2);
+        assert_eq!(reopened.recent.entries.len(), 2);
+        assert_eq!(reopened.recent.seq, 2);
     }
 
     /// A torn final line (crash mid-write) is newline-terminated on open so
@@ -1183,12 +1155,12 @@ mod tests {
         let path = dir.path().join("relay_access_log.jsonl");
         std::fs::write(&path, "{\"seq\":1,\"allowed\":true}\n{\"seq\":2,\"allo").unwrap();
         let mut log = super::RelayLog::open(path.clone());
-        assert_eq!(log.seq, 1);
+        assert_eq!(log.recent.seq, 1);
         log.push(None, true, "api");
         drop(log);
         let reopened = super::RelayLog::open(path);
-        assert_eq!(reopened.entries.len(), 2);
-        assert_eq!(reopened.seq, 2);
+        assert_eq!(reopened.recent.entries.len(), 2);
+        assert_eq!(reopened.recent.seq, 2);
     }
 
     #[test]
@@ -1489,11 +1461,15 @@ mod tests {
     /// The size guard reads the base64 length, so an over-limit upload is
     /// refused before it is decoded.
     #[test]
-    fn decoded_len_over_reads_the_base64_length() {
+    fn upload_size_reads_the_base64_length() {
         // 8 base64 chars carry 6 bytes; 4 carry 3.
-        assert!(super::decoded_len_over("AAAAAAAA", 5));
-        assert!(!super::decoded_len_over("AAAAAAAA", 6));
-        assert!(!super::decoded_len_over("AAAA", 3));
+        for (file_b64, size) in [("AAAAAAAA", 6), ("AAAA", 3)] {
+            let file = super::FileIn {
+                path: None,
+                file_b64: Some(file_b64.into()),
+            };
+            assert_eq!(file.size().unwrap(), size);
+        }
     }
 
     /// This bin's ops share no name, and a request's state has all they ask it for.

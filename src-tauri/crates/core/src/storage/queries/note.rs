@@ -20,19 +20,6 @@ struct IdsOfUuids<'a> {
     uuids: &'a [String],
 }
 
-/// `instr`, not LIKE: NOTE has BLOB affinity, and instr searches blob and text
-/// rows alike.
-#[derive(Select)]
-#[table("NOTE")]
-#[row(NoteDetails)]
-#[filter("instr(NOTE, :needle) > 0")]
-#[filter(":project_fk IS NULL OR PROJECT_FK = :project_fk")]
-#[order_by("CREATED_AT")]
-pub struct NotesContaining<'a> {
-    pub needle: &'a str,
-    pub project_fk: Option<i64>,
-}
-
 /// Selects a project's notes or annotations by paper, or (None) the library's
 /// own by age; `in PAPER_ROOTS` leaves out those whose paper is gone.
 macro_rules! of_project {

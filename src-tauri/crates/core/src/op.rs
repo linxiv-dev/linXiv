@@ -80,15 +80,6 @@ pub enum Remote {
     Provider,
 }
 
-/// What a successful call changes; the doors wake the sync loops for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mutates {
-    Nothing,
-    Library,
-    /// A share itself: a sync pass is due even if no mirrored data changed.
-    Share,
-}
-
 /// What an async op gets: the shared database and the managed PDF and vault directories.
 #[derive(Clone)]
 pub struct Host {
@@ -212,8 +203,9 @@ pub struct OpEntry {
     /// The struct's doc comment.
     pub doc: &'static str,
     pub remote: Remote,
-    /// By the method, unless declared.
-    pub mutates: Mutates,
+    /// Whether a successful call wakes the sync loops: not a GET, nor opted out, nor
+    /// ANY, whose op is a door to other ops that nudge for themselves.
+    pub mutates: bool,
     /// Schema of the whole params struct (MCP input).
     pub input: fn(&mut SchemaGenerator) -> Schema,
     /// Schema of what `run` returns.
@@ -310,16 +302,16 @@ fn specificity(path: &str) -> (usize, Vec<bool>) {
     (literal.iter().filter(|l| **l).count(), literal)
 }
 
-fn matches(path: &str, segs: &[&str]) -> bool {
+fn matches(path: &str, segs: &[impl AsRef<str>]) -> bool {
     let want: Vec<&str> = pattern(path).collect();
     let Some(spans) = spans(&want, segs.len()) else {
         return false;
     };
     want.iter().zip(spans).all(|(w, (a, b))| {
         if w.starts_with('{') {
-            segs[a..b].iter().all(|g| !g.is_empty())
+            segs[a..b].iter().all(|g| !g.as_ref().is_empty())
         } else {
-            segs[a..b] == [*w]
+            segs[a..b].iter().map(AsRef::as_ref).eq([*w])
         }
     })
 }
@@ -382,14 +374,15 @@ pub struct Matched {
 
 impl Matched {
     /// The job for the request whose segments matched.
-    pub fn job(&self, segs: &[&str], query: &str, body: Option<&Value>) -> Result<Job> {
-        (self.op.route)(self.path, segs, query, body)
+    pub fn job(&self, segs: &[impl AsRef<str>], query: &str, body: Option<&Value>) -> Result<Job> {
+        let segs: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
+        (self.op.route)(self.path, &segs, query, body)
     }
 }
 
 /// The op serving `method` on these segments: the method itself beats [`ANY`], literals beat
 /// params (the leftmost first), then declared beats alias.
-pub fn find(method: &str, segs: &[&str]) -> Option<Matched> {
+pub fn find(method: &str, segs: &[impl AsRef<str>]) -> Option<Matched> {
     OPS.iter()
         .flat_map(|op| op.routes().map(move |route| (op, route)))
         .filter(|(_, (m, path))| [method, ANY].contains(m) && matches(path, segs))
@@ -567,15 +560,6 @@ pub fn takes_path<P: TS + 'static>() -> bool {
     let mut types = TsDecls::new(ts_rs::Config::default());
     types.add::<P>();
     types.seen.contains(&TypeId::of::<PathBuf>())
-}
-
-#[doc(hidden)]
-pub const fn mutates(method: &str, declared: &[Mutates]) -> Mutates {
-    match (declared, method.as_bytes()) {
-        ([m, ..], _) => *m,
-        (_, b"GET") => Mutates::Nothing,
-        _ => Mutates::Library,
-    }
 }
 
 #[doc(hidden)]
@@ -848,7 +832,7 @@ macro_rules! register_op {
     (
         @ $ty:ident, $params:path, method: $method:ident, path: $path:literal,
         noun: $noun:literal, verb: $verb:literal, mcp: $mcp:literal, doc: $doc:literal,
-        remote: $remote:ident, mutates: [$($mutates:ident)?], aliases: [$([$($aw:literal),+]),*],
+        remote: $remote:ident, mutates: [$($mutates:expr)?], aliases: [$([$($aw:literal),+]),*],
         route_aliases: [$($am:ident $ap:literal),*], mcp_aliases: [$($ma:literal without [$($mw:literal),*]),*],
         run: { $($run:tt)* }, reply: { $($reply:ident { $key:ident })? },
         path_fields: [$($pf:ident),*], fields: $from:ident $fields:ident { $($ff:ident),* },
@@ -898,7 +882,7 @@ macro_rules! register_op {
             mcp_aliases: &[$(($ma, &[$($mw),*])),*],
             doc: $doc,
             remote: $crate::op::Remote::$remote,
-            mutates: $crate::op::mutates(stringify!($method), &[$($crate::op::Mutates::$mutates)?]),
+            mutates: !matches!(stringify!($method).as_bytes(), b"GET" | b"ANY") $(&& $mutates)?,
             input: |g| g.root_schema_for::<Params>(),
             output: |g| {
                 let run = $crate::op_run!($ty, Params, [$($reply { $key })?], $($run)*);
@@ -959,7 +943,7 @@ mod tests {
             .unwrap();
         let op = find("GET", &["api", "tag-labels"]).unwrap();
         let empty = Value::Object(Default::default());
-        for job in [op.job(&[], "", None), (op.op.call)(empty)] {
+        for job in [op.job(&[""; 0], "", None), (op.op.call)(empty)] {
             let Ok(Job::Db(run)) = job else { panic!() };
             assert_eq!(run(&mut conn).unwrap(), serde_json::json!(["a", "b"]));
         }

@@ -337,7 +337,7 @@ pub fn merge_paper_roots(
     version_pdf_paths: &[(i64, String)],
 ) -> Result<MergeStats> {
     transaction(conn, |tx| {
-        tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+        tx.pragma_update(None, "defer_foreign_keys", true)?;
         let mut stats = MergeStats::default();
         let (winner, loser) = (plan.winner_fk, plan.loser_fk);
 

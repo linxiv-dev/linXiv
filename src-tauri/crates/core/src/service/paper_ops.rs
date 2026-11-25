@@ -181,7 +181,7 @@ pub struct PaperSaved {
 #[op(GET "/api/papers/{source_id}/versions", verb = versions, run =
          match (Newest { source_id: p.source_id.clone() }).row(conn)? {
              Some(newest) => Ok(PaperDetailsAll { versions: p.rows(conn)?, ..newest }),
-             None => Err(CoreError::PaperNotFound(paper::canonical_source_id(conn, &p.source_id.0))),
+             None => Err(CoreError::PaperNotFound(p.source_id.0.clone())),
          }, remote = Read,
      alias(mcp = get_paper_versions))]
 #[table("papers")]
@@ -360,8 +360,7 @@ pub fn search(conn: &Connection, p: &PaperSearch) -> Result<Vec<PaperDetails>> {
 /// Soft-delete a paper into the trash.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/papers/{source_id}", run = {
-         let source_id = paper::canonical_source_id(conn, &p.source_id);
-         paper::get_required(conn, &source_id)?;
+         let source_id = paper::get_required(conn, &p.source_id)?.source_id;
          paper::delete(conn, &PaperRef::source(source_id.clone()))?;
          Ok(DeletedPaperReceipt { deleted: source_id })
      }, remote = Write, alias(mcp = delete_paper))]
@@ -759,6 +758,44 @@ mod tests {
             serde_json::to_string(&v).unwrap(),
             r#"{"pending":0,"attempted":0,"indexed":0,"skipped":0,"unfetchable":0,"failed":[]}"#
         );
+    }
+
+    #[test]
+    fn deleting_a_trashed_paper_names_the_id_as_given() {
+        let mut conn = storage::open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        let meta: PaperMetadata = serde_json::from_value(serde_json::json!({
+            "source_id": "arxiv:2204.12985", "version": 1, "title": "T", "authors": ["A"],
+            "published": "2024-01-01", "summary": "s", "category": "cs.LG",
+            "url": "http://arxiv.org/abs/2204.12985v1", "source": "arxiv",
+        }))
+        .unwrap();
+        paper::save_paper_metadata(&mut conn, &meta, None).unwrap();
+        let mut delete = |id: &str| match PaperDelete::run(PaperDelete {
+            source_id: id.into(),
+        }) {
+            crate::op::Job::Db(run) => run(&mut conn),
+            _ => unreachable!(),
+        };
+        assert_eq!(delete("2204.12985").unwrap()["deleted"], "arxiv:2204.12985");
+        let err = delete("2204.12985").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            CoreError::PaperNotFound("2204.12985".into()).to_string()
+        );
+        // Trashed, then unknown: versions names the id as given too.
+        for id in ["2204.12985", "9999.99999"] {
+            let crate::op::Job::Db(run) = PaperVersions::run(PaperVersions {
+                source_id: GivenId(id.into()),
+            }) else {
+                unreachable!()
+            };
+            let err = run(&mut conn).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                CoreError::PaperNotFound(id.into()).to_string()
+            );
+        }
     }
 }
 

@@ -18,6 +18,17 @@ mod ts_bindings;
 
 pub use linxiv_mcp::init_tracing;
 
+/// Whether a boolean user setting is on; unreadable settings log `off` and read as off.
+pub(crate) fn setting_on(key: &str, off: &str) -> bool {
+    match config::UserSettings::load() {
+        Ok(s) => s.read(key).unwrap_or(false),
+        Err(e) => {
+            eprintln!("{off}: {e}");
+            false
+        }
+    }
+}
+
 /// The process's [`Host`]. Init (and its migrations) runs once here, then the connection is
 /// released, so an idle app or node does not block `restore`.
 pub fn open_host() -> Result<Host> {

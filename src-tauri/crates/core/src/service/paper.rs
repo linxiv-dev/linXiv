@@ -16,7 +16,6 @@ use crate::sources::{self, Ctx, FullText, SourceName};
 use crate::storage::db::list_to_sql;
 use crate::storage::queries::{paper as store, project as proj_store};
 use crate::storage::query::DbStatement;
-use chrono::NaiveDate;
 use rusqlite::types::{ToSql, ToSqlOutput};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -118,15 +117,9 @@ pub fn repair_paper(conn: &mut Connection, source_fk: i64, meta: &PaperMetadata)
     store::repair_paper(conn, source_fk, &validate_repair(meta)?, Some("repair"))
 }
 
-/// Parse a user-supplied `published` date for Paper Repair.
-pub fn parse_published(s: &str) -> Result<NaiveDate> {
-    parse_date(s)
-        .map_err(|_| CoreError::Validation(format!("Invalid date {}; use YYYY-MM-DD", pyrepr(s))))
-}
-
 /// `PUT /api/papers/sfk/{fk}` (paper repair) body — the user-editable fields,
 /// shared by route body, CLI flags and MCP params. `published` stays a `String`,
-/// parsed by [`parse_published`] the same way on each.
+/// parsed by [`RepairFields::into_metadata`] the same way on each.
 #[derive(Debug, Clone, Deserialize, clap::Args, schemars::JsonSchema, ts_rs::TS)]
 #[ts(optional_fields = nullable)]
 pub struct RepairFields {
@@ -164,6 +157,10 @@ impl RepairFields {
         version: i64,
         source: Option<String>,
     ) -> Result<PaperMetadata> {
+        let published = parse_date(&self.published).map_err(|_| {
+            let given = pyrepr(&self.published);
+            CoreError::Validation(format!("Invalid date {given}; use YYYY-MM-DD"))
+        })?;
         Ok(PaperMetadata {
             version,
             category: self.category,
@@ -171,13 +168,7 @@ impl RepairFields {
             url: self.url,
             tags: self.tags,
             source,
-            ..PaperMetadata::new(
-                source_id,
-                self.title,
-                self.authors,
-                parse_published(&self.published)?,
-                self.summary,
-            )
+            ..PaperMetadata::new(source_id, self.title, self.authors, published, self.summary)
         })
     }
 }
@@ -511,7 +502,7 @@ pub async fn fetch_full_text(
     let (source, text, url) = full_text_source(paper)?;
     let cx = Ctx {
         data_dir: data_dir.to_path_buf(),
-        ..crate::service::source::ctx(source)
+        ..crate::service::source::env().ctx(source)
     };
     let text = (text.fetch)(cx, url.to_string()).await?;
     Ok(FetchedFullText {
@@ -629,6 +620,7 @@ mod tests {
     use super::*;
     use crate::service::paper_ops::PaperList;
     use crate::storage::query::DbCommand;
+    use chrono::NaiveDate;
 
     fn categories(conn: &Connection) -> Vec<String> {
         let rows = crate::storage::query::fetch::<crate::service::paper_ops::Category>(conn, []);
@@ -1546,9 +1538,15 @@ mod tests {
         let got = get(&conn, &PaperRef::SourceFk(fk)).unwrap().unwrap();
         assert!(got.tags.is_empty());
 
-        assert!(parse_published("2024-13-01").is_err());
+        let published = |date: &str| {
+            let fields = serde_json::json!({"title": "T", "authors": ["A"], "published": date});
+            let fields: RepairFields = serde_json::from_value(fields).unwrap();
+            let meta = fields.into_metadata("arxiv:R".into(), 1, None);
+            meta.map(|m| m.published)
+        };
+        assert!(published("2024-13-01").is_err());
         assert_eq!(
-            parse_published("2024-01-02").unwrap(),
+            published("2024-01-02").unwrap(),
             NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()
         );
     }

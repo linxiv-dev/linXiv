@@ -22,18 +22,19 @@ use std::path::{Path, PathBuf};
 
 use chrono::{NaiveDateTime, Timelike};
 use clap::Args;
-use junc_opt::Fields;
+use junc_opt::{Fields, FromRow, Select};
+use rusqlite::types::{FromSqlResult, ValueRef};
 use schemars::JsonSchema;
 use serde::de::value::MapDeserializer;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::models::NoteDetails;
 use crate::op::{json_arg, register_op, Host, Op};
 use crate::service::note;
-use crate::service::note::{NoteCreate, NoteGet};
+use crate::service::note::NoteCreate;
 use crate::service::vault::{self, FsOp, FsResult};
+use crate::storage::db::{or_default, timestamp_from_sql};
 use crate::storage::queries::{note as note_q, paper};
 use crate::storage::query::DbStatement;
 
@@ -106,8 +107,9 @@ pub fn build_content(project_name: &str, main_file: &str, body: &str) -> String 
         project_name: sanitize_line(project_name),
         main_file: sanitize_line(main_file),
     };
-    let meta = serde_json::to_value(meta).expect("a struct of strings");
-    let line = |key| format!("{key}: {}\n", meta[key].as_str().unwrap_or_default());
+    let meta = serde_json::to_value(meta).and_then(serde_json::from_value);
+    let meta: HashMap<String, String> = meta.expect("a struct of strings");
+    let line = |key: &str| format!("{key}: {}\n", meta[key]);
     let lines: String = Frontmatter::FIELDS.iter().copied().map(line).collect();
     format!("---\n{lines}---\n{body}")
 }
@@ -116,17 +118,61 @@ fn is_editor_project(meta: &Frontmatter) -> bool {
     meta.vault.eq_ignore_ascii_case("true")
 }
 
+fn whole_seconds(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDateTime>> {
+    Ok(timestamp_from_sql(v)?.and_then(|t| t.with_nanosecond(0)))
+}
+
 /// One editor project's listing summary (camelCase wire keys).
-#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema, ts_rs::TS, FromRow)]
 #[serde(rename_all = "camelCase")]
+#[table("NOTE")]
 pub struct EditorProjectSummary {
+    #[column("NOTE_SK")]
     pub note_id: i64,
+    #[skip]
     pub project_name: String,
+    #[skip]
     pub main_file: String,
     pub source_fk: i64,
+    #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
     #[schemars(with = "Option<String>")]
+    #[from_sql(whole_seconds)]
     pub updated_at: Option<NaiveDateTime>,
+}
+
+/// A note read as an editor project: its summary columns, title and body.
+#[derive(FromRow)]
+#[table("NOTE")]
+pub struct EditorNote {
+    #[serde(flatten)]
+    pub summary: EditorProjectSummary,
+    #[from_sql(or_default)]
+    pub title: String,
+    #[column("NOTE")]
+    #[from_sql(or_default)]
+    pub content: String,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[row(EditorNote)]
+struct EditorNoteGet {
+    #[column("NOTE_SK")]
+    note_id: i64,
+}
+
+/// `instr`, not LIKE: NOTE has BLOB affinity, and instr searches blob and text
+/// rows alike.
+#[derive(Select)]
+#[table("NOTE")]
+#[row(EditorNote)]
+#[filter("instr(NOTE, :needle) > 0")]
+#[filter(":project_fk IS NULL OR PROJECT_FK = :project_fk")]
+#[order_by("CREATED_AT")]
+struct NotesContaining<'a> {
+    needle: &'a str,
+    project_fk: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, ts_rs::TS)]
@@ -134,17 +180,15 @@ pub struct EditorProjectsResponse {
     pub projects: Vec<EditorProjectSummary>,
 }
 
-fn to_summary(note: &NoteDetails, meta: Frontmatter) -> EditorProjectSummary {
-    let names = [meta.project_name, note.title.clone()];
+fn to_summary(note: EditorNote, meta: Frontmatter) -> EditorProjectSummary {
+    let note_id = note.summary.note_id;
+    let names = [meta.project_name, note.title];
     let project_name = names.into_iter().find(|s| !s.is_empty());
     let main_file = Some(meta.main_file).filter(|s| !s.is_empty());
     EditorProjectSummary {
-        note_id: note.note_id,
-        project_name: project_name.unwrap_or_else(|| format!("project {}", note.note_id)),
+        project_name: project_name.unwrap_or_else(|| format!("project {note_id}")),
         main_file: main_file.unwrap_or_else(default_main_file),
-        source_fk: note.source_fk,
-        project_id: note.project_id,
-        updated_at: note.updated_at.and_then(|t| t.with_nanosecond(0)),
+        ..note.summary
     }
 }
 
@@ -174,7 +218,7 @@ pub fn list_projects(
     let mut out: Vec<EditorProjectSummary> = Vec::new();
     // SQL prefilters on the flag substring + project scope so we never load every
     // note body; parse_frontmatter then rejects notes that merely mention the flag.
-    let flagged = note_q::NotesContaining {
+    let flagged = NotesContaining {
         needle: VAULT_FLAG,
         project_fk: project_id,
     };
@@ -183,7 +227,7 @@ pub fn list_projects(
         if !is_editor_project(&meta) {
             continue;
         }
-        out.push(to_summary(&note, meta));
+        out.push(to_summary(note, meta));
     }
     // Newest first; None updatedAt sorts last.
     out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -253,8 +297,8 @@ pub fn create_project(
 pub fn get_meta(
     conn: &rusqlite::Connection,
     note_id: i64,
-) -> Result<Option<(NoteDetails, Frontmatter)>> {
-    let Some(note) = (NoteGet { note_id }).row(conn)? else {
+) -> Result<Option<(EditorNote, Frontmatter)>> {
+    let Some(note) = (EditorNoteGet { note_id }).row(conn)? else {
         return Ok(None);
     };
     let meta = parse_frontmatter(&note.content);
@@ -282,7 +326,7 @@ pub fn get_doc(
         Some(x) => x,
         None => return Ok(None),
     };
-    let summary = to_summary(&note, meta);
+    let summary = to_summary(note, meta);
     let mut main = summary.main_file;
 
     let existing = vault::list_files(&vault_root(vault_dir, note_id))?;
@@ -405,6 +449,7 @@ async fn fs(host: Host, p: EditorFs) -> Result<FsResult> {
 mod tests {
     use super::*;
     use crate::error::CoreError;
+    use crate::models::NoteDetails;
     use crate::service::note::NoteList;
     use crate::storage::query::DbCommand;
     use crate::test_support::db;
@@ -573,7 +618,7 @@ mod tests {
         // The note is a real editor project, attached to the sentinel root.
         let (note, meta) = get_meta(&conn, created.note_id).unwrap().unwrap();
         assert!(is_editor_project(&meta));
-        let sid = paper::get_source_id(&conn, note.source_fk)
+        let sid = paper::get_source_id(&conn, note.summary.source_fk)
             .unwrap()
             .unwrap();
         assert_eq!(sid, STANDALONE_SOURCE_ID);

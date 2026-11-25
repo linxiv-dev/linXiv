@@ -73,7 +73,6 @@ pub async fn read_request(state: &Host, req: Request) -> Result<(Host, ApiReques
     let path = parts.uri.path_and_query();
     let path = path.map(|pq| pq.as_str().to_string()).unwrap_or_default();
     let segs = split_segments(parts.uri.path());
-    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let raw = op::find(&method, &segs).is_some_and(|found| found.op.method == op::ANY);
     let bytes = read_bytes(body, MAX_BODY).await?;
     let (mut unread, mut body) = (Bytes::new(), None);

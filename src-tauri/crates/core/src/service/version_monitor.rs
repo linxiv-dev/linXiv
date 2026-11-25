@@ -20,7 +20,7 @@ use crate::error::{CoreError, Result};
 use crate::models::{OkReceipt, PaperMetadata, Status};
 use crate::op::{register_op, up_to, Host, Op};
 use crate::service::paper::{resolve_source_fk, GivenId};
-use crate::service::source::ctx;
+use crate::service::source::env;
 use crate::sources;
 use crate::storage::db::transaction;
 use crate::storage::queries::paper as store;
@@ -72,7 +72,7 @@ pub async fn fetch_latest(candidates: &[Candidate]) -> Result<Vec<PaperMetadata>
             .cloned()
             .collect();
         for batch in ids.chunks(versions.max_batch) {
-            fetched.extend((versions.latest)(ctx(*source), batch.to_vec()).await?);
+            fetched.extend((versions.latest)(env().ctx(*source), batch.to_vec()).await?);
         }
     }
     Ok(fetched)
@@ -141,7 +141,7 @@ fn default_limit() -> i64 {
 
 /// Poll sources for new versions of the stalest saved papers
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/versions/check", noun = version, verb = check, run = check, remote = Provider,
+#[op(POST "/api/versions/check", verb = check, run = check, remote = Provider,
      alias(versions, check), alias(mcp = check_versions))]
 pub struct VersionCheck {
     /// Papers to poll in this pass (1 to 100)
@@ -173,7 +173,7 @@ pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> 
 
 /// List papers with an unacknowledged new version
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/versions/new", noun = version, verb = new, remote = Read,
+#[op(GET "/api/versions/new", verb = new, remote = Read,
      reply = NewVersionsResponse { new_versions },
      alias(versions, new), alias(mcp = list_new_versions))]
 #[table("VERSION_CHECK")]
@@ -187,7 +187,7 @@ pub struct VersionNew {}
 
 /// Clear the new-version flag on one paper
 #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/versions/ack", noun = version, verb = ack, remote = Write,
+#[op(POST "/api/versions/ack", verb = ack, remote = Write,
      check = resolve_source_fk(conn, &p.source_id.0).map(drop), reply = OkReceipt { ok: true },
      missing = CoreError::NotFound("no new version flagged for this paper".into()),
      alias(versions, ack), alias(mcp = ack_version))]
