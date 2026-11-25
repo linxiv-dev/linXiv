@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDateTime, SubsecRound, Utc};
-use rusqlite::Connection;
+use junc_opt::DbFile;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 use crate::error::{CoreError, Result};
@@ -18,6 +19,13 @@ pub struct BackupInfo {
     pub bytes: u64,
 }
 
+/// A compacted copy of the live DB.
+#[derive(DbFile)]
+#[vacuum_into("main")]
+struct Snapshot<'a> {
+    file: &'a str,
+}
+
 /// Snapshot the live DB to `dest` via `VACUUM INTO` (atomic + consistent).
 /// `dest` must not already exist — SQLite refuses to overwrite.
 pub fn backup(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
@@ -27,9 +35,10 @@ pub fn backup(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
             dest.display()
         )));
     }
-    if let Err(e) = conn.execute("VACUUM INTO ?1", [&dest.to_string_lossy()]) {
+    let file = &dest.to_string_lossy();
+    if let Err(e) = (Snapshot { file }).execute(conn) {
         let _ = std::fs::remove_file(dest);
-        return Err(e.into());
+        return Err(e);
     }
     let bytes = match std::fs::metadata(dest) {
         Ok(m) => m.len(),
@@ -190,8 +199,8 @@ fn ensure_no_live_connections(db_path: &Path) -> Result<()> {
     };
     let _ = conn.busy_timeout(std::time::Duration::ZERO); // fail fast, never wait on the lock
     let probe = conn
-        .query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(()))
-        .and_then(|()| conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;"));
+        .pragma_update_and_check(None, "journal_mode", "DELETE", |_| Ok(()))
+        .and_then(|()| Transaction::new_unchecked(&conn, TransactionBehavior::Exclusive)?.commit());
     match probe {
         Err(e)
             if matches!(

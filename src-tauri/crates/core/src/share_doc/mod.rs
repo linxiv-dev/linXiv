@@ -29,7 +29,7 @@ pub use model::{
     MemberMeta, PresenceMeta, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
     SharedSummary,
 };
-use model::{SharedAnnotations, SharedNotes, SharedPapers};
+use model::{ProjectHead, SharedAnnotations, SharedNotes, SharedPapers};
 
 const RECEIVED_SUBDIR: &str = "received";
 const E2EE_SUBDIR: &str = "e2ee";
@@ -147,25 +147,23 @@ impl From<ShareError> for CoreError {
 /// missing project → `ShareError::NotFound`. Writes nothing.
 pub fn build_project_snapshot(
     conn: &Connection,
-    project_id: i64,
+    project_fk: i64,
     doc_id: String,
 ) -> Result<SharedProject> {
-    let project = project_svc::get(conn, project_id)?
-        .ok_or_else(|| ShareError::NotFound(project_id.to_string()))?;
-    Ok(SharedProject {
-        name: project.name,
-        description: project.description,
-        color: project.color.map(i64::from),
-        tags: project.project_tags,
-        ..snapshot(conn, doc_id, Some(project_id))?
-    })
+    let head = ProjectHead { project_fk }.row(conn)?;
+    let head = head.ok_or_else(|| ShareError::NotFound(project_fk.to_string()))?;
+    let head = SharedProject {
+        share_id: doc_id,
+        ..head
+    };
+    snapshot(conn, head, Some(project_fk))
 }
 
-/// A project's papers, notes and annotations, or (None) the library's own.
+/// `head` with a project's papers, notes and annotations, or (None) the library's own.
 /// One statement a list: runs per project on every journal pass and sync tick.
 pub(crate) fn snapshot(
     conn: &Connection,
-    share_id: String,
+    head: SharedProject,
     project_fk: Option<i64>,
 ) -> Result<SharedProject> {
     let papers = SharedPapers { project_fk }.rows(conn)?;
@@ -176,11 +174,10 @@ pub(crate) fn snapshot(
         ..p.paper
     });
     Ok(SharedProject {
-        share_id,
         papers: papers.collect(),
         notes: SharedNotes { project_fk }.rows(conn)?,
         annotations: SharedAnnotations { project_fk }.rows(conn)?,
-        ..Default::default()
+        ..head
     })
 }
 
@@ -632,13 +629,14 @@ fn summarize(share_dir: &Path, share_id: &str) -> Result<SharedSummary> {
         description: String,
     }
     let meta: Meta = autosurgeon::hydrate(&doc).map_err(crdt)?;
+    // A doc without the annotations list can't be loaded, so it isn't listed.
+    list_len(&doc, "annotations")?;
     Ok(SharedSummary {
         share_id: meta.share_id,
         name: meta.name,
-        description: meta.description,
+        description: Some(meta.description).filter(|d| !d.is_empty()),
         paper_count: list_len(&doc, "papers")?,
         note_count: list_len(&doc, "notes")?,
-        annotation_count: list_len(&doc, "annotations")?,
         tag_count: list_len(&doc, "tags")?,
     })
 }
@@ -674,5 +672,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("does-not-exist");
         assert!(list_shared(&absent).unwrap().is_empty());
+    }
+
+    #[test]
+    fn doc_without_annotations_is_not_listed() {
+        use automerge::transaction::Transactable;
+        let dir = tempfile::tempdir().unwrap();
+        let id = "11111111-2222-4333-8444-555555555555";
+        let sp = SharedProject {
+            share_id: id.into(),
+            ..Default::default()
+        };
+        let mut doc = save(dir.path(), &sp).unwrap();
+        assert_eq!(list_shared(dir.path()).unwrap().len(), 1);
+        doc.delete(automerge::ROOT, "annotations").unwrap();
+        std::fs::write(doc_path(dir.path(), id), doc.save()).unwrap();
+        assert!(list_shared(dir.path()).unwrap().is_empty());
     }
 }

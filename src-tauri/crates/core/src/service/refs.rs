@@ -141,7 +141,7 @@ fn resolve_one(conn: &Connection, r: &str) -> Result<RefResolution> {
 /// Paste it into notes; check it later with `ref resolve`.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/papers/{source_id}/ref", noun = paper, verb = r#ref, run = paper_ref(conn, &p.source_id, p.version), remote = Read)]
+#[op(GET "/api/papers/{source_id}/ref", verb = r#ref, run = paper_ref(conn, &p.source_id, p.version), remote = Read)]
 pub struct PaperRefGet {
     /// Paper source id (e.g. "arxiv:2204.12985").
     #[serde(alias = "paper_id")]

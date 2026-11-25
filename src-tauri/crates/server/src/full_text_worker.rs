@@ -12,7 +12,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use linxiv_core::config::UserSettings;
 use linxiv_core::models::PaperDetails;
 use linxiv_core::service::paper as svc_paper;
 use rusqlite::Connection;
@@ -176,13 +175,8 @@ async fn run(state: Host) {
 /// the UI's only channel to this task. Unreadable settings hold the worker off
 /// rather than starting network activity on a guess.
 fn enabled() -> bool {
-    match UserSettings::load() {
-        Ok(s) => s.read("full_text_worker_enabled").unwrap_or(false),
-        Err(e) => {
-            eprintln!("[full-text] settings unreadable, staying idle: {e}");
-            false
-        }
-    }
+    let off = "[full-text] settings unreadable, staying idle";
+    crate::setting_on("full_text_worker_enabled", off)
 }
 
 /// Park state after another failure: retry in `RETRY_AFTER` until the paper has

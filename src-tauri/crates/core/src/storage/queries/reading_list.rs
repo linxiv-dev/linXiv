@@ -14,8 +14,10 @@ use crate::models::named;
 use crate::storage::query::DbStatement;
 
 /// A paper's reading status within a reading list. The default `Unread` is never
-/// stored — it is the absence of a PAPER_TO_READING row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+/// stored: it is the absence of a PAPER_TO_READING row.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, clap::ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ReadingStatus {
     #[serde(skip)]

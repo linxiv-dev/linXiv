@@ -914,7 +914,7 @@ pub(crate) fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     }
 
     let or_ignore = or_ignore(input);
-    let mut sql = format!("INSERT{or_ignore} INTO {}", quote_ident(&table));
+    let mut sql = format!("INSERT{or_ignore} INTO {}", quote_table(&table));
     if columns.is_empty() {
         sql += " DEFAULT VALUES";
     } else {
@@ -1058,7 +1058,7 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
     }
 
     let or_ignore = or_ignore(input);
-    let quoted = quote_ident(&table);
+    let quoted = quote_table(&table);
     let mut sql = match update {
         true => {
             let pairs = columns.iter().zip(&values);
@@ -1094,32 +1094,54 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
     compiled_change(input, &schema, table, &sql, &idents)
 }
 
-// `#[derive(Attach)]` with `#[attach("name")]`: `ATTACH DATABASE ?1 AS name`,
-// the one field being the file, or with no field a new in-memory database. The
-// schema must attach `name` too, so the statements on its tables are checked.
-// `Self::detach(conn)` detaches it.
-pub(crate) fn attach_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
+// `#[derive(DbFile)]`, a statement on a database file, the struct's one field:
+//   #[attach("name")]       `ATTACH DATABASE ?1 AS name`; with no field, a new
+//                           in-memory database. `Self::detach(conn)` undoes it.
+//   #[vacuum_into("name")]  `VACUUM name INTO ?1`, a compacted copy of it
+// The schema must have `name`, attached by it for #[attach], so the statements
+// on its tables are checked.
+pub(crate) fn db_file_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let name = &input.ident;
     let schema = Schema::load(input)?;
-    let names = string_list_attr(input, "attach")?.unwrap_or_default();
-    let [at] = names.as_slice() else {
-        return Err(syn::Error::new_spanned(
-            name,
-            "expected #[attach(\"name\")]",
-        ));
+    let attach = string_list_attr(input, "attach")?;
+    let vacuum = string_list_attr(input, "vacuum_into")?;
+    let (names, attaching) = match (attach, vacuum) {
+        (Some(names), None) => (names, true),
+        (None, Some(names)) => (names, false),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                name,
+                "expected #[attach(\"name\")] or #[vacuum_into(\"name\")]",
+            ));
+        }
     };
-    schema.attaches(at)?;
+    let [at] = names.as_slice() else {
+        return Err(syn::Error::new_spanned(name, "expected one database name"));
+    };
+    schema.has_database(at, attaching)?;
     let db = quote_ident(&at.value());
     let fields = named_fields(input)?;
-    let (sql, idents) = match fields.as_slice() {
-        [] => (format!("ATTACH ':memory:' AS {db}"), Vec::new()),
-        [file] => (
+    let (sql, idents) = match (fields.as_slice(), attaching) {
+        ([], true) => (format!("ATTACH ':memory:' AS {db}"), Vec::new()),
+        ([file], true) => (
             format!("ATTACH DATABASE ?1 AS {db}"),
             Vec::from([file.ident.as_ref().unwrap()]),
         ),
-        _ => return Err(syn::Error::new_spanned(name, "one field at most: the file")),
+        ([file], false) => (
+            format!("VACUUM {db} INTO ?1"),
+            Vec::from([file.ident.as_ref().unwrap()]),
+        ),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                name,
+                "one field: the file (none: in memory, for #[attach])",
+            ));
+        }
     };
     let statement = compiled(input, &schema, &sql, quote! { #sql }, None, &idents)?;
+    if !attaching {
+        return Ok(statement);
+    }
     let detach = format!("DETACH {db}");
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     Ok(quote! {

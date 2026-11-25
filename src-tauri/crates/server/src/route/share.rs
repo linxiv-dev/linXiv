@@ -31,10 +31,10 @@ use linxiv_share::{
     build_shared_project, check_share_id, doc_dir, doc_ids, doc_path, e2ee_dir, e2ee_received_dir,
     has_doc, load, member_id_from_hex, member_id_hex, received_dir, save, share_not_found,
     valid_share_id, AutoCommit, CustomRelay, MemberId, MemberMeta, ProjectInvite, Role, ShareError,
-    ShareNode, ShareTicket, SharedProject,
+    ShareNode, ShareTicket, SharedProject, SharedSummary,
 };
 
-use crate::p2p_config::{self, RelaySetting};
+use crate::p2p_config;
 use crate::share_sync::{self, ShareSettings, SyncDirection, SyncReceipt};
 
 /// Owns the share directory and, in the packaged app, the iroh `ShareNode`.
@@ -174,15 +174,9 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
     std::fs::create_dir_all(&share_dir)?;
     // Persisted device key lives beside (not inside) the served share dir.
     let p2p_dir = config::data_dir().join("p2p");
-    let relay = match p2p_config::relay_setting() {
-        RelaySetting::RequireCustomButMissing => {
-            eprintln!(
-                "warning: \"only use this relay\" is on but no valid custom relay is configured; refusing to fall back to the public n0 relay, sharing disabled"
-            );
-            return Ok((ShareState::new(share_dir), false));
-        }
-        RelaySetting::Custom(relay) => Some(relay),
-        RelaySetting::Default => None,
+    let relay = p2p_config::relay_setting();
+    let Ok(relay) = relay.inspect_err(|e| eprintln!("warning: {e}, sharing disabled")) else {
+        return Ok((ShareState::new(share_dir), false));
     };
     Ok(match ShareNode::bind_with_dek(share_dir.clone(), &p2p_dir, dek, relay).await {
         Ok(node) => {
@@ -210,14 +204,8 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
 #[derive(Debug, Default, Serialize, JsonSchema, TS)]
 #[ts(optional_fields)]
 pub struct SummaryRow {
-    share_id: String,
-    name: String,
-    // Omitted (not "") when the project has no description.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    paper_count: usize,
-    note_count: usize,
-    tag_count: usize,
+    #[serde(flatten)]
+    summary: SharedSummary,
     #[ts(optional = false)]
     pub synced_at: Option<String>,
     paused: bool,
@@ -294,11 +282,8 @@ pub enum JoinReply {
 
 #[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct JoinedSummary {
-    share_id: String,
-    name: String,
-    paper_count: usize,
-    note_count: usize,
-    tag_count: usize,
+    #[serde(flatten)]
+    summary: SharedSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     e2ee: Option<bool>,
@@ -417,26 +402,6 @@ fn synced_at(doc: &Path) -> Option<String> {
         .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
 }
 
-fn summary_row(
-    s: &linxiv_share::SharedSummary,
-    doc: &Path,
-    share_dir: &Path,
-    project_fk: Option<i64>,
-) -> SummaryRow {
-    SummaryRow {
-        share_id: s.share_id.clone(),
-        name: s.name.clone(),
-        description: (!s.description.is_empty()).then(|| s.description.clone()),
-        paper_count: s.paper_count,
-        note_count: s.note_count,
-        tag_count: s.tag_count,
-        synced_at: synced_at(doc),
-        paused: share_sync::load_settings(share_dir, &s.share_id).paused,
-        project_fk,
-        ..Default::default()
-    }
-}
-
 /// Every shared project published from this device.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/share/projects", run = list_shared)]
@@ -456,11 +421,16 @@ fn doc_rows(
     docs: &Path,
     e2ee: bool,
 ) -> Result<Vec<SummaryRow>, CoreError> {
-    let shared = linxiv_share::list_shared(docs)?.into_iter().map(|s| {
-        let fk = share_sync::project_of(host, &s.share_id)?;
-        let mut row = summary_row(&s, &doc_path(docs, &s.share_id), share_dir, fk);
-        row.e2ee = e2ee.then_some(true);
-        Ok(row)
+    let shared = linxiv_share::list_shared(docs)?.into_iter().map(|summary| {
+        let id = &summary.share_id;
+        Ok(SummaryRow {
+            synced_at: synced_at(&doc_path(docs, id)),
+            paused: share_sync::load_settings(share_dir, id).paused,
+            project_fk: share_sync::project_of(host, id)?,
+            e2ee: e2ee.then_some(true),
+            summary,
+            ..Default::default()
+        })
     });
     shared.collect()
 }
@@ -470,7 +440,7 @@ pub fn shared_rows(host: &Host, share: &ShareState) -> Result<Vec<SummaryRow>, C
     let dir = share.share_dir();
     let mut out = doc_rows(host, dir, dir, false)?;
     for mut row in doc_rows(host, dir, &e2ee_dir(dir), true)? {
-        row.member_count = Some(live_member_count(dir, &row.share_id));
+        row.member_count = Some(live_member_count(dir, &row.summary.share_id));
         out.push(row);
     }
     Ok(out)
@@ -494,10 +464,13 @@ pub fn received_rows(host: &Host, share: &ShareState) -> Result<Vec<SummaryRow>,
 fn pending_received(dir: &Path, listed: &[SummaryRow]) -> Vec<SummaryRow> {
     doc_ids(&e2ee_received_dir(dir))
         .into_iter()
-        .filter(|id| !listed.iter().any(|r| r.share_id == *id))
+        .filter(|id| !listed.iter().any(|r| r.summary.share_id == *id))
         .map(|id| SummaryRow {
             paused: share_sync::load_settings(dir, &id).paused,
-            share_id: id,
+            summary: SharedSummary {
+                share_id: id,
+                ..Default::default()
+            },
             // The placeholder's mtime is the join, not a sync — report none.
             synced_at: None,
             e2ee: Some(true),
@@ -531,11 +504,9 @@ async fn list_received(host: Host, _: ShareListReceived) -> Result<ReceivedListi
                 .collect();
             // Concurrent so a slow relay can't stall the listing by
             // (entries × budget); each query keeps its own timeout budget.
-            let roles = futures_util::future::join_all(
-                targets
-                    .iter()
-                    .map(|&i| e2ee_timeout(node.query_role(&rows[i].share_id, me), "role query")),
-            )
+            let roles = futures_util::future::join_all(targets.iter().map(|&i| {
+                e2ee_timeout(node.query_role(&rows[i].summary.share_id, me), "role query")
+            }))
             .await;
             for (&i, res) in targets.iter().zip(roles) {
                 // A failed or empty query leaves `role` unset (degrades editable).
@@ -546,7 +517,7 @@ async fn list_received(host: Host, _: ShareListReceived) -> Result<ReceivedListi
                     // enforcement when the marker is garbage or forged.
                     let mut the_admin = false;
                     if role == Role::Admin {
-                        let sid = &rows[i].share_id;
+                        let sid = &rows[i].summary.share_id;
                         let roster = fetch_roster(&node, share.share_dir(), sid).await;
                         the_admin = admin_standing(&node, E2eeSide::Received, sid, &roster)
                             .await
@@ -577,7 +548,7 @@ async fn get_settings(host: Host, p: ShareSettingsGet) -> Result<ShareSettings, 
 
 /// Change a share's sync settings; what isn't given stays.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(PUT "/api/share/{id}/settings", verb = set_settings, mutates = Share,
+#[op(PUT "/api/share/{id}/settings", verb = set_settings,
      run = put_settings, alias(POST "/api/share/{id}/settings"))]
 #[ts(optional_fields)]
 pub struct ShareSettingsSet {
@@ -612,7 +583,6 @@ async fn put_settings(host: Host, p: ShareSettingsSet) -> Result<ShareSettings, 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct MemberEntry {
     pub member_id_hex: String,
-    #[serde(default)]
     pub name: Option<String>,
     pub role: EntryRole,
     pub invited_at: String,
@@ -623,7 +593,6 @@ pub(crate) struct MemberEntry {
     /// cleared when the grant changes (revoke / role change) — it goes stale.
     // ponytail: a bearer capability at rest in the share dir, beside the doc
     // and key store it grants against; upgrade: store it in the key store.
-    #[serde(default)]
     pub invite: Option<String>,
 }
 
@@ -683,11 +652,6 @@ pub(crate) fn load_roster_cache(share_dir: &Path, share_id: &str) -> Vec<linxiv_
     shown(read_sidecar(&roster_cache_path(share_dir, share_id)))
 }
 
-fn save_roster_cache(share_dir: &Path, share_id: &str, roster: &[linxiv_share::MemberMeta]) {
-    // Best-effort mirror: a failed write only staled the count, never the op.
-    let _ = write_sidecar(&roster_cache_path(share_dir, share_id), roster);
-}
-
 /// The doc's synced roster via the live node, mirrored to disk on success.
 /// Errors read as an empty roster, matching the old call sites.
 pub(crate) async fn fetch_roster(
@@ -697,7 +661,8 @@ pub(crate) async fn fetch_roster(
 ) -> Vec<linxiv_share::MemberMeta> {
     match e2ee_timeout(node.member_meta(share_id), "roster").await {
         Ok(roster) => {
-            save_roster_cache(share_dir, share_id, &roster);
+            // Best-effort mirror: a failed write only staled the count, never the op.
+            let _ = write_sidecar(&roster_cache_path(share_dir, share_id), &roster);
             roster
         }
         Err(_) => Vec::new(),
@@ -939,7 +904,7 @@ async fn drop_member(node: &ShareNode, id: &str, member: MemberId) -> Result<boo
 
 /// Stop serving a published share and revoke its members.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/unpublish", verb = unpublish, mutates = Share, run = unpublish)]
+#[op(POST "/api/share/{id}/unpublish", verb = unpublish, run = unpublish)]
 pub struct ShareUnpublish {
     pub id: String,
 }
@@ -1039,7 +1004,7 @@ async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, 
 
 /// Leave a received share and forget its mirror; the imported project stays.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/received/{id}/leave", verb = leave, mutates = Share, run = leave)]
+#[op(POST "/api/share/received/{id}/leave", verb = leave, run = leave)]
 pub struct ShareLeave {
     pub id: String,
 }
@@ -1114,7 +1079,7 @@ async fn leave(host: Host, p: ShareLeave) -> Result<LeftReceipt, CoreError> {
 
 /// Merge a received share into the library, as a linked project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/received/{id}/import", verb = import, mutates = Share, run = import_received)]
+#[op(POST "/api/share/received/{id}/import", verb = import, run = import_received)]
 pub struct ShareImport {
     pub id: String,
 }
@@ -1129,7 +1094,7 @@ async fn import_received(host: Host, p: ShareImport) -> Result<ImportedReceipt, 
 
 /// Sync one share now, honoring its settings.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/sync", verb = sync, mutates = Share, run = sync)]
+#[op(POST "/api/share/{id}/sync", verb = sync, run = sync)]
 pub struct ShareSync {
     pub id: String,
 }
@@ -1141,7 +1106,7 @@ async fn sync(host: Host, p: ShareSync) -> Result<SyncReceipt, CoreError> {
 
 /// Detach the local project from a received share; both stay.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/received/{id}/unlink", verb = unlink, mutates = Share, run = unlink)]
+#[op(POST "/api/share/received/{id}/unlink", verb = unlink, run = unlink)]
 pub struct ShareUnlink {
     pub id: String,
 }
@@ -1181,7 +1146,7 @@ async fn get_received(host: Host, p: ShareGet) -> Result<SharedProject, CoreErro
 
 /// Share a project, readable by anyone with its ticket.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/project/{project_id}/publish", verb = publish, mutates = Share, run = publish)]
+#[op(POST "/api/share/project/{project_id}/publish", verb = publish, run = publish)]
 pub struct SharePublish {
     pub project_id: i64,
 }
@@ -1254,7 +1219,7 @@ async fn open_e2ee(
 
 /// Publish a project if needed and mint a ticket to join it with.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/project/{project_id}/ticket", verb = ticket, mutates = Share, run = ticket)]
+#[op(POST "/api/share/project/{project_id}/ticket", verb = ticket, run = ticket)]
 pub struct ShareTicketMint {
     pub project_id: i64,
 }
@@ -1278,7 +1243,7 @@ async fn ticket(host: Host, p: ShareTicketMint) -> Result<TicketMinted, CoreErro
 
 /// Join a shared project by its ticket or invite.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/join", verb = join, mutates = Share, run = join)]
+#[op(POST "/api/share/join", verb = join, run = join)]
 pub struct ShareJoin {
     pub ticket: String,
 }
@@ -1308,14 +1273,15 @@ async fn join(host: Host, p: ShareJoin) -> Result<JoinReply, CoreError> {
 }
 
 fn joined(sp: SharedProject, e2ee: Option<bool>) -> JoinReply {
-    JoinReply::Joined(JoinedSummary {
+    let summary = SharedSummary {
         share_id: sp.share_id,
         name: sp.name,
         paper_count: sp.papers.len(),
         note_count: sp.notes.len(),
         tag_count: sp.tags.len(),
-        e2ee,
-    })
+        ..Default::default()
+    };
+    JoinReply::Joined(JoinedSummary { summary, e2ee })
 }
 
 /// `join` fall-through for e2ee invites: accept the invite (adopts + one sync +
@@ -1422,20 +1388,17 @@ async fn member_code(host: Host, _: ShareMemberCode) -> Result<MemberCode, CoreE
 
 /// Rebind the share node to the relay saved in settings.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/relay/reconnect", verb = reconnect, mutates = Share, run = reconnect_relay)]
+#[op(POST "/api/share/relay/reconnect", verb = reconnect, run = reconnect_relay)]
 pub struct ShareReconnect {}
 
 async fn reconnect_relay(host: Host, _: ShareReconnect) -> Result<OkReceipt, CoreError> {
     let share = host.state::<ShareState>()?;
     let p2p_dir = config::data_dir().join("p2p");
-    let relay = match p2p_config::relay_setting() {
-        RelaySetting::RequireCustomButMissing => {
-            share.shutdown().await?;
-            return Err(CoreError::BadRequest("\"Only use this relay\" is on but no valid relay is configured; refusing to fall back to the public n0 relay".into()));
-        }
-        RelaySetting::Custom(relay) => Some(relay),
-        RelaySetting::Default => None,
-    };
+    let relay = p2p_config::relay_setting();
+    if relay.is_err() {
+        share.shutdown().await?;
+    }
+    let relay = relay?;
     // Keychain access is sync (the Linux backend block_ons its own runtime and
     // panics on a tokio worker thread), so the DEK resolves off the worker. Join
     // failure degrades to no DEK, as an unavailable keychain would.
@@ -1453,7 +1416,7 @@ async fn reconnect_relay(host: Host, _: ShareReconnect) -> Result<OkReceipt, Cor
 
 /// Share a project encrypted, for invited members only.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/project/{project_id}/publish_secure", verb = publish_secure, mutates = Share, run = publish_secure)]
+#[op(POST "/api/share/project/{project_id}/publish_secure", verb = publish_secure, run = publish_secure)]
 pub struct SharePublishSecure {
     pub project_id: i64,
 }
@@ -1589,7 +1552,7 @@ pub(crate) enum EntryRole {
 
 /// Grant a device access to an encrypted share and mint its invite.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/invite", verb = invite, mutates = Share, run = invite)]
+#[op(POST "/api/share/{id}/invite", verb = invite, run = invite)]
 #[ts(optional_fields = nullable)]
 pub struct ShareInvite {
     pub id: String,
@@ -1598,7 +1561,6 @@ pub struct ShareInvite {
     /// `editor` or `viewer`.
     pub role: MemberRole,
     #[arg(long)]
-    #[serde(default)]
     pub name: Option<String>,
 }
 
@@ -1880,22 +1842,19 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
     })
 }
 
-/// Heartbeat freshness window: two interval passes, so one missed pass
-/// doesn't flip a member offline.
-fn presence_window() -> chrono::Duration {
-    chrono::Duration::from_std(share_sync::INTERVAL_SYNC_PERIOD * 2).expect("small duration")
-}
-
 /// Online iff `last_seen` is inside the window in the past, or no further than
 /// the skew grace in the future. `last_seen` is member-self-reported: symmetric
 /// bounds mark a live member with a fast clock offline and mask their reading,
 /// unbounded future ones never expire at all.
 /// ponytail: fixed grace; a clock more than an hour ahead still reads offline.
 fn presence_online(now: chrono::DateTime<chrono::Utc>, last_seen: &str) -> bool {
+    // Two interval passes, so one missed pass doesn't flip a member offline.
+    let window = share_sync::INTERVAL_SYNC_PERIOD * 2;
+    let window = chrono::Duration::from_std(window).expect("small duration");
     let skew_grace = chrono::Duration::hours(1);
     parse_time(last_seen).is_ok_and(|t| {
         let age = now - t;
-        age < presence_window() && age > -skew_grace
+        age < window && age > -skew_grace
     })
 }
 
@@ -1938,7 +1897,7 @@ async fn presence(host: Host, p: SharePresence) -> Result<PresenceListing, CoreE
 
 /// Show the paper being read to the members of its shares, or clear it.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/presence", verb = set_presence, mutates = Nothing, run = set_reading)]
+#[op(POST "/api/share/presence", verb = set_presence, mutates = false, run = set_reading)]
 #[schemars(extend("required" = ["reading"]))]
 pub struct PresenceUpdate {
     /// `source_id` of the paper being read; `null` clears the indicator.
@@ -1993,7 +1952,7 @@ async fn set_reading(host: Host, p: PresenceUpdate) -> Result<OkReceipt, CoreErr
 
 /// Change a member's role on an encrypted share.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/member/{mid}/role", verb = set_role, mutates = Share, run = set_member_role)]
+#[op(POST "/api/share/{id}/member/{mid}/role", verb = set_role, run = set_member_role)]
 pub struct ShareSetRole {
     pub id: String,
     pub mid: String,
@@ -2157,7 +2116,7 @@ async fn drop_from_roster(
 
 /// Revoke a member's access to an encrypted share.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/revoke", verb = revoke, mutates = Share, run = revoke_member)]
+#[op(POST "/api/share/{id}/revoke", verb = revoke, run = revoke_member)]
 pub struct ShareRevoke {
     pub id: String,
     pub member_id: String,
@@ -2195,7 +2154,7 @@ async fn revoke_member(host: Host, p: ShareRevoke) -> Result<RevokedReceipt, Cor
 
 /// Hand the admin role to a co-admin.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/transfer_admin", verb = transfer_admin, mutates = Share, run = transfer_admin)]
+#[op(POST "/api/share/{id}/transfer_admin", verb = transfer_admin, run = transfer_admin)]
 pub struct ShareTransferAdmin {
     pub id: String,
     pub member_id: String,
@@ -2268,7 +2227,7 @@ async fn flush_admin_marker(node: &ShareNode, side: E2eeSide, id: &str) -> Resul
 
 /// Re-encrypt a hosted share so every current member can read all of it.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/rekey", verb = rekey, mutates = Share, run = rekey)]
+#[op(POST "/api/share/{id}/rekey", verb = rekey, run = rekey)]
 pub struct ShareRekey {
     pub id: String,
 }
@@ -2309,7 +2268,7 @@ async fn rekey(host: Host, p: ShareRekey) -> Result<RekeyedReceipt, CoreError> {
 
 /// Revoke a member and drop them from the list.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/member/{mid}/remove", verb = remove_member, mutates = Share, run = remove_member)]
+#[op(POST "/api/share/{id}/member/{mid}/remove", verb = remove_member, run = remove_member)]
 pub struct ShareRemoveMember {
     pub id: String,
     pub mid: String,
@@ -2350,7 +2309,7 @@ async fn remove_member(host: Host, p: ShareRemoveMember) -> Result<RemovedReceip
 
 /// Download the PDF a received share carries for a paper.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/share/{id}/pdf", verb = pdf, mutates = Share, run = shared_pdf)]
+#[op(POST "/api/share/{id}/pdf", verb = pdf, run = shared_pdf)]
 pub struct SharePdf {
     pub id: String,
     pub source_id: String,
@@ -2452,8 +2411,8 @@ mod tests {
     use super::*;
     use crate::route::testutil::{self, state};
     use crate::route::{split_segments, ApiError};
+    use linxiv_core::op;
     use linxiv_core::op::Host;
-    use linxiv_core::op::{self, Mutates};
     use linxiv_core::service::db_admin::Db;
     use serde_json::{json, Value};
 
@@ -2475,7 +2434,7 @@ mod tests {
     }
 
     /// Presence POSTs fire on every paper open/close: they must not drive a
-    /// sync pass. Every other share mutation forces one.
+    /// sync pass. Every other share mutation forces one, by its noun.
     #[test]
     fn presence_post_does_not_nudge_sync() {
         let mutates = |method, path: &str| {
@@ -2483,8 +2442,8 @@ mod tests {
             let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
             op::find(method, &segs).unwrap().op.mutates
         };
-        assert_eq!(mutates("POST", "/api/share/presence"), Mutates::Nothing);
-        assert_eq!(mutates("POST", "api/share/presence/"), Mutates::Nothing);
+        assert!(!mutates("POST", "/api/share/presence"));
+        assert!(!mutates("POST", "api/share/presence/"));
         let segs = ["api", "share", "presence"];
         let post = |body| {
             op::find("POST", &segs)
@@ -2495,12 +2454,12 @@ mod tests {
         let clear = json!({ "reading": null });
         assert!(post(Some(&clear)).is_ok());
         assert_eq!(post(None).unwrap_err().http_status(), 422);
-        for op in op::OPS.iter().filter(|o| o.path.starts_with("/api/share/")) {
-            let want = match op.method {
-                _ if op.path == "/api/share/presence" => Mutates::Nothing,
-                "GET" => Mutates::Nothing,
-                _ => Mutates::Share,
-            };
+        for op in op::OPS.iter() {
+            let share = op.path.starts_with("/api/share/");
+            assert_eq!(op.noun == "share", share, "{op:?}");
+        }
+        for op in op::OPS.iter().filter(|o| o.noun == "share") {
+            let want = op.method != "GET" && op.path != "/api/share/presence";
             assert_eq!(op.mutates, want, "{op:?}");
         }
     }
@@ -2644,12 +2603,14 @@ mod tests {
     #[test]
     fn summary_row_wire_shape() {
         let hosted = SummaryRow {
-            share_id: "s-1".into(),
-            name: "P".into(),
-            description: Some("d".into()),
-            paper_count: 2,
-            note_count: 1,
-            tag_count: 3,
+            summary: SharedSummary {
+                share_id: "s-1".into(),
+                name: "P".into(),
+                description: Some("d".into()),
+                paper_count: 2,
+                note_count: 1,
+                tag_count: 3,
+            },
             synced_at: None,
             paused: false,
             project_fk: Some(7),
@@ -2663,12 +2624,14 @@ mod tests {
             r#"{"share_id":"s-1","name":"P","description":"d","paper_count":2,"note_count":1,"tag_count":3,"synced_at":null,"paused":false,"project_fk":7,"e2ee":true,"member_count":1}"#
         );
         let pending = SummaryRow {
-            share_id: "s-2".into(),
-            name: String::new(),
-            description: None,
-            paper_count: 0,
-            note_count: 0,
-            tag_count: 0,
+            summary: SharedSummary {
+                share_id: "s-2".into(),
+                name: String::new(),
+                description: None,
+                paper_count: 0,
+                note_count: 0,
+                tag_count: 0,
+            },
             synced_at: None,
             paused: true,
             project_fk: None,

@@ -139,14 +139,19 @@ async fn resolve_from_extracted(
         } else {
             enriched.title
         };
-        let (authors, published) = (enriched.authors, enriched.published);
-        // Not `..enriched`: its version, dates and lists are the other record's.
+        // The other record's identity, version and extras are reset here.
         let meta = PaperMetadata {
-            category: enriched.category,
-            doi: enriched.doi,
-            url: enriched.url,
+            source_id: local_id,
+            version: 1,
+            title,
+            updated: None,
+            categories: None,
+            journal_ref: None,
+            comment: None,
+            tags: None,
             source: Some("pdf".into()),
-            ..PaperMetadata::new(local_id, title, authors, published, enriched.summary)
+            author_orcids: None,
+            ..enriched
         };
         return Ok((meta, external));
     }

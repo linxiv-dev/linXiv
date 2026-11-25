@@ -267,7 +267,8 @@ impl Schema {
         let names: Vec<(String, String)> = db
             .prepare(
                 "SELECT schema, name FROM pragma_table_list WHERE name NOT LIKE 'sqlite_%' \
-                 UNION ALL SELECT 'main', 'sqlite_master'",
+                 UNION ALL SELECT 'main', 'sqlite_master' \
+                 UNION ALL SELECT 'main', 'pragma_' || name FROM pragma_pragma_list",
             )
             .and_then(|mut s| s.query_map([], |r| r.try_into())?.collect())
             .map_err(bad)?;
@@ -279,6 +280,10 @@ impl Schema {
                 .prepare("SELECT name, type, \"notnull\", dflt_value IS NOT NULL, pk FROM pragma_table_info(?1, ?2)")
                 .and_then(|mut s| s.query_map([&name, &home], |r| r.try_into())?.collect())
                 .map_err(bad)?;
+            // a pragma that returns no rows isn't a table
+            if rows.is_empty() {
+                continue;
+            }
             let key_columns = rows.iter().filter(|row| row.4 > 0).count();
 
             let columns = rows
@@ -397,17 +402,19 @@ impl Schema {
         self.db.prepare(sql).map(drop).map_err(refused)
     }
 
-    // a compile error at `at`, unless the schema attaches a database of that name
-    pub(crate) fn attaches(&self, at: &LitStr) -> Result<()> {
-        let sql = "SELECT count(*) FROM pragma_database_list WHERE seq > 1 AND name = ?1";
+    // a compile error at `at`, unless the schema has a database of that name,
+    // attached by it if `attached`
+    pub(crate) fn has_database(&self, at: &LitStr, attached: bool) -> Result<()> {
+        let sql = "SELECT count(*) FROM pragma_database_list WHERE seq > ?2 AND name = ?1";
+        let after = if attached { 1 } else { -1 };
         match self
             .db
-            .query_row(sql, [at.value()], |row| row.get::<_, i64>(0))
+            .query_row(sql, (at.value(), after), |row| row.get::<_, i64>(0))
         {
             Ok(1) => Ok(()),
             _ => Err(syn::Error::new_spanned(
                 at,
-                "the schema attaches no database of this name",
+                "the schema has no such database",
             )),
         }
     }
@@ -418,7 +425,8 @@ impl Schema {
 
     pub(crate) fn table(&self, name: &str, at: &LitStr) -> Result<&TableInfo> {
         self.get(name).ok_or_else(|| {
-            let known: Vec<&str> = self.tables.values().map(|t| t.name.as_str()).collect();
+            let names = self.tables.values().map(|t| t.name.as_str());
+            let known: Vec<&str> = names.filter(|t| !t.starts_with("pragma_")).collect();
             syn::Error::new_spanned(
                 at,
                 format!(

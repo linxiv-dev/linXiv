@@ -14,8 +14,7 @@ use serde_json::Value;
 
 use linxiv_core::config::{self, UserSettings};
 use linxiv_core::service::paper::pdf_on_disk_name;
-use linxiv_core::service::pdf_ops::GetPdf;
-use linxiv_core::sources::http::ApiCommand;
+use linxiv_core::service::pdf_ops::{ApiCommand, GetPdf};
 use linxiv_p2p::{api, ApiClientError, Connection, Endpoint, EndpointAddr, NodeAddress};
 
 use crate::remote_query::{ApiEnvelope, RemoteError};

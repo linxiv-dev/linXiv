@@ -9,12 +9,12 @@
 //! when there is neither), so a re-imported library upserts the same roots
 //! instead of doubling.
 
-use chrono::{Datelike, NaiveDate};
+use chrono::Datelike;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    date_of, date_unknown, doi_source_id, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
+    date_or_unknown, doi_source_id, years, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
 };
 use crate::recognize;
 use crate::sources::pdf_metadata::pdf_source_id;
@@ -106,36 +106,6 @@ impl CslName {
     }
 }
 
-/// First plausible 4-digit year in free text: "Spring 2020" → 2020.
-fn year_in(s: &str) -> Option<i64> {
-    s.as_bytes().windows(4).find_map(|w| {
-        let y: i64 = std::str::from_utf8(w).ok()?.parse().ok()?;
-        (1000..=2999).contains(&y).then_some(y)
-    })
-}
-
-/// First date-parts entry → date; missing month/day land on the 1st, missing
-/// year on 1900-01-01 (same fallback as `bibtex_import`). A `raw`/`literal`
-/// date Zotero could not parse still carries its year, so scan that before
-/// dropping the item on 1900 and sorting it under every date-ordered view.
-fn parse_issued(issued: Option<&CslDate>) -> NaiveDate {
-    let parts = issued.and_then(|d| d.date_parts.first());
-    let part = |i: usize| parts.and_then(|p| p.get(i)?.0).map(i64::from);
-    let year = part(0)
-        .or_else(|| {
-            issued
-                .and_then(|d| d.raw.as_deref().or(d.literal.as_deref()))
-                .and_then(year_in)
-        })
-        .unwrap_or(1900);
-    // An out-of-range month or day must not cost the year: drop the day, then
-    // the month, before falling back to the 1900 sentinel.
-    date_of(year, part(1), part(2))
-        .or_else(|| date_of(year, part(1), None))
-        .or_else(|| date_of(year, None, None))
-        .unwrap_or_else(date_unknown)
-}
-
 /// `(source_id, version)` for one item: a source (URL or its own DOI) > our own
 /// namespaced `id` > DOI > local.
 fn identity(item: &CslItem) -> (String, i64) {
@@ -189,6 +159,16 @@ pub fn csl_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
                 item.title.clone()
             };
             let authors = item.author.iter().map(CslName::display);
+            let issued = item.issued.as_ref();
+            let part = |i: usize| issued?.date_parts.first()?.get(i)?.0.map(i64::from);
+            // A `raw`/`literal` date Zotero could not parse still carries its year.
+            let year = part(0).or_else(|| {
+                let issued = issued?;
+                let text = issued.raw.as_deref().or(issued.literal.as_deref())?;
+                years(text)
+                    .find(|y| (1000..=2999).contains(y))
+                    .map(i64::from)
+            });
             PaperMetadata {
                 version,
                 doi: item.doi.clone().filter(|d| !d.trim().is_empty()),
@@ -199,7 +179,7 @@ pub fn csl_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
                     source_id,
                     title,
                     authors.filter(|a| !a.is_empty()).collect(),
-                    parse_issued(item.issued.as_ref()),
+                    date_or_unknown(year, part(1), part(2)),
                     item.r#abstract.clone().unwrap_or_default(),
                 )
             }
@@ -243,6 +223,7 @@ pub fn csl_export(papers: &[PaperDetails]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
 
     /// The export writes `id: source_id`; a paper with no URL and no DOI has
     /// nothing else to be recognised by, so the id prefix is the only hook.

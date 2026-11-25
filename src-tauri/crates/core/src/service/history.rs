@@ -417,10 +417,12 @@ fn change(dir: &Path, doc_id: &str, hash: &str) -> Result<DocChange> {
 
 /// The library snapshot: every active paper, plus project-less notes/annotations.
 pub fn build_library_snapshot(conn: &Connection) -> std::result::Result<SharedProject, ShareError> {
-    Ok(SharedProject {
+    let head = SharedProject {
+        share_id: LIBRARY_DOC.to_string(),
         name: "Library".to_string(),
-        ..snapshot(conn, LIBRARY_DOC.to_string(), None)?
-    })
+        ..Default::default()
+    };
+    snapshot(conn, head, None)
 }
 
 /// Restore a project to its state as of change `to` — destructive both ways:

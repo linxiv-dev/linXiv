@@ -146,16 +146,8 @@ pub(crate) fn title_similarity(a: &str, b: &str) -> f64 {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn parse_year(date_str: &str) -> Option<i32> {
-    let b = date_str.as_bytes();
-    let mut i = 0;
-    while i + 4 <= b.len() {
-        if b[i..i + 4].iter().all(u8::is_ascii_digit) {
-            let y: i32 = std::str::from_utf8(&b[i..i + 4]).ok()?.parse().ok()?;
-            return (1900..=Utc::now().year() + 1).contains(&y).then_some(y);
-        }
-        i += 1;
-    }
-    None
+    let first = crate::models::years(date_str).next();
+    first.filter(|y| (1900..=Utc::now().year() + 1).contains(y))
 }
 
 #[cfg(test)]

@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use linxiv_core::error::CoreError;
-use linxiv_core::sources::http;
-use linxiv_core::sources::pdf_metadata::sha256;
+use linxiv_core::service::update::{self, sha256};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
@@ -371,9 +369,6 @@ fn is_allowed_asset_url(url: &str) -> bool {
             .is_some_and(|h| ALLOWED_ASSET_HOSTS.contains(&h))
 }
 
-/// Upper bound on a downloaded native package — refuses an absurd response.
-const MAX_UPDATE_PACKAGE_BYTES: u64 = 300 * 1024 * 1024;
-
 #[derive(Deserialize)]
 struct GhReleaseAsset {
     name: String,
@@ -395,14 +390,7 @@ async fn resolve_release_asset(
     client: &reqwest::Client,
     packager: &Packager,
 ) -> Result<GhReleaseAsset, String> {
-    let resp = client
-        .get("https://api.github.com/repos/linxiv-dev/linXiv/releases/latest")
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "linXiv-updater")
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
-    let release: GhRelease = http::reply(resp, "GitHub release lookup")
+    let release: GhRelease = update::latest_release(client)
         .await
         .map_err(|e| e.to_string())?;
     let arch = packager.arch(std::env::consts::ARCH);
@@ -456,18 +444,9 @@ pub async fn apply_linux_package_update() -> Result<(), String> {
         "[linxiv] apply_linux_package_update: downloading {}",
         asset.browser_download_url
     );
-    let resp = client
-        .get(&asset.browser_download_url)
-        .send()
+    let bytes = update::download(&client, &asset.browser_download_url)
         .await
-        .map_err(|e| format!("Download failed: {e}"))?;
-    let text = |e: CoreError| e.to_string();
-    let resp = http::ok(resp, |r| format!("Download failed: HTTP {}", r.status())).map_err(text)?;
-    let over = "Release asset is larger than expected; refusing to install";
-    let over = CoreError::Validation(over.into());
-    let (mut bytes, max) = (Vec::new(), MAX_UPDATE_PACKAGE_BYTES);
-    let copied = http::copy_body(resp, &mut bytes, max, over, "Download failed").await;
-    copied.map_err(text)?;
+        .map_err(|e| e.to_string())?;
 
     let expected_digest = asset
         .digest

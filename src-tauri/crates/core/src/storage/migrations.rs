@@ -8,6 +8,7 @@
 //! added post-schema), embedded with `include_str!`; the rest is derived here.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 
 use junc_opt::{Delete, Insert, Select, Update};
 use rusqlite::Connection;
@@ -80,7 +81,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     )?;
     conn.execute_batch(sql!("13_project_share_id_unique_index"))?;
     add_column(conn, "NOTE", "NOTE_UUID", sql!("14_note_uuid_column"))?;
-    backfill_uuid_column(conn, "NOTE", "NOTE_UUID")?;
+    backfill_uuids(conn, NotesWithoutUuid, |note_uuid, note_sk| NoteUuid {
+        note_uuid,
+        note_sk,
+    })?;
     conn.execute_batch(sql!("14_note_uuid_unique_index"))?;
     add_column(
         conn,
@@ -88,7 +92,14 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         "ANNOTATION_UUID",
         sql!("15_annotation_uuid_column"),
     )?;
-    backfill_uuid_column(conn, "ANNOTATION", "ANNOTATION_UUID")?;
+    backfill_uuids(
+        conn,
+        AnnotationsWithoutUuid,
+        |annotation_uuid, annotation_sk| AnnotationUuid {
+            annotation_uuid,
+            annotation_sk,
+        },
+    )?;
     conn.execute_batch(sql!("15_annotation_uuid_unique_index"))?;
     // RSS_PAPER's FK needs RSS_PAPER_ROOTS to already exist.
     conn.execute_batch(table!("RSS_PAPER_ROOTS"))?;
@@ -121,8 +132,19 @@ pub fn schema_migration_events_table(conn: &Connection) -> Result<()> {
 
 // ── guards ────────────────────────────────────────────────────────────────
 
+/// A column of `table` named `col`, in any case.
+#[derive(Select)]
+#[table("pragma_table_info")]
+#[columns("name")]
+#[filter("arg = :table")]
+#[filter("name = :col COLLATE NOCASE")]
+struct Column<'a> {
+    table: &'a str,
+    col: &'a str,
+}
+
 fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
-    Ok(conn.column_exists(None, table, col)?)
+    Ok(Column { table, col }.scalar::<String>(conn)?.is_some())
 }
 
 /// Run `sql`, which adds `table.col`, unless the column is there.
@@ -141,13 +163,22 @@ fn index_exists(conn: &Connection, name: &str) -> Result<bool> {
     Ok(index.row(conn)?.is_some())
 }
 
+/// A foreign key of `table` from `col` to `to`, in any case.
+#[derive(Select)]
+#[table("pragma_foreign_key_list")]
+#[columns("id")]
+#[filter("arg = :table")]
+#[filter("\"from\" = :col COLLATE NOCASE")]
+#[filter("\"table\" = :to COLLATE NOCASE")]
+struct ForeignKey<'a> {
+    table: &'a str,
+    col: &'a str,
+    to: &'a str,
+}
+
 /// Whether `table.col` is in a foreign key to `to`.
 fn has_foreign_key(conn: &Connection, table: &str, col: &str, to: &str) -> Result<bool> {
-    let mut keys = conn.prepare(
-        "SELECT 1 FROM pragma_foreign_key_list(?1) \
-         WHERE \"from\" = ?2 COLLATE NOCASE AND \"table\" = ?3 COLLATE NOCASE",
-    )?;
-    Ok(keys.exists([table, col, to])?)
+    Ok(ForeignKey { table, col, to }.scalar::<i64>(conn)?.is_some())
 }
 
 // ── 4. TAG case-insensitive unique label ─────────────────────────────────────
@@ -359,16 +390,44 @@ fn paper_to_reading_cascade_fk(conn: &Connection) -> Result<()> {
 
 // ── 14, 15. NOTE_UUID and ANNOTATION_UUID (stable identities) ───────────────
 
-/// Backfill every NULL `col` with a fresh uuid v4. Runs on every startup.
-fn backfill_uuid_column(conn: &Connection, table: &str, col: &str) -> Result<()> {
-    let ids: Vec<i64> = conn
-        .prepare(&format!("SELECT rowid FROM {table} WHERE {col} IS NULL"))?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut stmt = conn.prepare(&format!("UPDATE {table} SET {col} = ?1 WHERE rowid = ?2"))?;
+#[derive(Select)]
+#[table("NOTE")]
+#[columns("NOTE_SK")]
+#[filter("NOTE_UUID IS NULL")]
+struct NotesWithoutUuid;
+
+#[derive(Update)]
+#[table("NOTE")]
+struct NoteUuid {
+    note_uuid: String,
+    #[key]
+    note_sk: i64,
+}
+
+#[derive(Select)]
+#[table("ANNOTATION")]
+#[columns("ANNOTATION_SK")]
+#[filter("ANNOTATION_UUID IS NULL")]
+struct AnnotationsWithoutUuid;
+
+#[derive(Update)]
+#[table("ANNOTATION")]
+struct AnnotationUuid {
+    annotation_uuid: String,
+    #[key]
+    annotation_sk: i64,
+}
+
+/// Give each key `missing` returns a fresh uuid v4 through `set`. Runs on every startup.
+fn backfill_uuids<U: DbStatement<Row = Infallible>>(
+    conn: &Connection,
+    missing: impl DbStatement,
+    set: fn(String, i64) -> U,
+) -> Result<()> {
+    let ids: Vec<i64> = missing.scalars(conn)?;
     let tx = conn.unchecked_transaction()?;
     for id in ids {
-        stmt.execute(rusqlite::params![uuid::Uuid::new_v4().to_string(), id])?;
+        set(uuid::Uuid::new_v4().to_string(), id).execute(&tx)?;
     }
     Ok(tx.commit()?)
 }

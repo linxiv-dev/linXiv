@@ -407,7 +407,7 @@ pub fn repair_paper(
         // Defer FK checks to commit: immediate FK rejects a parent-key rename
         // (PAPER.SOURCE_ID) while child rows (PAPER_TO_TAG) still reference the
         // old value, no matter the statement order.
-        tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+        tx.pragma_update(None, "defer_foreign_keys", true)?;
         let Some(old_id) = get_source_id(tx, source_fk)? else {
             return Ok(());
         };

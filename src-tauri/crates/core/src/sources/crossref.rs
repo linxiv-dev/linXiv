@@ -31,14 +31,13 @@ static CROSSREF: Source = Source {
         order: 10,
         lookup: |cx, doi| Box::pin(fetch_by_doi_checked(cx, doi)),
     }),
-    ..Source::new(
-        "crossref",
-        "CrossRef",
-        30,
-        DOI_ID_PREFIX,
-        |id| Ok(strip_provider_prefix(id, DOI_ID_PREFIX).to_string()),
-        |cx, id| Box::pin(fetch(cx, id)),
-    )
+    name: "crossref",
+    label: "CrossRef",
+    rank: 30,
+    id_prefix: DOI_ID_PREFIX,
+    canonical_id: |id| Ok(strip_provider_prefix(id, DOI_ID_PREFIX).to_string()),
+    fetch: |cx, id| Box::pin(fetch(cx, id)),
+    ..Source::DEFAULT
 };
 
 async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
@@ -48,10 +47,30 @@ async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
 }
 
 const SORTS: &[Sort] = &[
-    Sort::new("relevance", "Relevance", "score", "desc"),
-    Sort::new("newest", "Newest", "published", "desc"),
-    Sort::new("oldest", "Oldest", "published", "asc"),
-    Sort::new("citations", "Most cited", "is-referenced-by-count", "desc"),
+    Sort {
+        value: "relevance",
+        label: "Relevance",
+        by: "score",
+        order: "desc",
+    },
+    Sort {
+        value: "newest",
+        label: "Newest",
+        by: "published",
+        order: "desc",
+    },
+    Sort {
+        value: "oldest",
+        label: "Oldest",
+        by: "published",
+        order: "asc",
+    },
+    Sort {
+        value: "citations",
+        label: "Most cited",
+        by: "is-referenced-by-count",
+        order: "desc",
+    },
 ];
 
 #[derive(GET)]

@@ -9,7 +9,7 @@ use junc_opt::GET;
 use serde::Deserialize;
 
 use crate::error::{CoreError, Result};
-use crate::models::{date_of, parse_time, strip_namespace, strip_provider_prefix, PaperMetadata};
+use crate::models::{date_of, parse_date, strip_namespace, strip_provider_prefix, PaperMetadata};
 use crate::sources::http::{self, ApiCommand};
 use crate::sources::{
     arxiv_downloads, host_of, reply, returned_429, words, Block, Ctx, DoiIssuer, FullText,
@@ -174,9 +174,10 @@ impl Entry {
 fn finalize(b: Entry) -> Result<PaperMetadata> {
     let (source_id, version) = parse_arxiv_id(&b.id);
     let (pdf, doi) = (b.link("pdf"), b.link("doi"));
-    let day = |time: &str| match parse_time(time) {
-        Ok(t) => Ok(t.date_naive()),
-        Err(e) => Err(CoreError::Upstream(format!("arXiv bad date {time:?}: {e}"))),
+    // The calendar day as written, not in UTC.
+    let day = |time: &str| {
+        let day = parse_date(time.get(..10).unwrap_or(time));
+        day.map_err(|e| CoreError::Upstream(format!("arXiv bad date {time:?}: {e}")))
     };
     Ok(PaperMetadata {
         version,
@@ -287,14 +288,13 @@ static ARXIV: Source = Source {
         get: |url| Box::pin(arxiv_downloads::get_pdf(url)),
     }),
     host_policy: Some(POLICY),
-    ..Source::new(
-        "arxiv",
-        "arXiv",
-        10,
-        ARXIV_ID_PREFIX,
-        canonical_id,
-        |cx, id| Box::pin(fetch_by_id(cx, id)),
-    )
+    name: "arxiv",
+    label: "arXiv",
+    rank: 10,
+    id_prefix: ARXIV_ID_PREFIX,
+    canonical_id,
+    fetch: |cx, id| Box::pin(fetch_by_id(cx, id)),
+    ..Source::DEFAULT
 };
 
 const POLICY: HostPolicy = HostPolicy {
@@ -311,7 +311,9 @@ const POLICY: HostPolicy = HostPolicy {
                   http://arxiv.org/support/general_help",
     }),
     // Plan §5.4 pins 7 s to avoid an arXiv ban-risk regression.
-    ..HostPolicy::new(HOSTS, Duration::from_secs(7))
+    hosts: HOSTS,
+    spacing: Duration::from_secs(7),
+    ..HostPolicy::DEFAULT
 };
 
 fn canonical_id(id: &str) -> Result<String> {
@@ -434,15 +436,30 @@ fn rate_limited(source: &Source, body: &str) -> String {
 }
 
 const SORTS: &[Sort] = &[
-    Sort::new("relevance", "Relevance", "relevance", "descending"),
-    Sort::new("newest", "Newest", "submittedDate", "descending"),
-    Sort::new("oldest", "Oldest", "submittedDate", "ascending"),
-    Sort::new(
-        "lastUpdated",
-        "Last updated",
-        "lastUpdatedDate",
-        "descending",
-    ),
+    Sort {
+        value: "relevance",
+        label: "Relevance",
+        by: "relevance",
+        order: "descending",
+    },
+    Sort {
+        value: "newest",
+        label: "Newest",
+        by: "submittedDate",
+        order: "descending",
+    },
+    Sort {
+        value: "oldest",
+        label: "Oldest",
+        by: "submittedDate",
+        order: "ascending",
+    },
+    Sort {
+        value: "lastUpdated",
+        label: "Last updated",
+        by: "lastUpdatedDate",
+        order: "descending",
+    },
 ];
 
 const fn word(value: &'static str, label: &'static str, text: &'static str) -> QueryWord {
@@ -766,6 +783,18 @@ mod tests {
         assert_eq!(odd.doi.as_deref(), Some("10.1/one"));
         assert_eq!(plain.title, "Plain");
         assert!(parse_atom(b"<feed><entry></b></feed>").is_err());
+    }
+
+    #[test]
+    fn parse_atom_takes_the_day_as_written() {
+        let papers = parse_atom(
+            br#"<feed><entry><id>http://arxiv.org/abs/2204.12985v1</id>
+            <published>2022-04-27T23:30:00-05:00</published>
+            <updated>2022-04-28</updated></entry></feed>"#,
+        )
+        .unwrap();
+        assert_eq!(papers[0].published.to_string(), "2022-04-27");
+        assert_eq!(papers[0].updated.unwrap().to_string(), "2022-04-28");
     }
 
     #[test]

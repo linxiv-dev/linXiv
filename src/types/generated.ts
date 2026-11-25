@@ -922,12 +922,13 @@ export type JoinPending = {
 export type JoinReply = JoinedSummary | JoinPending;
 
 export type JoinedSummary = {
+  e2ee?: boolean,
   share_id: string,
   name: string,
+  description?: string,
   paper_count: number,
   note_count: number,
   tag_count: number,
-  e2ee?: boolean,
 };
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | {
@@ -2412,12 +2413,6 @@ export type StorageRestore = {
 };
 
 export type SummaryRow = {
-  share_id: string,
-  name: string,
-  description?: string,
-  paper_count: number,
-  note_count: number,
-  tag_count: number,
   synced_at: string | null,
   paused: boolean,
   project_fk?: number | null,
@@ -2425,6 +2420,12 @@ export type SummaryRow = {
   member_count?: number,
   pending?: boolean,
   role?: MemberRole,
+  share_id: string,
+  name: string,
+  description?: string,
+  paper_count: number,
+  note_count: number,
+  tag_count: number,
 };
 
 export type SyncDirection = "two_way" | "shared_to_local" | "local_to_shared";

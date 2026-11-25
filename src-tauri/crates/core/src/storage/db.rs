@@ -24,7 +24,7 @@ use crate::storage::queries::rss::{FilterAction, FilterField};
 /// unopenable files; the mode is sticky per DB file, synchronous stays FULL.
 pub fn open(path: &Path) -> Result<Connection> {
     let conn = set_up(Connection::open(path)?)?;
-    let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()));
+    let _ = conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()));
     Ok(conn)
 }
 
@@ -34,7 +34,8 @@ pub fn open_in_memory() -> Result<Connection> {
 }
 
 fn set_up(conn: Connection) -> Result<Connection> {
-    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     // A save runs 13 statements per paper and an import adds its own; rusqlite keeps 16.
     conn.set_prepared_statement_cache_capacity(64);
     Ok(conn)

@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use linxiv_core::config::UserSettings;
 use linxiv_core::error::CoreError;
 use linxiv_core::op::Host;
 use linxiv_core::service::paper as paper_svc;
@@ -47,13 +46,8 @@ pub enum SyncDirection {
 /// otherwise stay published, because the POST that clears it can fail and
 /// nothing retries. Unreadable settings publish nothing.
 pub fn reading_opt_in() -> bool {
-    match UserSettings::load() {
-        Ok(s) => s.read("share_presence_reading").unwrap_or(false),
-        Err(e) => {
-            eprintln!("share sync: settings unreadable, presence reading off: {e}");
-            false
-        }
-    }
+    let off = "share sync: settings unreadable, presence reading off";
+    crate::setting_on("share_presence_reading", off)
 }
 
 /// What a liveness heartbeat does to `reading`: `Some(None)` clears it, `None`

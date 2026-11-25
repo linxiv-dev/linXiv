@@ -2,6 +2,8 @@
 //! and the relay override. Shared by app + headless startup and `route::share`.
 
 use linxiv_core::config;
+use linxiv_core::error::CoreError;
+use linxiv_share::CustomRelay;
 
 /// 32-byte DEK for the p2p key store (write-enforcement spec §8): the at-rest
 /// encryption key for `device.key` / `auth.key` / keyhive `state.bin`.
@@ -77,39 +79,23 @@ fn passphrase_dek() -> Option<[u8; 32]> {
 }
 
 /// Relay config from Settings → Sharing (`p2p_relay_url` / `p2p_relay_auth_token`
-/// / `p2p_relay_only`). `RequireCustomButMissing` must never resolve to n0's
-/// public relay — the caller refuses to bind the node instead.
-pub enum RelaySetting {
-    /// No usable relay and "only" off, or settings unreadable: n0 defaults.
-    Default,
-    /// Bind with this relay only.
-    Custom(linxiv_share::CustomRelay),
-    /// "Only use this relay" is on but no valid relay is configured.
-    RequireCustomButMissing,
-}
-
-/// Re-reads settings from disk on every call; no cache.
-pub fn relay_setting() -> RelaySetting {
+/// / `p2p_relay_only`): bind with this relay only, else n0's defaults; unreadable
+/// settings mean n0's defaults too. An error, "only" without a valid relay, must never
+/// resolve to n0's public relay: the caller refuses to bind the node instead. Re-read
+/// from disk on every call; no cache.
+pub fn relay_setting() -> Result<Option<CustomRelay>, CoreError> {
     let Ok(settings) = config::UserSettings::load() else {
-        return RelaySetting::Default;
+        return Ok(None);
     };
-    let relay_only = settings.read("p2p_relay_only").unwrap_or(false);
     let text = |key| settings.read(key).filter(|t: &String| !t.is_empty());
-    let missing_or_default = || {
-        if relay_only {
-            RelaySetting::RequireCustomButMissing
-        } else {
-            RelaySetting::Default
-        }
+    let parse = |url: String| {
+        CustomRelay::parse(&url, text("p2p_relay_auth_token"))
+            .inspect_err(|e| eprintln!("warning: invalid p2p_relay_url {url:?}: {e}"))
+            .ok()
     };
-    let Some(url) = text("p2p_relay_url") else {
-        return missing_or_default();
-    };
-    match linxiv_share::CustomRelay::parse(&url, text("p2p_relay_auth_token")) {
-        Ok(relay) => RelaySetting::Custom(relay),
-        Err(e) => {
-            eprintln!("warning: invalid p2p_relay_url {url:?}: {e}");
-            missing_or_default()
-        }
+    let relay = text("p2p_relay_url").and_then(parse);
+    if relay.is_none() && settings.read("p2p_relay_only").unwrap_or(false) {
+        return Err(CoreError::BadRequest("\"Only use this relay\" is on but no valid relay is configured; refusing to fall back to the public n0 relay".into()));
     }
+    Ok(relay)
 }

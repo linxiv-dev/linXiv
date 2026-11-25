@@ -7,11 +7,10 @@
 use std::collections::BTreeSet;
 
 use biblatex::Bibliography;
-use chrono::NaiveDate;
 
 use crate::models::{
-    date_of, date_unknown, doi_source_id, local_source_id, parse_partial_date,
-    strip_provider_prefix, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
+    date_or_unknown, doi_source_id, local_source_id, parse_partial_date, strip_provider_prefix,
+    PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
 };
 use crate::recognize;
 use crate::sources::{self, FoundId};
@@ -192,7 +191,11 @@ pub fn bibtex_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
         let summary = field(&entry, "abstract").unwrap_or_default();
         let journal_ref = field(&entry, "journal").or_else(|| field(&entry, "booktitle"));
         let url = field(&entry, "url");
-        let published = parse_published(&entry);
+        let year = entry.get_as::<i64>("year").ok();
+        let year = year.or_else(|| field(&entry, "year")?.parse().ok());
+        let published = field(&entry, "date")
+            .and_then(|s| parse_partial_date(&s))
+            .unwrap_or_else(|| date_or_unknown(year, None, None));
         let (source_id, version) = identity(&entry, &key, doi.as_deref());
         out.push(PaperMetadata {
             version,
@@ -249,18 +252,6 @@ fn field(entry: &biblatex::Entry, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn parse_published(entry: &biblatex::Entry) -> NaiveDate {
-    if let Some(date) = field(entry, "date").and_then(|s| parse_partial_date(&s)) {
-        return date;
-    }
-    let year = entry
-        .get_as::<i64>("year")
-        .ok()
-        .or_else(|| field(entry, "year").and_then(|s| s.parse::<i64>().ok()));
-    year.and_then(|y| date_of(y, None, None))
-        .unwrap_or_else(date_unknown)
-}
-
 /// "Given Last" display name (prefix/suffix folded in).
 fn format_person(p: &biblatex::Person) -> String {
     [
@@ -279,6 +270,7 @@ fn format_person(p: &biblatex::Person) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
 
     #[test]
     fn pyrepr_matches_python_repr() {

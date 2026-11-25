@@ -1,10 +1,9 @@
 //! PDF ops: where a paper's PDF is, the saved-PDF list, download and delete.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::Args;
 use junc_opt::{Select, GET};
-use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -14,7 +13,8 @@ use crate::error::{CoreError, Result};
 use crate::op::{register_op, Host, Op};
 use crate::service::files::{self, DeletedPdf, PdfLocation, SavedPdf, SavedPdfListing};
 use crate::service::paper;
-use crate::sources::http::ApiCommand;
+pub use crate::sources::http::ApiCommand;
+pub use crate::sources::reply::Lenient;
 use crate::storage::query::DbStatement;
 
 /// [`PdfStorage`] reply.
@@ -35,30 +35,26 @@ pub(crate) fn check_version(version: Option<i64>) -> Result<()> {
     }
 }
 
-/// A paper's on-disk PDF as (canonical source id, version, path); 404 when either is missing.
-pub fn resolve_pdf(
-    conn: &Connection,
-    pdf_dir: &Path,
-    source_id: &str,
-    version: Option<i64>,
-) -> Result<(String, i64, PathBuf)> {
+/// A paper's on-disk PDF; 404 when either is missing. The file is stat'd outside the DB lock.
+pub fn resolve_pdf(host: &Host, source_id: &str, version: Option<i64>) -> Result<PdfLocation> {
     check_version(version)?;
-    let (sid, ver, custom) = paper::pdf_ref(conn, source_id, version)?
-        .ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
-    let path = files::pdf_path(pdf_dir, &sid, ver, custom.as_deref())
+    let found = host.db.with(|c| paper::pdf_ref(c, source_id, version))?;
+    let (source_id, version, custom) =
+        found.ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
+    let path = files::pdf_path(&host.pdf_dir, &source_id, version, custom.as_deref())
         .ok_or_else(|| CoreError::NotFound("PDF file not found on disk".into()))?;
-    Ok((sid, ver, path))
+    Ok(PdfLocation {
+        source_id,
+        version,
+        path,
+    })
 }
 
 /// A paper's local PDF path; 404 when no file is on disk.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(GET "/api/papers/{source_id}/pdf-path", noun = pdf, verb = path, run = {
-         let pdf = |c: &Connection| resolve_pdf(c, &host.pdf_dir, &p.source_id, p.version);
-         let (source_id, version, path) = host.db.with(|c| pdf(c))?;
-         Ok(PdfLocation { source_id, version, path })
-     },
-     alias(mcp = get_pdf_path))]
+#[op(GET "/api/papers/{source_id}/pdf-path", noun = pdf, verb = path,
+     run = resolve_pdf(&host, &p.source_id, p.version), alias(mcp = get_pdf_path))]
 pub struct PdfPath {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]

@@ -8,7 +8,6 @@ use linxiv_core::share_doc::{
     apply_content, build_project_snapshot, canonical_uuid, key_of, truncate_text, Result,
     ShareError, SharedProject, MAX_SHARED_ITEMS,
 };
-use linxiv_core::storage::db::Now;
 use rusqlite::Connection;
 
 /// Gather a canonical project's subgraph onto the CRDT model; missing project →
@@ -45,7 +44,7 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
         description: truncate_text(&sp.description),
         color: sp.color.and_then(|c| i32::try_from(c).ok()),
         tags: tags.map(|t| truncate_text(t)).collect(),
-        now: Now,
+        now: Default::default(),
     };
     let project_fk = match project_svc::find_by_share_id(conn, &sp.share_id)? {
         Some(fk) => {
@@ -289,7 +288,6 @@ mod tests {
         assert_eq!(s.paper_count, 2);
         assert_eq!(s.note_count, 2); // the library note is excluded
         assert_eq!(s.tag_count, 2);
-        assert_eq!(s.annotation_count, 1);
 
         let sp = load(dir.path(), &share_id).unwrap();
         assert_eq!(sp.name, "My Project");

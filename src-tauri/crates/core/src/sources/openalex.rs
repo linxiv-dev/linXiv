@@ -33,10 +33,30 @@ fn is_work_id(s: &str) -> bool {
 }
 
 const SORTS: &[Sort] = &[
-    Sort::new("relevance", "Relevance", "relevance_score:desc", ""),
-    Sort::new("newest", "Newest", "publication_date:desc", ""),
-    Sort::new("oldest", "Oldest", "publication_date:asc", ""),
-    Sort::new("citations", "Most cited", "cited_by_count:desc", ""),
+    Sort {
+        value: "relevance",
+        label: "Relevance",
+        by: "relevance_score:desc",
+        order: "",
+    },
+    Sort {
+        value: "newest",
+        label: "Newest",
+        by: "publication_date:desc",
+        order: "",
+    },
+    Sort {
+        value: "oldest",
+        label: "Oldest",
+        by: "publication_date:asc",
+        order: "",
+    },
+    Sort {
+        value: "citations",
+        label: "Most cited",
+        by: "cited_by_count:desc",
+        order: "",
+    },
 ];
 
 /// The bare Work ID in `W123`, `openalex:W123` or a URL.
@@ -71,14 +91,13 @@ static OPENALEX: Source = Source {
         order: 20,
         lookup: |cx, doi| Box::pin(fetch_by_doi(cx, doi)),
     }),
-    ..Source::new(
-        "openalex",
-        "OpenAlex",
-        20,
-        OPENALEX_ID_PREFIX,
-        work_id,
-        |cx, id| Box::pin(fetch_by_id(cx, id)),
-    )
+    name: "openalex",
+    label: "OpenAlex",
+    rank: 20,
+    id_prefix: OPENALEX_ID_PREFIX,
+    canonical_id: work_id,
+    fetch: |cx, id| Box::pin(fetch_by_id(cx, id)),
+    ..Source::DEFAULT
 };
 
 #[derive(Default, GET)]

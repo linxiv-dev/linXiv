@@ -5,7 +5,6 @@
 //! back to `Unread` deletes it.
 
 use clap::Args;
-use indexmap::IndexMap;
 use junc_opt::Select;
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -33,8 +32,8 @@ use crate::storage::query::DbStatement;
 #[derive(Debug, Clone, serde::Serialize, JsonSchema, ts_rs::TS)]
 pub struct ReadingStatusesResponse {
     #[ts(type = "Record<string, \"reading\" | \"read\">")]
-    #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
-    pub statuses: IndexMap<String, ReadingStatus>,
+    #[schemars(with = "std::collections::BTreeMap<String, ReadingStatus>")]
+    pub statuses: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `PUT /api/reading-status/{source_id}` envelope; `applied` = reading lists written (0 = no-op).
@@ -48,12 +47,12 @@ pub struct ReadingStatusReceipt {
 // Trashed lists don't count. A bare column comes from the MAX row (SQLite's
 // documented MIN/MAX behavior), so the latest status wins.
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/reading-status", noun = reading_status, verb = list, run = Ok(ReadingStatusesResponse {
+#[op(GET "/api/reading-status", noun = reading_status, run = Ok(ReadingStatusesResponse {
          statuses: p
              .rows(conn)?
              .into_iter()
-             .map(|s| (s.source_id, s.status))
-             .collect(),
+             .map(|s| Ok((s.source_id, serde_json::to_value(s.status)?)))
+             .collect::<Result<_>>()?,
      }), remote = Read)]
 #[table("PAPER_TO_READING")]
 #[row(q::PaperStatus)]

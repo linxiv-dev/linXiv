@@ -17,9 +17,7 @@ use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
 use linxiv_core::error::CoreError;
-use linxiv_core::service::paper as svc_paper;
-use linxiv_core::service::source;
-use linxiv_core::sources::http;
+use linxiv_core::service::{pdf_ops, source};
 
 use serde::Deserialize;
 
@@ -32,9 +30,6 @@ pub const SCHEME: &str = "linxiv";
 /// Total ceiling on a proxied fetch (connect + transfer); the shared core
 /// client only has connect/per-read timeouts.
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Cap the buffered proxy body (the URI-scheme responder takes a complete
-/// `Response`, so we can't stream — bound the memory instead). Matches the upload limit.
-const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Async protocol handler: hand the work to the runtime so the proxy route can
 /// `.await` the network without blocking the webview thread.
@@ -55,14 +50,9 @@ async fn serve<R: Runtime>(
 ) -> Response<Cow<'static, [u8]>> {
     let segs = split_segments(req.uri().path());
     let query = req.uri().query().unwrap_or("");
-    match segs
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["pdf"] => serve_local_pdf(app, query),
-        ["pdf-proxy"] => serve_proxy(query).await,
+    match segs.join("/").as_str() {
+        "pdf" => serve_local_pdf(app, query),
+        "pdf-proxy" => serve_proxy(query).await,
         _ => empty(StatusCode::NOT_FOUND),
     }
 }
@@ -72,27 +62,14 @@ async fn serve<R: Runtime>(
 fn serve_local_pdf<R: Runtime>(app: &AppHandle<R>, query: &str) -> Response<Cow<'static, [u8]>> {
     // A present-but-invalid version (non-numeric or < 1) is a client error,
     // not a silent fall-through to the latest version.
-    let pdf = match input::query::<LocalPdf>(query, None) {
-        Ok(pdf) if pdf.version.is_none_or(|v| v >= 1) => pdf,
-        _ => return empty(StatusCode::BAD_REQUEST),
+    let Ok(pdf) = input::query::<LocalPdf>(query, None) else {
+        return empty(StatusCode::BAD_REQUEST);
     };
-    let state = app.state::<Host>();
-    let pdf_dir = state.pdf_dir.clone();
-    // Pull just the fields out under the DB lock; do the fs stats + read OUTSIDE it
-    // so a slow stat can't widen the connection's critical section.
-    let found = state.db.with(|conn| {
-        svc_paper::pdf_ref(conn, &pdf.id, pdf.version)
-            .ok()
-            .flatten()
-    });
-    let Some((sid, ver, pdf_path)) = found else {
-        return empty(StatusCode::NOT_FOUND);
-    };
-    match linxiv_core::service::files::pdf_path(&pdf_dir, &sid, ver, pdf_path.as_deref())
-        .and_then(|p| std::fs::read(p).ok())
-    {
-        Some(bytes) => pdf_response(bytes),
-        None => empty(StatusCode::NOT_FOUND),
+    let found = pdf_ops::resolve_pdf(&app.state::<Host>(), &pdf.id, pdf.version);
+    match found.map(|pdf| std::fs::read(pdf.path)) {
+        Ok(Ok(bytes)) => pdf_response(bytes),
+        Err(CoreError::Validation(_)) => empty(StatusCode::BAD_REQUEST),
+        _ => empty(StatusCode::NOT_FOUND),
     }
 }
 
@@ -102,21 +79,13 @@ async fn serve_proxy(query: &str) -> Response<Cow<'static, [u8]>> {
     let Ok(RemotePdf { url }) = input::query(query, None) else {
         return empty(StatusCode::BAD_REQUEST);
     };
-    match tokio::time::timeout(PROXY_TIMEOUT, fetch_proxy(&url)).await {
+    match tokio::time::timeout(PROXY_TIMEOUT, source::pdf(&url)).await {
         Ok(Ok(bytes)) => pdf_response(bytes),
         Ok(Err(CoreError::BadRequest(_))) => empty(StatusCode::BAD_REQUEST),
         Ok(Err(CoreError::TooLarge(_))) => empty(StatusCode::PAYLOAD_TOO_LARGE),
         Ok(Err(_)) => empty(StatusCode::BAD_GATEWAY),
         Err(_) => empty(StatusCode::GATEWAY_TIMEOUT),
     }
-}
-
-async fn fetch_proxy(url: &str) -> Result<Vec<u8>, CoreError> {
-    let resp = http::ok(source::pdf(url).await?, |_| String::new())?;
-    let mut bytes = Vec::new();
-    let over = CoreError::TooLarge(String::new());
-    http::copy_body(resp, &mut bytes, MAX_PDF_BYTES, over, "").await?;
-    Ok(bytes)
 }
 
 fn pdf_response(bytes: Vec<u8>) -> Response<Cow<'static, [u8]>> {

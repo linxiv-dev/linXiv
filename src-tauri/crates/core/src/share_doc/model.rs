@@ -9,7 +9,9 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::storage::db::{date_from_sql, list_from_sql, or_default, timestamp_from_sql};
+use crate::storage::db::{
+    color_from_sql, date_from_sql, list_from_sql, or_default, timestamp_from_sql,
+};
 use crate::storage::queries::note::of_project;
 use crate::storage::query::DbStatement;
 
@@ -21,21 +23,43 @@ fn time_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
     Ok(timestamp_from_sql(v)?.map(|t| t.to_string()))
 }
 
+fn wide_color(v: ValueRef<'_>) -> FromSqlResult<Option<i64>> {
+    Ok(color_from_sql(v)?.map(i64::from))
+}
+
 // Serializes, with its papers and notes, as a received mirror's reply.
 /// One received mirror's full subgraph.
-#[derive(Debug, Clone, Default, PartialEq, Reconcile, Hydrate, Serialize, JsonSchema, TS)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Reconcile, Hydrate, FromRow, Serialize, JsonSchema, TS,
+)]
+#[table("project_lists")]
 #[schemars(rename = "ReceivedDetail")]
 #[ts(rename = "ReceivedDetail")]
 pub struct SharedProject {
+    #[skip]
     pub share_id: String,
     pub name: String,
+    #[from_sql(or_default)]
     pub description: String,
+    #[from_sql(wide_color)]
     pub color: Option<i64>,
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
+    #[skip]
     pub papers: Vec<SharedPaper>,
+    #[skip]
     pub notes: Vec<SharedNote>,
     #[serde(skip)]
+    #[skip]
     pub annotations: Vec<SharedAnnotation>,
+}
+
+/// A project's name, description, color and tags, any status.
+#[derive(Select)]
+#[table("project_lists")]
+#[row(SharedProject)]
+pub(crate) struct ProjectHead {
+    pub project_fk: i64,
 }
 
 fn is_some<S: serde::Serializer>(v: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
@@ -187,14 +211,16 @@ pub struct PresenceMeta {
 }
 
 /// Lightweight listing view — counts only, never a hydrated subgraph.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, JsonSchema, TS)]
 pub struct SharedSummary {
     pub share_id: String,
     pub name: String,
-    pub description: String,
+    // Omitted (not "") when the project has no description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
     pub paper_count: usize,
     pub note_count: usize,
-    pub annotation_count: usize,
     pub tag_count: usize,
 }
 

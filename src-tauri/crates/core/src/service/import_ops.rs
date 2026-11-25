@@ -19,7 +19,7 @@ use crate::service::paper_import::{self, BibtexImportReceipt, PaperImportResult}
 use crate::service::{files, project};
 
 /// The per-upload ceiling, under the user's total-storage cap.
-const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 
 /// A file an export wrote.
 #[derive(Debug, Clone, Serialize, JsonSchema, TS)]
@@ -173,7 +173,7 @@ async fn import_pdf_bytes(
 
 /// Classify a pasted string (a source's id or link, DOI, direct PDF URL); no network.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/import/recognize", noun = paper, verb = recognize, run = Ok(recognize(&p.input)),
+#[op(GET "/api/papers/import/recognize", verb = recognize, run = Ok(recognize(&p.input)),
      remote = Read)]
 pub struct PaperRecognize {
     /// The pasted text.

@@ -123,7 +123,7 @@ pub struct ProjectUpdate {
 pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
     let upd = svc::ChangedProject {
         project_fk: p.project_id,
-        name: p.name.as_deref().map(svc::clean_name).transpose()?,
+        name: p.name.as_deref(),
         description: p.description.as_deref().map(str::trim),
         recolored: p.color_hex.is_some(),
         color: p.color_hex.as_deref().map_or(Ok(None), parse_color)?,

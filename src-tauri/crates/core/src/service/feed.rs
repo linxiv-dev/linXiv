@@ -14,7 +14,7 @@ use clap::Args;
 use junc_opt::{Delete, Insert, Select};
 use rusqlite::Connection;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
@@ -268,11 +268,21 @@ fn to_cache_entry(url: &str, entry: &src_feed::FeedEntry) -> Option<rss::CacheEn
 }
 
 /// Alias for one release: an entry cached before `source_id` has the old key alone.
+#[derive(Serialize)]
+struct OldKey {
+    source_id: Option<String>,
+}
+
+/// Appends each `OldKey` field the entry lacks; a present key, even null, stays.
 fn read_old_key(entry: &mut Value) {
-    if let Some(entry) = entry.as_object_mut() {
-        let old = entry.get("arxiv_id").and_then(Value::as_str);
-        let old = old.map(|id| format!("arxiv:{id}"));
-        entry.entry("source_id").or_insert(old.into());
+    let source_id = Cached::of(entry).arxiv_id.0.map(|id| format!("arxiv:{id}"));
+    if let (Some(entry), Ok(Value::Object(old))) = (
+        entry.as_object_mut(),
+        serde_json::to_value(OldKey { source_id }),
+    ) {
+        old.into_iter().for_each(|(k, v)| {
+            entry.entry(k).or_insert(v);
+        });
     }
 }
 
@@ -286,6 +296,8 @@ struct Cached {
     /// Stored id + version, when its link was a source's.
     source_id: Lenient<String>,
     version: Lenient<i64>,
+    /// The old key, on an entry cached before `source_id`.
+    arxiv_id: Lenient<String>,
 }
 
 impl Cached {
@@ -639,5 +651,31 @@ mod tests {
             serde_json::from_str::<FilterAction>(r#""ALLOW""#).unwrap(),
             FilterAction::Allow
         );
+    }
+
+    /// An old entry gets `source_id` appended; a present one, even null, stays.
+    #[test]
+    fn read_old_key_keeps_bytes() {
+        let cases = [
+            (
+                r#"{"title":"T","arxiv_id":"2401.00001","version":1}"#,
+                r#"{"title":"T","arxiv_id":"2401.00001","version":1,"source_id":"arxiv:2401.00001"}"#,
+            ),
+            (r#"{"title":"T"}"#, r#"{"title":"T","source_id":null}"#),
+            (
+                r#"{"title":"T","source_id":null,"arxiv_id":"2401.00001"}"#,
+                r#"{"title":"T","source_id":null,"arxiv_id":"2401.00001"}"#,
+            ),
+            (
+                r#"{"source_id":"doi:10.1/x","title":"T","arxiv_id":"2401.00001"}"#,
+                r#"{"source_id":"doi:10.1/x","title":"T","arxiv_id":"2401.00001"}"#,
+            ),
+            (r#"["not","an","object"]"#, r#"["not","an","object"]"#),
+        ];
+        for (before, after) in cases {
+            let mut entry: Value = serde_json::from_str(before).unwrap();
+            read_old_key(&mut entry);
+            assert_eq!(serde_json::to_string(&entry).unwrap(), after);
+        }
     }
 }

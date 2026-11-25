@@ -29,11 +29,9 @@ const GCS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
 /// rate limit); on any miss fall back to the arXiv host. Both hops are host-guarded.
 pub async fn get_pdf(pdf_url: String) -> Result<reqwest::Response> {
     if let Some(gcs) = gcs_pdf_url(&pdf_url) {
-        let get = http::get_guarded(&gcs, GCS_HOSTS);
+        let get = async { http::ok(http::get_guarded(&gcs, GCS_HOSTS).await?, |_| String::new()) };
         if let Ok(Ok(resp)) = tokio::time::timeout(GCS_ATTEMPT_TIMEOUT, get).await {
-            if let found @ Ok(_) = http::ok(resp, |_| String::new()) {
-                return found;
-            }
+            return Ok(resp);
         }
     }
     http::get_guarded(&pdf_url, arxiv::HOSTS).await
@@ -379,6 +377,19 @@ mod tests {
     fn strip(text: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         extract_source(&write_tarball(dir.path(), "x.tar.gz", &[("x.tex", text)]))
+    }
+
+    /// A link with no host is refused by name, before any request.
+    #[tokio::test]
+    async fn source_text_is_asked_for_at_src() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = Ctx {
+            data_dir: dir.path().to_path_buf(),
+            mailto: None,
+        };
+        let refused = fetch_source_text(cx, "/pdf/2204.12985v4".into()).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(r#""/src/2204.12985v4""#), "{refused}");
     }
 
     #[test]
