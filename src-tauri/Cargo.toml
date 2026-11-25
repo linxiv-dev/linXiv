@@ -62,10 +62,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # native packages, so a local process can't symlink-swap a predictable temp path
 # before pkexec reads it. (Also used by the share-dispatcher test below.)
 tempfile = "3"
-# apply_linux_package_update: verify the downloaded native package against the sha256
-# GitHub's Releases API reports for the asset (fetched over api.github.com,
-# a separate channel from the objects.githubusercontent.com download).
-sha2 = "0.10"
 # Proper host parsing for is_allowed_asset_url — string-splitting a URL by
 # hand mishandles userinfo (a `user:pass@host` prefix defeats a naive host
 # check). Already pulled transitively by reqwest.

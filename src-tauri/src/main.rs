@@ -187,7 +187,6 @@ fn main() {
             integrations::list_mcp_clients,
             integrations::install_mcp,
             integrations::uninstall_mcp,
-            integrations::is_mcp_installed,
             integrations::get_linux_package_kind,
             integrations::apply_linux_package_update,
         ])
