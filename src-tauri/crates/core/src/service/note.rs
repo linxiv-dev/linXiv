@@ -2,14 +2,14 @@
 //! writes the rest of the app uses.
 
 use clap::Args;
-use junc_opt::{Select, Update};
+use junc_opt::{Insert, Select, Update};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::models::{NoteDetails, NoteIn};
+use crate::models::{resolve_uuid, NoteDetails};
 use crate::op::{register_op, Host, Op};
 use crate::service::paper::GivenId;
 use crate::service::{editor_project as svc_editor, paper as svc_paper, project as svc_project};
@@ -67,16 +67,22 @@ pub struct NoteGet {
 }
 
 /// Create a note on a paper in the library; returns the stored row.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[derive(Op, Insert, Args, Clone, Default, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(POST "/api/notes", run = create_on_paper, remote = Write, alias(mcp = create_note))]
+#[table("NOTE")]
+#[row(NoteDetails)]
+#[set("CREATED_AT", ":now")]
+#[set("UPDATED_AT", ":now")]
 pub struct NoteCreate {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
+    #[skip]
     pub source_id: String,
     /// Note body.
     #[arg(default_value = "")]
     #[serde(default)]
+    #[column("NOTE")]
     #[ts(as = "Option<String>", optional)]
     pub content: String,
     /// Note title.
@@ -86,7 +92,24 @@ pub struct NoteCreate {
     pub title: String,
     /// Scope the note to this project.
     #[arg(long)]
+    #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
+    /// The paper, when its `source_id` is already resolved.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub source_fk: i64,
+    /// The version it is pinned to.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub paper_id_fk: Option<i64>,
+    /// An imported note's; [`create`] makes one up without it.
+    #[arg(skip)]
+    #[serde(skip)]
+    #[column("NOTE_UUID")]
+    pub uuid: Option<String>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub now: Now,
 }
 
 fn create_on_paper(conn: &Connection, p: &NoteCreate) -> Result<NoteDetails> {
@@ -99,13 +122,9 @@ fn create_on_paper(conn: &Connection, p: &NoteCreate) -> Result<NoteDetails> {
     let source_fk = svc_paper::resolve_source_fk(conn, &p.source_id)?;
     create(
         conn,
-        &NoteIn {
+        &NoteCreate {
             source_fk,
-            project_fk: p.project_id,
-            paper_id: None,
-            title: p.title.clone(),
-            content: p.content.clone(),
-            uuid: None,
+            ..p.clone()
         },
     )
 }
@@ -113,10 +132,14 @@ fn create_on_paper(conn: &Connection, p: &NoteCreate) -> Result<NoteDetails> {
 /// Set a note's title and/or content; returns the updated row.
 #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(PATCH "/api/notes/{note_id}", run = {
-         get_required(conn, p.note_id)?;
-         update(conn, p)?.ok_or_else(|| not_found(p.note_id))
-     }, remote = Write, alias(mcp = update_note))]
+#[op(PATCH "/api/notes/{note_id}", check = get_required(conn, p.note_id).and_then(|_| {
+         match (&p.title, &p.content) {
+             (None, None) => Err(CoreError::Validation(
+                 "at least one of title or content must be provided".into(),
+             )),
+             _ => Ok(()),
+         }
+     }), remote = Write, alias(mcp = update_note))]
 #[table("NOTE")]
 #[row(NoteDetails)]
 #[set("TITLE", "COALESCE(:title, TITLE)")]
@@ -180,37 +203,21 @@ pub struct DeletedNote {
 
 /// Insert a new note. Returns the created row (the canonical create envelope),
 /// straight from the INSERT's RETURNING — no re-SELECT.
-pub fn create(conn: &Connection, note: &NoteIn) -> Result<NoteDetails> {
-    let uuid: Option<String> = match &note.uuid {
-        Some(u) => crate::models::resolve_uuid(u, |n| q::uuid_taken(conn, n))?,
-        None => None,
+pub fn create(conn: &Connection, note: &NoteCreate) -> Result<NoteDetails> {
+    let uuid = resolve_uuid(note.uuid.as_deref(), |n| q::uuid_taken(conn, n))?;
+    let note = NoteCreate {
+        uuid: Some(uuid),
+        ..note.clone()
     };
-    q::create_note(
-        conn,
-        note.source_fk,
-        note.paper_id,
-        note.project_fk,
-        &note.title,
-        &note.content,
-        uuid.as_deref(),
-    )
-}
-
-/// Partial update via COALESCE (a `None` field leaves its column unchanged).
-/// Returns the updated row from the UPDATE's RETURNING; `None` if no row matched.
-/// Enforces "at least one of title/content provided".
-pub fn update(conn: &Connection, note: &NoteUpdate) -> Result<Option<NoteDetails>> {
-    if note.title.is_none() && note.content.is_none() {
-        return Err(CoreError::Validation(
-            "at least one of title or content must be provided".into(),
-        ));
-    }
-    note.row(conn)
+    Ok(note
+        .row(conn)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::op::Job;
     use crate::storage::db::Now;
     use crate::storage::query::DbCommand;
     use crate::test_support::db;
@@ -235,13 +242,12 @@ mod tests {
         let conn = setup();
         let created = create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 1,
                 title: "t1".into(),
                 content: "body1".into(),
-                paper_id: None,
-                project_fk: Some(10),
-                uuid: None,
+                project_id: Some(10),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -254,15 +260,13 @@ mod tests {
 
         // partial update: None leaves title; Some replaces content; the
         // returned row is the post-update state.
-        let updated = update(
-            &conn,
-            &NoteUpdate {
-                now: Now,
-                note_id: id,
-                title: None,
-                content: Some("body2".into()),
-            },
-        )
+        let updated = NoteUpdate {
+            now: Now,
+            note_id: id,
+            title: None,
+            content: Some("body2".into()),
+        }
+        .row(&conn)
         .unwrap()
         .unwrap();
         assert_eq!(updated.title, "t1");
@@ -280,13 +284,12 @@ mod tests {
         let conn = setup();
         let created = create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 1,
                 title: "t".into(),
                 content: "c".into(),
-                paper_id: None,
-                project_fk: None,
-                uuid: None,
+                project_id: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -314,18 +317,27 @@ mod tests {
 
     #[test]
     fn update_requires_a_field() {
-        let conn = setup();
-        let err = update(
-            &conn,
-            &NoteUpdate {
-                now: Now,
-                note_id: 1,
-                title: None,
-                content: None,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(err, CoreError::Validation(_)));
+        let mut conn = setup();
+        let note = NoteCreate {
+            source_fk: 1,
+            ..Default::default()
+        };
+        let id = create(&conn, &note).unwrap().note_id;
+        let mut update = |note_id| {
+            let now = Now;
+            let (title, content) = (None, None);
+            match NoteUpdate::run(NoteUpdate {
+                note_id,
+                title,
+                content,
+                now,
+            }) {
+                Job::Db(run) => run(&mut conn).unwrap_err(),
+                _ => unreachable!(),
+            }
+        };
+        assert!(matches!(update(id), CoreError::Validation(_)));
+        assert!(matches!(update(999), CoreError::NotFound(_)));
     }
 
     #[test]
@@ -333,37 +345,34 @@ mod tests {
         let conn = setup();
         create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 1,
                 title: "a".into(),
                 content: "x".into(),
-                paper_id: None,
-                project_fk: Some(10),
-                uuid: None,
+                project_id: Some(10),
+                ..Default::default()
             },
         )
         .unwrap();
         create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 1,
                 title: "b".into(),
                 content: "y".into(),
-                paper_id: None,
-                project_fk: None,
-                uuid: None,
+                project_id: None,
+                ..Default::default()
             },
         )
         .unwrap();
         create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 2,
                 title: "c".into(),
                 content: "z".into(),
-                paper_id: None,
-                project_fk: Some(10),
-                uuid: None,
+                project_id: Some(10),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -384,13 +393,13 @@ mod tests {
 
         let id1 = create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 1,
                 title: "first".into(),
                 content: "x".into(),
-                paper_id: None,
-                project_fk: Some(10),
+                project_id: Some(10),
                 uuid: Some(fixed_uuid.into()),
+                ..Default::default()
             },
         )
         .unwrap()
@@ -401,13 +410,13 @@ mod tests {
 
         let id2 = create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 1,
                 title: "second".into(),
                 content: "y".into(),
-                paper_id: None,
-                project_fk: Some(10),
+                project_id: Some(10),
                 uuid: Some(fixed_uuid.into()),
+                ..Default::default()
             },
         )
         .unwrap()
@@ -421,13 +430,13 @@ mod tests {
         // normalized form, fresh-uuid fallback fires.
         let id3 = create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 1,
                 title: "third".into(),
                 content: "z".into(),
-                paper_id: None,
-                project_fk: Some(10),
+                project_id: Some(10),
                 uuid: Some(fixed_uuid.to_uppercase()),
+                ..Default::default()
             },
         )
         .unwrap()
@@ -448,13 +457,13 @@ mod tests {
 
         create(
             &conn,
-            &NoteIn {
+            &NoteCreate {
                 source_fk: 1,
                 title: "t".into(),
                 content: "c".into(),
-                paper_id: None,
-                project_fk: None,
+                project_id: None,
                 uuid: Some(uuid.into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -473,7 +482,6 @@ mod tests {
     /// (paper, project) pair must scope both the same way.
     #[test]
     fn list_filtered_scopes_notes_and_annotations_alike() {
-        use crate::models::AnnotationIn;
         use crate::service::annotation as ann;
         use crate::service::annotation::AnnotationList;
         use crate::storage::query::DbCommand;
@@ -483,24 +491,23 @@ mod tests {
         for project_fk in [None, Some(10)] {
             create(
                 &conn,
-                &NoteIn {
+                &NoteCreate {
                     source_fk: 1,
                     title: "n".into(),
                     content: "c".into(),
-                    paper_id: None,
-                    project_fk,
-                    uuid: None,
+                    project_id: project_fk,
+                    ..Default::default()
                 },
             )
             .unwrap();
             ann::create(
                 &conn,
-                &AnnotationIn {
+                &ann::AnnotationCreate {
                     source_fk: 1,
                     anchor: ANCHOR.into(),
                     comment: String::new(),
-                    project_fk,
-                    uuid: None,
+                    project_id: project_fk,
+                    ..Default::default()
                 },
             )
             .unwrap();

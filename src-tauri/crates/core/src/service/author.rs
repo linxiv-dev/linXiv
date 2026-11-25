@@ -2,10 +2,8 @@
 //! DB-touching fns take `conn` first. D17: `get(Author)` / `get_many(Authors)`
 //! are the ONE lookup seam; no narrower forwarding wrappers.
 
-use std::collections::HashSet;
-
 use clap::Args;
-use junc_opt::{Delete, FromRow, Select, Update};
+use junc_opt::{Delete, FromRow, Insert, Select, Update};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -21,23 +19,15 @@ use crate::storage::queries::author as store;
 use crate::storage::query::DbStatement;
 
 pub use store::{
-    create_author as create, link_author_to_paper, merge_authors as merge, orcid_merge_candidates,
-    paper_author_orcids,
+    create_author as create, merge_authors as merge, orcid_merge_candidates, paper_author_orcids,
 };
 
 fn not_found(author_id: i64) -> CoreError {
     CoreError::NotFound(format!("Author {author_id} not found"))
 }
 
-fn by_id(author_id: i64) -> Author {
-    Author {
-        author_id: Some(author_id),
-        ..Default::default()
-    }
-}
-
 fn require(conn: &Connection, author_id: i64) -> Result<()> {
-    get(conn, &by_id(author_id))?
+    store::get_author(conn, author_id)?
         .map(|_| ())
         .ok_or_else(|| not_found(author_id))
 }
@@ -96,26 +86,11 @@ pub struct AuthorMergeCandidates {
 }
 
 pub fn merge_candidates(conn: &Connection, p: &AuthorMergeCandidates) -> Result<MergeCandidates> {
-    let found = get(conn, &by_id(p.author_id))?.ok_or_else(|| not_found(p.author_id))?;
+    require(conn, p.author_id)?;
     let candidates = orcid_merge_candidates(conn, p.author_id)?;
-    let mut name_candidates = match found.full_name {
-        Some(name) => get_many(
-            conn,
-            &Authors {
-                name: Some(vec![name]),
-                ..Default::default()
-            },
-        )?,
-        None => Vec::new(),
-    };
+    let mut name_candidates = store::name_merge_candidates(conn, p.author_id)?;
     // An author matching both buckets surfaces once, as an ORCID match.
-    let taken: HashSet<i64> = candidates
-        .iter()
-        .map(|c| c.author_id)
-        .chain([p.author_id])
-        .collect();
-    name_candidates.retain(|c| !taken.contains(&c.author_id));
-    name_candidates.sort_by_key(|c| c.author_id);
+    name_candidates.retain(|n| candidates.iter().all(|c| c.author_id != n.author_id));
     Ok(MergeCandidates {
         candidates,
         name_candidates,
@@ -181,13 +156,24 @@ pub fn update(conn: &Connection, p: &AuthorUpdate) -> Result<AuthorUpdated> {
 
 /// Delete an author; blocked while it is linked to papers.
 #[derive(Op, Delete, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/authors/{author_id}", run = delete, remote = Write, alias(mcp = delete_author))]
+#[op(DELETE "/api/authors/{author_id}", check = unlinked(conn, p.author_id), remote = Write,
+     alias(mcp = delete_author))]
 #[table("AUTHOR")]
 #[row(DeletedAuthor)]
 pub struct AuthorDelete {
     /// Numeric author id.
     #[column("AUTHOR_FK")]
     pub author_id: i64,
+}
+
+/// `Conflict` while the author is linked to papers.
+fn unlinked(conn: &Connection, author_id: i64) -> Result<()> {
+    match store::count_paper_links(conn, author_id)? {
+        0 => Ok(()),
+        links => Err(CoreError::Conflict(format!(
+            "Author is linked to {links} paper(s); unlink before deleting."
+        ))),
+    }
 }
 
 /// [`AuthorDelete`] reply.
@@ -219,31 +205,37 @@ pub struct AuthorMerge {
     pub duplicate_ids: Vec<i64>,
 }
 
-fn require_paper(conn: &Connection, paper_id: i64) -> Result<()> {
+fn require_both(conn: &Connection, author_id: i64, paper_id: i64) -> Result<()> {
+    require(conn, author_id)?;
     paper::get(conn, &PaperRef::Id(paper_id))?
         .map(|_| ())
         .ok_or_else(|| CoreError::NotFound(format!("Paper {paper_id} not found")))
 }
 
 /// Attach one paper to an author without merging authors; relinking is a no-op.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/authors/{author_id}/papers/{paper_id}", verb = link_paper, run = {
-         require(conn, p.author_id)?;
-         require_paper(conn, p.paper_id)?;
-         link_author_to_paper(conn, p.author_id, p.paper_id, None)?;
-         Ok(OkReceipt { ok: true })
-     }, remote = Write)]
+#[derive(Op, Insert, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/authors/{author_id}/papers/{paper_id}", verb = link_paper,
+     check = require_both(conn, p.author_id, p.paper_id), reply = OkReceipt { ok: true },
+     remote = Write)]
+#[table("PAPER_TO_AUTHOR")]
+#[or_ignore]
 pub struct AuthorLinkPaper {
     /// Numeric author id.
+    #[column("AUTHOR_FK")]
     pub author_id: i64,
     /// Any stored version's paper id.
     pub paper_id: i64,
+    /// Its place among the paper's authors.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub author_index: Option<i64>,
 }
 
 /// Detach a paper (every stored version) from an author; an absent link is a no-op.
 #[derive(Op, Delete, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/authors/{author_id}/papers/{paper_id}", verb = unlink_paper,
-     run = { require(conn, p.author_id)?; require_paper(conn, p.paper_id)?; p.execute(conn)?; Ok(OkReceipt { ok: true }) }, remote = Write)]
+     check = require_both(conn, p.author_id, p.paper_id), reply = OkReceipt { ok: true },
+     remote = Write)]
 #[table("PAPER_TO_AUTHOR")]
 #[filter(
     "PAPER_ID IN (SELECT paper_id FROM papers WHERE source_id = \
@@ -257,23 +249,6 @@ pub struct AuthorUnlinkPaper {
     pub paper_id: i64,
 }
 
-// ── query objects ───────────────────────────────────────────────────────────
-
-/// Single-author lookup key. Resolution order: `author_id` → `orcid`.
-#[derive(Debug, Default, Clone)]
-pub struct Author {
-    pub author_id: Option<i64>,
-    pub orcid: Option<String>,
-}
-
-/// Multi-author filter. Any combination of fields narrows the result.
-#[derive(Debug, Default, Clone)]
-pub struct Authors {
-    pub paper_id: Option<i64>,
-    pub name: Option<Vec<String>>,
-    pub author_ids: Option<Vec<i64>>,
-}
-
 /// Likely duplicates of an author, split by evidence strength.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct MergeCandidates {
@@ -285,77 +260,6 @@ pub struct MergeCandidates {
     #[ts(skip)]
     pub author_id: i64,
 }
-
-// Priority: paper_id wins (name ignored), else name exact-match (NOCASE in
-// storage), else every author.
-fn list_authors(
-    conn: &Connection,
-    paper_id: Option<i64>,
-    name: Option<&str>,
-) -> Result<Vec<BasicAuthorDetails>> {
-    match paper_id {
-        Some(pid) => store::get_paper_authors(conn, pid),
-        None => store::get_many(conn, name),
-    }
-}
-
-// ── lookup seam ─────────────────────────────────────────────────────────────
-
-/// Fetch a single author. Resolution order: `author_id` → `orcid`.
-pub fn get(conn: &Connection, author: &Author) -> Result<Option<BasicAuthorDetails>> {
-    if let Some(id) = author.author_id {
-        return store::get_author(conn, id);
-    }
-    if let Some(orcid) = author.orcid.as_deref() {
-        return store::get_author_by_orcid(conn, orcid);
-    }
-    Ok(None)
-}
-
-/// Fetch authors matching any combination of `Authors` filter fields — the seam
-/// behind the same-name half of `GET /merge-candidates`: a single `name` pushes
-/// down to the storage exact-match (NOCASE).
-pub fn get_many(conn: &Connection, authors: &Authors) -> Result<Vec<BasicAuthorDetails>> {
-    // A single name pushes down to the SQL exact-match; multiple names are
-    // post-filtered (storage takes one name only).
-    let single_name = match authors.name.as_deref() {
-        Some([only]) => Some(only.as_str()),
-        _ => None,
-    };
-    let mut rows = list_authors(conn, authors.paper_id, single_name)?;
-
-    if let Some(names) = authors.name.as_deref() {
-        if names.len() > 1 {
-            let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-            rows.retain(|r| r.full_name.as_deref().is_some_and(|f| set.contains(f)));
-        }
-    }
-    // Empty id list is a no-op filter, mirroring the names>1 guard above —
-    // an empty Some(vec![]) must not drop all rows.
-    if let Some(ids) = authors.author_ids.as_deref() {
-        if !ids.is_empty() {
-            let set: std::collections::HashSet<i64> = ids.iter().copied().collect();
-            rows.retain(|r| set.contains(&r.author_id));
-        }
-    }
-    Ok(rows)
-}
-
-// ── writes ──────────────────────────────────────────────────────────────────
-
-/// Delete an author; `Conflict` while it is linked to papers.
-pub fn delete(conn: &Connection, author: &AuthorDelete) -> Result<DeletedAuthor> {
-    let links = store::count_paper_links(conn, author.author_id)?;
-    if links > 0 {
-        return Err(CoreError::Conflict(format!(
-            "Author is linked to {links} paper(s); unlink before deleting."
-        )));
-    }
-    let deleted = author.row(conn)?;
-    deleted.ok_or_else(|| CoreError::NotFound(format!("Author {} not found", author.author_id)))
-}
-
-// ── PAPER_TO_AUTHOR links ───────────────────────────────────────────────────
 
 // ── derived reads ───────────────────────────────────────────────────────────
 
@@ -375,10 +279,18 @@ pub fn get_with_papers(conn: &Connection, author_id: i64) -> Result<Option<Autho
 
 #[cfg(test)]
 mod tests {
-    use super::store::{count_paper_links, get_paper_authors, get_paper_previews};
+    use super::store::{count_paper_links, get_author, get_paper_authors, get_paper_previews};
     use super::*;
+    use crate::op::Job;
     use crate::test_support::db;
     use rusqlite::params;
+
+    fn delete(conn: &mut Connection, author_id: i64) -> Result<serde_json::Value> {
+        match AuthorDelete::run(AuthorDelete { author_id }) {
+            Job::Db(run) => run(conn),
+            _ => unreachable!(),
+        }
+    }
 
     fn unlink(conn: &Connection, author_id: i64, paper_id: i64) {
         let link = AuthorUnlinkPaper {
@@ -386,6 +298,20 @@ mod tests {
             paper_id,
         };
         link.execute(conn).unwrap();
+    }
+
+    fn link_author_to_paper(
+        conn: &Connection,
+        author_id: i64,
+        paper_id: i64,
+        author_index: Option<i64>,
+    ) -> Result<()> {
+        let link = AuthorLinkPaper {
+            author_id,
+            paper_id,
+            author_index,
+        };
+        link.execute(conn).map(drop)
     }
 
     // One active paper root, two linked authors. Returns (paper_id, bob, alice).
@@ -419,132 +345,8 @@ mod tests {
     }
 
     #[test]
-    fn get_resolves_by_id_then_orcid() {
-        let conn = db();
-        let (_pid, bob, alice) = seed(&conn);
-
-        // by id
-        let a = get(
-            &conn,
-            &Author {
-                author_id: Some(bob),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(a.full_name.as_deref(), Some("Bob Stone"));
-
-        // by orcid
-        let a = get(
-            &conn,
-            &Author {
-                author_id: None,
-                orcid: Some("0000-1".into()),
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(a.author_id, alice);
-
-        // id wins over orcid when both present
-        let a = get(
-            &conn,
-            &Author {
-                author_id: Some(bob),
-                orcid: Some("0000-1".into()),
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(a.author_id, bob);
-
-        // misses
-        assert!(get(
-            &conn,
-            &Author {
-                orcid: Some("nope".into()),
-                ..Default::default()
-            }
-        )
-        .unwrap()
-        .is_none());
-        assert!(get(&conn, &Author::default()).unwrap().is_none());
-    }
-
-    #[test]
-    fn get_many_filters() {
-        let conn = db();
-        let (pid, bob, _alice) = seed(&conn);
-
-        // all, ordered by full name -> Alice, Bob
-        let all = get_many(&conn, &Authors::default()).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].full_name.as_deref(), Some("Alice Cole"));
-
-        // single name pushes to SQL exact match (NOCASE)
-        let one = get_many(
-            &conn,
-            &Authors {
-                name: Some(vec!["bob stone".into()]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(one.len(), 1);
-        assert_eq!(one[0].full_name.as_deref(), Some("Bob Stone"));
-
-        // multiple names post-filtered
-        let multi = get_many(
-            &conn,
-            &Authors {
-                name: Some(vec!["Bob Stone".into(), "Ghost".into()]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(multi.len(), 1);
-        assert_eq!(multi[0].full_name.as_deref(), Some("Bob Stone"));
-
-        // author_ids filter
-        let byid = get_many(
-            &conn,
-            &Authors {
-                author_ids: Some(vec![bob]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(byid.len(), 1);
-        assert_eq!(byid[0].author_id, bob);
-
-        // empty author_ids is a no-op filter (returns all), not "match nothing"
-        let empty = get_many(
-            &conn,
-            &Authors {
-                author_ids: Some(vec![]),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(empty.len(), 2);
-
-        // paper_id path -> ordered by AUTHOR_INDEX (Bob 0, Alice 1)
-        let bypaper = get_many(
-            &conn,
-            &Authors {
-                paper_id: Some(pid),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(bypaper.len(), 2);
-        assert_eq!(bypaper[0].full_name.as_deref(), Some("Bob Stone"));
-    }
-
-    #[test]
     fn create_update_delete() {
-        let conn = db();
+        let mut conn = db();
         let id = create(&conn, "Jane Doe", None, None, None).unwrap();
         assert!(id > 0);
 
@@ -556,15 +358,7 @@ mod tests {
             orcid: Some("0000-2".into()),
         };
         update(&conn, &patch).unwrap();
-        let a = get(
-            &conn,
-            &Author {
-                author_id: Some(id),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let a = get_author(&conn, id).unwrap().unwrap();
         assert_eq!(a.full_name.as_deref(), Some("Jane Q Doe"));
         assert_eq!(a.last_name.as_deref(), Some("Doe"));
         assert_eq!(a.orcid.as_deref(), Some("0000-2"));
@@ -573,15 +367,7 @@ mod tests {
         (patch.full_name, patch.last_name) = (None, None);
         patch.orcid = Some("0000-9".into());
         update(&conn, &patch).unwrap();
-        let a = get(
-            &conn,
-            &Author {
-                author_id: Some(id),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let a = get_author(&conn, id).unwrap().unwrap();
         assert_eq!(
             a.full_name.as_deref(),
             Some("Jane Q Doe"),
@@ -590,26 +376,10 @@ mod tests {
         assert_eq!(a.orcid.as_deref(), Some("0000-9"));
 
         // a key that resolves to no author errors; with id it removes the row
-        assert!(delete(&conn, &AuthorDelete { author_id: 0 }).is_err());
-        assert!(get(
-            &conn,
-            &Author {
-                author_id: Some(id),
-                ..Default::default()
-            }
-        )
-        .unwrap()
-        .is_some());
-        delete(&conn, &AuthorDelete { author_id: id }).unwrap();
-        assert!(get(
-            &conn,
-            &Author {
-                author_id: Some(id),
-                ..Default::default()
-            }
-        )
-        .unwrap()
-        .is_none());
+        assert!(delete(&mut conn, 0).is_err());
+        assert!(get_author(&conn, id).unwrap().is_some());
+        delete(&mut conn, id).unwrap();
+        assert!(get_author(&conn, id).unwrap().is_none());
     }
 
     #[test]
@@ -636,24 +406,8 @@ mod tests {
         merge(&mut conn, bob, &[alice]).unwrap();
 
         // Duplicate author is gone; canonical remains.
-        assert!(get(
-            &conn,
-            &Author {
-                author_id: Some(alice),
-                ..Default::default()
-            }
-        )
-        .unwrap()
-        .is_none());
-        assert!(get(
-            &conn,
-            &Author {
-                author_id: Some(bob),
-                ..Default::default()
-            }
-        )
-        .unwrap()
-        .is_some());
+        assert!(get_author(&conn, alice).unwrap().is_none());
+        assert!(get_author(&conn, bob).unwrap().is_some());
 
         // Bob now covers both paper roots, with exactly one link row per paper
         // (the shared paper did not double-link).
@@ -715,35 +469,18 @@ mod tests {
         assert!(get_with_papers(&conn, 99_999).unwrap().is_none());
     }
 
-    fn by_id(id: i64) -> Author {
-        Author {
-            author_id: Some(id),
-            ..Default::default()
-        }
-    }
-
     #[test]
     fn delete_rejects_missing_and_still_linked_authors() {
-        let conn = db();
+        let mut conn = db();
         let (pid, bob, _alice) = seed(&conn);
 
-        assert_eq!(
-            delete(&conn, &AuthorDelete { author_id: 99_999 })
-                .unwrap_err()
-                .http_status(),
-            404
-        );
-        assert_eq!(
-            delete(&conn, &AuthorDelete { author_id: bob })
-                .unwrap_err()
-                .http_status(),
-            409
-        );
-        assert!(get(&conn, &by_id(bob)).unwrap().is_some());
+        assert_eq!(delete(&mut conn, 99_999).unwrap_err().http_status(), 404);
+        assert_eq!(delete(&mut conn, bob).unwrap_err().http_status(), 409);
+        assert!(get_author(&conn, bob).unwrap().is_some());
 
         unlink(&conn, bob, pid);
-        delete(&conn, &AuthorDelete { author_id: bob }).unwrap();
-        assert!(get(&conn, &by_id(bob)).unwrap().is_none());
+        delete(&mut conn, bob).unwrap();
+        assert!(get_author(&conn, bob).unwrap().is_none());
     }
 
     #[test]

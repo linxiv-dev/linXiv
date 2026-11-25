@@ -28,10 +28,10 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::models::{NoteDetails, NoteIn};
+use crate::models::NoteDetails;
 use crate::op::{json_arg, register_op, Host, Op};
 use crate::service::note;
-use crate::service::note::NoteGet;
+use crate::service::note::{NoteCreate, NoteGet};
 use crate::service::vault::{self, FsOp, FsResult};
 use crate::storage::queries::{note as note_q, paper};
 use crate::storage::query::DbStatement;
@@ -222,13 +222,12 @@ pub fn create_project(
 
     let note_id = note::create(
         conn,
-        &NoteIn {
+        &NoteCreate {
             source_fk,
-            paper_id: None,
-            project_fk: project_id,
+            project_id,
             title: name.clone(),
             content: build_content(&name, &main, ""),
-            uuid: None,
+            ..Default::default()
         },
     )?
     .note_id;

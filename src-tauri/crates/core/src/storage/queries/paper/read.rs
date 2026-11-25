@@ -8,53 +8,15 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::models::PaperDetails;
+use crate::service::paper_ops::{PaperGetVersion, PaperSaved};
 use crate::storage::db::{date_from_sql, list_to_sql};
 use crate::storage::query::{DbCommand, DbStatement};
-
-/// One version, or without one the latest.
-#[derive(Select)]
-#[dynamic]
-#[row(PaperDetails)]
-struct PaperVersion<'a> {
-    source_id: &'a str,
-    #[column("version")]
-    #[table(Some(_) => "papers", None => "latest_papers")]
-    version: Option<i64>,
-}
 
 #[derive(Select)]
 #[table("papers")]
 #[row(PaperDetails)]
 struct PaperById {
     paper_id: i64,
-}
-
-/// `paper_id` breaks ties so paging is stable. Oldest-first leads with an
-/// extra term so undated papers sink; `idx_paper_meta_published_dated`
-/// indexes that exact expression — change one and the other must follow.
-#[derive(Select)]
-#[dynamic]
-#[row(PaperDetails)]
-#[filter("source_fk IN (SELECT SOURCE_FK FROM PROJECT_TO_PAPER WHERE PROJECT_FK = :project)")]
-struct PaperList<'a> {
-    #[table(true => "latest_papers", false => "papers")]
-    latest_only: bool,
-    category: Option<&'a str>,
-    project: Option<i64>,
-    #[order_by(
-        (PaperSort::Published, true) => "published DESC, paper_id DESC",
-        (PaperSort::Published, false) =>
-            "(published > '0001-01-01') DESC, published ASC, paper_id ASC",
-        (PaperSort::Added, true) => "source_fk DESC, paper_id DESC",
-        (PaperSort::Added, false) => "source_fk ASC, paper_id ASC",
-        (PaperSort::Title, true) => "title COLLATE NOCASE DESC, paper_id DESC",
-        (PaperSort::Title, false) => "title COLLATE NOCASE ASC, paper_id ASC",
-    )]
-    sort: (PaperSort, bool),
-    #[limit]
-    limit: i64,
-    #[offset]
-    offset: i64,
 }
 
 #[derive(Select)]
@@ -79,43 +41,6 @@ struct PapersTagged<'a> {
 }
 
 #[derive(Select)]
-#[table("papers")]
-#[columns("source_id")]
-#[filter("source_id IN (SELECT value FROM json_each(:source_ids))")]
-#[group_by("source_id")]
-struct StoredIds {
-    source_ids: String,
-}
-
-#[derive(Select)]
-#[table("papers")]
-#[row(PaperDetails)]
-#[order_by("version")]
-struct AllVersions<'a> {
-    source_id: &'a str,
-}
-
-#[derive(Select)]
-#[table("papers")]
-#[row(PaperVersionMeta)]
-#[order_by("version")]
-struct VersionMetas<'a> {
-    source_id: &'a str,
-}
-
-#[derive(Select)]
-#[table("latest_papers")]
-#[row(DoiVersionCandidate)]
-#[filter("source_fk != :source_fk")]
-#[filter(
-    "doi = (SELECT own.doi FROM latest_papers own WHERE own.source_fk = :source_fk \
-     AND own.doi != '') COLLATE NOCASE"
-)]
-struct SharingDoi {
-    source_fk: i64,
-}
-
-#[derive(Select)]
 #[table("latest_papers")]
 #[columns("COUNT(*)", "COUNT(*) FILTER (WHERE has_pdf <> 0)")]
 #[row((i64, i64))]
@@ -130,8 +55,12 @@ pub fn get_paper(
 ) -> Result<Option<PaperDetails>> {
     // A version of 0 is treated as unset -> fall through to latest.
     let version = version.filter(|v| *v != 0);
-    let found = PaperVersion { source_id, version }.rows(conn)?;
-    Ok(found.into_iter().next())
+    let get = PaperGetVersion {
+        source_id: source_id.into(),
+        version,
+        ..Default::default()
+    };
+    Ok(get.rows(conn)?.into_iter().next())
 }
 
 /// One exact PAPER version by PK. No FULL_TEXT, so the lookup never hauls a
@@ -170,58 +99,6 @@ pub enum PaperSort {
     Title,
 }
 
-impl PaperSort {
-    /// The direction to use when the caller names no explicit one: newest first
-    /// for dates, A–Z for titles.
-    pub fn default_desc(self) -> bool {
-        self != Self::Title
-    }
-}
-
-/// Optional exact-category filter; limit/offset apply to the filtered result.
-pub fn list_papers(
-    conn: &Connection,
-    latest_only: bool,
-    limit: Option<i64>,
-    offset: i64,
-    category: Option<&str>,
-) -> Result<Vec<PaperDetails>> {
-    list_papers_sorted(
-        conn,
-        latest_only,
-        limit,
-        offset,
-        category,
-        None,
-        PaperSort::default(),
-        true,
-    )
-}
-
-/// `list_papers` under a caller-chosen ordering. `project` narrows to papers
-/// linked to that project (PROJECT_TO_PAPER), filtered in SQL so a >200-paper
-/// library never needs a client-side window.
-pub fn list_papers_sorted(
-    conn: &Connection,
-    latest_only: bool,
-    limit: Option<i64>,
-    offset: i64,
-    category: Option<&str>,
-    project: Option<i64>,
-    sort: PaperSort,
-    desc: bool,
-) -> Result<Vec<PaperDetails>> {
-    PaperList {
-        latest_only,
-        category,
-        project,
-        sort: (sort, desc),
-        limit: limit.unwrap_or(-1),
-        offset,
-    }
-    .rows(conn)
-}
-
 /// Latest-version rows for the given roots, filtered in SQL so export/share
 /// never materializes the whole library, in the `list_papers` default order.
 pub fn get_papers_by_source_fks(
@@ -248,31 +125,22 @@ pub fn get_papers_by_json_tag(conn: &Connection, label: &str) -> Result<Vec<Pape
 /// Which of `source_ids` are stored and active. Ids are namespaced
 /// (`arxiv:2204.12985`); unknown ids are simply absent from the result.
 pub fn existing_source_ids(conn: &Connection, source_ids: &[String]) -> Result<Vec<String>> {
-    let source_ids = list_to_sql(source_ids);
-    StoredIds { source_ids }.scalars(conn)
+    let source_ids = source_ids.to_vec();
+    PaperSaved { source_ids }.scalars(conn)
 }
 
-/// Every stored (active) version, oldest-first.
-pub fn get_all_versions(conn: &Connection, source_id: &str) -> Result<Vec<PaperDetails>> {
-    AllVersions { source_id }.rows(conn)
-}
-
-/// One `version_meta` row: the four scalars the versions listing needs.
+/// One stored version in the versions listing.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 #[table("papers")]
 pub struct PaperVersionMeta {
+    #[serde(skip)]
+    pub source_id: String,
     pub version: i64,
     #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
     #[from_sql(date_from_sql)]
     pub updated: Option<NaiveDate>,
     pub has_pdf: bool,
-}
-
-/// [`get_all_versions`] minus the full-row hydration: every stored (active)
-/// version's four listing scalars, oldest-first.
-pub fn version_meta(conn: &Connection, source_id: &str) -> Result<Vec<PaperVersionMeta>> {
-    VersionMetas { source_id }.rows(conn)
 }
 
 /// Another paper root sharing this root's DOI — same underlying work resolved
@@ -289,25 +157,38 @@ pub struct DoiVersionCandidate {
     pub doi: String,
 }
 
-/// Other active paper roots whose latest version shares `source_fk`'s DOI —
-/// likely the same work under a different source, for a "these look like the
-/// same paper" suggestion. Empty if this root has no DOI (NULL/'' never
-/// matches). Case-insensitive: sources normalize DOI casing differently (e.g.
-/// OpenAlex lowercases).
-// ponytail: unindexed scan; fine at desktop-library scale, add a
-// PAPER_META(DOI) index if this ever profiles hot.
-pub fn find_doi_version_candidates(
-    conn: &Connection,
-    source_fk: i64,
-) -> Result<Vec<DoiVersionCandidate>> {
-    SharingDoi { source_fk }.rows(conn)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::testutil::{meta, seed};
     use super::super::*;
     use super::*;
+    use crate::service::paper_ops::{PaperDoiCandidates, PaperList, SortDir};
+    use crate::test_support::get_all_versions;
+
+    fn list(
+        conn: &Connection,
+        limit: Option<i64>,
+        offset: i64,
+        category: Option<&str>,
+        project: Option<i64>,
+    ) -> Vec<PaperDetails> {
+        let list = PaperList {
+            limit,
+            offset,
+            category: category.map(Into::into),
+            project,
+            ..Default::default()
+        };
+        list.rows(conn).unwrap()
+    }
+
+    fn doi_candidates(conn: &Connection, source_fk: i64) -> Vec<DoiVersionCandidate> {
+        let key = PaperDoiCandidates {
+            source_fk,
+            ..Default::default()
+        };
+        key.rows(conn).unwrap()
+    }
     use crate::storage::{db::open_in_memory, init_db};
     use rusqlite::params;
 
@@ -349,33 +230,22 @@ mod tests {
         seed(&conn);
 
         // Default: latest version only -> one row.
-        let latest = list_papers(&conn, true, None, 0, None).unwrap();
+        let latest = list(&conn, None, 0, None, None);
         assert_eq!(latest.len(), 1);
         assert_eq!(latest[0].version, 2);
 
         // latest_only=false -> both versions.
-        let all = list_papers(&conn, false, None, 0, None).unwrap();
+        let all = get_all_versions(&conn, "arxiv:2204.12985").unwrap();
         assert_eq!(all.len(), 2);
 
         // Category filter passes the seeded category, misses on a wrong one.
-        assert_eq!(
-            list_papers(&conn, true, None, 0, Some("cs.LG"))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            list_papers(&conn, true, None, 0, Some("nope"))
-                .unwrap()
-                .len(),
-            0
-        );
+        assert_eq!(list(&conn, None, 0, Some("cs.LG"), None).len(), 1);
+        assert_eq!(list(&conn, None, 0, Some("nope"), None).len(), 0);
 
-        // limit/offset apply to the (all-versions) filtered result.
-        assert_eq!(
-            list_papers(&conn, false, Some(1), 1, None).unwrap().len(),
-            1
-        );
+        // limit/offset apply to the filtered result.
+        assert_eq!(list(&conn, Some(1), 0, None, None).len(), 1);
+        assert_eq!(list(&conn, Some(1), 1, None, None).len(), 0);
+        assert_eq!(list(&conn, None, 1, None, None).len(), 0);
     }
 
     /// The `project` filter narrows to PROJECT_TO_PAPER members in SQL —
@@ -419,50 +289,18 @@ mod tests {
         )
         .unwrap();
 
-        let member = list_papers_sorted(
-            &conn,
-            true,
-            None,
-            0,
-            None,
-            Some(project_fk),
-            PaperSort::Published,
-            true,
-        )
-        .unwrap();
+        let member = list(&conn, None, 0, None, Some(project_fk));
         assert_eq!(member.len(), 1);
         assert_eq!(member[0].source_id, "arxiv:2204.12985");
         assert_eq!(member[0].version, 2); // latest_only still applies
 
         // Unknown project matches nothing; no filter returns both papers.
-        assert!(list_papers_sorted(
-            &conn,
-            true,
-            None,
-            0,
-            None,
-            Some(9999),
-            PaperSort::Published,
-            true
-        )
-        .unwrap()
-        .is_empty());
-        assert_eq!(list_papers(&conn, true, None, 0, None).unwrap().len(), 2);
+        assert!(list(&conn, None, 0, None, Some(9999)).is_empty());
+        assert_eq!(list(&conn, None, 0, None, None).len(), 2);
 
         // Composes with the category filter (WHERE ... AND ...): the member
         // paper is cs.LG, so a mismatched category empties the result.
-        assert!(list_papers_sorted(
-            &conn,
-            true,
-            None,
-            0,
-            Some("nope"),
-            Some(project_fk),
-            PaperSort::Published,
-            true
-        )
-        .unwrap()
-        .is_empty());
+        assert!(list(&conn, None, 0, Some("nope"), Some(project_fk)).is_empty());
     }
 
     /// Pins `PdfList` ≡ `list_papers(latest_only)` filtered on has_pdf —
@@ -489,8 +327,7 @@ mod tests {
             .unwrap();
         }
 
-        let expected: Vec<(String, i64)> = list_papers(&conn, true, None, 0, None)
-            .unwrap()
+        let expected: Vec<(String, i64)> = list(&conn, None, 0, None, None)
             .into_iter()
             .filter(|p| p.has_pdf)
             .map(|p| (p.source_id, p.version))
@@ -582,7 +419,13 @@ mod tests {
         .unwrap();
 
         let titles = |sort, desc| {
-            list_papers_sorted(&conn, true, None, 0, None, None, sort, desc)
+            let dir = Some(if desc { SortDir::Desc } else { SortDir::Asc });
+            let list = PaperList {
+                sort,
+                dir,
+                ..Default::default()
+            };
+            list.rows(&conn)
                 .unwrap()
                 .into_iter()
                 .map(|p| p.title)
@@ -617,8 +460,16 @@ mod tests {
             ["durian", "cherry", "Banana", "apple"]
         );
 
-        assert!(PaperSort::Added.default_desc());
-        assert!(!PaperSort::Title.default_desc());
+        // Without a direction: newest first for dates, A to Z for titles.
+        let first = |sort| {
+            let list = PaperList {
+                sort,
+                ..Default::default()
+            };
+            list.rows(&conn).unwrap()[0].title.clone()
+        };
+        assert_eq!(first(PaperSort::Added), "durian");
+        assert_eq!(first(PaperSort::Title), "apple");
     }
 
     /// Being indexed doesn't mean SQLite picks the index — a mismatched collation
@@ -632,12 +483,9 @@ mod tests {
 
         let plan = |sort, desc| -> Vec<String> {
             let (sql, _) = PaperList {
-                latest_only: true,
-                category: None,
-                project: None,
-                sort: (sort, desc),
-                limit: -1,
-                offset: 0,
+                sort,
+                dir: Some(if desc { SortDir::Desc } else { SortDir::Asc }),
+                ..Default::default()
             }
             .statement();
             conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -699,21 +547,19 @@ mod tests {
         let openalex_fk = ensure_paper_root(&mut conn, "openalex:W123").unwrap();
         let no_doi_fk = ensure_paper_root(&mut conn, "arxiv:9999.00001").unwrap();
 
-        let candidates = find_doi_version_candidates(&conn, arxiv_fk).unwrap();
+        let candidates = doi_candidates(&conn, arxiv_fk);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].source_fk, openalex_fk);
         assert_eq!(candidates[0].source_id, "openalex:W123");
         assert_eq!(candidates[0].doi, "10.1234/SHARED");
 
         // Symmetric: the other root sees this one as a candidate too.
-        let back = find_doi_version_candidates(&conn, openalex_fk).unwrap();
+        let back = doi_candidates(&conn, openalex_fk);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].source_fk, arxiv_fk);
 
         // No DOI -> no candidates (NULL never equals NULL in SQL).
-        assert!(find_doi_version_candidates(&conn, no_doi_fk)
-            .unwrap()
-            .is_empty());
+        assert!(doi_candidates(&conn, no_doi_fk).is_empty());
     }
 
     #[test]

@@ -5,11 +5,12 @@
 //! by `search_history_max` (ADR 0010: shared by every surface, not the route).
 
 use clap::Args;
-use junc_opt::Select;
+use junc_opt::{FromRow, Insert, Select};
+
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use ts_rs::TS;
 
 use crate::config::UserSettings;
@@ -17,7 +18,8 @@ use crate::error::{CoreError, Result};
 use crate::models::OkReceipt;
 use crate::op::{json_arg, register_op, Op};
 use crate::sources::SourceName;
-use crate::storage::queries::{search_history, search_state as q};
+use crate::storage::db::list_to_sql;
+use crate::storage::queries::search_history;
 use crate::storage::query::DbStatement;
 
 /// Past search terms starting with a prefix, newest first
@@ -53,23 +55,60 @@ fn default_history_limit() -> i64 {
 }
 
 /// The saved Search page state, or null
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/search/state", noun = search_state, verb = get, run = Ok(SearchStateResponse { state: q::load_state(conn)? }), remote = Read)]
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/search/state", noun = search_state, verb = get, run = Ok(SearchStateResponse { state: p.load(conn)? }), remote = Read)]
+#[table("SEARCH_STATE")]
+#[row(SearchState)]
+#[filter("ID = 1")]
 pub struct SearchGetState {}
 
+impl SearchGetState {
+    /// `None` if unsaved, or a stored JSON column is malformed.
+    fn load(&self, conn: &Connection) -> Result<Option<SearchState>> {
+        match self.try_row(conn) {
+            Err(rusqlite::Error::FromSqlConversionFailure(..)) => Ok(None),
+            row => Ok(row?),
+        }
+    }
+}
+
+/// The saved state; the field order is the wire's key order.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("SEARCH_STATE")]
+pub struct SearchState {
+    #[column("CLAUSES_JSON")]
+    pub clauses: Value,
+    pub source: String,
+    pub max_results: i64,
+    #[column("RESULTS_JSON")]
+    pub results: Value,
+    #[column("SAVED_IDS_JSON")]
+    pub saved_ids: Value,
+    #[column("SORT_JSON")]
+    pub sort_prefs: Option<Value>,
+    #[from_sql(String::column_result)]
+    pub updated_at: String,
+}
+
 /// Save the Search page working set (one row, overwritten) and record its terms
-#[derive(Op, Args, Deserialize, JsonSchema, Debug, Default, Clone, TS)]
+#[derive(Op, Insert, Args, Deserialize, JsonSchema, Debug, Default, Clone, TS)]
 #[ts(optional_fields = nullable)]
 #[op(POST "/api/search/state", noun = search_state, verb = save, run = {
          save(conn, p)?;
          Ok(OkReceipt { ok: true })
      },
      remote = Write)]
+#[table("SEARCH_STATE")]
+#[set("ID", "1")]
+#[set("UPDATED_AT", "datetime('now')")]
+#[on_conflict("ID")]
 pub struct SearchSaveState {
     /// Search clauses, each a JSON object.
     #[arg(long, value_parser = json_arg::<Map<String, Value>>)]
     #[serde(default)]
     #[ts(as = "Option<Vec<Map<String, Value>>>", optional)]
+    #[column("CLAUSES_JSON")]
+    #[to_sql(list_to_sql)]
     pub clauses: Vec<Map<String, Value>>,
     #[arg(long, default_value_t = default_source())]
     #[serde(default = "default_source")]
@@ -83,15 +122,25 @@ pub struct SearchSaveState {
     #[arg(long, value_parser = json_arg::<Value>)]
     #[serde(default)]
     #[ts(as = "Option<Vec<Value>>", optional)]
+    #[column("RESULTS_JSON")]
+    #[to_sql(list_to_sql)]
     pub results: Vec<Value>,
     #[arg(long)]
     #[serde(default)]
     #[ts(as = "Option<Vec<String>>", optional)]
+    #[column("SAVED_IDS_JSON")]
+    #[to_sql(list_to_sql)]
     pub saved_ids: Vec<String>,
     /// Sort preferences as a JSON object.
     #[arg(long, value_parser = json_arg::<Map<String, Value>>)]
     #[serde(default)]
+    #[column("SORT_JSON")]
+    #[to_sql(object_to_sql)]
     pub sort_prefs: Option<Map<String, Value>>,
+}
+
+fn object_to_sql(object: &Option<Map<String, Value>>) -> Option<String> {
+    object.clone().map(|o| Value::Object(o).to_string())
 }
 
 fn default_source() -> String {
@@ -110,7 +159,7 @@ pub struct SearchHistoryResponse {
 /// `search-state get` envelope: the saved state or `null`.
 #[derive(Debug, Clone, serde::Serialize, JsonSchema, TS)]
 pub struct SearchStateResponse {
-    pub state: Option<q::SearchState>,
+    pub state: Option<SearchState>,
 }
 
 /// Up to `limit` terms starting with `prefix` (any case), most used first; none for a blank one.
@@ -139,27 +188,24 @@ pub fn save(conn: &Connection, s: &SearchSaveState) -> Result<()> {
             }
         }
     }
-    q::save_state(
-        conn,
-        &json!(s.clauses),
-        &s.source,
-        s.max_results,
-        &json!(s.results),
-        &json!(s.saved_ids),
-        s.sort_prefs.clone().map(Value::Object).as_ref(),
-    )
+    s.execute(conn)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::q::load_state as load;
     use super::*;
     use crate::storage;
+    use serde_json::json;
 
     fn seeded() -> Connection {
         let conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         conn
+    }
+
+    fn load(conn: &Connection) -> Result<Option<SearchState>> {
+        SearchGetState {}.load(conn)
     }
 
     fn clause(v: &str) -> Map<String, Value> {
@@ -188,5 +234,54 @@ mod tests {
         // the blank clause is not a search term
         assert_eq!(suggestions(&conn, "man", 10).unwrap(), vec!["manifold"]);
         assert!(suggestions(&conn, "zz", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_save_overwrites_the_single_row() {
+        let conn = seeded();
+        let saved = SearchSaveState {
+            clauses: vec![clause("manifold")],
+            source: "arxiv".into(),
+            max_results: 25,
+            results: vec![json!({ "source_id": "x" })],
+            saved_ids: vec!["x".into()],
+            sort_prefs: None,
+        };
+        saved.execute(&conn).unwrap();
+
+        let st = json!(load(&conn).unwrap().unwrap());
+        assert_eq!(st["clauses"], json!([{ "value": "manifold" }]));
+        assert_eq!(st["results"], json!([{ "source_id": "x" }]));
+        assert_eq!(st["saved_ids"], json!(["x"]));
+        assert_eq!(st["sort_prefs"], Value::Null);
+        // key order is the wire contract.
+        assert!(st.as_object().unwrap().keys().eq([
+            "clauses",
+            "source",
+            "max_results",
+            "results",
+            "saved_ids",
+            "sort_prefs",
+            "updated_at"
+        ]));
+
+        let again = SearchSaveState {
+            source: "openalex".into(),
+            sort_prefs: json!({ "by": "date" }).as_object().cloned(),
+            ..Default::default()
+        };
+        again.execute(&conn).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM SEARCH_STATE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1);
+        let st2 = json!(load(&conn).unwrap().unwrap());
+        assert_eq!(st2["source"], json!("openalex"));
+        assert_eq!(st2["sort_prefs"], json!({ "by": "date" }));
+
+        // any malformed JSON column hides the whole state
+        conn.execute("UPDATE SEARCH_STATE SET SORT_JSON = '{'", [])
+            .unwrap();
+        assert_eq!(load(&conn).unwrap(), None);
     }
 }

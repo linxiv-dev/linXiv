@@ -3,7 +3,12 @@
 //! keeps its own four-line copy of [`db`]. Only genuinely identical fixtures
 //! live here.
 
-use crate::models::PaperMetadata;
+use crate::error::Result;
+use crate::models::{PaperDetails, PaperMetadata};
+use crate::service::paper::GivenId;
+use crate::service::paper_ops::{PaperSearch, PaperVersions};
+use crate::storage::queries::search::match_expr;
+use crate::storage::query::DbStatement;
 use crate::storage::{db::open_in_memory, init_db};
 use chrono::NaiveDate;
 use rusqlite::Connection;
@@ -31,4 +36,20 @@ pub fn meta(source_id: &str, version: i64) -> PaperMetadata {
             "s",
         )
     }
+}
+
+/// The search's full-text half.
+pub fn search_full_text(conn: &Connection, query: &str, limit: i64) -> Result<Vec<PaperDetails>> {
+    let search = PaperSearch {
+        q: String::new(),
+        limit,
+        fts: match_expr(query),
+        pattern: None,
+    };
+    search.rows(conn)
+}
+
+pub fn get_all_versions(conn: &Connection, source_id: &str) -> Result<Vec<PaperDetails>> {
+    let source_id = GivenId(source_id.into());
+    PaperVersions { source_id }.rows(conn)
 }

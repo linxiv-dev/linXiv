@@ -12,7 +12,7 @@ use super::dto::{
     ArchivePdf, ArchivePdfName, ImportPreview, ImportedProject, Manifest, OnConflict,
 };
 use crate::error::{CoreError, Result};
-use crate::models::{validate_anchor, AnnotationIn, NoteIn, ProjectIn};
+use crate::models::{validate_anchor, ProjectIn};
 use crate::service::project_ops::ProjectDelete;
 use crate::service::{annotation, note, paper, project};
 use crate::storage::{db::Now, query::DbStatement};
@@ -236,13 +236,14 @@ fn import_notes(
 
         note::create(
             conn,
-            &NoteIn {
+            &note::NoteCreate {
                 source_fk,
                 title: nd.title.clone(),
                 content: nd.content.clone(),
-                paper_id,
-                project_fk: Some(project_fk),
+                paper_id_fk: paper_id,
+                project_id: Some(project_fk),
                 uuid: nd.uuid.clone(),
+                ..Default::default()
             },
         )?;
     }
@@ -270,12 +271,13 @@ fn import_annotations(
         };
         annotation::create(
             conn,
-            &AnnotationIn {
+            &annotation::AnnotationCreate {
                 source_fk,
                 anchor: ad.anchor.clone(),
                 comment: ad.comment.clone(),
-                project_fk: Some(project_fk),
+                project_id: Some(project_fk),
                 uuid: ad.uuid.clone(),
+                ..Default::default()
             },
         )?;
     }

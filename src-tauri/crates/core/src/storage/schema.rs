@@ -42,15 +42,8 @@ const TABLE_DDL: &[&str] = &[
 
 // Views are DROP-then-CREATE (idempotent); each references columns added by the
 // migrations, so on a legacy DB run_migrations MUST precede this — see init_db.
-const VIEW_DDL: &[&str] = &[
-    include_str!("../../schema/views/author_paper_counts.sql"),
-    include_str!("../../schema/views/visible_tags.sql"),
-    include_str!("../../schema/views/papers.sql"),
-    // After papers.sql: paper_index_text selects from `papers`. Carries the
-    // papers_fts sync triggers, which read it — see the file header for why
-    // they cannot ride along with the table in TABLE_DDL.
-    include_str!("../../schema/views/paper_index_text.sql"),
-];
+// Every file of schema/views, listed by build.rs.
+const VIEW_DDL: &[&str] = include!("../views.mods.rs");
 
 /// Create the base tables (FK-safe order). FTS5 + JSON1 are compiled in via
 /// rusqlite's `bundled` feature, so `papers_fts` and `json_each` are available.
@@ -60,7 +53,7 @@ pub fn apply_tables(conn: &Connection) -> Result<()> {
         .try_for_each(|ddl| conn.execute_batch(ddl))?)
 }
 
-/// (Re)create the five views and the papers_fts sync triggers.
+/// (Re)create the views and the papers_fts sync triggers.
 pub fn apply_views(conn: &Connection) -> Result<()> {
     Ok(VIEW_DDL
         .iter()
@@ -309,24 +302,22 @@ mod tests {
         crate::storage::init_db(&conn).unwrap();
         apply_views(&conn).unwrap();
 
-        let mut views: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'view'")
+        let views: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        views.sort();
-        assert_eq!(
-            views,
-            vec![
-                "author_paper_counts",
-                "deleted_papers",
-                "latest_papers",
-                "paper_index_text",
-                "papers",
-                "visible_tags"
-            ]
-        );
+        // What the files say they create.
+        let mut declared: Vec<&str> = VIEW_DDL
+            .iter()
+            .flat_map(|ddl| ddl.lines())
+            .filter_map(|line| line.strip_prefix("CREATE VIEW "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect();
+        declared.sort_unstable();
+        assert!(!declared.is_empty());
+        assert_eq!(views, declared);
     }
 }

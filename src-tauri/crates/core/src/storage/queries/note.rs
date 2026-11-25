@@ -1,25 +1,10 @@
-use junc_opt::{Delete, Insert, Select};
+use junc_opt::{Delete, Select};
 use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::NoteDetails;
-use crate::storage::db::{list_to_sql, Now};
+use crate::storage::db::list_to_sql;
 use crate::storage::query::DbStatement;
-
-#[derive(Insert)]
-#[table("NOTE")]
-#[set("CREATED_AT", ":now")]
-#[set("UPDATED_AT", ":now")]
-#[row(NoteDetails)]
-struct NewNote<'a> {
-    source_fk: i64,
-    paper_id_fk: Option<i64>,
-    project_fk: Option<i64>,
-    title: &'a str,
-    note: &'a str,
-    note_uuid: &'a str,
-    now: Now,
-}
 
 #[derive(Delete)]
 #[table("NOTE")]
@@ -49,15 +34,23 @@ struct NotesContaining<'a> {
     project_fk: Option<i64>,
 }
 
-/// A project's notes by paper, or (None) the library's project-less ones by age.
-#[derive(Select)]
-#[table("NOTE")]
-#[row(NoteDetails)]
-#[filter("PROJECT_FK IS :project_fk")]
-#[order_by("CASE WHEN :project_fk IS NOT NULL THEN SOURCE_FK END", "CREATED_AT")]
-pub struct NotesOfProject {
-    pub project_fk: Option<i64>,
+/// Selects a project's notes or annotations by paper, or (None) the library's
+/// own by age.
+macro_rules! of_project {
+    ($name:ident, $(#[$($attr:tt)*])*) => {
+        #[derive(Select)]
+        #[filter("PROJECT_FK IS :project_fk")]
+        #[filter("SOURCE_FK IN (SELECT r.SOURCE_FK FROM PAPER_ROOTS r)")]
+        #[order_by("CASE WHEN :project_fk IS NOT NULL THEN SOURCE_FK END", "CREATED_AT")]
+        $(#[$($attr)*])*
+        pub struct $name {
+            pub project_fk: Option<i64>,
+        }
+    };
 }
+pub(crate) use of_project;
+
+of_project!(NotesOfProject, #[table("NOTE")] #[row(NoteDetails)]);
 
 #[derive(Select)]
 #[table("NOTE")]
@@ -66,52 +59,11 @@ struct ContentOfNote {
     note_sk: i64,
 }
 
-#[derive(Select)]
-#[table("NOTE")]
-#[columns("SOURCE_FK")]
-#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "NOTE.SOURCE_FK")]
-#[filter("STATUS = 'active'")]
-#[filter("TITLE LIKE :pattern ESCAPE '\\' OR NOTE LIKE :pattern ESCAPE '\\'")]
-#[group_by("SOURCE_FK")]
-#[order_by("MAX(NOTE.UPDATED_AT) DESC")]
-struct PapersWithNotesLike<'a> {
-    pattern: &'a str,
-    #[limit]
-    limit: i64,
-}
-
 /// Just one note's content — for frontmatter checks that never need the hydrated
 /// row. `None` if the note is absent; NULL content coalesces to "".
 pub fn get_note_content(conn: &Connection, note_id: i64) -> Result<Option<String>> {
     let content = ContentOfNote { note_sk: note_id }.scalar::<Option<String>>(conn)?;
     Ok(content.map(Option::unwrap_or_default))
-}
-
-/// INSERT a note, RETURNING the created row (no re-SELECT); CREATED_AT/UPDATED_AT
-/// both stamped now. `uuid` None generates a fresh v4; Some preserves an imported identity.
-pub fn create_note(
-    conn: &Connection,
-    source_fk: i64,
-    paper_id_fk: Option<i64>,
-    project_id: Option<i64>,
-    title: &str,
-    content: &str,
-    uuid: Option<&str>,
-) -> Result<NoteDetails> {
-    let uuid = uuid
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let created = NewNote {
-        source_fk,
-        paper_id_fk,
-        project_fk: project_id,
-        title,
-        note: content,
-        note_uuid: &uuid,
-        now: Now,
-    }
-    .row(conn)?;
-    Ok(created.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
 }
 
 /// Hard-delete one note row; false if absent.
@@ -146,29 +98,34 @@ pub fn list_notes_containing(
     .rows(conn)
 }
 
-/// Escape LIKE wildcards so a literal query matches literally
-/// (`\` is the ESCAPE char).
-fn escape_like(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
-/// Distinct SOURCE_FKs of active papers whose note title or body contains
-/// `query`, most-recently-updated first.
-pub fn search_notes_source_fks(conn: &Connection, query: &str, limit: i64) -> Result<Vec<i64>> {
-    let pattern = format!("%{}%", escape_like(query));
-    PapersWithNotesLike {
-        pattern: &pattern,
-        limit,
-    }
-    .scalars(conn)
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::service::note::{NoteGet, NoteList, NoteUpdate};
+    use crate::service::note::{NoteCreate, NoteGet, NoteList, NoteUpdate};
+    use crate::service::paper_ops::PaperSearch;
+    use crate::storage::db::Now;
+    use crate::storage::queries::search::{like_pattern, match_expr};
     use crate::storage::query::DbCommand;
+
+    fn create_note(
+        conn: &Connection,
+        source_fk: i64,
+        paper_id_fk: Option<i64>,
+        project_id: Option<i64>,
+        title: &str,
+        content: &str,
+        uuid: &str,
+    ) -> Result<NoteDetails> {
+        let new = NoteCreate {
+            source_fk,
+            paper_id_fk,
+            project_id,
+            title: title.into(),
+            content: content.into(),
+            uuid: Some(uuid.into()),
+            ..Default::default()
+        };
+        Ok(new.row(conn)?.unwrap())
+    }
 
     fn get_note(conn: &Connection, note_id: i64) -> Result<Option<NoteDetails>> {
         NoteGet { note_id }.row(conn)
@@ -283,7 +240,7 @@ mod tests {
         init_db(&conn).unwrap();
         let (src, _, proj) = seed(&conn);
 
-        let created = create_note(&conn, src, None, Some(proj), "t1", "body1", None).unwrap();
+        let created = create_note(&conn, src, None, Some(proj), "t1", "body1", "u1").unwrap();
         let id = created.note_id;
         // The RETURNING row must be identical to a fresh SELECT of the same note.
         let got = get_note(&conn, id).unwrap().unwrap();
@@ -331,9 +288,9 @@ mod tests {
         )
         .unwrap();
 
-        create_note(&conn, src, None, Some(proj), "a", "x", None).unwrap();
-        create_note(&conn, src, Some(100), None, "b", "y", None).unwrap();
-        create_note(&conn, src2, None, Some(proj), "c", "z", None).unwrap();
+        create_note(&conn, src, None, Some(proj), "a", "x", "u2").unwrap();
+        create_note(&conn, src, Some(100), None, "b", "y", "u3").unwrap();
+        create_note(&conn, src2, None, Some(proj), "c", "z", "u4").unwrap();
 
         let all = NoteList {
             source_id: None,
@@ -366,21 +323,35 @@ mod tests {
         )
         .unwrap();
 
-        create_note(&conn, 1, None, None, "title 50%", "neural nets", None).unwrap();
-        create_note(&conn, 2, None, None, "other", "no match here", None).unwrap();
-        create_note(&conn, 3, None, None, "neural", "trashed paper note", None).unwrap(); // excluded: not active
+        create_note(&conn, 1, None, None, "title 50%", "neural nets", "u5").unwrap();
+        create_note(&conn, 2, None, None, "other", "no match here", "u6").unwrap();
+        create_note(&conn, 3, None, None, "neural", "trashed paper note", "u7").unwrap(); // excluded: not active
 
         // body match on active paper only.
-        let hits = search_notes_source_fks(&conn, "neural", 50).unwrap();
-        assert_eq!(hits, vec![1]);
+        let found = |query: &str| {
+            // the search returns papers, so give each root one
+            let papers = conn.execute_batch(
+                "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) \
+                 SELECT SOURCE_ID, 9, 'T', SOURCE_FK FROM PAPER_ROOTS r WHERE NOT EXISTS \
+                 (SELECT 1 FROM PAPER p WHERE p.SOURCE_FK = r.SOURCE_FK AND p.VERSION = 9); \
+                 INSERT OR IGNORE INTO PAPER_META (PAPER_ID) SELECT PAPER_ID FROM PAPER;",
+            );
+            papers.unwrap();
+            let search = PaperSearch {
+                q: String::new(),
+                limit: 50,
+                fts: match_expr(""),
+                pattern: Some(like_pattern(query)),
+            };
+            let papers = search.rows(&conn).unwrap();
+            papers.into_iter().map(|p| p.source_fk).collect::<Vec<_>>()
+        };
+        assert_eq!(found("neural"), vec![1]);
 
         // literal "%" must not act as a wildcard: matches the title, not everything.
-        let pct = search_notes_source_fks(&conn, "50%", 50).unwrap();
-        assert_eq!(pct, vec![1]);
+        assert_eq!(found("50%"), vec![1]);
         // the "%" is escaped, so it matches nothing.
-        assert!(search_notes_source_fks(&conn, "zzz%zzz", 50)
-            .unwrap()
-            .is_empty());
+        assert!(found("zzz%zzz").is_empty());
     }
 
     #[test]
@@ -389,14 +360,14 @@ mod tests {
         init_db(&conn).unwrap();
         let (src, _, proj) = seed(&conn);
 
-        let id = create_note(&conn, src, None, Some(proj), "t", "body", Some("fixed"))
+        let id = create_note(&conn, src, None, Some(proj), "t", "body", "fixed")
             .unwrap()
             .note_id;
         let got = get_note(&conn, id).unwrap().unwrap();
         assert_eq!(got.uuid, "fixed");
 
         // Second create_note with the same uuid should fail (unique constraint).
-        let result = create_note(&conn, src, None, Some(proj), "t2", "body2", Some("fixed"));
+        let result = create_note(&conn, src, None, Some(proj), "t2", "body2", "fixed");
         assert!(result.is_err());
     }
 }

@@ -353,6 +353,31 @@ pub struct PaperDetailsAll {
     pub versions: Vec<PaperDetails>,
 }
 
+impl PaperDetailsAll {
+    /// Of a paper's versions, oldest first; `None` without any.
+    pub fn of(versions: Vec<PaperDetails>) -> Option<Self> {
+        let latest = versions.last()?.clone();
+        Some(Self {
+            source_id: latest.source_id,
+            latest_version: latest.version,
+            title: latest.title,
+            authors: latest.authors,
+            summary: latest.summary,
+            published: versions[0].published,
+            updated: latest.updated,
+            doi: latest.doi,
+            url: latest.url,
+            category: latest.category,
+            categories: latest.categories,
+            journal_ref: latest.journal_ref,
+            comment: latest.comment,
+            tags: latest.tags,
+            source: latest.source,
+            versions,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Authors
 // ---------------------------------------------------------------------------
@@ -446,40 +471,31 @@ impl std::str::FromStr for Status {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, FromRow)]
+#[derive(Debug, Clone, FromRow)]
 #[table("PROJECT")]
 pub struct ProjectDetails {
-    #[serde(default)]
     #[column("PROJECT_FK")]
-    pub id: Option<i64>,
-    #[serde(default)]
+    pub id: i64,
     pub name: String,
-    #[serde(default)]
     #[from_sql(or_default)]
     pub description: String,
-    #[serde(default)]
     #[from_sql(color_from_sql)]
     pub color: Option<i32>,
-    #[serde(default)]
-    #[skip]
+    #[expr("(SELECT l.tags FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
+    #[from_sql(list_from_sql)]
     pub project_tags: Vec<String>,
-    #[serde(default)]
-    #[skip]
+    #[expr("(SELECT l.source_fks FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
+    #[from_sql(list_from_sql)]
     pub source_fks: Vec<i64>,
-    #[serde(default)]
     #[from_sql(enum_from_sql)]
     pub status: Status,
-    #[serde(default)]
     #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
-    #[serde(default)]
     #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
-    #[serde(default)]
     #[from_sql(timestamp_from_sql)]
     pub archived_at: Option<NaiveDateTime>,
     /// Share identity (uuid v4); NULL until publish or import.
-    #[serde(default)]
     pub share_id: Option<String>,
 }
 
@@ -500,25 +516,15 @@ pub struct ProjectOut {
     #[column("COLOR")]
     #[from_sql(color_hex_from_sql)]
     pub color_hex: Option<String>,
-    // Linked tags always carry a label in practice; nulls are dropped.
-    #[expr(
-        "(SELECT json_group_array(t.TAG ORDER BY t.TAG) FROM PROJECT_TO_TAG ptt \
-         JOIN TAG t ON t.TAG_FK = ptt.TAG_FK \
-         WHERE ptt.PROJECT_FK = PROJECT.PROJECT_FK AND t.TAG IS NOT NULL)"
-    )]
+    #[expr("(SELECT l.tags FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
     #[from_sql(list_from_sql)]
     pub project_tags: Vec<String>,
-    #[expr(
-        "(SELECT json_group_array(r.SOURCE_ID ORDER BY ptp.PROJECT_TO_PAPER_FK) \
-         FROM PROJECT_TO_PAPER ptp JOIN PAPER_ROOTS r ON r.SOURCE_FK = ptp.SOURCE_FK \
-         WHERE ptp.PROJECT_FK = PROJECT.PROJECT_FK AND r.STATUS = 'active')"
-    )]
+    #[expr("(SELECT l.source_ids FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
     #[from_sql(list_from_sql)]
     pub source_ids: Vec<String>,
     #[expr(
-        "(SELECT COUNT(*) FROM PROJECT_TO_PAPER ptp \
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = ptp.SOURCE_FK \
-         WHERE ptp.PROJECT_FK = PROJECT.PROJECT_FK AND r.STATUS = 'active')"
+        "(SELECT json_array_length(l.source_ids) FROM project_lists l \
+         WHERE l.project_fk = PROJECT.PROJECT_FK)"
     )]
     #[from_sql(count_from_sql)]
     pub paper_count: usize,
@@ -601,46 +607,33 @@ pub struct AnnotationDetails {
 
 /// Reject an empty/whitespace-only or over-cap (64 KiB) ANCHOR. The live write
 /// boundary raises the message; imports skip the row instead.
-pub fn validate_anchor(anchor: &str) -> std::result::Result<(), &'static str> {
-    if anchor.trim().is_empty() {
-        return Err("anchor must not be empty");
-    }
-    if anchor.len() > 65_536 {
-        return Err("anchor exceeds maximum size");
-    }
-    Ok(())
-}
-
-/// Resolve a UUID string to `Some(canonical_uuid)` only if it parses and the
-/// normalized form is not taken; `taken` is checked against the canonical string.
-pub(crate) fn resolve_uuid(
-    u: &str,
-    taken: impl FnOnce(&str) -> crate::error::Result<bool>,
-) -> crate::error::Result<Option<String>> {
-    let Ok(parsed) = uuid::Uuid::parse_str(u) else {
-        tracing::warn!("invalid uuid format: {}", u);
-        return Ok(None);
+pub fn validate_anchor(anchor: &str) -> crate::error::Result<()> {
+    let why = match anchor.len() {
+        _ if anchor.trim().is_empty() => "anchor must not be empty",
+        65_537.. => "anchor exceeds maximum size",
+        _ => return Ok(()),
     };
-    let normalized = parsed.to_string();
-    if taken(&normalized)? {
-        tracing::debug!("uuid collision: {}", normalized);
-        return Ok(None);
-    }
-    Ok(Some(normalized))
+    Err(crate::error::CoreError::Validation(why.into()))
 }
 
-/// Insert DTO. `comment` defaults to "" (highlight with no written comment).
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnnotationIn {
-    pub source_fk: i64,
-    pub anchor: String,
-    #[serde(default)]
-    pub comment: String,
-    #[serde(default)]
-    pub project_fk: Option<i64>,
-    /// None = generate a fresh uuid at insert; Some = preserve (import path).
-    #[serde(default)]
-    pub uuid: Option<String>,
+/// `u` canonicalized if it parses and isn't taken (checked on the canonical form);
+/// otherwise a fresh v4.
+pub(crate) fn resolve_uuid(
+    u: Option<&str>,
+    taken: impl FnOnce(&str) -> crate::error::Result<bool>,
+) -> crate::error::Result<String> {
+    match u.map(uuid::Uuid::parse_str) {
+        None => {}
+        Some(Err(_)) => tracing::warn!("invalid uuid format: {}", u.unwrap_or_default()),
+        Some(Ok(parsed)) => {
+            let normalized = parsed.to_string();
+            if !taken(&normalized)? {
+                return Ok(normalized);
+            }
+            tracing::debug!("uuid collision: {}", normalized);
+        }
+    }
+    Ok(uuid::Uuid::new_v4().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -669,20 +662,6 @@ where
     D: serde::Deserializer<'de>,
 {
     T::deserialize(de).map(Some)
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct NoteIn {
-    pub source_fk: i64,
-    pub title: String,
-    pub content: String,
-    #[serde(default)]
-    pub paper_id: Option<i64>,
-    #[serde(default)]
-    pub project_fk: Option<i64>,
-    /// None = generate a fresh uuid at insert; Some = preserve (import path).
-    #[serde(default)]
-    pub uuid: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -3,11 +3,21 @@
 //! `NaiveDateTime` strings — automerge has no i32/date scalar.
 
 use autosurgeon::{Hydrate, Reconcile};
+use junc_opt::{FromRow, Select};
+use rusqlite::types::{FromSqlResult, ValueRef};
 use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
 
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate)]
+use crate::storage::db::{or_default, timestamp_from_sql};
+use crate::storage::queries::note::of_project;
+use crate::storage::query::DbStatement;
+
+fn time_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
+    Ok(timestamp_from_sql(v)?.map(|t| t.to_string()))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Reconcile, Hydrate)]
 pub struct SharedProject {
     pub share_id: String,
     pub name: String,
@@ -66,32 +76,51 @@ impl From<SharedPaper> for ReceivedPaper {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate)]
+of_project!(SharedNotes, #[table("NOTE")] #[row(SharedNote)]);
+
+#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, FromRow)]
+#[table("NOTE")]
 pub struct SharedNote {
     /// Stable canonical identity (NOTE.NOTE_UUID); `#[key]` so autosurgeon merges
     /// list edits by note, not by position.
     #[key]
+    #[column("NOTE_UUID")]
+    #[from_sql(or_default)]
     pub uuid: String,
     /// Paper the note hangs off; absent in pre-upgrade docs.
     #[autosurgeon(missing = "Default::default")]
+    #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = NOTE.SOURCE_FK)")]
     pub paper_source_id: Option<String>,
+    #[from_sql(or_default)]
     pub title: String,
+    #[column("NOTE")]
+    #[from_sql(or_default)]
     pub body: String,
+    #[from_sql(time_from_sql)]
     pub created_at: Option<String>,
+    #[from_sql(time_from_sql)]
     pub updated_at: Option<String>,
 }
 
+of_project!(SharedAnnotations, #[table("ANNOTATION")] #[row(SharedAnnotation)]);
+
 /// PDF highlight annotation projected into the snapshot. `anchor` is the opaque
 /// highlight-geometry JSON; `comment` is the written comment ("" = highlight-only).
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate)]
+#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, FromRow)]
+#[table("ANNOTATION")]
 pub struct SharedAnnotation {
     /// Stable canonical identity (ANNOTATION.ANNOTATION_UUID); CRDT list key.
     #[key]
+    #[column("ANNOTATION_UUID")]
+    #[from_sql(or_default)]
     pub uuid: String,
+    #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = ANNOTATION.SOURCE_FK)")]
     pub paper_source_id: String,
     pub anchor: String,
     pub comment: String,
+    #[from_sql(time_from_sql)]
     pub created_at: Option<String>,
+    #[from_sql(time_from_sql)]
     pub updated_at: Option<String>,
 }
 

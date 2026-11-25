@@ -11,9 +11,9 @@ use rusqlite::{Connection, Row};
 
 use super::{truncate_text, SharedAnnotation, SharedNote};
 use crate::error::Result;
-use crate::models::{validate_anchor, AnnotationDetails, AnnotationIn, NoteDetails, NoteIn};
-use crate::service::annotation::{AnnotationDelete, AnnotationUpdate};
-use crate::service::note::NoteUpdate;
+use crate::models::{validate_anchor, AnnotationDetails, NoteDetails};
+use crate::service::annotation::{AnnotationCreate, AnnotationDelete, AnnotationUpdate};
+use crate::service::note::{NoteCreate, NoteUpdate};
 use crate::service::{annotation as annotation_svc, note as note_svc};
 use crate::storage::db::Now;
 use crate::storage::queries::{annotation::AnnotationsOfProject, note::NotesOfProject};
@@ -93,13 +93,13 @@ impl Entry for SharedNote {
         note_svc::uuid_taken(conn, uuid)
     }
     fn create(&self, conn: &Connection, source_fk: i64, project_fk: Option<i64>) -> Result<()> {
-        let note = NoteIn {
+        let note = NoteCreate {
             source_fk,
             title: truncate_text(&self.title),
             content: truncate_text(&self.body),
-            paper_id: None,
-            project_fk,
+            project_id: project_fk,
             uuid: Some(self.uuid.clone()),
+            ..Default::default()
         };
         note_svc::create(conn, &note).map(drop)
     }
@@ -114,7 +114,7 @@ impl Entry for SharedNote {
             title: Some(title),
             content: Some(content),
         };
-        note_svc::update(conn, &note).map(drop)
+        note.row(conn).map(drop)
     }
     fn delete(conn: &Connection, row: &NoteDetails) -> Result<()> {
         note_svc::delete(conn, row.note_id).map(drop)
@@ -149,12 +149,13 @@ impl Entry for SharedAnnotation {
         annotation_svc::uuid_taken(conn, uuid)
     }
     fn create(&self, conn: &Connection, source_fk: i64, project_fk: Option<i64>) -> Result<()> {
-        let annotation = AnnotationIn {
+        let annotation = AnnotationCreate {
             source_fk,
             anchor: self.anchor.clone(),
             comment: truncate_text(&self.comment),
-            project_fk,
+            project_id: project_fk,
             uuid: Some(self.uuid.clone()),
+            ..Default::default()
         };
         annotation_svc::create(conn, &annotation).map(drop)
     }
@@ -170,7 +171,7 @@ impl Entry for SharedAnnotation {
             comment,
             anchor: None,
         };
-        annotation_svc::update(conn, &annotation).map(drop)
+        annotation.row(conn).map(drop)
     }
     fn delete(conn: &Connection, row: &AnnotationDetails) -> Result<()> {
         let annotation_id = row.annotation_id;

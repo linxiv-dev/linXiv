@@ -17,8 +17,9 @@ use automerge::ReadDoc;
 use rusqlite::Connection;
 
 use crate::error::CoreError;
-use crate::models::{parse_date, PaperMetadata};
+use crate::models::{parse_date, PaperDetails, PaperMetadata};
 use crate::service::{author as author_svc, paper as paper_svc, project as project_svc};
+use crate::storage::query::DbStatement;
 
 pub use entry::key_of;
 pub(crate) use entry::{missing, Entry};
@@ -26,6 +27,7 @@ pub use model::{
     MemberMeta, PresenceMeta, ReceivedPaper, SharedAnnotation, SharedNote, SharedPaper,
     SharedProject, SharedSummary,
 };
+use model::{SharedAnnotations, SharedNotes};
 
 const RECEIVED_SUBDIR: &str = "received";
 const E2EE_SUBDIR: &str = "e2ee";
@@ -152,78 +154,43 @@ pub fn build_project_snapshot(
 ) -> Result<SharedProject> {
     let project = project_svc::get(conn, project_id)?
         .ok_or_else(|| ShareError::NotFound(project_id.to_string()))?;
-    // Batched: runs per project on every journal pass and share-sync tick, so
-    // the per-paper/note/annotation lookups it replaces were the hottest N+1.
-    let details = paper_svc::get_by_source_fks(conn, &project.source_fks)?;
-    let paper_ids: Vec<i64> = details.iter().map(|p| p.paper_id).collect();
-    let mut orcids = author_svc::paper_author_orcids(conn, &paper_ids)?;
-    let mut papers = Vec::with_capacity(details.len());
-    for p in details {
-        papers.push(SharedPaper {
-            source_id: p.source_id,
-            version: p.version,
-            published: p.published.map(|d| d.to_string()),
-            title: p.title,
-            summary: p.summary.unwrap_or_default(),
-            authors: p.authors,
-            author_orcids: orcids.remove(&p.paper_id).unwrap_or_default(),
-            tags: p.tags,
-            pdf_blob: None,
-        });
-    }
-
-    let project_notes = SharedNote::rows(conn, Some(project_id))?;
-    let project_anns = SharedAnnotation::rows(conn, Some(project_id))?;
-    let fks: Vec<i64> = project_notes
-        .iter()
-        .map(|n| n.source_fk)
-        .chain(project_anns.iter().map(|a| a.source_fk))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let source_ids = paper_svc::source_ids_by_fk(conn, &fks)?;
-
-    let mut notes = Vec::new();
-    for n in project_notes {
-        // Skip notes whose source_id no longer resolves (export_import parity).
-        let Some(paper_source_id) = source_ids.get(&n.source_fk) else {
-            continue;
-        };
-        notes.push(SharedNote {
-            uuid: n.uuid,
-            paper_source_id: Some(paper_source_id.clone()),
-            title: n.title,
-            body: n.content,
-            created_at: n.created_at.map(|t| t.to_string()),
-            updated_at: n.updated_at.map(|t| t.to_string()),
-        });
-    }
-
-    let mut annotations = Vec::new();
-    for a in project_anns {
-        // Unresolved source_id → skip (export_import parity).
-        let Some(paper_source_id) = source_ids.get(&a.source_fk) else {
-            continue;
-        };
-        annotations.push(SharedAnnotation {
-            uuid: a.uuid,
-            paper_source_id: paper_source_id.clone(),
-            anchor: a.anchor,
-            comment: a.comment,
-            created_at: a.created_at.map(|t| t.to_string()),
-            updated_at: a.updated_at.map(|t| t.to_string()),
-        });
-    }
-
+    let papers = paper_svc::get_by_source_fks(conn, &project.source_fks)?;
     Ok(SharedProject {
-        share_id: doc_id,
         name: project.name,
         description: project.description,
         color: project.color.map(i64::from),
         tags: project.project_tags,
-        papers,
-        notes,
-        annotations,
+        ..snapshot(conn, doc_id, papers, Some(project_id))?
+    })
+}
+
+/// `papers`, with a project's notes and annotations or (None) the library's own.
+/// One statement a list: runs per project on every journal pass and sync tick.
+pub(crate) fn snapshot(
+    conn: &Connection,
+    share_id: String,
+    papers: Vec<PaperDetails>,
+    project_fk: Option<i64>,
+) -> Result<SharedProject> {
+    let paper_ids: Vec<i64> = papers.iter().map(|p| p.paper_id).collect();
+    let mut orcids = author_svc::paper_author_orcids(conn, &paper_ids)?;
+    let papers = papers.into_iter().map(|p| SharedPaper {
+        source_id: p.source_id,
+        version: p.version,
+        published: p.published.map(|d| d.to_string()),
+        title: p.title,
+        summary: p.summary.unwrap_or_default(),
+        authors: p.authors,
+        author_orcids: orcids.remove(&p.paper_id).unwrap_or_default(),
+        tags: p.tags,
+        pdf_blob: None,
+    });
+    Ok(SharedProject {
+        share_id,
+        papers: papers.collect(),
+        notes: SharedNotes { project_fk }.rows(conn)?,
+        annotations: SharedAnnotations { project_fk }.rows(conn)?,
+        ..Default::default()
     })
 }
 
@@ -570,13 +537,7 @@ pub fn snapshot_at(dir: &Path, doc_id: &str, heads: &[String]) -> Result<SharedP
     if heads.is_empty() {
         return Ok(SharedProject {
             share_id: doc_id.to_string(),
-            name: String::new(),
-            description: String::new(),
-            color: None,
-            tags: Vec::new(),
-            papers: Vec::new(),
-            notes: Vec::new(),
-            annotations: Vec::new(),
+            ..Default::default()
         });
     }
     let mut doc = load_doc(dir, doc_id)?;

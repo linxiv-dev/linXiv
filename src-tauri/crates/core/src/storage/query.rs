@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 
 use rusqlite::types::{FromSql, ToSql, Value};
-use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params_from_iter, Connection, OptionalExtension, Params, Row};
 use sea_query::Values;
 
 use crate::error::Result;
@@ -12,14 +12,14 @@ use crate::error::Result;
 pub trait DbStatement {
     const SQL: &'static str;
     type Row;
-    fn params(&self) -> Vec<&dyn ToSql>;
+    fn params(&self) -> Vec<Box<dyn ToSql + '_>>;
 
     /// Every row.
     fn rows(&self, conn: &Connection) -> Result<Vec<Self::Row>>
     where
         for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
     {
-        fetch::<Self>(conn, &self.params())
+        fetch::<Self>(conn, params_from_iter(self.params()))
     }
 
     /// The first row, or `None`.
@@ -36,21 +36,21 @@ pub trait DbStatement {
         for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
     {
         let mut stmt = conn.prepare_cached(Self::SQL)?;
-        let row = stmt.query_row(self.params().as_slice(), |r| r.try_into());
+        let row = stmt.query_row(params_from_iter(self.params()), |r| r.try_into());
         row.optional()
     }
 
     /// Every row's first column.
     fn scalars<T: FromSql>(&self, conn: &Connection) -> Result<Vec<T>> {
         let mut stmt = conn.prepare_cached(Self::SQL)?;
-        let rows = stmt.query_map(self.params().as_slice(), |r| r.get(0))?;
+        let rows = stmt.query_map(params_from_iter(self.params()), |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The first row's first column, or `None` without a row.
     fn scalar<T: FromSql>(&self, conn: &Connection) -> Result<Option<T>> {
         let mut stmt = conn.prepare_cached(Self::SQL)?;
-        let row = stmt.query_row(self.params().as_slice(), |r| r.get(0));
+        let row = stmt.query_row(params_from_iter(self.params()), |r| r.get(0));
         Ok(row.optional()?)
     }
 
@@ -60,15 +60,12 @@ pub trait DbStatement {
         Self: DbStatement<Row = Infallible>,
     {
         let mut stmt = conn.prepare_cached(Self::SQL)?;
-        Ok(stmt.execute(self.params().as_slice())?)
+        Ok(stmt.execute(params_from_iter(self.params()))?)
     }
 }
 
 /// Every row of `S` with these parameters.
-pub fn fetch<S: DbStatement + ?Sized>(
-    conn: &Connection,
-    params: &[&dyn ToSql],
-) -> Result<Vec<S::Row>>
+pub fn fetch<S: DbStatement + ?Sized>(conn: &Connection, params: impl Params) -> Result<Vec<S::Row>>
 where
     for<'r> S::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
 {

@@ -15,12 +15,13 @@ use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
 use crate::models::{ProjectDetails, ProjectIn, ProjectUpdateIn, Status};
-use crate::storage::db::transaction;
+use crate::storage::db::{timestamp_to_sql, transaction, Now};
 pub use crate::storage::queries::project::{
-    find_by_share_id, hard_delete_project as hard_delete, release_share_id,
+    find_by_share_id, get_project as get, hard_delete_project as hard_delete, release_share_id,
     remove_paper_from_all_projects, Projects,
 };
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
+use crate::storage::query::DbStatement;
 
 // ── Tag helpers ─────────────────────────────────────────────────────────────
 
@@ -63,35 +64,7 @@ fn sync_tags(conn: &mut Connection, project_id: i64, new_tags: &[String]) -> Res
     Ok(())
 }
 
-/// Storage row → details, filling `project_tags` (the storage read leaves them
-/// empty; `source_fks` are already populated).
-fn fill_tags(conn: &Connection, mut p: ProjectDetails) -> Result<ProjectDetails> {
-    if let Some(id) = p.id {
-        p.project_tags = tq::get_project_tags(conn, id)?;
-    }
-    Ok(p)
-}
-
-/// Batched [`fill_tags`] for list paths: one tag query, not one per project.
-fn fill_tags_bulk(conn: &Connection, projects: &mut [ProjectDetails]) -> Result<()> {
-    let ids: Vec<i64> = projects.iter().filter_map(|p| p.id).collect();
-    let mut by_project = tq::project_tags_by_project(conn, &ids)?;
-    for p in projects {
-        if let Some(id) = p.id {
-            p.project_tags = by_project.remove(&id).unwrap_or_default();
-        }
-    }
-    Ok(())
-}
-
 // ── Reads + tag/share-id writes ─────────────────────────────────────────────
-
-/// Single project by project_fk (with tags). `None` when no row matches.
-pub fn get(conn: &Connection, project_fk: i64) -> Result<Option<ProjectDetails>> {
-    pq::get_project(conn, project_fk, true)?
-        .map(|p| fill_tags(conn, p))
-        .transpose()
-}
 
 /// `get` by bare project_fk where absence is `CoreError::ProjectNotFound` —
 /// route 404, CLI exit 1, MCP tool error all word it identically.
@@ -131,13 +104,6 @@ pub fn remove_project_tags(
     tq::remove_project_tags(conn, project_fk, tags)
 }
 
-/// Projects matching any combination of the `Projects` filter fields (with tags).
-pub fn get_many(conn: &Connection, projects: &Projects) -> Result<Vec<ProjectDetails>> {
-    let mut projects = pq::list_projects(conn, projects, true)?;
-    fill_tags_bulk(conn, &mut projects)?;
-    Ok(projects)
-}
-
 /// Persisted share identity: generate + store a uuid v4 on first call, return the
 /// existing one afterwards. Errors if the project is absent or trashed.
 pub fn ensure_share_id(conn: &Connection, project_fk: i64) -> Result<String> {
@@ -166,22 +132,26 @@ pub fn adopt_share_id(conn: &Connection, project_fk: i64, share_id: &str) -> Res
 
 // ── Create (ATOMIC insert + membership) ─────────────────────────────────────────
 
+pub(crate) fn clean_name(name: &str) -> Result<&str> {
+    match name.trim() {
+        "" => Err(CoreError::Validation("name cannot be blank".into())),
+        name => Ok(name),
+    }
+}
+
 /// Insert a new project and its membership in ONE transaction, then link tags
 /// (separate). Atomicity is load-bearing — see the module header.
 pub fn create(conn: &mut Connection, project: &ProjectIn) -> Result<i64> {
-    let name = project.name.trim();
-    if name.is_empty() {
-        return Err(CoreError::Validation("name cannot be blank".into()));
-    }
+    let name = clean_name(&project.name)?;
     let id = transaction(conn, |tx| {
-        let id = pq::insert_project(
-            tx,
+        let new = pq::NewProject {
             name,
-            &project.description,
-            project.color,
-            Status::Active,
-            None,
-        )?;
+            description: &project.description,
+            color: project.color,
+            now: Now,
+        };
+        new.execute(tx)?;
+        let id = tx.last_insert_rowid();
         pq::save_source_fks(tx, id, &project.source_fks)?;
         Ok(id)
     })?;
@@ -199,8 +169,8 @@ pub fn create(conn: &mut Connection, project: &ProjectIn) -> Result<i64> {
 /// if absent, `ProjectDeleted` if soft-deleted and the update is not a restore.
 /// Intentionally NON-atomic (do NOT make atomic) — see the module header.
 pub fn update(conn: &mut Connection, upd: &ProjectUpdateIn) -> Result<()> {
-    let mut p = pq::get_project(conn, upd.project_fk, false)?
-        .ok_or(CoreError::ProjectNotFound(upd.project_fk))?;
+    let mut p =
+        pq::get_project(conn, upd.project_fk)?.ok_or(CoreError::ProjectNotFound(upd.project_fk))?;
     if p.status == Status::Deleted && upd.status != Some(Status::Active) {
         return Err(CoreError::ProjectDeleted(
             "cannot update a deleted project".into(),
@@ -208,11 +178,7 @@ pub fn update(conn: &mut Connection, upd: &ProjectUpdateIn) -> Result<()> {
     }
     let mut dirty = false;
     if let Some(name) = &upd.name {
-        let stripped = name.trim();
-        if stripped.is_empty() {
-            return Err(CoreError::Validation("name cannot be blank".into()));
-        }
-        p.name = stripped.to_string();
+        p.name = clean_name(name)?.to_string();
         dirty = true;
     }
     if let Some(description) = &upd.description {
@@ -224,56 +190,27 @@ pub fn update(conn: &mut Connection, upd: &ProjectUpdateIn) -> Result<()> {
         dirty = true;
     }
     if let Some(tags) = &upd.project_tags {
-        let id =
-            p.id.ok_or_else(|| CoreError::Internal("Project has no id after fetch".into()))?;
         // Separate transaction; bumps dirty so UPDATED_AT reflects the tag change.
-        sync_tags(conn, id, tags)?;
+        sync_tags(conn, p.id, tags)?;
         dirty = true;
     }
-
-    if let Some(status) = upd.status {
-        if status == p.status {
-            if dirty {
-                save_fields(conn, &p)?;
-            }
-        } else {
-            // A status transition always writes (archive/restore/delete persist the
-            // field mutations above too). archived_at: archive/trash stamp now; restore clears.
-            let archived_at = match status {
-                Status::Archived | Status::Deleted => Some(Utc::now().naive_utc()),
-                Status::Active => None,
-            };
-            pq::update_project_fields(
-                conn,
-                upd.project_fk,
-                &p.name,
-                &p.description,
-                p.color,
-                status,
-                archived_at,
-            )?;
-        }
-        return Ok(());
+    if let Some(status) = upd.status.filter(|s| *s != p.status) {
+        p.archived_at = (status != Status::Active).then(|| Utc::now().naive_utc());
+        p.status = status;
+        dirty = true;
     }
     if dirty {
-        save_fields(conn, &p)?;
+        let changed = pq::ChangedProject {
+            project_fk: p.id,
+            name: &p.name,
+            description: &p.description,
+            color: p.color,
+            status: p.status,
+            updated_at: Now,
+            archived_at: p.archived_at.map(timestamp_to_sql),
+        };
+        changed.execute(conn)?;
     }
-    Ok(())
-}
-
-/// Fields-only save preserving the loaded status/archived_at.
-fn save_fields(conn: &Connection, p: &ProjectDetails) -> Result<()> {
-    let fk =
-        p.id.ok_or_else(|| CoreError::Internal("Project has no id".into()))?;
-    pq::update_project_fields(
-        conn,
-        fk,
-        &p.name,
-        &p.description,
-        p.color,
-        p.status,
-        p.archived_at,
-    )?;
     Ok(())
 }
 
@@ -281,7 +218,7 @@ fn save_fields(conn: &Connection, p: &ProjectDetails) -> Result<()> {
 
 /// Guards only (existence + not-deleted), no write.
 pub fn ensure_membership_writable(conn: &Connection, project_fk: i64) -> Result<()> {
-    match pq::get_project(conn, project_fk, false)? {
+    match pq::get_project(conn, project_fk)? {
         None => Err(CoreError::ProjectNotFound(project_fk)),
         Some(p) if p.status == Status::Deleted => Err(CoreError::ProjectDeleted(
             "cannot update a deleted project".into(),
@@ -426,6 +363,7 @@ mod tests {
         ProjectArchive, ProjectDelete, ProjectGet, ProjectList, ProjectRestore,
     };
     use crate::service::trash::TrashedProjects;
+    use crate::storage::query::DbCommand;
     use crate::storage::{db::Now, query::DbStatement};
     use crate::test_support::db;
 
@@ -534,14 +472,14 @@ mod tests {
         let a = create(&mut conn, &pin("A", vec![11, 10], vec!["RL", "Vision"])).unwrap();
         let b = create(&mut conn, &pin("B", vec![10], vec![])).unwrap();
 
-        let many = get_many(&conn, &Projects::default()).unwrap();
+        let many = Projects::default().rows(&conn).unwrap();
         assert_eq!(many.len(), 2);
         for p in &many {
-            let single = get(&conn, p.id.unwrap()).unwrap().unwrap();
+            let single = get(&conn, p.id).unwrap().unwrap();
             assert_eq!(p.source_fks, single.source_fks);
             assert_eq!(p.project_tags, single.project_tags);
         }
-        let by_id = |id| many.iter().find(|p| p.id == Some(id)).unwrap();
+        let by_id = |id| many.iter().find(|p| p.id == id).unwrap();
         assert_eq!(by_id(a).source_fks, vec![11, 10]); // insertion order kept
         assert_eq!(by_id(b).project_tags, Vec::<String>::new());
 
@@ -817,32 +755,28 @@ mod tests {
         .unwrap();
 
         // filter by status.
-        let actives = get_many(
-            &conn,
-            &Projects {
-                status: Some(Status::Active),
-                ..Default::default()
-            },
-        )
+        let actives = Projects {
+            status: Some(Status::Active),
+            ..Default::default()
+        }
+        .rows(&conn)
         .unwrap();
         assert_eq!(actives.len(), 1);
-        assert_eq!(actives[0].id, Some(a));
+        assert_eq!(actives[0].id, a);
         assert_eq!(actives[0].project_tags, vec!["t"]);
 
         // filter by explicit ids (both statuses).
-        let by_ids = get_many(
-            &conn,
-            &Projects {
-                project_fks: vec![a, b],
-                status: None,
-            },
-        )
+        let by_ids = Projects {
+            project_fks: vec![a, b],
+            status: None,
+        }
+        .rows(&conn)
         .unwrap();
         assert_eq!(by_ids.len(), 2);
     }
 
     #[test]
-    fn unset_keys_short_circuit_and_color_helpers() {
+    fn absent_project_is_none_and_color_helpers() {
         let conn = setup();
         assert!(get(&conn, 999).unwrap().is_none());
         assert_eq!(crate::models::color_to_hex(0x00ff00), "#00ff00");

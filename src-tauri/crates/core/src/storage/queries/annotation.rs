@@ -3,67 +3,21 @@
 //! Callers must pass a connection from `storage::db::open`/`open_in_memory` —
 //! SOURCE_FK → PAPER_ROOTS ON DELETE CASCADE needs their foreign_keys PRAGMA.
 
-use junc_opt::{Insert, Select};
+use junc_opt::Select;
 use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::AnnotationDetails;
-use crate::storage::db::Now;
+use crate::storage::queries::note::of_project;
 use crate::storage::query::DbStatement;
 
-/// A project's annotations by paper, or (None) the library's project-less ones by age.
-#[derive(Select)]
-#[table("ANNOTATION")]
-#[row(AnnotationDetails)]
-#[filter("PROJECT_FK IS :project_fk")]
-#[order_by("CASE WHEN :project_fk IS NOT NULL THEN SOURCE_FK END", "CREATED_AT")]
-pub struct AnnotationsOfProject {
-    pub project_fk: Option<i64>,
-}
-
-#[derive(Insert)]
-#[table("ANNOTATION")]
-#[set("CREATED_AT", ":now")]
-#[set("UPDATED_AT", ":now")]
-struct NewAnnotation<'a> {
-    source_fk: i64,
-    project_fk: Option<i64>,
-    anchor: &'a str,
-    comment: &'a str,
-    annotation_uuid: &'a str,
-    now: Now,
-}
+of_project!(AnnotationsOfProject, #[table("ANNOTATION")] #[row(AnnotationDetails)]);
 
 #[derive(Select)]
 #[table("ANNOTATION")]
 #[columns("ANNOTATION_SK")]
 struct IdOfUuid<'a> {
     annotation_uuid: &'a str,
-}
-
-/// INSERT an annotation, returns the new ANNOTATION_SK. Both timestamps stamped now.
-/// `uuid` None generates a fresh v4; Some preserves an imported identity.
-pub fn create_annotation(
-    conn: &Connection,
-    source_fk: i64,
-    project_id: Option<i64>,
-    anchor: &str,
-    comment: &str,
-    uuid: Option<&str>,
-) -> Result<i64> {
-    let uuid = uuid
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    NewAnnotation {
-        source_fk,
-        project_fk: project_id,
-        anchor,
-        comment,
-        annotation_uuid: &uuid,
-        now: Now,
-    }
-    .execute(conn)?;
-    Ok(conn.last_insert_rowid())
 }
 
 /// True if some annotation already has this UUID.
@@ -75,9 +29,28 @@ pub fn uuid_taken(conn: &Connection, annotation_uuid: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use crate::service::annotation::{
-        AnnotationDelete, AnnotationGet, AnnotationList, AnnotationUpdate,
+        AnnotationCreate, AnnotationDelete, AnnotationGet, AnnotationList, AnnotationUpdate,
     };
+    use crate::storage::db::Now;
     use crate::storage::query::DbCommand;
+
+    fn create_annotation(
+        conn: &Connection,
+        source_fk: i64,
+        project_id: Option<i64>,
+        comment: &str,
+        uuid: &str,
+    ) -> Result<i64> {
+        let new = AnnotationCreate {
+            source_fk,
+            project_id,
+            anchor: ANCHOR.into(),
+            comment: comment.into(),
+            uuid: Some(uuid.into()),
+            ..Default::default()
+        };
+        Ok(new.row(conn)?.unwrap().annotation_id)
+    }
 
     fn list_all_annotations(conn: &Connection) -> Result<Vec<AnnotationDetails>> {
         AnnotationList {
@@ -132,7 +105,7 @@ mod tests {
         init_db(&conn).unwrap();
         let (src, proj) = seed(&conn);
 
-        let id = create_annotation(&conn, src, Some(proj), ANCHOR, "first", None).unwrap();
+        let id = create_annotation(&conn, src, Some(proj), "first", "u1").unwrap();
         let got = get_annotation(&conn, id).unwrap().unwrap();
         assert_eq!(got.anchor, ANCHOR);
         assert_eq!(got.comment, "first");
@@ -161,9 +134,9 @@ mod tests {
         let (src, proj) = seed(&conn);
 
         // library (no project) + project-scoped, same paper.
-        create_annotation(&conn, src, None, ANCHOR, "lib", None).unwrap();
-        create_annotation(&conn, src, Some(proj), ANCHOR, "proj", None).unwrap();
-        create_annotation(&conn, 2, Some(proj), ANCHOR, "other", None).unwrap();
+        create_annotation(&conn, src, None, "lib", "u2").unwrap();
+        create_annotation(&conn, src, Some(proj), "proj", "u3").unwrap();
+        create_annotation(&conn, 2, Some(proj), "other", "u4").unwrap();
 
         let lib = AnnotationsOfProject { project_fk: None }
             .rows(&conn)
@@ -187,7 +160,7 @@ mod tests {
         let conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();
         let (src, _) = seed(&conn);
-        create_annotation(&conn, src, None, ANCHOR, "c", None).unwrap();
+        create_annotation(&conn, src, None, "c", "u5").unwrap();
         // Deleting the paper root cascades its annotations (FK ON DELETE CASCADE).
         conn.execute("DELETE FROM PAPER_ROOTS WHERE SOURCE_FK = ?1", [src])
             .unwrap();
@@ -202,14 +175,11 @@ mod tests {
 
         // A supplied uuid round-trips.
         let fixed_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
-        let id =
-            create_annotation(&conn, src, Some(proj), ANCHOR, "test", Some(fixed_uuid)).unwrap();
+        let id = create_annotation(&conn, src, Some(proj), "test", fixed_uuid).unwrap();
         let got = get_annotation(&conn, id).unwrap().unwrap();
         assert_eq!(got.uuid, fixed_uuid);
 
         // Duplicate uuid trips the UNIQUE index.
-        assert!(
-            create_annotation(&conn, src, Some(proj), ANCHOR, "dup", Some(fixed_uuid)).is_err()
-        );
+        assert!(create_annotation(&conn, src, Some(proj), "dup", fixed_uuid).is_err());
     }
 }

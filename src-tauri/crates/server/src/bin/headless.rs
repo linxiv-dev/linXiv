@@ -1398,7 +1398,7 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
-    /// `validate_backup_source` runs before any `with_conn`, so junk is a 400
+    /// `validate_backup_source` runs before any `db.with`, so junk is a 400
     /// and the live library still has its paper — in either mode, so a junk
     /// "replace" never reaches `restore_in_place`.
     #[tokio::test]

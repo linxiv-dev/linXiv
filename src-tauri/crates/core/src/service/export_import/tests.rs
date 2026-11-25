@@ -6,7 +6,7 @@ use super::export::build_manifest;
 use super::import::{commit_from_manifest, import_pdfs, preview_from_manifest};
 use super::*;
 use crate::error::CoreError;
-use crate::models::{AnnotationIn, NoteIn, PaperMetadata, ProjectIn, Status};
+use crate::models::{PaperMetadata, ProjectIn, Status};
 use crate::service::{annotation, note, paper, project};
 use crate::storage::query::DbCommand;
 use crate::test_support::db;
@@ -163,12 +163,12 @@ fn build_and_commit_round_trip_annotations() {
     .unwrap();
     annotation::create(
         &conn,
-        &AnnotationIn {
+        &annotation::AnnotationCreate {
             source_fk: fk1,
             anchor: ANCHOR.into(),
             comment: "hi".into(),
-            project_fk: Some(pid),
-            uuid: None,
+            project_id: Some(pid),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -236,13 +236,13 @@ fn build_manifest_round_trips_project_papers_notes_and_pdfs() {
     .paper_id;
     note::create(
         &conn,
-        &NoteIn {
+        &note::NoteCreate {
             source_fk: fk1,
             title: "n".into(),
             content: "body".into(),
-            paper_id: Some(pid_v1),
-            project_fk: Some(pid),
-            uuid: None,
+            paper_id_fk: Some(pid_v1),
+            project_id: Some(pid),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -476,13 +476,11 @@ fn commit_rolls_back_project_when_a_paper_cannot_be_linked() {
     assert!(matches!(err, CoreError::ProjectImport(_)));
 
     // The project must NOT survive as active — it was trashed.
-    let active = project::get_many(
-        &conn,
-        &project::Projects {
-            status: Some(Status::Active),
-            ..Default::default()
-        },
-    )
+    let active = project::Projects {
+        status: Some(Status::Active),
+        ..Default::default()
+    }
+    .rows(&conn)
     .unwrap();
     assert!(
         active.iter().all(|p| p.name != "Doomed"),
@@ -591,13 +589,13 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
     .paper_id;
     note::create(
         &conn,
-        &NoteIn {
+        &note::NoteCreate {
             source_fk: fk1,
             title: "n".into(),
             content: "body".into(),
-            paper_id: Some(pv1),
-            project_fk: Some(pid),
-            uuid: None,
+            paper_id_fk: Some(pv1),
+            project_id: Some(pid),
+            ..Default::default()
         },
     )
     .unwrap();

@@ -11,6 +11,7 @@ use linxiv_core::models::Status;
 pub use linxiv_core::service::history::journal_dir;
 use linxiv_core::service::history::{build_library_snapshot, project_doc_id};
 use linxiv_core::service::project as project_svc;
+use linxiv_core::storage::query::DbCommand;
 use linxiv_share::{build_project_snapshot, save, save_as, SharedProject};
 
 use crate::state::AppState;
@@ -104,10 +105,7 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
         Some(a) => save_as(dir, sp, a),
         None => save(dir, sp),
     };
-    let projects = match state
-        .db
-        .with(|c| project_svc::get_many(c, &project_svc::Projects::default()))
-    {
+    let projects = match state.db.with(|c| project_svc::Projects::default().rows(c)) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("journal: project list: {e}");
@@ -115,7 +113,7 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
         }
     };
     for p in projects.iter().filter(|p| p.status != Status::Deleted) {
-        let Some(fk) = p.id else { continue };
+        let fk = p.id;
         let res = state.db.with(|c| {
             build_project_snapshot(c, fk, project_doc_id(fk)).and_then(|sp| persist(&sp))
         });
@@ -126,7 +124,7 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
     // Purge docs whose project row no longer exists at all: SQLite reuses
     // PROJECT_FK rowids after a hard delete, and a reused fk must not inherit
     // the purged project's history. Trashed projects keep their docs.
-    let live: std::collections::HashSet<i64> = projects.iter().filter_map(|p| p.id).collect();
+    let live: std::collections::HashSet<i64> = projects.iter().map(|p| p.id).collect();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name();
@@ -153,10 +151,10 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use linxiv_core::models::{NoteIn, PaperIn, ProjectIn};
+    use linxiv_core::models::{PaperIn, ProjectIn};
     use linxiv_core::service::history::{restore_library, restore_project, LIBRARY_DOC};
     use linxiv_core::service::{note as note_svc, paper as paper_svc};
-    use linxiv_core::storage::{self, query::DbCommand};
+    use linxiv_core::storage::{self, query::DbStatement};
     use linxiv_share::doc_history;
     use tempfile::TempDir;
 
@@ -194,13 +192,12 @@ mod tests {
         .unwrap();
         note_svc::create(
             &conn,
-            &NoteIn {
+            &note_svc::NoteCreate {
                 source_fk: fk1,
                 title: "seed note".into(),
                 content: "body".into(),
-                paper_id: None,
-                project_fk: Some(pid),
-                uuid: None,
+                project_id: Some(pid),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -225,13 +222,12 @@ mod tests {
             let fk2 = paper_svc::ensure_paper_root(c, "arxiv:2").unwrap();
             note_svc::create(
                 c,
-                &NoteIn {
+                &note_svc::NoteCreate {
                     source_fk: fk2,
                     title: "later note".into(),
                     content: "x".into(),
-                    paper_id: None,
-                    project_fk: Some(pid),
-                    uuid: None,
+                    project_id: Some(pid),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -244,15 +240,13 @@ mod tests {
             .into_iter()
             .find(|n| n.title == "seed note")
             .unwrap();
-            note_svc::update(
-                c,
-                &linxiv_core::service::note::NoteUpdate {
-                    now: linxiv_core::storage::db::Now,
-                    note_id: seed_note.note_id,
-                    title: None,
-                    content: Some("edited later".into()),
-                },
-            )
+            note_svc::NoteUpdate {
+                now: linxiv_core::storage::db::Now,
+                note_id: seed_note.note_id,
+                title: None,
+                content: Some("edited later".into()),
+            }
+            .row(c)
             .unwrap();
         });
         write_all(&state, dir.path());

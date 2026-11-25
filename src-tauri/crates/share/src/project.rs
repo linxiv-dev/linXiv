@@ -148,7 +148,7 @@ mod tests {
         load, save, snapshot_at, AutoCommit, RemovalOutcome, SharedNote, SharedPaper,
     };
     use chrono::NaiveDate;
-    use linxiv_core::models::{AnnotationIn, NoteIn, PaperIn};
+    use linxiv_core::models::PaperIn;
     use linxiv_core::service::{
         annotation as annotation_svc, note as note_svc, paper as paper_svc,
     };
@@ -205,50 +205,47 @@ mod tests {
 
         note_svc::create(
             &conn,
-            &NoteIn {
+            &note_svc::NoteCreate {
                 source_fk: fk1,
                 title: "note A".into(),
                 content: "body A".into(),
-                paper_id: None,
-                project_fk: Some(project_id),
-                uuid: None,
+                project_id: Some(project_id),
+                ..Default::default()
             },
         )
         .unwrap();
         note_svc::create(
             &conn,
-            &NoteIn {
+            &note_svc::NoteCreate {
                 source_fk: fk2,
                 title: "note B".into(),
                 content: "body B".into(),
-                paper_id: None,
-                project_fk: Some(project_id),
-                uuid: None,
+                project_id: Some(project_id),
+                ..Default::default()
             },
         )
         .unwrap();
         // Library note (no project) — must be excluded from the snapshot.
         note_svc::create(
             &conn,
-            &NoteIn {
+            &note_svc::NoteCreate {
                 source_fk: fk1,
                 title: "lib".into(),
                 content: "library".into(),
-                paper_id: None,
-                project_fk: None,
-                uuid: None,
+                project_id: None,
+                ..Default::default()
             },
         )
         .unwrap();
         // One project-scoped annotation that the snapshot must carry.
         annotation_svc::create(
             &conn,
-            &AnnotationIn {
+            &annotation_svc::AnnotationCreate {
                 source_fk: fk1,
                 anchor: ANCHOR.into(),
                 comment: "highlight".into(),
-                project_fk: Some(project_id),
-                uuid: None,
+                project_id: Some(project_id),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -503,13 +500,12 @@ mod tests {
         let fk2 = paper_svc::ensure_paper_root(&mut conn, "arxiv:2").unwrap();
         let local_note = note_svc::create(
             &conn,
-            &NoteIn {
+            &note_svc::NoteCreate {
                 source_fk: fk2,
                 title: "local only".into(),
                 content: "kept".into(),
-                paper_id: None,
-                project_fk: Some(pid),
-                uuid: None,
+                project_id: Some(pid),
+                ..Default::default()
             },
         )
         .unwrap();

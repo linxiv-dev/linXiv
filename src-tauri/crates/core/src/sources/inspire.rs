@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use junc_opt::GET;
+use junc_opt::{Fields, GET};
 use serde::Deserialize;
 
 use super::http::{self, ApiCommand};
@@ -14,10 +14,6 @@ use crate::models::{
 };
 
 const ID_PREFIX: &str = "inspire:";
-
-/// The metadata `parse` reads; a whole record can run to megabytes.
-const FIELDS: &str = "control_number,titles.title,authors.full_name,authors.ids,abstracts.value,\
-    dois.value,primary_arxiv_category,inspire_categories.term,earliest_date,publication_info";
 
 #[linkme::distributed_slice(SOURCES)]
 static INSPIRE: Source = Source {
@@ -82,7 +78,7 @@ const SORTS: &[Sort] = &[
 struct Literature<'a> {
     q: &'a str,
     size: u32,
-    fields: &'static str,
+    fields: String,
     sort: Option<&'a str>,
 }
 
@@ -101,27 +97,42 @@ struct Hit {
     metadata: Record,
 }
 
-#[derive(Deserialize, Default)]
+/// Selected by name in each request; a whole record can run to megabytes.
+#[derive(Deserialize, Default, Fields)]
 #[serde(default)]
 struct Record {
     control_number: Lenient<i64>,
-    titles: Each<Text>,
+    #[nested]
+    titles: Each<Title>,
+    #[nested]
     authors: Each<Author>,
+    #[nested]
     abstracts: Each<Text>,
+    #[nested]
     dois: Each<Text>,
     primary_arxiv_category: Each<String>,
-    inspire_categories: Each<Text>,
+    #[nested]
+    inspire_categories: Each<Term>,
     earliest_date: Lenient<String>,
     publication_info: Each<Publication>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Fields)]
+struct Title {
+    title: String,
+}
+
+#[derive(Deserialize, Fields)]
 struct Text {
-    #[serde(alias = "title", alias = "term")]
     value: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Fields)]
+struct Term {
+    term: String,
+}
+
+#[derive(Deserialize, Fields)]
 struct Author {
     full_name: String,
     #[serde(default)]
@@ -149,7 +160,7 @@ async fn query(q: &str, size: u32, sort: &str, cx: &Ctx) -> Result<Vec<PaperMeta
     let request = Literature {
         q,
         size,
-        fields: FIELDS,
+        fields: Record::paths().join(","),
         sort: Some(sort).filter(|s| !s.is_empty()),
     };
     Ok(http::fetch(&request, cx, "INSPIRE").await?.papers())
@@ -167,7 +178,7 @@ impl Record {
     /// `None` without an id or a title.
     fn paper(&self) -> Option<PaperMetadata> {
         let id = (*self.control_number)?;
-        let title = strip_tags(&self.titles.first()?.value);
+        let title = strip_tags(&self.titles.first()?.title);
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
         let summary = strip_tags(self.abstracts.first().map_or("", |a| &a.value));
         let (authors, orcids) = self
@@ -175,7 +186,7 @@ impl Record {
             .each()
             .map(|a| (given_first(&a.full_name), a.orcid()))
             .unzip();
-        let term = || self.inspire_categories.first().map(|c| c.value.clone());
+        let term = || self.inspire_categories.first().map(|c| c.term.clone());
         let published = self.earliest_date.as_deref().and_then(parse_partial_date);
         Some(PaperMetadata {
             category: self.primary_arxiv_category.first().cloned().or_else(term),
@@ -247,6 +258,16 @@ mod tests {
         assert_eq!(m.doi.as_deref(), Some("10.1000/three"));
         assert_eq!(m.category.as_deref(), Some("hep-th"));
         assert_eq!(m.journal_ref.as_deref(), Some("J.Test 7 (2013) 12"));
+    }
+
+    #[test]
+    fn the_request_selects_what_is_read() {
+        assert_eq!(
+            Record::paths().join(","),
+            "control_number,titles.title,authors.full_name,authors.ids,abstracts.value,\
+             dois.value,primary_arxiv_category,inspire_categories.term,earliest_date,\
+             publication_info"
+        );
     }
 
     #[test]

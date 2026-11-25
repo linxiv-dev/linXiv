@@ -67,9 +67,14 @@ fn seed_two_authors_with_papers(conn: &mut Connection) -> (i64, i64, i64, i64) {
     let author = |c: &mut Connection| svc_author::create(c, "Bob Stone", None, None, None).unwrap();
     let canonical = author(conn);
     let dup = author(conn);
-    linxiv_core::storage::queries::author::link_author_to_paper(conn, canonical, pid1, Some(0))
-        .unwrap();
-    linxiv_core::storage::queries::author::link_author_to_paper(conn, dup, pid2, Some(0)).unwrap();
+    for (author_id, paper_id) in [(canonical, pid1), (dup, pid2)] {
+        let link = linxiv_core::service::author::AuthorLinkPaper {
+            author_id,
+            paper_id,
+            author_index: Some(0),
+        };
+        linxiv_core::storage::query::DbStatement::execute(&link, conn).unwrap();
+    }
     (canonical, dup, pid1, pid2)
 }
 

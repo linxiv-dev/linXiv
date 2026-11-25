@@ -14,15 +14,6 @@ use super::fts::refresh_fts;
 
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
-#[columns("SOURCE_FK", "SOURCE_ID")]
-#[row((i64, String))]
-#[filter("SOURCE_FK IN (SELECT value FROM json_each(:source_fks))")]
-struct IdsOfRoots {
-    source_fks: String,
-}
-
-#[derive(Select)]
-#[table("PAPER_ROOTS")]
 #[columns("SOURCE_ID", "SOURCE_FK")]
 #[row((String, i64))]
 #[filter("SOURCE_ID IN (SELECT value FROM json_each(:source_ids))")]
@@ -117,21 +108,8 @@ pub fn get_source_id(conn: &Connection, source_fk: i64) -> Result<Option<String>
     RootByFk { source_fk }.scalar(conn)
 }
 
-/// SOURCE_FK → SOURCE_ID map for a set of fks; nonexistent fks are simply
-/// absent. The batched sibling of `get_source_id` for callers that resolve
-/// many rows (e.g. share snapshots).
-pub fn source_ids_by_fk(
-    conn: &Connection,
-    source_fks: &[i64],
-) -> Result<std::collections::HashMap<i64, String>> {
-    let source_fks = list_to_sql(source_fks);
-    Ok(IdsOfRoots { source_fks }.rows(conn)?.into_iter().collect())
-}
-
 /// SOURCE_ID → SOURCE_FK map for a set of ids; unknown ids are simply absent.
-/// The inverse of [`source_ids_by_fk`], for callers resolving many ids at once
-/// (e.g. bulk project membership ops). No status filter,
-/// matching `get_paper_root`: trashed papers resolve.
+/// No status filter, matching `get_paper_root`: trashed papers resolve.
 pub fn source_fks_by_id(
     conn: &Connection,
     source_ids: &[&str],
@@ -191,15 +169,12 @@ mod tests {
             Some("arxiv:v")
         );
         assert_eq!(get_source_id(&conn, 999_999).unwrap(), None);
-        let by_fk = source_ids_by_fk(&conn, &[fk, 999_999]).unwrap();
-        assert_eq!(by_fk.get(&fk).map(String::as_str), Some("arxiv:v"));
-        assert!(!by_fk.contains_key(&999_999));
         let by_id = source_fks_by_id(&conn, &["arxiv:v", "ghost"]).unwrap();
         assert_eq!(by_id.get("arxiv:v"), Some(&fk));
         assert!(!by_id.contains_key("ghost"));
         assert!(source_fks_by_id(&conn, &[]).unwrap().is_empty());
 
-        let versions = get_all_versions(&conn, "arxiv:v").unwrap();
+        let versions = crate::test_support::get_all_versions(&conn, "arxiv:v").unwrap();
         assert_eq!(
             versions.iter().map(|p| p.version).collect::<Vec<_>>(),
             vec![1, 2]
