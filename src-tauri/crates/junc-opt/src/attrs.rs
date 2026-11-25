@@ -6,7 +6,7 @@ use syn::{
 // What every `#[serde(...)]` among `attrs` lists.
 pub(crate) fn serde_metas(attrs: &[syn::Attribute]) -> Result<Vec<syn::Meta>> {
     let mut metas = Vec::new();
-    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+    for attr in attrs_named(attrs, "serde") {
         metas.extend(attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)?);
     }
     Ok(metas)
@@ -101,19 +101,34 @@ fn innermost(mut ty: &Type) -> &Type {
 // the column a field is about: `#[column("roles.name")]`, or its own name
 pub(crate) fn column_name(field: &Field) -> Result<LitStr> {
     let ident = field.ident.as_ref().unwrap();
-    match field.attrs.iter().find(|a| a.path().is_ident("column")) {
+    match find_attr(&field.attrs, "column") {
         Some(attr) => attr.parse_args(),
         None => Ok(LitStr::new(&ident.to_string(), ident.span())),
     }
 }
 
+// every `#[name]`
+pub(crate) fn attrs_named<'a>(
+    attrs: &'a [syn::Attribute],
+    name: &'a str,
+) -> impl Iterator<Item = &'a syn::Attribute> {
+    attrs.iter().filter(move |a| a.path().is_ident(name))
+}
+
+pub(crate) fn find_attr<'a>(
+    attrs: &'a [syn::Attribute],
+    name: &'a str,
+) -> Option<&'a syn::Attribute> {
+    attrs_named(attrs, name).next()
+}
+
 pub(crate) fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
-    attrs.iter().any(|a| a.path().is_ident(name))
+    find_attr(attrs, name).is_some()
 }
 
 // a compile error at `#[name]`, if it is there
 pub(crate) fn refuse_attr(attrs: &[syn::Attribute], name: &str, why: &str) -> Result<()> {
-    match attrs.iter().find(|a| a.path().is_ident(name)) {
+    match find_attr(attrs, name) {
         Some(attr) => Err(syn::Error::new_spanned(attr, format!("#[{name}] {why}"))),
         None => Ok(()),
     }
@@ -147,7 +162,7 @@ pub(crate) fn is_type(ty: &Type, name: &str) -> bool {
 
 // reads `#[name("a", "b", ...)]` from the struct, if it is there
 pub(crate) fn string_list_attr(input: &DeriveInput, name: &str) -> Result<Option<Vec<LitStr>>> {
-    let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident(name)) else {
+    let Some(attr) = find_attr(&input.attrs, name) else {
         return Ok(None);
     };
     let list = attr.parse_args_with(Punctuated::<LitStr, Token![,]>::parse_terminated)?;
@@ -156,10 +171,7 @@ pub(crate) fn string_list_attr(input: &DeriveInput, name: &str) -> Result<Option
 
 // reads the name out of `#[table("name")]` on the struct
 pub(crate) fn table_name(input: &DeriveInput) -> Result<LitStr> {
-    input
-        .attrs
-        .iter()
-        .find(|a| a.path().is_ident("table"))
+    find_attr(&input.attrs, "table")
         .ok_or_else(|| syn::Error::new_spanned(&input.ident, "missing #[table(\"name\")]"))?
         .parse_args()
 }

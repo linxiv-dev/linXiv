@@ -1,7 +1,9 @@
 use quote::quote;
 use syn::{DeriveInput, Field, LitStr, Token, parse::Result, punctuated::Punctuated};
 
-use crate::attrs::{has_attr, meta_text, named_fields, serde_flatten, serde_metas, wire_name};
+use crate::attrs::{
+    attrs_named, has_attr, meta_text, named_fields, serde_flatten, serde_metas, wire_name,
+};
 use crate::endpoint::Endpoint;
 
 // ---------------------------------------------------------------------------
@@ -271,7 +273,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     // field's serde attrs, so a path param never has to come from it.
     let body_idents: Vec<_> = body.iter().map(|f| f.ident.as_ref().unwrap()).collect();
     let body_defs = body.iter().map(|f| {
-        let serde = f.attrs.iter().filter(|a| a.path().is_ident("serde"));
+        let serde = attrs_named(&f.attrs, "serde");
         let (ident, ty) = (&f.ident, &f.ty);
         quote! { #(#serde)* #ident: #ty }
     });
@@ -283,10 +285,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         false => quote! { own },
     };
     // a row's are about what it returns
-    let container_serde = input
-        .attrs
-        .iter()
-        .filter(|a| !is_row && a.path().is_ident("serde"));
+    let container_serde = attrs_named(&input.attrs, "serde").filter(|_| !is_row);
     Ok(quote! {
         const _: () = {
             #[allow(dead_code)]
@@ -385,24 +384,12 @@ fn json_keys(input: &DeriveInput, field: &syn::Ident) -> Result<Vec<String>> {
 
 // The struct's doc comment, lines joined by spaces.
 fn doc_text(input: &DeriveInput) -> String {
-    let lines: Vec<String> = input
-        .attrs
-        .iter()
-        .filter(|a| a.path().is_ident("doc"))
-        .filter_map(|a| match &a.meta {
-            syn::Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    }),
-                ..
-            }) => Some(s.value().trim().to_string()),
-            _ => None,
-        })
+    let lines = attrs_named(&input.attrs, "doc").filter_map(|a| meta_text(&a.meta));
+    let lines = lines.map(|l| l.trim().to_string());
+    lines
         .filter(|l| !l.is_empty())
-        .collect();
-    lines.join(" ")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // The naming rule, written once:

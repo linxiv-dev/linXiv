@@ -1,7 +1,7 @@
 use quote::quote;
 use syn::{DeriveInput, Field, LitStr, Token, parse::Result};
 
-use crate::attrs::{is_type, is_vec, named_fields, refuse_attr, serde_metas, wire_name};
+use crate::attrs::{find_attr, is_type, is_vec, named_fields, refuse_attr, serde_metas, wire_name};
 use crate::op::OpArg;
 
 // ---------------------------------------------------------------------------
@@ -17,16 +17,9 @@ use crate::op::OpArg;
 // header), an `Option` that is `None` has none.
 // ---------------------------------------------------------------------------
 
-// Which HTTP method a derive stands for. GET puts the fields in the URL,
-// POST puts them in the body.
-pub(crate) enum Method {
-    Get,
-    Post,
-}
-
-// Shared by both derives. Unlike an attribute macro, a derive can't change the
+// Shared by both derives: a GET puts the fields in the URL, a POST in the body. Unlike an attribute macro, a derive can't change the
 // struct it's attached to: whatever it returns is added *next to* the struct.
-pub(crate) fn derive_api(input: &DeriveInput, method: Method) -> Result<proc_macro2::TokenStream> {
+pub(crate) fn derive_api(input: &DeriveInput, method: &str) -> Result<proc_macro2::TokenStream> {
     let name = &input.ident;
 
     // `#[endpoint("/users/{id}")]`, optionally with the method spelled out
@@ -44,16 +37,12 @@ pub(crate) fn derive_api(input: &DeriveInput, method: Method) -> Result<proc_mac
             }
         }
     }
-    let derived = match method {
-        Method::Get => "GET",
-        Method::Post => "POST",
-    };
     if let Some(m) = &endpoint.method
-        && m != derived
+        && m != method
     {
         return Err(syn::Error::new_spanned(
             m,
-            format!("this is a {derived} derive"),
+            format!("this is a {method} derive"),
         ));
     }
     let fields = named_fields(input)?;
@@ -80,7 +69,7 @@ pub(crate) fn derive_api(input: &DeriveInput, method: Method) -> Result<proc_mac
     let (mut pairs, mut headers) = (Vec::new(), Vec::new());
     for field in &fields {
         let in_path = path_fields.iter().any(|p| p.ident == field.ident);
-        let header = field.attrs.iter().find(|a| a.path().is_ident("header"));
+        let header = find_attr(&field.attrs, "header");
         for meta in serde_metas(&field.attrs)? {
             if !meta.path().is_ident("rename") || in_path || header.is_some() {
                 return Err(syn::Error::new_spanned(
@@ -125,8 +114,7 @@ pub(crate) fn derive_api(input: &DeriveInput, method: Method) -> Result<proc_mac
 
     let joint = if path.contains('?') { "&" } else { "?" };
     let body = match method {
-        Method::Get => quote! {
-            fn method(&self) -> &'static str { "GET" }
+        "GET" => quote! {
             fn url(&self) -> String {
                 let params = #params;
                 let joint = if params.is_empty() { "" } else { #joint };
@@ -134,8 +122,7 @@ pub(crate) fn derive_api(input: &DeriveInput, method: Method) -> Result<proc_mac
             }
             fn body(&self) -> Option<String> { None }
         },
-        Method::Post => quote! {
-            fn method(&self) -> &'static str { "POST" }
+        _ => quote! {
             fn url(&self) -> String { #url }
             fn body(&self) -> Option<String> { Some(#params) }
         },
@@ -160,6 +147,7 @@ pub(crate) fn derive_api(input: &DeriveInput, method: Method) -> Result<proc_mac
             }
             impl #generics ApiCommand for #name #ty_generics #bounds {
                 type Reply = #reply;
+                fn method(&self) -> &'static str { #method }
                 #body
                 fn headers(&self) -> Vec<(&'static str, String)> {
                     #[allow(unused_mut)]
@@ -235,10 +223,7 @@ impl syn::parse::Parse for Endpoint {
 
 impl Endpoint {
     pub(crate) fn find(input: &DeriveInput, attr: &str) -> Result<Endpoint> {
-        input
-            .attrs
-            .iter()
-            .find(|a| a.path().is_ident(attr))
+        find_attr(&input.attrs, attr)
             .ok_or_else(|| {
                 syn::Error::new_spanned(&input.ident, format!("missing #[{attr}(\"/path\")]"))
             })?
@@ -305,7 +290,7 @@ mod request_tests {
             ),
         ];
         for (input, expected) in refused {
-            let err = derive_api(&input, Method::Get).unwrap_err().to_string();
+            let err = derive_api(&input, "GET").unwrap_err().to_string();
             assert!(err.contains(expected), "{err:?} lacks {expected:?}");
         }
     }
