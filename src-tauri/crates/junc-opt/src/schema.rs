@@ -689,6 +689,24 @@ mod schema_tests {
             message.contains("`roles` has no column `title`"),
             "{message}"
         );
+
+        // by #[first_of]: in the statement's table, and in the one looked in
+        let message = select_error(parse_quote! {
+            #[table("roles")]
+            struct Of { #[first_of("users.name")] email: Vec<String> }
+        });
+        assert!(
+            message.contains("`roles` has no column `email`"),
+            "{message}"
+        );
+        let message = select_error(parse_quote! {
+            #[table("users")]
+            struct Of { #[first_of("roles.name")] email: Vec<String> }
+        });
+        assert!(
+            message.contains("`roles` has no column `email`"),
+            "{message}"
+        );
     }
 
     #[test]

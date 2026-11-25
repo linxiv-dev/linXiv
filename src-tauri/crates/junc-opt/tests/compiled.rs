@@ -44,19 +44,6 @@ struct NewOwner<'a> {
 }
 
 // field names match columns whatever their case
-// Vec binds through a hook, not as a Vec
-#[derive(Insert)]
-#[schema("tests/schema_dir")]
-#[table("owners")]
-struct JoinedOwner {
-    #[to_sql(joined)]
-    name: Vec<String>,
-}
-
-fn joined(words: &[String]) -> String {
-    words.join(" ")
-}
-
 #[derive(Insert)]
 #[schema("tests/schema_dir")]
 #[table("items")]
@@ -246,6 +233,15 @@ struct Filed<'a> {
     by: i64,
 }
 
+#[derive(Select)]
+#[schema("tests/schema_dir")]
+#[table("owners")]
+#[columns("name")]
+#[filter("CAST(name AS BLOB) = :bytes")]
+struct Spelled<'a> {
+    bytes: &'a [u8],
+}
+
 // items with one of the labels, and the owner of the first of `beside` there is
 #[derive(Select)]
 #[schema("tests/schema_dir")]
@@ -374,15 +370,11 @@ fn compiled_statements_run() {
 }
 
 #[test]
-fn a_field_binds_what_its_hook_gives() {
-    let db = seeded();
-    let name = vec!["Ada".to_string(), "Lovelace".to_string()];
-    let owner = JoinedOwner { name };
-    let params = rusqlite::params_from_iter(owner.params());
-    db.execute(JoinedOwner::SQL, params).unwrap();
-    let last = "SELECT name FROM owners ORDER BY id DESC";
-    let stored: String = db.query_row(last, [], |r| r.get(0)).unwrap();
-    assert_eq!(stored, "Ada Lovelace");
+fn bytes_are_a_blob() {
+    let found = rows(&seeded(), &Spelled { bytes: b"Ada" }, |r| {
+        r.get::<_, String>(0)
+    });
+    assert_eq!(found, ["Ada"]);
 }
 
 #[test]

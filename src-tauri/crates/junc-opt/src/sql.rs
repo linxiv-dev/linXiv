@@ -108,7 +108,7 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     let fields = named_fields(input)?.into_iter();
     let fields: Vec<_> = fields.filter(|f| !has_attr(&f.attrs, "skip")).collect();
     for field in &fields {
-        for word in ["nocase", "not", "to_sql"] {
+        for word in ["nocase", "not"] {
             refuse_attr(&field.attrs, word, compiled_only)?;
         }
     }
@@ -199,13 +199,17 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         for table in &tables[1..] {
             schema.column(table, &column_name(field)?)?;
         }
+        if varying.is_some() {
+            refuse_attr(&field.attrs, "first_of", "needs one #[table]")?;
+        }
         let column = schema.column(&table, &column_name(field)?)?;
-        column.check_type(&field.ty)?;
+        let equals = equals(&schema, &column, field, "?")?;
+        let first_of = has_attr(&field.attrs, "first_of");
         must_be_public(&column, "filter on")?;
         let expr = column.tokens();
 
         let fuzzy = field.attrs.iter().any(|a| a.path().is_ident("like"));
-        let list = is_vec(&field.ty);
+        let list = is_vec(&field.ty) && !first_of;
         if fuzzy && list {
             return Err(syn::Error::new_spanned(
                 field,
@@ -262,12 +266,15 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
                     true => quote! { value },
                     false => quote! { self.#ident },
                 };
-                quote! {
-                    query.and_where(::sea_query::ExprTrait::eq(
-                        ::sea_query::Expr::col(#expr),
-                        #value.clone(),
-                    ));
-                }
+                let condition = match first_of {
+                    true => quote! {
+                        ::sea_query::Expr::cust_with_values(#equals, [#value.clone()])
+                    },
+                    false => quote! {
+                        ::sea_query::ExprTrait::eq(::sea_query::Expr::col(#expr), #value.clone())
+                    },
+                };
+                quote! { query.and_where(#condition); }
             })
         };
         filters.push(Filter {
@@ -662,38 +669,45 @@ impl Written {
     }
 }
 
-// the `#[filter]`s and `#[first_of]`s
+// the `#[filter]`s
 pub(crate) fn predicates(input: &DeriveInput, fields: &[&Field]) -> Result<Vec<Written>> {
     let attrs = input.attrs.iter().filter(|a| a.path().is_ident("filter"));
-    let mut found = attrs
+    attrs
         .map(|attr| Written::parse(&attr.parse_args()?, fields))
-        .collect::<Result<Vec<_>>>()?;
-    for (index, field) in fields.iter().enumerate() {
-        let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident("first_of")) else {
-            continue;
-        };
-        let at: LitStr = attr.parse_args()?;
-        let at = at.value();
-        let (table, key) = at.split_once('.').unwrap_or_default();
-        let (table, key, column) = (quote_ident(table), quote_ident(key), column_name(field)?);
-        let column = quote_ident(&column.value());
-        found.push(Written {
-            parts: vec![
-                format!("{column} = (SELECT r.{column} FROM json_each("),
-                format!(") c JOIN {table} r ON r.{key} = c.value ORDER BY c.key LIMIT 1)"),
-            ],
-            fields: vec![index],
-        });
-    }
-    Ok(found)
+        .collect()
 }
 
-// `column = ?1`, or for a list that it is one of its values
-pub(crate) fn equals(column: &ColumnRef, field: &Field, mark: &str) -> String {
-    match is_vec(&field.ty) {
-        true => format!("{} IN (SELECT value FROM json_each({mark}))", column.sql()),
-        false => format!("{} = {mark}", column.sql()),
-    }
+// `column = ?1`; for a list that it is one of its values, by #[first_of] what the
+// first value's row has
+pub(crate) fn equals(
+    schema: &Schema,
+    column: &ColumnRef,
+    field: &Field,
+    mark: &str,
+) -> Result<String> {
+    let sql = column.sql();
+    let Some(attr) = field.attrs.iter().find(|a| a.path().is_ident("first_of")) else {
+        column.check_type(&field.ty)?;
+        return Ok(match is_vec(&field.ty) {
+            true => format!("{sql} IN (SELECT value FROM json_each({mark}))"),
+            false => format!("{sql} = {mark}"),
+        });
+    };
+    let at: LitStr = attr.parse_args()?;
+    let key = schema.column(&column.table, &at)?;
+    key.check_type(&field.ty)?;
+    let found = LitStr::new(&column.column, at.span());
+    let (found, table) = (
+        schema.column(&key.table, &found)?.sql(),
+        quote_table(&key.table),
+    );
+    let rows = format!(
+        "json_each({mark}) c JOIN {table} ON {} = c.value",
+        key.sql()
+    );
+    Ok(format!(
+        "{sql} = (SELECT {found} FROM {rows} ORDER BY c.key LIMIT 1)"
+    ))
 }
 
 // the `#[set("column", "SQL")]`s or `#[with("name", "SQL")]`s
@@ -743,7 +757,7 @@ pub(crate) fn filters_column<'a>(
 ) -> bool {
     let attrs = &fields[index].attrs;
     if has_attr(attrs, "first_of") {
-        return false;
+        return true;
     }
     let used = ["limit", "offset", "order_by", "table"]
         .iter()
@@ -813,9 +827,6 @@ pub(crate) fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         for word in ["row", "set", "from", "filter", "or_ignore", "on_conflict"] {
             let why = "is for compiled statements; drop #[dynamic]";
             refuse_attr(&input.attrs, word, why)?;
-        }
-        for field in &fields {
-            refuse_attr(&field.attrs, "to_sql", "needs a compiled statement")?;
         }
     }
 
@@ -981,6 +992,9 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
             let why = "is for compiled statements; drop #[dynamic]";
             refuse_attr(&input.attrs, word, why)?;
         }
+        for field in &fields {
+            refuse_attr(&field.attrs, "first_of", "needs a compiled statement")?;
+        }
     }
 
     let mark = |index: usize| format!("?{}", index + 1);
@@ -997,7 +1011,8 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
     for (index, field) in fields.iter().enumerate() {
         let ident = field.ident.as_ref().unwrap();
         idents.push(ident);
-        let key = update && has_attr(&field.attrs, "key");
+        let first_of = has_attr(&field.attrs, "first_of");
+        let key = update && (has_attr(&field.attrs, "key") || first_of);
         let written = sets.iter().map(|(_, sql)| sql).chain(&predicates);
         if !key && !filters_column(&fields, index, written) {
             continue;
@@ -1007,7 +1022,7 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
             let why = format!("{column} is not a column of `{table}`");
             return Err(syn::Error::new_spanned(&column.at, why));
         }
-        column.check_type(&field.ty)?;
+        let equals = equals(&schema, &column, field, &mark(index))?;
         let alias = &column.column;
         let alias = quote! { ::sea_query::Alias::new(#alias) };
         if key || !update {
@@ -1015,7 +1030,7 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
                 let why = "can't be an Option: `= NULL` matches no row";
                 return Err(syn::Error::new_spanned(&field.ty, why));
             }
-            wheres.push(equals(&column, field, &mark(index)));
+            wheres.push(equals);
             steps.push(quote! {
                 let column = ::sea_query::Expr::col(#alias);
                 query.and_where(::sea_query::ExprTrait::eq(column, self.#ident.clone()));
