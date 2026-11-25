@@ -69,14 +69,14 @@ pub async fn read_bytes(body: Body, limit: usize) -> Result<Bytes, ApiError> {
 }
 
 /// The request as an `ApiRequest`; an unreadable body is a 413 or 400 [`ApiError`].
-pub async fn read_request(req: Request, limit: usize) -> Result<ApiRequest, ApiError> {
+pub async fn read_request(req: Request) -> Result<ApiRequest, ApiError> {
     let method = req.method().as_str().to_string();
     let path = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_default();
-    let bytes = read_bytes(req.into_body(), limit).await?;
+    let bytes = read_bytes(req.into_body(), MAX_BODY).await?;
     let body = if bytes.is_empty() {
         None
     } else {
@@ -102,29 +102,18 @@ mod tests {
 
     #[tokio::test]
     async fn reads_method_path_query_and_json() {
-        let r = read_request(post(r#"{"name":"P"}"#), MAX_BODY)
-            .await
-            .ok()
-            .unwrap();
+        let r = read_request(post(r#"{"name":"P"}"#)).await.ok().unwrap();
         assert_eq!(
             (r.method.as_str(), r.path.as_str()),
             ("POST", "/api/projects?x=1")
         );
         assert_eq!(r.body.unwrap()["name"], "P");
-        assert!(read_request(post(""), MAX_BODY)
-            .await
-            .ok()
-            .unwrap()
-            .body
-            .is_none());
+        assert!(read_request(post("")).await.ok().unwrap().body.is_none());
     }
 
     #[tokio::test]
     async fn malformed_json_is_400() {
-        let e = read_request(post(r#"{"name": "#), MAX_BODY)
-            .await
-            .err()
-            .unwrap();
+        let e = read_request(post(r#"{"name": "#)).await.err().unwrap();
         assert_eq!(e.status, 400);
         assert!(
             e.detail.starts_with("request body is not valid JSON"),
@@ -135,11 +124,12 @@ mod tests {
 
     #[tokio::test]
     async fn over_limit_is_413() {
-        let e = read_request(post("[1,2,3]"), 4).await.err().unwrap();
+        let body = |text: &'static str| read_bytes(Body::from(text), 4);
+        let e = body("[1,2,3]").await.unwrap_err();
         assert_eq!(
             (e.status, e.detail.as_str()),
             (413, "request body exceeds 4 bytes")
         );
-        assert!(read_request(post("[1]"), 4).await.is_ok());
+        assert!(body("[1]").await.is_ok());
     }
 }
