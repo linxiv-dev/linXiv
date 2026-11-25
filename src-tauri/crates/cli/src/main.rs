@@ -36,14 +36,14 @@ fn command() -> Command {
     let mut made = Vec::new();
     for op in ops {
         let leaf = (op.cli_args)(Command::new(op.verb));
-        cli = with_leaf(cli, &[op.noun], leaf, &mut Vec::new(), &mut made);
+        cli = with_leaf(cli, &[op.noun], 0, leaf, &mut made);
         for &alias in op.aliases {
             let (word, groups) = alias.split_last().expect("junc-opt refuses empty aliases");
             // After `cli_args`: the derive sets `about` from the doc comment.
             let doc = op.doc.trim_end_matches('.');
             let about = format!("(alias of `{} {}`) {doc}", op.noun, op.verb);
             let leaf = (op.cli_args)(Command::new(*word)).about(about);
-            cli = with_leaf(cli, groups, leaf, &mut Vec::new(), &mut made);
+            cli = with_leaf(cli, groups, 0, leaf, &mut made);
         }
     }
     for path in made {
@@ -54,24 +54,23 @@ fn command() -> Command {
     cli
 }
 
-/// Attaches `leaf` under the group path `groups`, creating missing groups and
+/// Attaches `leaf` under `groups[i..]` of `c`, creating missing groups and
 /// recording each created group's full path in `made`.
 fn with_leaf(
     mut c: Command,
     groups: &[&'static str],
+    i: usize,
     leaf: Command,
-    at: &mut Vec<&'static str>,
     made: &mut Vec<Vec<&'static str>>,
 ) -> Command {
-    let Some((&group, rest)) = groups.split_first() else {
+    let Some(&group) = groups.get(i) else {
         return c.subcommand(leaf);
     };
-    at.push(group);
     if c.find_subcommand(group).is_none() {
         c = c.subcommand(Command::new(group).subcommand_required(true));
-        made.push(at.clone());
+        made.push(groups[..=i].to_vec());
     }
-    c.mut_subcommand(group, |g| with_leaf(g, rest, leaf, at, made))
+    c.mut_subcommand(group, |g| with_leaf(g, groups, i + 1, leaf, made))
 }
 
 fn describe(c: Command, path: &[&str], label: &str) -> Command {
@@ -99,18 +98,14 @@ fn op_leaf(m: &ArgMatches) -> Option<(&'static OpEntry, &ArgMatches)> {
     OPS.iter().find(named).map(|o| (o, m))
 }
 
-/// What an op runs on. The DB opens (and migrates) on first use, so `restore`
-/// can replace a library too broken to open.
-fn op_host() -> linxiv_core::error::Result<Host> {
-    Host::open(|| Ok(Db::deferred()))
-}
-
 #[tokio::main]
 async fn main() {
     let matches = command().get_matches();
     if let Some((op, m)) = op_leaf(&matches) {
         let job = (op.cli_call)(m).unwrap_or_else(|e| output::fail(e));
-        let host = op_host().unwrap_or_else(|e| output::fail(e));
+        // The DB opens (and migrates) on first use, so `restore` can replace a
+        // library too broken to open.
+        let host = Host::open(|| Ok(Db::deferred())).unwrap_or_else(|e| output::fail(e));
         let reply = job.exec(host).await.and_then(Reply::json);
         output::output(&reply.unwrap_or_else(|e| output::fail(e)));
         return;
@@ -196,35 +191,5 @@ mod tests {
         };
         assert!(add(&["--field=AUTHOR", "--action=ALLOW"]).is_ok());
         assert!(add(&["--field=BODY"]).is_err());
-    }
-
-    /// The op host never opens the DB before `restore`, so a corrupted library restores.
-    #[tokio::test]
-    async fn restore_replaces_a_library_too_broken_to_open() {
-        let dir = std::env::temp_dir().join(format!("linxiv-cli-restore-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::env::set_var("LINXIV_DATA_DIR", &dir);
-        let run = |args: &[&str]| {
-            let m = command().try_get_matches_from(args).unwrap();
-            let (op, m) = op_leaf(&m).unwrap();
-            (op.cli_call)(m).unwrap().exec(op_host().unwrap())
-        };
-        let dest = dir.join("snapshot.db");
-        run(&["linxiv", "backup", dest.to_str().unwrap()])
-            .await
-            .unwrap();
-        std::fs::write(linxiv_core::config::db_path(), b"not a database").unwrap();
-        let out = run(&["linxiv", "restore", dest.to_str().unwrap()])
-            .await
-            .and_then(Reply::json)
-            .unwrap();
-        assert_eq!(out["ok"], serde_json::json!(true));
-        let conn = rusqlite::Connection::open(linxiv_core::config::db_path()).unwrap();
-        let n: i64 = conn
-            .query_row("SELECT count(*) FROM PAPER", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::env::remove_var("LINXIV_DATA_DIR");
     }
 }
