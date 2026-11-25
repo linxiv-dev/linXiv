@@ -128,15 +128,19 @@ pub struct SearchSaveState {
     #[column("SAVED_IDS_JSON")]
     pub saved_ids: Vec<String>,
     /// Sort preferences as a JSON object.
-    #[arg(long, value_parser = json_arg::<Map<String, Value>>)]
-    #[serde(default)]
+    #[arg(long, value_parser = |s: &str| json_arg(s).map(Value::Object))]
+    #[serde(default, deserialize_with = "object")]
+    #[schemars(with = "Option<Map<String, Value>>")]
+    #[ts(as = "Option<Map<String, Value>>")]
     #[column("SORT_JSON")]
-    #[to_sql(object_to_sql)]
-    pub sort_prefs: Option<Map<String, Value>>,
+    pub sort_prefs: Option<Value>,
 }
 
-fn object_to_sql(object: &Option<Map<String, Value>>) -> Option<String> {
-    object.clone().map(|o| Value::Object(o).to_string())
+fn object<'de, D>(de: D) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(de)?.map(Value::Object))
 }
 
 fn default_source() -> String {
@@ -263,7 +267,7 @@ mod tests {
 
         let again = SearchSaveState {
             source: "openalex".into(),
-            sort_prefs: json!({ "by": "date" }).as_object().cloned(),
+            sort_prefs: Some(json!({ "by": "date" })),
             ..Default::default()
         };
         again.execute(&conn).unwrap();

@@ -20,10 +20,9 @@ use crate::sql::{
 // order, and `params()` handing over the fields. `Row` is the type `#[row(T)]`
 // names; no value has it without one. SQLite itself checks the whole statement
 // against the schema before the code compiles. The crate using them needs a
-// `DbStatement` trait with that shape in scope. `#[to_sql(path)]` on a field of
-// a Select or Insert binds what `path(&field)` gives. A list without one is bound
-// as what the trait's `list(&[T])` gives, which must be a JSON list; what it is
-// compared with must be one of its values.
+// `DbStatement` trait with that shape in scope. A list is bound as what the trait's
+// `list(&[T])` gives, which must be a JSON list; what it is compared with must be
+// one of its values.
 //
 // Select's filters are all applied, every call; a `None` is bound as NULL. On a field:
 //   #[nocase]   compare text ignoring case (`COLLATE NOCASE`)
@@ -85,13 +84,13 @@ pub(crate) fn select_compiled(
             let why = "a list to filter by can't be an Option";
             return Err(syn::Error::new_spanned(field, why));
         }
-        if is_vec(&field.ty) {
+        if is_vec(&field.ty) || has_attr(&field.attrs, "first_of") {
             for word in ["nocase", "not"] {
                 refuse_attr(&field.attrs, word, "doesn't go with a list")?;
             }
         }
         let column = schema.column(&table, &column_name(field)?)?;
-        column.check_type(&field.ty)?;
+        let equals = equals(schema, &column, field, &mark(index))?;
         let nocase = has_attr(&field.attrs, "nocase");
         if nocase && column.affinity != Affinity::Text {
             return Err(syn::Error::new_spanned(
@@ -105,7 +104,7 @@ pub(crate) fn select_compiled(
         let collate = if nocase { " COLLATE NOCASE" } else { "" };
         let compared = match has_attr(&field.attrs, "not") {
             true => format!("{} IS NOT {}", column.sql(), mark(index)),
-            false => equals(&column, field, &mark(index)),
+            false => equals,
         };
         wheres.push(compared + collate);
         filters.push(column);
@@ -328,19 +327,15 @@ pub(crate) fn compiled(
             .filter(|f| fields.contains(&f.ident.as_ref().unwrap()))
             .map(|f| {
                 let ident = &f.ident;
-                match f.attrs.iter().find(|a| a.path().is_ident("to_sql")) {
-                    Some(hook) => {
-                        let hook: syn::Path = hook.parse_args()?;
-                        Ok(quote! { #hook(&self.#ident) })
-                    }
-                    None if is_vec(&f.ty) => Ok(quote! { Self::list(&self.#ident) }),
-                    None if is_optional_vec(&f.ty) => {
-                        Ok(quote! { self.#ident.as_ref().map(|list| Self::list(list)) })
-                    }
-                    None => Ok(quote! { &self.#ident }),
+                if is_vec(&f.ty) {
+                    quote! { Self::list(&self.#ident) }
+                } else if is_optional_vec(&f.ty) {
+                    quote! { self.#ident.as_ref().map(|list| Self::list(list)) }
+                } else {
+                    quote! { &self.#ident }
                 }
             })
-            .collect::<Result<Vec<_>>>()?,
+            .collect(),
     };
     Ok(quote! {
         #tracked

@@ -120,12 +120,17 @@ pub(crate) fn refuse_attr(attrs: &[syn::Attribute], name: &str, why: &str) -> Re
 }
 
 // A macro never sees real types, only how they are spelled. So "is this a
-// list?" is literally "is the type written `Vec<...>` or `&[...]`?".
+// list?" is literally "is the type written `Vec<...>` or `&[...]`?". One of bytes
+// is a BLOB.
 pub(crate) fn is_vec(ty: &Type) -> bool {
-    match ty {
-        Type::Reference(to) => matches!(*to.elem, Type::Slice(_)),
-        _ => is_type(ty, "Vec"),
-    }
+    let of = match ty {
+        Type::Reference(to) => match &*to.elem {
+            Type::Slice(list) => Some(&*list.elem),
+            _ => None,
+        },
+        _ => inner(ty).filter(|_| is_type(ty, "Vec")),
+    };
+    of.is_some_and(|of| !is_type(of, "u8"))
 }
 
 // `Option<Vec<...>>` or `Option<&[...]>`

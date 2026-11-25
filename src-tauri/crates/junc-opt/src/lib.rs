@@ -63,7 +63,7 @@ pub fn derive_fields(input: TokenStream) -> TokenStream {
     Select,
     attributes(
         schema, table, dynamic, public, join, columns, row, column, like, nocase, not, order_by,
-        group_by, filter, limit, offset, expr, from_sql, to_sql, skip, with, first_of
+        group_by, filter, limit, offset, expr, from_sql, skip, with, first_of
     )
 )]
 pub fn derive_select(input: TokenStream) -> TokenStream {
@@ -78,7 +78,6 @@ pub fn derive_select(input: TokenStream) -> TokenStream {
         dynamic,
         row,
         column,
-        to_sql,
         skip,
         set,
         from,
