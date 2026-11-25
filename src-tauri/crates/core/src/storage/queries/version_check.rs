@@ -1,6 +1,6 @@
 //! VERSION_CHECK queries — per-root version-poll bookkeeping (one row per
 //! PAPER_ROOTS root: LAST_CHECKED_AT + un-acknowledged NEW_VERSION flag). The
-//! poll pass itself lives in `service::version_monitor`; this module owns the SQL.
+//! poll pass, and the list and ack ops' statements, are in `service::version_monitor`.
 
 use junc_opt::{FromRow, Insert, Select};
 use rusqlite::Connection;
@@ -337,7 +337,7 @@ mod tests {
         )
         .unwrap();
 
-        let got = VersionNew { limit: 100 }.rows(&conn).unwrap();
+        let got = VersionNew {}.rows(&conn).unwrap();
         assert_eq!(
             got.iter().map(|n| n.source_id.as_str()).collect::<Vec<_>>(),
             vec!["arxiv:b", "arxiv:a"],
@@ -364,7 +364,7 @@ mod tests {
         record_check(&conn, fk, Some(2)).unwrap();
         assert!(ack(&conn, fk).unwrap());
         assert!(!ack(&conn, fk).unwrap(), "second ack is a no-op");
-        assert!(VersionNew { limit: 100 }.rows(&conn).unwrap().is_empty());
+        assert!(VersionNew {}.rows(&conn).unwrap().is_empty());
         assert!(!ack(&conn, 9999).unwrap(), "unknown root");
     }
 

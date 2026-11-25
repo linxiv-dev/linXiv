@@ -205,16 +205,8 @@ pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> 
 #[join("PAPER", "PAPER.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
 #[filter("PAPER.VERSION = NEW_VERSION AND STATUS = 'active'")]
 #[order_by("LAST_CHECKED_AT DESC")]
-pub struct VersionNew {
-    #[arg(skip = most_listed())]
-    #[serde(skip, default = "most_listed")]
-    #[limit]
-    pub limit: i64,
-}
-
-fn most_listed() -> i64 {
-    100
-}
+#[limit(100)]
+pub struct VersionNew {}
 
 /// Clear the new-version flag on one paper
 #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
@@ -237,7 +229,6 @@ fn most_listed() -> i64 {
 pub struct VersionAck {
     /// Paper source id (e.g. arxiv:2204.12985).
     #[serde(alias = "paper_id")]
-    #[ts(as = "String")]
     pub source_id: GivenId,
 }
 
@@ -251,7 +242,7 @@ mod tests {
     }
 
     fn new_listed(conn: &Connection) -> Result<Vec<NewVersion>> {
-        VersionNew { limit: 100 }.rows(conn)
+        VersionNew {}.rows(conn)
     }
     use crate::test_support::{db, meta};
 

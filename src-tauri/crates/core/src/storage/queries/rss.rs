@@ -83,17 +83,17 @@ struct NewEntry<'a> {
     published_at: Option<&'a str>,
 }
 
+/// Loads more than the 200 `annotate_and_filter` keeps.
 #[derive(Select)]
 #[table("RSS_CACHE_ENTRY")]
 #[columns("ENTRY_FK", "ENTRY_JSON")]
 #[row((i64, String))]
 #[filter("FETCHED_AT >= datetime('now', '-' || :days || ' days')")]
 #[order_by("COALESCE(PUBLISHED_AT, FETCHED_AT) DESC", "ENTRY_FK DESC")]
+#[limit(500)]
 struct CachedEntries<'a> {
     feed_url: &'a str,
     days: i64,
-    #[limit]
-    limit: i64,
 }
 
 #[derive(Update)]
@@ -258,9 +258,6 @@ pub fn merge_cache_entries(
     Ok(())
 }
 
-/// Cap on rows loaded per feed GET -- above the 200 `annotate_and_filter` keeps.
-const MAX_LOADED_ENTRIES: i64 = 500;
-
 /// Cached entries for `feed_url` within the retention window, newest first by
 /// `PUBLISHED_AT` (else `FETCHED_AT`). Windowed by `FETCHED_AT`, not
 /// `PUBLISHED_AT` -- a just-fetched v2/v3 of an old paper must not age out on
@@ -273,7 +270,6 @@ pub fn load_cache_entries(
     let found = CachedEntries {
         feed_url,
         days: retention_days,
-        limit: MAX_LOADED_ENTRIES,
     }
     .rows(conn)?;
     Ok(found
