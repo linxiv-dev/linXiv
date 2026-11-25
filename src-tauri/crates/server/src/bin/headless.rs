@@ -931,7 +931,7 @@ async fn dispatch(State(ctx): State<Ctx>, mut req: Request) -> Response {
         return mcp(&ctx, req).await;
     }
     let state = ctx.request_state(req.headers());
-    let result = match http::read_request(req, http::MAX_BODY).await {
+    let result = match http::read_request(req).await {
         Ok(api_req) => reply(&state, api_req).await,
         Err(e) => Err(e),
     };
