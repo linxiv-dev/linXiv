@@ -1,0 +1,135 @@
+use quote::quote;
+use syn::{
+    Data, DeriveInput, Field, Fields, LitStr, Token, Type, parse::Result, punctuated::Punctuated,
+};
+
+// What every `#[serde(...)]` among `attrs` lists.
+pub(crate) fn serde_metas(attrs: &[syn::Attribute]) -> Result<Vec<syn::Meta>> {
+    let mut metas = Vec::new();
+    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        metas.extend(attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)?);
+    }
+    Ok(metas)
+}
+
+// the text in `key = "text"`
+pub(crate) fn meta_text(meta: &syn::Meta) -> Option<String> {
+    match &meta.require_name_value().ok()?.value {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) => Some(s.value()),
+        _ => None,
+    }
+}
+
+pub(crate) fn serde_flatten(field: &Field) -> bool {
+    serde_metas(&field.attrs).is_ok_and(|all| all.iter().any(|m| m.path().is_ident("flatten")))
+}
+
+// The name serde gives a field, by `rename` or `rename_all = "camelCase"`.
+pub(crate) fn wire_name(input: &DeriveInput, field: &Field) -> Result<String> {
+    let ident = field.ident.as_ref().expect("a named field");
+    let mut name = syn::ext::IdentExt::unraw(ident).to_string();
+    for meta in serde_metas(&input.attrs)? {
+        if meta.path().is_ident("rename_all") {
+            if meta_text(&meta).as_deref() != Some("camelCase") {
+                return Err(syn::Error::new_spanned(meta, "only \"camelCase\" is read"));
+            }
+            let capital = |w: &str| w[..1].to_uppercase() + &w[1..];
+            let mut words = name.split('_').filter(|w| !w.is_empty());
+            let first = words.next().unwrap_or_default().to_string();
+            name = words.map(capital).fold(first, |name, word| name + &word);
+        }
+    }
+    for meta in serde_metas(&field.attrs)? {
+        if meta.path().is_ident("rename") {
+            let literal = || syn::Error::new_spanned(&meta, "only `rename = \"name\"` is read");
+            name = meta_text(&meta).ok_or_else(literal)?;
+        }
+    }
+    Ok(name)
+}
+
+pub(crate) fn fields_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    let fields = named_fields(input)?;
+    let names = fields.iter().map(|f| wire_name(input, f));
+    let names = names.collect::<Result<Vec<_>>>()?;
+    Ok(quote! {
+        impl #name {
+            const FIELDS: &'static [&'static str] = &[#(#names),*];
+        }
+    })
+}
+
+// the column a field is about: `#[column("roles.name")]`, or its own name
+pub(crate) fn column_name(field: &Field) -> Result<LitStr> {
+    let ident = field.ident.as_ref().unwrap();
+    match field.attrs.iter().find(|a| a.path().is_ident("column")) {
+        Some(attr) => attr.parse_args(),
+        None => Ok(LitStr::new(&ident.to_string(), ident.span())),
+    }
+}
+
+pub(crate) fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
+    attrs.iter().any(|a| a.path().is_ident(name))
+}
+
+// a compile error at `#[name]`, if it is there
+pub(crate) fn refuse_attr(attrs: &[syn::Attribute], name: &str, why: &str) -> Result<()> {
+    match attrs.iter().find(|a| a.path().is_ident(name)) {
+        Some(attr) => Err(syn::Error::new_spanned(attr, format!("#[{name}] {why}"))),
+        None => Ok(()),
+    }
+}
+
+// A macro never sees real types, only how they are spelled. So "is this a
+// list?" is literally "is the type written `Vec<...>`?".
+pub(crate) fn is_vec(ty: &Type) -> bool {
+    is_type(ty, "Vec")
+}
+
+pub(crate) fn is_type(ty: &Type, name: &str) -> bool {
+    match ty {
+        Type::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == name),
+        _ => false,
+    }
+}
+
+// reads `#[name("a", "b", ...)]` from the struct, if it is there
+pub(crate) fn string_list_attr(input: &DeriveInput, name: &str) -> Result<Option<Vec<LitStr>>> {
+    let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident(name)) else {
+        return Ok(None);
+    };
+    let list = attr.parse_args_with(Punctuated::<LitStr, Token![,]>::parse_terminated)?;
+    Ok(Some(list.into_iter().collect()))
+}
+
+// reads the name out of `#[table("name")]` on the struct
+pub(crate) fn table_name(input: &DeriveInput) -> Result<LitStr> {
+    input
+        .attrs
+        .iter()
+        .find(|a| a.path().is_ident("table"))
+        .ok_or_else(|| syn::Error::new_spanned(&input.ident, "missing #[table(\"name\")]"))?
+        .parse_args()
+}
+
+// a struct's named fields, or a compile error for anything else
+pub(crate) fn named_fields(input: &DeriveInput) -> Result<Vec<&Field>> {
+    match &input.data {
+        Data::Struct(s) => match &s.fields {
+            Fields::Named(f) => Ok(f.named.iter().collect()),
+            Fields::Unit => Ok(Vec::new()),
+            Fields::Unnamed(_) => Err(syn::Error::new_spanned(
+                &input.ident,
+                "fields must be named",
+            )),
+        },
+        _ => Err(syn::Error::new_spanned(
+            &input.ident,
+            "only structs are supported",
+        )),
+    }
+}
