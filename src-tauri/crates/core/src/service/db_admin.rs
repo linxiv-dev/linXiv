@@ -4,7 +4,7 @@
 //! ADR 0010: consumers must not open connections or call `storage::` themselves.
 //!
 //! * `open_app_db` — open `config::db_path()` and bring the schema forward.
-//! * `reject_live_db` — path guard shared by the route and MCP surfaces.
+//! * `reject_live_db` — path guard of the storage ops.
 //! * `restore_in_place` — park the caller's live handle, swap the file, reopen.
 
 use std::path::{Path, PathBuf};
@@ -241,7 +241,6 @@ pub fn backup_replacing(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
 /// Blocking: two full-file copies plus a rename. Async callers should use a
 /// blocking thread.
 pub fn restore_in_place(conn: &mut Connection, src: &Path) -> Result<()> {
-    let db_path = config::db_path();
     let parked = storage::open_in_memory()
         .map_err(|e| CoreError::Internal(format!("could not park live connection: {e}")))?;
     let live = std::mem::replace(conn, parked);
@@ -251,14 +250,12 @@ pub fn restore_in_place(conn: &mut Connection, src: &Path) -> Result<()> {
             "could not close the live database: {e}"
         )));
     }
-    let result = storage::restore(src, &db_path);
-    *conn = storage::open(&db_path)
-        .and_then(|fresh| storage::init_db(&fresh).map(|()| fresh))
-        .map_err(|e| {
-            CoreError::Internal(format!(
-                "could not reopen the database — restart linXiv: {e}"
-            ))
-        })?;
+    let result = storage::restore(src, &config::db_path());
+    *conn = open_app_db().map_err(|e| {
+        CoreError::Internal(format!(
+            "could not reopen the database — restart linXiv: {e}"
+        ))
+    })?;
     result
 }
 

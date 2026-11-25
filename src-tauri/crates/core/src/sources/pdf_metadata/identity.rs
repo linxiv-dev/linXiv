@@ -8,7 +8,7 @@ pub(crate) fn pdf_source_id(bytes: &[u8]) -> String {
 }
 
 /// In lowercase hex.
-pub(crate) fn sha256(data: &[u8]) -> String {
+pub fn sha256(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 

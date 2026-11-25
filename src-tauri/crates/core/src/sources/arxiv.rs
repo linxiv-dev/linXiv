@@ -9,11 +9,11 @@ use junc_opt::GET;
 use serde::Deserialize;
 
 use crate::error::{CoreError, Result};
-use crate::models::{date_of, parse_date, strip_namespace, strip_provider_prefix, PaperMetadata};
+use crate::models::{date_of, parse_time, strip_namespace, strip_provider_prefix, PaperMetadata};
 use crate::sources::http::{self, ApiCommand};
 use crate::sources::{
-    arxiv_downloads, host_of, reply, words, Block, Ctx, DoiIssuer, FullText, HostPolicy, Ids, Pdfs,
-    QuerySyntax, QueryWord, Search, Sort, Source, Versions, SOURCES,
+    arxiv_downloads, host_of, reply, returned_429, words, Block, Ctx, DoiIssuer, FullText,
+    HostPolicy, Ids, Pdfs, QuerySyntax, QueryWord, Search, Sort, Source, Versions, SOURCES,
 };
 use tracing::warn;
 
@@ -25,10 +25,6 @@ use tracing::warn;
 /// `PAPER_META.PROVIDER` is blank on some import paths and defaults to `'arxiv'`
 /// for rows predating the column, so it cannot answer "is this an arXiv paper".
 const ARXIV_ID_PREFIX: &str = "arxiv:";
-
-fn arxiv_source_id(bare_id: &str) -> String {
-    format!("{ARXIV_ID_PREFIX}{bare_id}")
-}
 
 /// arXiv id: `^\d{4}\.\d{4,5}(v\d+)?$ | ^[a-z\-]+(\.[A-Z]{2})?/\d{7}(v\d+)?$`.
 fn is_arxiv_id(sid: &str) -> bool {
@@ -120,7 +116,7 @@ pub fn parse_arxiv_id(entry_id: &str) -> (String, i64) {
     };
 
     let (bare, version) = split_version(raw);
-    (arxiv_source_id(&bare), version)
+    (format!("{ARXIV_ID_PREFIX}{bare}"), version)
 }
 
 // ---------------------------------------------------------------------------
@@ -175,14 +171,13 @@ impl Entry {
     }
 }
 
-fn day(time: &str) -> Result<NaiveDate> {
-    let prefix = time.get(..10).unwrap_or(time);
-    parse_date(prefix).map_err(|e| CoreError::Upstream(format!("arXiv bad date {time:?}: {e}")))
-}
-
 fn finalize(b: Entry) -> Result<PaperMetadata> {
     let (source_id, version) = parse_arxiv_id(&b.id);
     let (pdf, doi) = (b.link("pdf"), b.link("doi"));
+    let day = |time: &str| match parse_time(time) {
+        Ok(t) => Ok(t.date_naive()),
+        Err(e) => Err(CoreError::Upstream(format!("arXiv bad date {time:?}: {e}"))),
+    };
     Ok(PaperMetadata {
         version,
         updated: match b.updated.as_str() {
@@ -306,7 +301,7 @@ const POLICY: HostPolicy = HostPolicy {
     // The polite mirror.
     mirror: Some(host_of(API)),
     user_agent: http::USER_AGENT,
-    rate_limited: |_, body| rate_limited(body),
+    rate_limited,
     // A 403 is a deliberate block on this client's User-Agent; retrying deepens it.
     // ponytail: fixed 60 min ceiling; a block that outlives it re-probes hourly.
     blocked: Some(Block {
@@ -428,13 +423,13 @@ fn doi_id(rest: &str) -> Option<String> {
 
 /// Per arXiv's guidance, a 429 whose body says "Rate exceeded" means the API is
 /// down for everyone, not that this client tripped its own limit.
-fn rate_limited(body: &str) -> String {
+fn rate_limited(source: &Source, body: &str) -> String {
     const NUDGE: &str = "Setting your arXiv contact email in Settings helps arXiv \
          tell botted traffic from real users; optional, but encouraged.";
     if body.contains("Rate exceeded") {
         format!("arXiv API is temporarily unavailable for all users, retry later. {NUDGE}")
     } else {
-        format!("arXiv returned 429, rate limited; retry in 60s. {NUDGE}")
+        format!("{} {NUDGE}", returned_429(source, body))
     }
 }
 
@@ -497,23 +492,17 @@ pub async fn search(
     query(request, cx).await
 }
 
-/// Strip the `arxiv:` prefix, fetch by id_list; `NotFound` on an empty feed.
-pub async fn fetch_by_id(cx: Ctx, source_id: String) -> Result<PaperMetadata> {
-    let bare = strip_namespace(&source_id);
-    if bare.is_empty() {
-        return Err(CoreError::Validation(format!(
-            "source_id '{source_id}' resolves to an empty arXiv ID."
-        )));
-    }
+/// One paper by canonical id; `NotFound` on an empty feed.
+async fn fetch_by_id(cx: Ctx, id: String) -> Result<PaperMetadata> {
     let request = Query {
-        id_list: Some(bare),
+        id_list: Some(id.clone()),
         ..Default::default()
     };
     query(request, cx)
         .await?
         .into_iter()
         .next()
-        .ok_or_else(|| CoreError::NotFound(format!("Paper '{source_id}' not found on arXiv.")))
+        .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on arXiv.")))
 }
 
 /// id_list for a batch query: cap at `MAX_ID_LIST`, strip namespaces,
@@ -574,7 +563,7 @@ mod tests {
             ("<html>slow down</html>", "retry in 60s"),
             ("", "retry in 60s"),
         ] {
-            let told = rate_limited(body);
+            let told = rate_limited(&ARXIV, body);
             assert!(told.contains(text), "{told}");
             assert!(told.contains("arXiv contact email in Settings"), "{told}");
         }

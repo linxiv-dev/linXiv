@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ts_rs::TS;
 
 use crate::config;
@@ -35,53 +35,42 @@ impl Role {
 /// plus attribution — an optional display name and the journal actor ids the
 /// operator paired with it in the admin panel.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(from = "MemberEntry")]
+#[serde(remote = "Self")]
 pub struct Member {
     pub id: String,
+    #[serde(default)]
+    #[schemars(!default)]
     pub role: Role,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actors: Vec<String>,
+}
+
+impl Serialize for Member {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Member::serialize(self, s)
+    }
 }
 
 /// Wire forms: an object (`id` + optional `role`/`name`/`actors`), or a
 /// pre-role bare string, which parses as role `none` — same relay admission,
 /// no query rights.
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum MemberEntry {
-    Legacy(String),
-    Full {
-        id: String,
-        #[serde(default)]
-        role: Role,
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        actors: Vec<String>,
-    },
-}
-
-impl From<MemberEntry> for Member {
-    fn from(entry: MemberEntry) -> Self {
-        match entry {
+impl<'de> Deserialize<'de> for Member {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum MemberEntry {
+            Legacy(String),
+            Full(#[serde(deserialize_with = "Member::deserialize")] Member),
+        }
+        Ok(match MemberEntry::deserialize(d)? {
             MemberEntry::Legacy(id) => Member {
                 id,
                 ..Default::default()
             },
-            MemberEntry::Full {
-                id,
-                role,
-                name,
-                actors,
-            } => Member {
-                id,
-                role,
-                name,
-                actors,
-            },
-        }
+            MemberEntry::Full(member) => member,
+        })
     }
 }
 

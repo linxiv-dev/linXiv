@@ -9,9 +9,13 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::storage::db::{or_default, timestamp_from_sql};
+use crate::storage::db::{date_from_sql, list_from_sql, or_default, timestamp_from_sql};
 use crate::storage::queries::note::of_project;
 use crate::storage::query::DbStatement;
+
+fn day_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
+    Ok(date_from_sql(v)?.map(|d| d.to_string()))
+}
 
 fn time_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
     Ok(timestamp_from_sql(v)?.map(|t| t.to_string()))
@@ -39,7 +43,8 @@ fn is_some<S: serde::Serializer>(v: &Option<String>, s: S) -> Result<S::Ok, S::E
 }
 
 /// A paper of a received share: display fields, and whether its PDF was shared.
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, Serialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, FromRow, Serialize, JsonSchema, TS)]
+#[table("latest_papers")]
 #[schemars(rename = "ReceivedPaper")]
 #[ts(rename = "ReceivedPaper")]
 pub struct SharedPaper {
@@ -49,10 +54,14 @@ pub struct SharedPaper {
     pub source_id: String,
     pub version: i64,
     #[serde(skip)]
+    #[from_sql(day_from_sql)]
     pub published: Option<String>,
     pub title: String,
+    #[from_sql(or_default)]
     pub summary: String,
+    #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
     // Blob ticket for the paper's PDF, minted by an e2ee hoster
     // (`ShareNode::store_pdf_blob`); the reply says only that there is one.
@@ -60,11 +69,34 @@ pub struct SharedPaper {
     #[serde(rename = "has_pdf", serialize_with = "is_some")]
     #[schemars(with = "bool")]
     #[ts(as = "bool")]
+    #[skip]
     pub pdf_blob: Option<String>,
     /// Index-aligned with `authors`; absent in pre-upgrade docs.
     #[autosurgeon(missing = "Default::default")]
     #[serde(skip)]
+    #[skip]
     pub author_orcids: Vec<Option<String>>,
+}
+
+#[derive(FromRow)]
+#[table("latest_papers")]
+pub struct PaperRow {
+    pub paper_id: i64,
+    #[serde(flatten)]
+    pub paper: SharedPaper,
+}
+
+/// A project's active papers, or (None) the library's, newest first.
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(PaperRow)]
+#[filter(
+    "source_fk IN (SELECT SOURCE_FK FROM PROJECT_TO_PAPER WHERE PROJECT_FK = :project_fk \
+     UNION ALL SELECT SOURCE_FK FROM PAPER_ROOTS WHERE :project_fk IS NULL)"
+)]
+#[order_by("+published DESC", "paper_id DESC")]
+pub struct SharedPapers {
+    pub project_fk: Option<i64>,
 }
 
 of_project!(SharedNotes in PAPER_ROOTS, #[table("NOTE")] #[row(SharedNote)]);
@@ -85,7 +117,7 @@ pub struct SharedNote {
     /// Paper the note hangs off; absent in pre-upgrade docs.
     #[autosurgeon(missing = "Default::default")]
     #[serde(skip)]
-    #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = NOTE.SOURCE_FK)")]
+    #[column("PAPER_ROOTS.SOURCE_ID")]
     pub paper_source_id: Option<String>,
     #[from_sql(or_default)]
     pub title: String,
@@ -110,7 +142,7 @@ pub struct SharedAnnotation {
     #[column("ANNOTATION_UUID")]
     #[from_sql(or_default)]
     pub uuid: String,
-    #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = ANNOTATION.SOURCE_FK)")]
+    #[column("PAPER_ROOTS.SOURCE_ID")]
     pub paper_source_id: String,
     pub anchor: String,
     pub comment: String,

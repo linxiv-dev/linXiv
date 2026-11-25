@@ -1,25 +1,24 @@
 //! orcid_backfill — fills ORCIDs onto existing authors via paper DOIs.
-//! Adapters: `validate_limit` → `try_begin_backfill` → candidates (own conn)
+//! `try_begin_backfill` → candidates (own conn)
 //! → `fetch_orcid_records().await` → `apply_results` (own conn).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Args;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tokio::sync::{Mutex, MutexGuard};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
-use crate::op::{register_op, Host, Op};
+use crate::op::{register_op, up_to, Host, Op};
 use crate::service::source::orcid_records_for_doi;
 use crate::storage::queries::author::fill_orcid_if_null;
 pub use crate::storage::queries::author::{orcid_backfill_candidates, OrcidCandidate};
 
-pub const DEFAULT_LIMIT: i64 = 20;
 /// Worded once so every surface reports the single-flight refusal identically.
 pub const BUSY_MSG: &str = "an ORCID backfill is already in progress";
 
@@ -27,32 +26,13 @@ pub const BUSY_MSG: &str = "an ORCID backfill is already in progress";
 /// neither of which is rate-limited by `sources::http` the way arXiv is.
 const INTER_DOI_DELAY: Duration = Duration::from_millis(200);
 
-/// `limit` must be 1..=100; `Validation` (422) otherwise.
-pub fn validate_limit(limit: i64) -> Result<()> {
-    if (1..=100).contains(&limit) {
-        Ok(())
-    } else {
-        Err(CoreError::Validation(
-            "limit must be between 1 and 100".into(),
-        ))
-    }
-}
-
 // ponytail: process-global single flight; a per-Db flag if one process ever
 // serves several libraries.
-static BACKFILL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static BACKFILL: Mutex<()> = Mutex::const_new(());
 
-/// Held for the duration of one pass; releases the single-flight flag on drop.
-pub struct BackfillGuard(());
-impl Drop for BackfillGuard {
-    fn drop(&mut self) {
-        BACKFILL_IN_PROGRESS.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Claim the single-flight slot; `None` while another pass holds it.
-pub fn try_begin_backfill() -> Option<BackfillGuard> {
-    (!BACKFILL_IN_PROGRESS.swap(true, Ordering::SeqCst)).then_some(BackfillGuard(()))
+/// Claim the single-flight slot for one pass; `None` while another holds it.
+pub fn try_begin_backfill() -> Option<MutexGuard<'static, ()>> {
+    BACKFILL.try_lock().ok()
 }
 
 /// Fetch the DOI lookups' records per distinct DOI, paced by
@@ -124,7 +104,7 @@ pub fn apply_results(
 }
 
 fn default_limit() -> i64 {
-    DEFAULT_LIMIT
+    20
 }
 
 /// Fill missing ORCIDs onto DOI-linked authors from the sources that look up DOIs
@@ -132,7 +112,7 @@ fn default_limit() -> i64 {
 #[op(POST "/api/orcid/backfill", verb = backfill, run = backfill, remote = Provider)]
 pub struct OrcidBackfill {
     /// Random ORCID-less authors to check this pass (1 to 100)
-    #[arg(long, default_value_t = DEFAULT_LIMIT)]
+    #[arg(long, default_value_t = default_limit())]
     #[serde(default = "default_limit")]
     #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
@@ -140,8 +120,7 @@ pub struct OrcidBackfill {
 
 /// One paced pass; the network calls run with no DB lock held.
 pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillResponse> {
-    let limit = p.limit;
-    validate_limit(limit)?;
+    let limit = up_to(100, "limit must be", p.limit)?;
     let _guard = try_begin_backfill().ok_or_else(|| CoreError::Conflict(BUSY_MSG.into()))?;
     let candidates = host
         .blocking(move |conn| orcid_backfill_candidates(conn, limit))
@@ -180,9 +159,10 @@ mod tests {
 
     #[test]
     fn validate_limit_accepts_only_1_to_100() {
-        assert!(validate_limit(1).is_ok() && validate_limit(100).is_ok());
+        assert!(up_to(100, "", 1).is_ok() && up_to(100, "", 100).is_ok());
         for bad in [0, 101, -3] {
-            assert!(matches!(validate_limit(bad), Err(CoreError::Validation(_))));
+            let checked = up_to(100, "", bad);
+            assert!(matches!(checked, Err(CoreError::Validation(_))));
         }
     }
 
@@ -220,8 +200,8 @@ mod tests {
 
     #[test]
     fn apply_results_fills_matched_skips_unmatched_and_missing_doi() {
-        use crate::storage::queries::author::create_author;
         use crate::storage::{db::open_in_memory, init_db};
+        use crate::test_support::create_author;
 
         let mut conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();

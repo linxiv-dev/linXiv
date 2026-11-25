@@ -14,9 +14,9 @@ use serde_json::{Map, Value};
 use ts_rs::TS;
 
 use crate::config::UserSettings;
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::models::OkReceipt;
-use crate::op::{json_arg, register_op, Op};
+use crate::op::{json_arg, register_op, up_to, Op};
 use crate::sources::SourceName;
 use crate::storage::queries::search_history;
 use crate::storage::query::DbStatement;
@@ -25,10 +25,7 @@ use crate::storage::query::DbStatement;
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 // Noun `search_state`: bare `search` is the source-search alias.
 #[op(GET "/api/search/history", noun = search_state, verb = history, run = {
-         if !(1..=50).contains(&p.limit) {
-             let message = "limit must be an integer between 1 and 50";
-             return Err(CoreError::Validation(message.into()));
-         }
+         up_to(50, "limit must be an integer", p.limit)?;
          Ok(SearchHistoryResponse { suggestions: suggestions(conn, &p.prefix, p.limit)? })
      }, remote = Read)]
 #[table("SEARCH_HISTORY")]
@@ -37,7 +34,7 @@ use crate::storage::query::DbStatement;
 #[order_by("USE_COUNT DESC", "LAST_USED_AT DESC")]
 pub struct SearchHistory {
     /// Term prefix; empty matches every term.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value_t)]
     #[serde(default)]
     #[ts(as = "Option<String>", optional)]
     pub prefix: String,
@@ -112,7 +109,7 @@ pub struct SearchSaveState {
     #[serde(default = "default_source")]
     #[ts(as = "Option<String>", optional)]
     pub source: String,
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = default_max_results())]
     #[serde(default = "default_max_results")]
     #[ts(as = "Option<i64>", optional)]
     pub max_results: i64,

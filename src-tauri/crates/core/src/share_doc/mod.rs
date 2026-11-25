@@ -17,7 +17,7 @@ use automerge::ReadDoc;
 use rusqlite::Connection;
 
 use crate::error::CoreError;
-use crate::models::{parse_date, PaperDetails, PaperMetadata};
+use crate::models::{parse_date, PaperMetadata};
 use crate::service::export_import::valid_share_id;
 use crate::service::paper_ops::PaperSaved;
 use crate::service::{author as author_svc, files, paper as paper_svc, project as project_svc};
@@ -29,7 +29,7 @@ pub use model::{
     MemberMeta, PresenceMeta, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
     SharedSummary,
 };
-use model::{SharedAnnotations, SharedNotes};
+use model::{SharedAnnotations, SharedNotes, SharedPapers};
 
 const RECEIVED_SUBDIR: &str = "received";
 const E2EE_SUBDIR: &str = "e2ee";
@@ -96,11 +96,7 @@ pub fn truncate_text(s: &str) -> String {
 
 /// Lowercase hyphenated uuid (8-4-4-4-12 hex) — the form core mints and stores.
 pub fn canonical_uuid(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
-        })
+    uuid::Uuid::try_parse(s).is_ok_and(|u| u.to_string() == s)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -130,7 +126,7 @@ pub enum ShareError {
 
 pub type Result<T> = std::result::Result<T, ShareError>;
 
-/// Same status classes as before; the share text is kept.
+/// The share text is kept.
 impl From<ShareError> for CoreError {
     fn from(e: ShareError) -> Self {
         let msg = e.to_string();
@@ -156,36 +152,28 @@ pub fn build_project_snapshot(
 ) -> Result<SharedProject> {
     let project = project_svc::get(conn, project_id)?
         .ok_or_else(|| ShareError::NotFound(project_id.to_string()))?;
-    let papers = paper_svc::get_by_source_fks(conn, &project.source_fks)?;
     Ok(SharedProject {
         name: project.name,
         description: project.description,
         color: project.color.map(i64::from),
         tags: project.project_tags,
-        ..snapshot(conn, doc_id, papers, Some(project_id))?
+        ..snapshot(conn, doc_id, Some(project_id))?
     })
 }
 
-/// `papers`, with a project's notes and annotations or (None) the library's own.
+/// A project's papers, notes and annotations, or (None) the library's own.
 /// One statement a list: runs per project on every journal pass and sync tick.
 pub(crate) fn snapshot(
     conn: &Connection,
     share_id: String,
-    papers: Vec<PaperDetails>,
     project_fk: Option<i64>,
 ) -> Result<SharedProject> {
+    let papers = SharedPapers { project_fk }.rows(conn)?;
     let paper_ids: Vec<i64> = papers.iter().map(|p| p.paper_id).collect();
     let mut orcids = author_svc::paper_author_orcids(conn, &paper_ids)?;
     let papers = papers.into_iter().map(|p| SharedPaper {
-        source_id: p.source_id,
-        version: p.version,
-        published: p.published.map(|d| d.to_string()),
-        title: p.title,
-        summary: p.summary.unwrap_or_default(),
-        authors: p.authors,
         author_orcids: orcids.remove(&p.paper_id).unwrap_or_default(),
-        tags: p.tags,
-        pdf_blob: None,
+        ..p.paper
     });
     Ok(SharedProject {
         share_id,
@@ -244,7 +232,10 @@ pub fn apply_content(
         .filter(|p| !p.source_id.is_empty() && p.source_id.len() <= MAX_SOURCE_ID)
         .map(|p| p.source_id.clone())
         .collect();
-    let trashed = paper_svc::deleted_source_ids(conn, &source_ids)?;
+    let trashed = paper_svc::DeletedIds {
+        source_ids: &source_ids,
+    };
+    let trashed: HashSet<String> = trashed.scalars(conn)?.into_iter().collect();
     let known = PaperSaved { source_ids }.scalars(conn)?;
     let mut known: HashSet<String> = known.into_iter().collect();
     for p in sp.papers.iter().take(MAX_SHARED_ITEMS) {
@@ -331,11 +322,15 @@ fn upsert<E: Entry>(
 }
 
 /// What a destructive apply removed — sync logs and restore receipts surface it.
-#[derive(Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Default, PartialEq, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct RemovalOutcome {
+    #[serde(rename = "removed_papers")]
     pub papers: usize,
+    #[serde(rename = "removed_notes")]
     pub notes: usize,
+    #[serde(rename = "removed_annotations")]
     pub annotations: usize,
+    #[serde(rename = "removed_tags")]
     pub tags: usize,
 }
 
@@ -541,12 +536,14 @@ pub fn load(share_dir: &Path, share_id: &str) -> Result<SharedProject> {
 
 /// One change's metadata: who (actor), when (unix seconds), and its place in
 /// the graph (hash + deps).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DocChange {
     pub hash: String,
     pub actor: String,
+    /// Unix seconds; 0 on changes written before timestamps landed.
     pub time: i64,
     pub message: Option<String>,
+    #[serde(skip)]
     pub deps: Vec<String>,
 }
 

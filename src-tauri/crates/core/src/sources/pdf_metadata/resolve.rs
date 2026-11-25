@@ -5,7 +5,7 @@ use chrono::Utc;
 
 use crate::error::{CoreError, Result};
 use crate::models::{date_of, PaperMetadata};
-use crate::sources::{doi_resolve, Env, SourceName};
+use crate::sources::{doi_resolve, Env};
 
 use super::extract::Extracted;
 use super::identity::pdf_source_id;
@@ -140,6 +140,7 @@ async fn resolve_from_extracted(
             enriched.title
         };
         let (authors, published) = (enriched.authors, enriched.published);
+        // Not `..enriched`: its version, dates and lists are the other record's.
         let meta = PaperMetadata {
             category: enriched.category,
             doi: enriched.doi,
@@ -154,24 +155,6 @@ async fn resolve_from_extracted(
     Ok((partial_meta_from_raw(local_id, &raw), None))
 }
 
-/// At most one identity candidate — source id if found, else DOI. Deliberately
-/// NOT "id, then DOI on failure": a failed verification would cost a second
-/// round-trip, breaking the one-lookup promise. A citation-only id loses
-/// the DOI dedupe chance then — accepted.
-enum IdentityCandidate<'a> {
-    Id(SourceName, &'a str),
-    Doi(&'a str),
-    None,
-}
-
-fn identity_candidate(raw: &Extracted) -> IdentityCandidate<'_> {
-    match (raw.source_ids().next(), raw.doi.as_deref()) {
-        (Some((source, id)), _) => IdentityCandidate::Id(source, id),
-        (None, Some(doi)) => IdentityCandidate::Doi(doi),
-        (None, None) => IdentityCandidate::None,
-    }
-}
-
 /// The pure decision behind the verify_* fns: is `fetched`'s title like
 /// `raw_title` (same 0.5 Jaccard bar as `try_title`)? Keeps a citation
 /// or wrong id from being silently adopted as identity.
@@ -182,12 +165,15 @@ fn identity_if_title_matches(raw_title: &str, fetched: PaperMetadata) -> Option<
 
 /// A page-1-scanned id or DOI is only a CANDIDATE (it may be a citation). `None` on
 /// any fetch failure or title mismatch — never a wrong identity silently adopted.
+/// Deliberately NOT "id, then DOI on failure": a failed verification would cost a
+/// second round-trip, breaking the one-lookup promise. A citation-only id loses
+/// the DOI dedupe chance then — accepted.
 async fn verified_identity(raw: &Extracted, env: &Env) -> Option<(String, i64)> {
     let raw_title = raw.title.as_deref()?;
-    let fetched = match identity_candidate(raw) {
-        IdentityCandidate::Id(source, id) => env.fetch(source, id).await,
-        IdentityCandidate::Doi(doi) => doi_resolve::resolve_doi(doi, env).await,
-        IdentityCandidate::None => return None,
+    let fetched = match (raw.source_ids().next(), raw.doi.as_deref()) {
+        (Some((source, id)), _) => env.fetch(source, id).await,
+        (None, Some(doi)) => doi_resolve::resolve_doi(doi, env).await,
+        (None, None) => return None,
     };
     identity_if_title_matches(raw_title, fetched.ok()?)
 }
@@ -407,11 +393,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn identity_candidate_is_at_most_one_arxiv_preferred() {
+    #[tokio::test]
+    async fn verifies_at_most_one_candidate_the_source_id_first() {
+        // Nothing is found, so a second candidate would be asked if there were one.
+        let server = wiremock::MockServer::start().await;
+        crate::sources::http::mock(&server.uri());
+        let dir = tempfile::tempdir().unwrap();
+        let asked = async |raw: &Extracted| {
+            server.reset().await;
+            assert_eq!(verified_identity(raw, &env(dir.path())).await, None);
+            let asked = server.received_requests().await.unwrap();
+            let paths = asked.iter().map(|r| r.url.path().to_string());
+            paths.collect::<Vec<_>>()
+        };
+
         // Both present: arXiv wins and the DOI is never considered, whether or
-        // not verification would succeed — that is what makes "at most one
-        // lookup" structural rather than a fall-through nobody must forget.
+        // not verification succeeds.
         let both = Extracted {
             title: Some("T".into()),
             authors: Some("A".into()),
@@ -420,16 +417,16 @@ mod tests {
             unreadable: false,
             ids: arxiv("2604.99999"),
         };
-        assert!(
-            matches!(identity_candidate(&both), IdentityCandidate::Id(s, "2604.99999") if s.name == "arxiv")
-        );
+        assert_eq!(asked(&both).await, ["/api/query"]);
 
         let doi_only = Extracted {
             ids: Default::default(),
             ..both.clone()
         };
+        let paths = asked(&doi_only).await;
         assert!(
-            matches!(identity_candidate(&doi_only), IdentityCandidate::Doi(doi) if doi == "10.1234/x")
+            !paths.is_empty() && paths.iter().all(|p| p.contains("10.1234")),
+            "{paths:?}"
         );
 
         let neither = Extracted {
@@ -437,10 +434,7 @@ mod tests {
             ids: Default::default(),
             ..both
         };
-        assert!(matches!(
-            identity_candidate(&neither),
-            IdentityCandidate::None
-        ));
+        assert!(asked(&neither).await.is_empty());
     }
 
     // The short-circuit end to end, through resolve_from_extracted directly

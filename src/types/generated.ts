@@ -274,13 +274,6 @@ export type BibtexImportReceipt = {
 };
 
 export type ChangeRow = {
-  hash: string,
-  actor: string,
-  /**
-   * Unix seconds; 0 on changes written before timestamps landed.
-   */
-  time: number,
-  message: string | null,
   /**
    * Written by this device (its pinned actor id).
    */
@@ -289,6 +282,13 @@ export type ChangeRow = {
    * Host-assigned name from the node's Member List; None when unnamed.
    */
   display_name: string | null,
+  hash: string,
+  actor: string,
+  /**
+   * Unix seconds; 0 on changes written before timestamps landed.
+   */
+  time: number,
+  message: string | null,
 };
 
 export type CreatedFeedRule = {
@@ -992,27 +992,6 @@ export type MergeReceipt = {
    * The id that no longer exists after the merge.
    */
   merged_source_id: string,
-  notes_moved: number,
-  annotations_moved: number,
-  memberships_moved: number,
-  /**
-   * Loser memberships dropped because the winner was already in the project.
-   */
-  memberships_collapsed: number,
-  reading_statuses_moved: number,
-  /**
-   * Loser versions the winner lacked, re-keyed under the winner (same
-   * version numbers).
-   */
-  versions_transplanted: number,
-  /**
-   * Loser versions collapsed into the winner's same-numbered versions.
-   */
-  versions_collapsed: number,
-  /**
-   * Tags the loser carried that the winner didn't (now unioned in).
-   */
-  tags_added: Array<string>,
   /**
    * Loser PDFs renamed to winner on-disk names in the managed dir.
    */
@@ -1037,6 +1016,27 @@ export type MergeReceipt = {
    * post-commit).
    */
   pdfs_missing: number,
+  notes_moved: number,
+  annotations_moved: number,
+  memberships_moved: number,
+  /**
+   * Loser memberships dropped because the winner was already in the project.
+   */
+  memberships_collapsed: number,
+  reading_statuses_moved: number,
+  /**
+   * Loser versions the winner lacked, re-keyed under the winner (same
+   * version numbers).
+   */
+  versions_transplanted: number,
+  /**
+   * Loser versions collapsed into the winner's same-numbered versions.
+   */
+  versions_collapsed: number,
+  /**
+   * Tags the loser carried that the winner didn't (now unioned in).
+   */
+  tags_added: Array<string>,
 };
 
 export type NewVersion = {
@@ -1784,10 +1784,6 @@ export type ProjectList = {
 };
 
 export type ProjectOut = {
-  /**
-   * Never null: `ProjectDetails.id` is optional only because that struct
-   * doubles as the pre-insert shape.
-   */
   id: number,
   name: string,
   description: string,
@@ -2567,10 +2563,6 @@ export type TrashRestoreProject = {
 
 export type TrashedProjectRow = {
   deleted_at: string | null,
-  /**
-   * Never null: `ProjectDetails.id` is optional only because that struct
-   * doubles as the pre-insert shape.
-   */
   id: number,
   name: string,
   description: string,

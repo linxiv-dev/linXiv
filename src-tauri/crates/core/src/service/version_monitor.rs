@@ -8,18 +8,17 @@
 //! `stale_candidates` → one `fetch_latest` → `apply_results`.
 //! Everything but that one network hop is sync + unit-testable offline.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use clap::Args;
 use junc_opt::{Select, Update};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tokio::sync::{Mutex, MutexGuard};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::models::{OkReceipt, PaperMetadata, Status};
-use crate::op::{register_op, Host, Op};
+use crate::op::{register_op, up_to, Host, Op};
 use crate::service::paper::{resolve_source_fk, GivenId};
 use crate::service::source::ctx;
 use crate::sources;
@@ -31,37 +30,15 @@ pub use crate::storage::queries::version_check::{
 };
 use crate::storage::query::DbStatement;
 
-/// Papers polled per pass when the caller gives no limit.
-pub const DEFAULT_LIMIT: i64 = 20;
-
 /// Busy message shared by every surface when a pass is already running.
 pub const CHECK_BUSY_MSG: &str = "version check already in progress";
 
-/// A pass polls 1..=MAX_VERSION_CHECK_BATCH papers; anything else is a 422.
-pub fn validate_limit(limit: i64) -> Result<i64> {
-    if !(1..=MAX_VERSION_CHECK_BATCH).contains(&limit) {
-        return Err(CoreError::Validation(format!(
-            "limit must be between 1 and {MAX_VERSION_CHECK_BATCH}"
-        )));
-    }
-    Ok(limit)
-}
-
-static CHECK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-
-/// Held for the duration of one pass; the single-flight flag clears on Drop.
-pub struct CheckGuard(());
-
-impl Drop for CheckGuard {
-    fn drop(&mut self) {
-        CHECK_IN_PROGRESS.store(false, Ordering::SeqCst);
-    }
-}
+static CHECK: Mutex<()> = Mutex::const_new(());
 
 /// Claim the single-flight slot; `None` while another pass is running.
 // ponytail: process-wide flag, per-DB slot if one process ever serves several DBs.
-pub fn try_begin_check() -> Option<CheckGuard> {
-    (!CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst)).then_some(CheckGuard(()))
+pub fn try_begin_check() -> Option<MutexGuard<'static, ()>> {
+    CHECK.try_lock().ok()
 }
 
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
@@ -159,7 +136,7 @@ pub fn apply_results(
 }
 
 fn default_limit() -> i64 {
-    DEFAULT_LIMIT
+    20
 }
 
 /// Poll sources for new versions of the stalest saved papers
@@ -168,7 +145,7 @@ fn default_limit() -> i64 {
      alias(versions, check), alias(mcp = check_versions))]
 pub struct VersionCheck {
     /// Papers to poll in this pass (1 to 100)
-    #[arg(long, default_value_t = DEFAULT_LIMIT)]
+    #[arg(long, default_value_t = default_limit())]
     #[serde(default = "default_limit")]
     #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
@@ -176,7 +153,7 @@ pub struct VersionCheck {
 
 /// One pass: candidates, the source calls with no DB lock held, then apply.
 pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> {
-    let limit = validate_limit(p.limit)?;
+    let limit = up_to(MAX_VERSION_CHECK_BATCH, "limit must be", p.limit)?;
     let Some(_guard) = try_begin_check() else {
         return Err(CoreError::Conflict(CHECK_BUSY_MSG.into()));
     };
@@ -357,9 +334,10 @@ mod tests {
 
     #[test]
     fn limit_validation_and_single_flight_guard() {
-        assert!(validate_limit(0).is_err());
-        assert!(validate_limit(MAX_VERSION_CHECK_BATCH + 1).is_err());
-        assert_eq!(validate_limit(DEFAULT_LIMIT).unwrap(), DEFAULT_LIMIT);
+        let checked = |limit| up_to(MAX_VERSION_CHECK_BATCH, "", limit);
+        assert!(checked(0).is_err());
+        assert!(checked(MAX_VERSION_CHECK_BATCH + 1).is_err());
+        assert_eq!(checked(default_limit()).unwrap(), default_limit());
 
         let first = try_begin_check().expect("slot free");
         assert!(try_begin_check().is_none(), "second claim while held");

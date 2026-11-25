@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use chrono::{NaiveDateTime, Timelike};
 use clap::Args;
 use junc_opt::Fields;
 use schemars::JsonSchema;
@@ -124,7 +125,8 @@ pub struct EditorProjectSummary {
     pub main_file: String,
     pub source_fk: i64,
     pub project_id: Option<i64>,
-    pub updated_at: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub updated_at: Option<NaiveDateTime>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, ts_rs::TS)]
@@ -139,12 +141,10 @@ fn to_summary(note: &NoteDetails, meta: Frontmatter) -> EditorProjectSummary {
     EditorProjectSummary {
         note_id: note.note_id,
         project_name: project_name.unwrap_or_else(|| format!("project {}", note.note_id)),
-        main_file: main_file.unwrap_or_else(|| "main.tex".to_string()),
+        main_file: main_file.unwrap_or_else(default_main_file),
         source_fk: note.source_fk,
         project_id: note.project_id,
-        updated_at: note
-            .updated_at
-            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string()),
+        updated_at: note.updated_at.and_then(|t| t.with_nanosecond(0)),
     }
 }
 
@@ -174,7 +174,11 @@ pub fn list_projects(
     let mut out: Vec<EditorProjectSummary> = Vec::new();
     // SQL prefilters on the flag substring + project scope so we never load every
     // note body; parse_frontmatter then rejects notes that merely mention the flag.
-    for note in note_q::list_notes_containing(conn, VAULT_FLAG, project_id)? {
+    let flagged = note_q::NotesContaining {
+        needle: VAULT_FLAG,
+        project_fk: project_id,
+    };
+    for note in flagged.rows(conn)? {
         let meta = parse_frontmatter(&note.content);
         if !is_editor_project(&meta) {
             continue;
@@ -199,22 +203,20 @@ pub struct CreatedProject {
 pub fn create_project(
     conn: &mut rusqlite::Connection,
     vault_dir: &Path,
-    project_name: &str,
-    main_file: &str,
-    source_id: Option<&str>,
-    project_id: Option<i64>,
+    p: &EditorCreate,
 ) -> Result<CreatedProject> {
-    let name = Some(sanitize_line(project_name))
+    let name = Some(sanitize_line(&p.project_name))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Untitled".to_string());
-    let main = Some(sanitize_line(main_file))
+    let main = Some(sanitize_line(&p.main_file))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "main.tex".to_string());
+        .unwrap_or_else(default_main_file);
     // Validate main BEFORE creating the note, so a bad name fails clean instead of
     // orphaning a vault-less note. Note 0's root stands in; only the shape matters.
     vault::safe_path(&vault_root(vault_dir, 0), &main)?;
 
     // Only "" (not whitespace) falls back to the standalone sentinel.
+    let source_id = p.source_id.as_deref();
     let source_id = source_id
         .filter(|s| !s.is_empty())
         .unwrap_or(STANDALONE_SOURCE_ID);
@@ -224,7 +226,7 @@ pub fn create_project(
         conn,
         &NoteCreate {
             source_fk,
-            project_id,
+            project_id: p.project_id,
             title: name.clone(),
             content: build_content(&name, &main, ""),
             ..Default::default()
@@ -285,8 +287,8 @@ pub fn get_doc(
 
     let existing = vault::list_files(&vault_root(vault_dir, note_id))?;
     if !existing.contains(&main) {
-        if existing.iter().any(|p| p == "main.tex") {
-            main = "main.tex".to_string();
+        if existing.contains(&default_main_file()) {
+            main = default_main_file();
         } else if let Some(first) = existing
             .iter()
             .filter(|p| p.to_lowercase().ends_with(".tex"))
@@ -339,17 +341,13 @@ pub struct EditorList {
              return Err(CoreError::Validation(message.into()));
          }
          let vault_dir = host.vault_dir.clone();
-         let (name, main_file) = (p.project_name, p.main_file);
-         host.blocking(move |c| {
-             let source_id = p.source_id.as_deref();
-             create_project(c, &vault_dir, &name, &main_file, source_id, p.project_id)
-         }).await
+         host.blocking(move |c| create_project(c, &vault_dir, &p)).await
      })]
 pub struct EditorCreate {
     /// Project name; empty is refused, whitespace becomes "Untitled".
     pub project_name: String,
     /// Main file inside the vault.
-    #[arg(long, default_value = "main.tex")]
+    #[arg(long, default_value_t = default_main_file())]
     #[serde(default = "default_main_file")]
     #[ts(as = "Option<String>", optional)]
     pub main_file: String,
@@ -417,6 +415,16 @@ mod tests {
             project_id: None,
         }
         .rows(conn)
+    }
+
+    /// Standalone, so the texbrain:local root is created.
+    fn draft(project_name: &str, main_file: &str) -> EditorCreate {
+        EditorCreate {
+            project_name: project_name.into(),
+            main_file: main_file.into(),
+            source_id: None,
+            project_id: None,
+        }
     }
 
     #[test]
@@ -506,7 +514,8 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].project_name, "Draft B");
         assert_eq!(all[1].project_name, "Draft A");
-        assert_eq!(all[0].updated_at.as_deref(), Some("2024-02-02T10:00:00"));
+        let wire = serde_json::to_value(all[0].updated_at).unwrap();
+        assert_eq!(wire, "2024-02-02T10:00:00");
         assert_eq!(all[0].main_file, "main.tex");
 
         // Scoped to project 5: only Draft B.
@@ -521,8 +530,7 @@ mod tests {
     fn delete_note_removes_the_vault_tree() {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
-        let created =
-            create_project(&mut conn, vault.path(), "Draft", "main.tex", None, None).unwrap();
+        let created = create_project(&mut conn, vault.path(), &draft("Draft", "main.tex")).unwrap();
         let root = vault.path().join(format!("note_{}", created.note_id));
         assert!(root.is_dir());
 
@@ -557,15 +565,8 @@ mod tests {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
 
-        let created = create_project(
-            &mut conn,
-            vault.path(),
-            "My Paper",
-            "main.tex",
-            None, // standalone -> texbrain:local root created
-            None,
-        )
-        .unwrap();
+        let created =
+            create_project(&mut conn, vault.path(), &draft("My Paper", "main.tex")).unwrap();
         assert_eq!(created.project_name, "My Paper");
         assert_eq!(created.main_file, "main.tex");
 
@@ -598,7 +599,7 @@ mod tests {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
         let err =
-            create_project(&mut conn, vault.path(), "X", "../escape.tex", None, None).unwrap_err();
+            create_project(&mut conn, vault.path(), &draft("X", "../escape.tex")).unwrap_err();
         // vault::safe_path maps traversal to BadRequest (HTTP 400).
         assert!(matches!(err, CoreError::BadRequest(_)));
         // No note was created (validation happens before any insert).
@@ -613,7 +614,7 @@ mod tests {
         let bogus = tmp.path().join("not_a_dir");
         std::fs::write(&bogus, b"x").unwrap();
 
-        let err = create_project(&mut conn, &bogus, "X", "main.tex", None, None).unwrap_err();
+        let err = create_project(&mut conn, &bogus, &draft("X", "main.tex")).unwrap_err();
         assert!(matches!(err, CoreError::Internal(_)));
         // The note was deleted on the scaffold failure.
         assert!(all_notes(&conn).unwrap().is_empty());
@@ -623,7 +624,7 @@ mod tests {
     fn get_doc_falls_back_to_present_tex() {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
-        let created = create_project(&mut conn, vault.path(), "P", "main.tex", None, None).unwrap();
+        let created = create_project(&mut conn, vault.path(), &draft("P", "main.tex")).unwrap();
 
         // Simulate an in-editor rename: remove main.tex, drop a different .tex.
         let root = vault.path().join(format!("note_{}", created.note_id));

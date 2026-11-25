@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, NaiveDateTime, SubsecRound, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -48,13 +49,14 @@ pub fn backup(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
 /// How many pre-migration copies to keep in `backups/`.
 const PRE_MIGRATION_KEEP: usize = 5;
 
-/// One pre-migration copy in `backups/`; `modified_at` is ISO-8601 UTC.
+/// One pre-migration copy in `backups/`; `modified_at` is UTC, to the second.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PreMigrationBackup {
     pub name: String,
     pub path: PathBuf,
     pub bytes: u64,
-    pub modified_at: String,
+    #[schemars(with = "String")]
+    pub modified_at: NaiveDateTime,
 }
 
 /// The `backups/` directory beside the DB file.
@@ -82,13 +84,10 @@ pub fn list_pre_migration_backups(db_path: &Path) -> Result<Vec<PreMigrationBack
             name,
             path: entry.path(),
             bytes: meta.len(),
-            modified_at: chrono::DateTime::<chrono::Utc>::from(modified)
-                .format("%Y-%m-%dT%H:%M:%S")
-                .to_string(),
+            modified_at: DateTime::<Utc>::from(modified).naive_utc().trunc_subsecs(0),
         });
     }
-    // Fixed-width ISO strings sort chronologically; newest first.
-    out.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+    out.sort_by_key(|b| std::cmp::Reverse(b.modified_at));
     Ok(out)
 }
 
@@ -425,9 +424,7 @@ mod tests {
         let listed = list_pre_migration_backups(&db_path).unwrap();
         assert_eq!(listed.len(), PRE_MIGRATION_KEEP, "pruned to the cap");
         assert_eq!(listed[0].path, info.path, "newest-first, fresh copy on top");
-        assert!(listed
-            .iter()
-            .all(|b| b.bytes > 0 && !b.modified_at.is_empty()));
+        assert!(listed.iter().all(|b| b.bytes > 0));
         assert!(
             !backups.join("papers-pre-0.0.0-20200101-000000.db").exists(),
             "the oldest copy is the one pruned"

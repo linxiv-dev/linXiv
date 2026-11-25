@@ -4,30 +4,16 @@
 //! SOURCE_FK → PAPER_ROOTS ON DELETE CASCADE needs their foreign_keys PRAGMA.
 
 use junc_opt::Select;
-use rusqlite::Connection;
 
-use crate::error::Result;
 use crate::models::AnnotationDetails;
 use crate::storage::queries::note::of_project;
 use crate::storage::query::DbStatement;
 
 of_project!(AnnotationsOfProject, #[table("ANNOTATION")] #[row(AnnotationDetails)]);
 
-#[derive(Select)]
-#[table("ANNOTATION")]
-#[columns("ANNOTATION_SK")]
-struct IdOfUuid<'a> {
-    annotation_uuid: &'a str,
-}
-
-/// True if some annotation already has this UUID.
-pub fn uuid_taken(conn: &Connection, annotation_uuid: &str) -> Result<bool> {
-    let found = IdOfUuid { annotation_uuid }.scalar::<i64>(conn)?;
-    Ok(found.is_some())
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::error::Result;
     use crate::service::annotation::{
         AnnotationCreate, AnnotationDelete, AnnotationGet, AnnotationList, AnnotationUpdate,
     };
@@ -82,6 +68,7 @@ mod tests {
     use super::*;
     use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
+    use rusqlite::Connection;
 
     fn seed(conn: &Connection) -> (i64, i64) {
         conn.execute(

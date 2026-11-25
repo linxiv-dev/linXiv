@@ -9,34 +9,20 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
-use crate::models::{ProjectDetails, ProjectIn, ProjectUpdateIn, Status};
-use crate::storage::db::Now;
+use crate::models::{ProjectDetails, ProjectIn, Status};
 pub use crate::storage::queries::project::{
     find_by_share_id, get_project as get, hard_delete_project as hard_delete, release_share_id,
-    remove_paper_from_all_projects, Projects,
+    remove_paper_from_all_projects, ChangedProject, Projects,
 };
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
 use crate::storage::query::DbStatement;
 
 // ── Tag helpers ─────────────────────────────────────────────────────────────
 
-/// Strip + case-insensitive dedup, case-preserving, dropping blanks.
-fn normalize_tags(tags: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for t in tags {
-        let label = t.trim();
-        if !label.is_empty() && seen.insert(label.to_lowercase()) {
-            out.push(label.to_string());
-        }
-    }
-    out
-}
-
 /// Diff-based tag sync: remove dropped, add new. Each storage call is its own
 /// transaction — a failure between them is partial.
 fn sync_tags(conn: &mut Connection, project_id: i64, new_tags: &[String]) -> Result<()> {
-    let normalized = normalize_tags(new_tags);
+    let normalized = tq::normalize_tags(new_tags);
     let current = tq::get_project_tags(conn, project_id)?;
     let new_lower: HashSet<String> = normalized.iter().map(|t| t.to_lowercase()).collect();
     let cur_lower: HashSet<String> = current.iter().map(|t| t.to_lowercase()).collect();
@@ -74,7 +60,8 @@ pub fn require(conn: &Connection, project_fk: i64) -> Result<()> {
 }
 
 fn status(conn: &Connection, project_fk: i64) -> Result<Status> {
-    pq::project_status(conn, project_fk)?.ok_or(CoreError::ProjectNotFound(project_fk))
+    let status = pq::StatusOf { project_fk }.scalar(conn)?;
+    status.ok_or(CoreError::ProjectNotFound(project_fk))
 }
 
 /// Link `tags` to a project, creating any that don't exist yet. Guards existence
@@ -109,7 +96,8 @@ pub fn ensure_share_id(conn: &Connection, project_fk: i64) -> Result<String> {
 
 /// Adopt share_id for this project; errors if another live project claims it.
 pub fn adopt_share_id(conn: &Connection, project_fk: i64, share_id: &str) -> Result<()> {
-    pq::release_share_id_from_deleted(conn, share_id)?;
+    let trashed = true;
+    pq::ReleasedShareId { share_id, trashed }.execute(conn)?;
     if pq::share_id_claimed_by_other(conn, project_fk, share_id)? {
         return Err(CoreError::ProjectImport(format!(
             "share id {share_id} already claimed by another live project"
@@ -136,12 +124,10 @@ pub(crate) fn clean_name(name: &str) -> Result<&str> {
 
 /// Insert a new project, then link its tags.
 pub fn create(conn: &mut Connection, project: &ProjectIn) -> Result<i64> {
-    let name = clean_name(&project.name)?;
-    let new = pq::NewProject {
+    let name = clean_name(&project.name)?.to_string();
+    let new = ProjectIn {
         name,
-        description: &project.description,
-        color: project.color,
-        now: Now,
+        ..project.clone()
     };
     new.execute(conn)?;
     let id = conn.last_insert_rowid();
@@ -153,34 +139,33 @@ pub fn create(conn: &mut Connection, project: &ProjectIn) -> Result<i64> {
 
 // ── Update (partial; UNSET colour sentinel; NON-atomic by design) ───────────────
 
-/// Partial update. `color` is the D16 UNSET sentinel (`Option<Option<i32>>`): outer
-/// `None` = unchanged, `Some(None)` = clear, `Some(Some(v))` = set. `ProjectNotFound`
-/// if absent, `ProjectDeleted` if soft-deleted and the update is not a restore.
+/// Partial update. `ProjectNotFound` if absent, `ProjectDeleted` if soft-deleted and
+/// the update is not a restore.
 /// Intentionally NON-atomic (do NOT make atomic) — see the module header.
-pub fn update(conn: &mut Connection, upd: &ProjectUpdateIn) -> Result<()> {
+pub fn update(
+    conn: &mut Connection,
+    upd: &ChangedProject,
+    project_tags: Option<&[String]>,
+) -> Result<()> {
+    let name = upd.name.map(clean_name).transpose()?;
     let current = status(conn, upd.project_fk)?;
     if upd.status != Some(Status::Active) {
         not_deleted(current)?;
     }
-    let name = upd.name.as_deref().map(clean_name).transpose()?;
-    if let Some(tags) = &upd.project_tags {
+    if let Some(tags) = project_tags {
         // Separate transaction; UPDATED_AT below reflects the tag change.
         sync_tags(conn, upd.project_fk, tags)?;
     }
-    let changed = pq::ChangedProject {
-        project_fk: upd.project_fk,
+    let changed = ChangedProject {
         name,
-        description: upd.description.as_deref(),
-        recolored: upd.color.is_some(),
-        color: upd.color.flatten(),
         status: upd.status.filter(|s| *s != current),
-        now: Now,
+        ..*upd
     };
     if changed.name.is_some()
         || changed.description.is_some()
         || changed.recolored
         || changed.status.is_some()
-        || upd.project_tags.is_some()
+        || project_tags.is_some()
     {
         changed.execute(conn)?;
     }
@@ -214,7 +199,11 @@ fn resolve_source_ids(conn: &Connection, source_ids: &[String]) -> Result<(Vec<i
         })
         .collect();
     let stripped: Vec<&str> = deduped.iter().map(|(s, _)| *s).collect();
-    let by_id = paperq::source_fks_by_id(conn, &stripped)?;
+    let by_id = paperq::FksOfIds {
+        source_ids: &stripped,
+        trashed: true,
+    };
+    let by_id: std::collections::HashMap<_, _> = by_id.rows(conn)?.into_iter().collect();
     let mut fks = Vec::new();
     let mut failed = Vec::new();
     for (stripped, sid) in deduped {
@@ -250,7 +239,11 @@ pub fn remove_papers(
     ensure_membership_writable(conn, project_fk)?;
     let (fks, failed) = resolve_source_ids(conn, source_ids)?;
     if !fks.is_empty() {
-        pq::remove_papers(conn, project_fk, &fks)?;
+        pq::RemovedMembers {
+            project_fks: &[project_fk],
+            source_fks: &fks,
+        }
+        .execute(conn)?;
     }
     Ok(failed)
 }
@@ -303,7 +296,7 @@ pub fn link_imported(conn: &Connection, project_fk: i64, source_ids: &[String]) 
     Ok(())
 }
 
-/// `DELETE /api/papers/sfk/{fk}/projects` receipt; MCP emits the same shape.
+/// The projects a paper was removed from.
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct RemovedFromProjects {
     pub ok: bool,
@@ -365,6 +358,7 @@ mod tests {
             description: "d".into(),
             color: Some(255),
             tags: tags.into_iter().map(String::from).collect(),
+            now: Default::default(),
         };
         let id = create(conn, &new)?;
         pq::add_papers(conn, id, &source_fks)?;
@@ -493,14 +487,12 @@ mod tests {
         // absent (outer None) → unchanged
         update(
             &mut conn,
-            &ProjectUpdateIn {
+            &ChangedProject {
                 project_fk: id,
-                name: Some("P2".into()),
-                description: None,
-                color: None,
-                project_tags: None,
-                status: None,
+                name: Some("P2"),
+                ..Default::default()
             },
+            None,
         )
         .unwrap();
         let got = get(&conn, id).unwrap().unwrap();
@@ -510,14 +502,12 @@ mod tests {
         // Some(None) → clear
         update(
             &mut conn,
-            &ProjectUpdateIn {
+            &ChangedProject {
                 project_fk: id,
-                name: None,
-                description: None,
-                color: Some(None),
-                project_tags: None,
-                status: None,
+                recolored: true,
+                ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(get(&conn, id).unwrap().unwrap().color, None);
@@ -525,14 +515,13 @@ mod tests {
         // Some(Some(7)) → set
         update(
             &mut conn,
-            &ProjectUpdateIn {
+            &ChangedProject {
                 project_fk: id,
-                name: None,
-                description: None,
-                color: Some(Some(7)),
-                project_tags: None,
-                status: None,
+                recolored: true,
+                color: Some(7),
+                ..Default::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(get(&conn, id).unwrap().unwrap().color, Some(7));
@@ -543,21 +532,18 @@ mod tests {
         let mut conn = setup();
         let id = made(&mut conn, "P", vec![10], vec![]).unwrap();
 
-        let with_status = |s: Status| ProjectUpdateIn {
+        let with_status = |s: Status| ChangedProject {
             project_fk: id,
-            name: None,
-            description: None,
-            color: None,
-            project_tags: None,
             status: Some(s),
+            ..Default::default()
         };
 
-        update(&mut conn, &with_status(Status::Archived)).unwrap();
+        update(&mut conn, &with_status(Status::Archived), None).unwrap();
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.status, Status::Archived);
         assert!(got.archived_at.is_some());
 
-        update(&mut conn, &with_status(Status::Active)).unwrap();
+        update(&mut conn, &with_status(Status::Active), None).unwrap();
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.status, Status::Active);
         assert!(got.archived_at.is_none(), "restore clears archived_at");
@@ -567,41 +553,37 @@ mod tests {
             "transition leaves membership intact"
         );
 
-        update(&mut conn, &with_status(Status::Deleted)).unwrap();
+        update(&mut conn, &with_status(Status::Deleted), None).unwrap();
         assert_eq!(get(&conn, id).unwrap().unwrap().status, Status::Deleted);
 
         // deleted project: a non-restore update is rejected …
         assert!(matches!(
             update(
                 &mut conn,
-                &ProjectUpdateIn {
+                &ChangedProject {
                     project_fk: id,
-                    name: Some("nope".into()),
-                    description: None,
-                    color: None,
-                    project_tags: None,
-                    status: None,
+                    name: Some("nope"),
+                    ..Default::default()
                 },
+                None,
             )
             .unwrap_err(),
             CoreError::ProjectDeleted(_)
         ));
         // … but a restore (status=Active) is allowed.
-        update(&mut conn, &with_status(Status::Active)).unwrap();
+        update(&mut conn, &with_status(Status::Active), None).unwrap();
         assert_eq!(get(&conn, id).unwrap().unwrap().status, Status::Active);
 
         // missing project → not found
         assert!(matches!(
             update(
                 &mut conn,
-                &ProjectUpdateIn {
+                &ChangedProject {
                     project_fk: 9999,
-                    name: Some("x".into()),
-                    description: None,
-                    color: None,
-                    project_tags: None,
-                    status: None,
+                    name: Some("x"),
+                    ..Default::default()
                 },
+                None,
             )
             .unwrap_err(),
             CoreError::ProjectNotFound(_)
@@ -614,14 +596,12 @@ mod tests {
         let id = made(&mut conn, "P", vec![], vec!["keep", "drop"]).unwrap();
         update(
             &mut conn,
-            &ProjectUpdateIn {
+            &ChangedProject {
                 project_fk: id,
-                name: Some("Renamed".into()),
-                description: None,
-                color: None,
-                project_tags: Some(vec!["keep".into(), "new".into()]),
-                status: None,
+                name: Some("Renamed"),
+                ..Default::default()
             },
+            Some(&vec!["keep".into(), "new".into()]),
         )
         .unwrap();
         let got = get(&conn, id).unwrap().unwrap();

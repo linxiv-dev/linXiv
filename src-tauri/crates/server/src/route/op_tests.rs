@@ -203,6 +203,7 @@ async fn detail_lists_only_active_projects_with_the_label_nocase() {
                 description: String::new(),
                 color: None,
                 tags,
+                now: Default::default(),
             },
         )
         .unwrap()

@@ -35,7 +35,7 @@ pub enum OnConflict {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
-    #[serde(default = "default_format_version")]
+    #[serde(default = "one")]
     pub format_version: i64,
     #[serde(default)]
     pub exported_at: Option<String>,
@@ -52,7 +52,7 @@ pub struct Manifest {
     pub annotations: Vec<AnnotationEntry>,
 }
 
-fn default_format_version() -> i64 {
+fn one() -> i64 {
     1
 }
 
@@ -100,7 +100,7 @@ pub struct PaperEntry {
     #[serde(skip)]
     pub pdf_path: Option<String>,
     pub source_id: String,
-    #[serde(default = "default_version")]
+    #[serde(default = "one")]
     pub version: i64,
     pub title: String,
     #[serde(default)]
@@ -139,31 +139,25 @@ pub struct PaperEntry {
     pub source: Option<String>,
 }
 
-fn default_version() -> i64 {
-    1
-}
-
 impl PaperEntry {
     /// Archive record → `PaperMetadata`. Missing `published` falls back to today;
     /// empty list fields collapse to None.
     pub(super) fn to_metadata(&self) -> PaperMetadata {
+        let e = self.clone();
+        let published = e.published.unwrap_or_else(|| Utc::now().date_naive());
         PaperMetadata {
-            source_id: self.source_id.clone(),
-            version: self.version,
-            title: self.title.clone(),
-            authors: self.authors.clone(),
-            published: self.published.unwrap_or_else(|| Utc::now().date_naive()),
-            updated: self.updated,
-            summary: self.summary.clone(),
-            category: self.category.clone(),
-            categories: (!self.categories.is_empty()).then(|| self.categories.clone()),
-            doi: self.doi.clone(),
-            journal_ref: self.journal_ref.clone(),
-            comment: self.comment.clone(),
-            url: self.url.clone(),
-            tags: (!self.tags.is_empty()).then(|| self.tags.clone()),
-            source: self.source.clone(),
-            author_orcids: (!self.author_orcids.is_empty()).then(|| self.author_orcids.clone()),
+            version: e.version,
+            updated: e.updated,
+            category: e.category,
+            categories: Some(e.categories).filter(|c| !c.is_empty()),
+            doi: e.doi,
+            journal_ref: e.journal_ref,
+            comment: e.comment,
+            url: e.url,
+            tags: Some(e.tags).filter(|t| !t.is_empty()),
+            source: e.source,
+            author_orcids: Some(e.author_orcids).filter(|o| !o.is_empty()),
+            ..PaperMetadata::new(e.source_id, e.title, e.authors, published, e.summary)
         }
     }
 }
@@ -174,7 +168,7 @@ of_project!(NoteEntries in PAPER_ROOTS, #[table("NOTE")] #[row(NoteEntry)]);
 #[table("NOTE")]
 pub struct NoteEntry {
     #[serde(default)]
-    #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = NOTE.SOURCE_FK)")]
+    #[column("PAPER_ROOTS.SOURCE_ID")]
     pub paper_source_id: Option<String>,
     #[serde(default)]
     #[expr("(SELECT p.version FROM papers p WHERE p.paper_id = NOTE.PAPER_ID_FK)")]
@@ -199,7 +193,7 @@ of_project!(AnnotationEntries in PAPER_ROOTS, #[table("ANNOTATION")] #[row(Annot
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[table("ANNOTATION")]
 pub struct AnnotationEntry {
-    #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = ANNOTATION.SOURCE_FK)")]
+    #[column("PAPER_ROOTS.SOURCE_ID")]
     pub paper_source_id: String,
     pub anchor: String,
     #[serde(default)]

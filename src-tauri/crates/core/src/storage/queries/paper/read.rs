@@ -1,5 +1,4 @@
-//! Row mapping, the shared column list, sort policy, and the read-side
-//! queries over the `papers` / `latest_papers` views.
+//! Reads over the `papers` / `latest_papers` views.
 
 use chrono::NaiveDate;
 use junc_opt::{FromRow, Select};
@@ -12,11 +11,13 @@ use crate::service::paper_ops::PaperGetVersion;
 use crate::storage::db::date_from_sql;
 use crate::storage::query::{DbCommand, DbStatement};
 
+/// One exact PAPER version by PK. No FULL_TEXT, so the lookup never hauls a
+/// TeX corpus row into memory.
 #[derive(Select)]
 #[table("papers")]
 #[row(PaperDetails)]
-struct PaperById {
-    paper_id: i64,
+pub struct PaperById {
+    pub paper_id: i64,
 }
 
 #[derive(Select)]
@@ -40,14 +41,7 @@ pub struct PapersTagged<'a> {
     pub label: &'a str,
 }
 
-#[derive(Select)]
-#[table("latest_papers")]
-#[columns("COUNT(*)", "COUNT(*) FILTER (WHERE has_pdf <> 0)")]
-#[row((i64, i64))]
-struct PaperCounts;
-
-/// A specific version, or the latest if `None`. No FULL_TEXT —
-/// `has_full_text` answers the one stored-body question.
+/// A specific version, or the latest if `None`. No FULL_TEXT.
 pub fn get_paper(
     conn: &Connection,
     source_id: &str,
@@ -63,15 +57,8 @@ pub fn get_paper(
     Ok(get.rows(conn)?.into_iter().next())
 }
 
-/// One exact PAPER version by PK. No FULL_TEXT, so the lookup never hauls a
-/// TeX corpus row into memory.
-pub fn get_paper_by_id(conn: &Connection, paper_id: i64) -> Result<Option<PaperDetails>> {
-    PaperById { paper_id }.row(conn)
-}
-
 /// [`PaperList`] sort metric.
-// On the wire too, so `//` keeps these out of its schema. Each arm's column is indexed (migration 18), so the ORDER BY
-// drives its scan off the index instead of sorting the whole library.
+// On the wire too, so `//` keeps these out of its schema.
 #[derive(
     Clone,
     Copy,
@@ -106,11 +93,6 @@ pub fn get_papers_by_source_fks(
     source_fks: &[i64],
 ) -> Result<Vec<PaperDetails>> {
     PapersOfRoots { source_fks }.rows(conn)
-}
-
-/// How many latest papers there are, and how many of them have a PDF.
-pub fn paper_counts(conn: &Connection) -> Result<(i64, i64)> {
-    Ok(PaperCounts.row(conn)?.unwrap_or_default())
 }
 
 /// One stored version in the versions listing.

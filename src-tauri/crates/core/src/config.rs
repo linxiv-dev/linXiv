@@ -189,7 +189,7 @@ pub const REDACTION_SUFFIX: &str = "_SET";
 
 /// Secret key: a non-leading `_`-segment `KEY` or `TOKEN`, or a trailing `_hash`
 /// (case-insensitive). A redaction flag (`<secret>_SET`) is not itself a secret.
-pub fn is_secret_key(key: &str) -> bool {
+fn is_secret_key(key: &str) -> bool {
     !is_redaction_flag(key) && matches_secret_pattern(key)
 }
 

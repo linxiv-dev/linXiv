@@ -23,7 +23,7 @@ use crate::storage::query::DbStatement;
 /// One soft-deleted project: the canonical `ProjectOut` fields (flattened)
 /// plus the deletion time (`delete()` overwrites `archived_at` with it).
 #[derive(Debug, Serialize, JsonSchema, ts_rs::TS, FromRow)]
-#[table("PROJECT")]
+#[table("project_lists")]
 pub struct TrashedProjectRow {
     #[serde(flatten)]
     pub project: ProjectOut,
@@ -34,7 +34,7 @@ pub struct TrashedProjectRow {
 
 /// Newest-trashed first; rows with no timestamp last. The column has both 'T' and space forms.
 #[derive(Select)]
-#[table("PROJECT")]
+#[table("project_lists")]
 #[row(TrashedProjectRow)]
 #[filter("STATUS = 'deleted'")]
 #[order_by("replace(ARCHIVED_AT, 'T', ' ') DESC", "PROJECT_FK")]
@@ -116,7 +116,7 @@ pub async fn hard_delete(host: Host, p: TrashHardDelete) -> Result<HardDeletedPa
         })
         .await?;
     if let Some(pdf) = pdf {
-        crate::service::files::remove_managed_pdf(&host.pdf_dir, std::path::Path::new(&pdf));
+        crate::service::files::delete_pdf(&host.pdf_dir, &pdf);
     }
     Ok(HardDeletedPaper {
         ok: true,

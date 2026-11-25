@@ -2,10 +2,12 @@
 //! redirect re-check per hop, content-type + size cap, atomic tmp→dest rename.
 //! Plan §5.4. DI: the caller passes the managed dest path — nothing reads config.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, LOCATION};
+use reqwest::header::CONTENT_TYPE;
 use reqwest::Url;
 
 use crate::error::{CoreError, Result};
@@ -15,7 +17,8 @@ use crate::sources::http;
 pub(super) const MAX_PDF_BYTES: u64 = 200 * 1024 * 1024;
 /// An empty/absent Content-Type is allowed; only a present type outside this list is rejected.
 const ALLOWED_CONTENT_TYPES: &[&str] = &["application/pdf", "application/octet-stream"];
-const MAX_REDIRECTS: u32 = 10;
+/// Total budget of one download (connect + redirects + transfer).
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Download `url` into `dest` (already encodes the DI'd managed pdf_dir); returns the dest
 /// path. Idempotent: an existing `dest` is returned without a network call.
@@ -29,74 +32,48 @@ pub async fn download_pdf(dest: &Path, url: &str, configured_max_bytes: u64) -> 
         std::fs::create_dir_all(parent)
             .map_err(|e| CoreError::Internal(format!("could not create pdf dir: {e}")))?;
     }
-    let client = build_client()?;
     let max_bytes = configured_max_bytes.min(MAX_PDF_BYTES);
-    fetch_to_dest(&client, url, dest, max_bytes, &host_is_public).await
+    let host_ok = |url| async move { host_is_public(&url).await.unwrap_or(false) };
+    let work = fetch_to_dest(url, dest, max_bytes, host_ok);
+    tokio::time::timeout(DOWNLOAD_TIMEOUT, work)
+        .await
+        .map_err(|_| {
+            CoreError::Upstream(format!("download timed out after {DOWNLOAD_TIMEOUT:?}"))
+        })?
 }
 
-/// A redirect-DISABLED client so the SSRF guard re-runs on every hop's URL (an auto-following
-/// client would chase a 302→169.254.169.254 before we could veto it).
-fn build_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(http::USER_AGENT)
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| CoreError::Internal(format!("http client build failed: {e}")))
+/// Refuses a hop by its scheme, then by `host_ok`.
+async fn check_hop<Fut: Future<Output = bool>>(
+    url: String,
+    host_ok: &impl Fn(Url) -> Fut,
+) -> Result<()> {
+    let url = Url::parse(&url).map_err(|e| CoreError::BadRequest(format!("Invalid URL: {e}")))?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(CoreError::Validation(format!(
+            "Unsafe URL scheme '{scheme}'. Only http/https are allowed."
+        )));
+    }
+    let host = url.host_str().unwrap_or("").to_string();
+    match host_ok(url).await {
+        true => Ok(()),
+        false => Err(CoreError::Validation(format!(
+            "URL host '{host}' resolves to a disallowed network range."
+        ))),
+    }
 }
 
-/// Core fetch: enforce scheme + `host_ok` on the initial URL and every redirect hop,
-/// then stream the final body to `dest` under `max_bytes` with an atomic rename.
-/// `host_ok`/`max_bytes` are injected so tests can drive a loopback mock and a tiny cap.
-async fn fetch_to_dest(
-    client: &reqwest::Client,
+/// Core fetch: scheme + `host_ok` on the initial URL and every redirect hop, then the
+/// final body to `dest` under `max_bytes`. `host_ok`/`max_bytes` are injected so tests
+/// can drive a loopback mock and a tiny cap.
+async fn fetch_to_dest<Fut: Future<Output = bool>>(
     url: &str,
     dest: &Path,
     max_bytes: u64,
-    // `+ Sync` so `&dyn Fn` is `Send`: the rmcp `#[tool]` macro boxes the download_pdf future as
-    // `dyn Future + Send`, which requires every value held across an await (this guard) to be Send.
-    host_ok: &(dyn Fn(&Url) -> bool + Sync),
+    host_ok: impl Fn(Url) -> Fut,
 ) -> Result<PathBuf> {
-    let mut current =
-        Url::parse(url).map_err(|e| CoreError::BadRequest(format!("Invalid URL: {e}")))?;
-    let mut hops = 0u32;
-
-    let resp = loop {
-        let scheme = current.scheme();
-        if scheme != "http" && scheme != "https" {
-            return Err(CoreError::Validation(format!(
-                "Unsafe URL scheme '{scheme}'. Only http/https are allowed."
-            )));
-        }
-        if !host_ok(&current) {
-            return Err(CoreError::Validation(format!(
-                "URL host '{}' resolves to a disallowed network range.",
-                current.host_str().unwrap_or("")
-            )));
-        }
-        let resp = client
-            .get(current.clone())
-            .send()
-            .await
-            .map_err(|e| CoreError::Upstream(format!("download failed: {e}")))?;
-
-        if resp.status().is_redirection() {
-            hops += 1;
-            if hops > MAX_REDIRECTS {
-                return Err(CoreError::Upstream("too many redirects".into()));
-            }
-            let loc = resp
-                .headers()
-                .get(LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| CoreError::Upstream("redirect without Location".into()))?;
-            current = current
-                .join(loc)
-                .map_err(|e| CoreError::BadRequest(format!("bad redirect target: {e}")))?;
-            continue;
-        }
-        break resp;
-    };
+    let headers = [("User-Agent", http::USER_AGENT)];
+    let resp = http::get_checked(url, &headers, |url| check_hop(url, &host_ok), None).await?;
 
     // Non-2xx is an error, not a body: a 4xx/5xx error page served with a
     // pdf/octet content-type must not be saved as a corrupt "PDF".
@@ -131,20 +108,27 @@ async fn fetch_to_dest(
     Ok(dest.to_path_buf())
 }
 
-/// True iff `url`'s host resolves *only* to public addresses. IP-literal hosts are checked
-/// directly (no DNS); domain hosts resolve via blocking `getaddrinfo` and ALL results must
-/// be public (any private/loopback/etc → reject).
-// DNS-rebind between check and connect is a known residual gap.
-fn host_is_public(url: &Url) -> bool {
-    let Ok(addrs) = url.socket_addrs(|| None) else {
-        return false;
-    };
-    !addrs.is_empty() && addrs.iter().all(|a| is_public_addr(a.ip()))
+/// The SSRF guard of every user-given URL, run on each hop: whether `url`'s host resolves
+/// to public addresses *only*. An IP literal resolves to itself.
+/// ponytail: reqwest's connect is a second lookup, so DNS-rebinding can slip through;
+/// pinning needs a custom resolver.
+pub(super) async fn host_is_public(url: &Url) -> std::io::Result<bool> {
+    let host = url.host_str().unwrap_or_default();
+    // host_str keeps brackets on IPv6 literals ("[::1]").
+    let host = host.trim_matches(['[', ']']);
+    let port = url.port_or_known_default().unwrap_or(80);
+    let found = tokio::net::lookup_host((host, port)).await?;
+    Ok(all_public(&found.map(|a| a.ip()).collect::<Vec<_>>()))
+}
+
+/// Unresolved (empty) is not public.
+fn all_public(addrs: &[IpAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(|a| is_public_addr(*a))
 }
 
 /// SECURITY CORE: rejects every private, loopback, link-local, multicast and reserved
-/// address. The one SSRF classifier in the crate — the feed guard reuses it too.
-pub(crate) fn is_public_addr(ip: IpAddr) -> bool {
+/// address.
+fn is_public_addr(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
         IpAddr::V6(v6) => {
@@ -195,9 +179,14 @@ fn is_public_v4(v4: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
     use std::net::Ipv6Addr;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn public(url: Url) -> bool {
+        host_is_public(&url).await.unwrap_or(false)
+    }
 
     fn v4(s: &str) -> IpAddr {
         IpAddr::V4(s.parse().unwrap())
@@ -245,23 +234,30 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn non_public_addrs_rejected() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(all_public(&[ip("93.184.216.34"), ip("2606:2800::1")]));
+        // One private address among publics is enough to reject.
+        assert!(!all_public(&[ip("93.184.216.34"), ip("127.0.0.1")]));
+        assert!(!all_public(&[ip("100.64.0.5")]));
+        // Unresolved == unsafe.
+        assert!(!all_public(&[]));
+    }
+
     #[tokio::test]
     async fn rejects_non_http_scheme_offline() {
-        let client = build_client().unwrap();
         let dest = tempfile::tempdir().unwrap();
         let dest = dest.path().join("out.pdf");
-        let err = fetch_to_dest(&client, "file:///etc/passwd", &dest, MAX_PDF_BYTES, &|_| {
-            true
-        })
-        .await
-        .unwrap_err();
+        let err = fetch_to_dest("file:///etc/passwd", &dest, MAX_PDF_BYTES, |_| ready(true))
+            .await
+            .unwrap_err();
         assert!(matches!(err, CoreError::Validation(m) if m.contains("scheme")));
     }
 
     #[tokio::test]
     async fn rejects_private_host_offline() {
         // Real guard, IP literals → no DNS, no network. Each must be vetoed before any send().
-        let client = build_client().unwrap();
         let dest = tempfile::tempdir().unwrap();
         for url in [
             "http://127.0.0.1/x.pdf",
@@ -270,7 +266,7 @@ mod tests {
             "http://[fc00::1]/x.pdf",
         ] {
             let out = dest.path().join("out.pdf");
-            let err = fetch_to_dest(&client, url, &out, MAX_PDF_BYTES, &host_is_public)
+            let err = fetch_to_dest(url, &out, MAX_PDF_BYTES, public)
                 .await
                 .unwrap_err();
             assert!(
@@ -294,12 +290,11 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = build_client().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("2204.00001v1.pdf");
         let url = format!("{}/paper.pdf", server.uri());
         // Mock binds 127.0.0.1, which the real guard rejects → permissive host_ok for the body path.
-        let out = fetch_to_dest(&client, &url, &dest, MAX_PDF_BYTES, &|_| true)
+        let out = fetch_to_dest(&url, &dest, MAX_PDF_BYTES, |_| ready(true))
             .await
             .unwrap();
         assert_eq!(out, dest);
@@ -318,16 +313,11 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let client = build_client().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("o.pdf");
-        let err = fetch_to_dest(
-            &client,
-            &format!("{}/x", server.uri()),
-            &dest,
-            MAX_PDF_BYTES,
-            &|_| true,
-        )
+        let err = fetch_to_dest(&format!("{}/x", server.uri()), &dest, MAX_PDF_BYTES, |_| {
+            ready(true)
+        })
         .await
         .unwrap_err();
         assert!(matches!(err, CoreError::Validation(m) if m.contains("Content-Type")));
@@ -349,15 +339,12 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let client = build_client().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("o.pdf");
         // max_bytes injected at 4 → the 64-byte body is over the cap.
-        let err = fetch_to_dest(&client, &format!("{}/big", server.uri()), &dest, 4, &|_| {
-            true
-        })
-        .await
-        .unwrap_err();
+        let err = fetch_to_dest(&format!("{}/big", server.uri()), &dest, 4, |_| ready(true))
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, CoreError::Validation(m) if m.contains("too large") || m.contains("exceeded"))
         );
@@ -378,20 +365,15 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let client = build_client().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("o.pdf");
         std::fs::write(dir.path().join("seedv1.pdf"), vec![0u8; 95]).unwrap();
         let remaining = quota
             .saturating_sub(crate::service::files::pdf_storage_bytes(dir.path()))
             .min(MAX_PDF_BYTES);
-        let result = fetch_to_dest(
-            &client,
-            &format!("{}/cap", server.uri()),
-            &dest,
-            remaining,
-            &|_| true,
-        )
+        let result = fetch_to_dest(&format!("{}/cap", server.uri()), &dest, remaining, |_| {
+            ready(true)
+        })
         .await;
         if expect_ok {
             let out = result.unwrap();
@@ -431,15 +413,13 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let client = build_client().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("o.pdf");
         let err = fetch_to_dest(
-            &client,
             &format!("{}/missing.pdf", server.uri()),
             &dest,
             MAX_PDF_BYTES,
-            &|_| true,
+            |_| ready(true),
         )
         .await
         .unwrap_err();
@@ -464,18 +444,16 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let client = build_client().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("o.pdf");
         // host_ok allows only the mock's loopback host; the redirect target must hit the real
         // public-IP guard and be vetoed → proves the check re-runs per hop, not just initially.
-        let host_ok = |u: &Url| u.host_str() == Some("127.0.0.1") || host_is_public(u);
+        let host_ok = |u: Url| async move { u.host_str() == Some("127.0.0.1") || public(u).await };
         let err = fetch_to_dest(
-            &client,
             &format!("{}/redir", server.uri()),
             &dest,
             MAX_PDF_BYTES,
-            &host_ok,
+            host_ok,
         )
         .await
         .unwrap_err();

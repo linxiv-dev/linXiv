@@ -11,9 +11,8 @@ use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::models::PaperDetails;
 use crate::op::{register_op, Host, Op};
-use crate::service::files::{self, DeletedPdf, PdfLocation, SavedPdfListing};
+use crate::service::files::{self, DeletedPdf, PdfLocation, SavedPdf, SavedPdfListing};
 use crate::service::paper;
 use crate::sources::http::ApiCommand;
 use crate::storage::query::DbStatement;
@@ -89,7 +88,7 @@ pub struct GetPdf<'a> {
          Ok(SavedPdfListing { pdfs })
      }, remote = Read, alias(mcp = list_pdfs))]
 #[table("latest_papers")]
-#[row(PaperDetails)]
+#[row(SavedPdf)]
 #[filter("has_pdf = 1")]
 pub struct PdfList {
     /// Most rows to return (all when absent).
@@ -117,7 +116,7 @@ pub struct PdfDelete {
 /// Total size of the managed PDF directory.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/pdfs/storage", verb = storage, run = Ok(PdfStorageInfo {
-         storage_mb: (files::pdf_storage_mb(&host.pdf_dir) * 1000.0).round() / 1000.0,
+         storage_mb: (files::pdf_storage_bytes(&host.pdf_dir) as f64 / (1024.0 * 1024.0) * 1000.0).round() / 1000.0,
          pdf_dir: host.pdf_dir,
      }), alias(mcp = get_pdf_storage))]
 pub struct PdfStorage {}
@@ -143,7 +142,7 @@ pub async fn download(host: Host, p: PdfDownload) -> Result<PdfLocation> {
     // An unknown version is refused here: marking it saved would update no row.
     check_version(p.version)?;
     let (source_id, version) = host.db.with(|c| -> Result<_> {
-        let found = paper::get_required(c, &paper::canonical_source_id(c, &p.source_id))?;
+        let found = paper::get_required(c, &p.source_id)?;
         let (sid, ver, _) = paper::pdf_ref(c, &found.source_id, p.version)?.ok_or_else(|| {
             CoreError::Validation(format!(
                 "Paper '{}' has no version {} in DB",

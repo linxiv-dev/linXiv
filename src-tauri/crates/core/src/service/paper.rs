@@ -24,11 +24,11 @@ use std::collections::HashSet;
 use std::path::Path;
 
 pub use store::{
-    active_source_fks, add_paper_tags, deleted_source_ids, ensure_paper_root, get_full_text,
-    get_paper_root, get_papers_by_source_fks as get_by_source_fks, get_source_id, mark_pdf_saved,
+    add_paper_tags, ensure_paper_root, get_paper_root,
+    get_papers_by_source_fks as get_by_source_fks, get_source_id, mark_pdf_saved,
     remove_paper_tags, repair_paper as repair_paper_unvalidated, save_paper_metadata, set_has_pdf,
-    set_pdf_path, DeletedPaperDetails, DoiVersionCandidate, PaperSort, PaperVersionMeta,
-    PapersTagged,
+    set_pdf_path, DeletedIds, DeletedPaperDetails, DoiVersionCandidate, FksOfIds, PaperSort,
+    PaperVersionMeta, PapersTagged, StoredText,
 };
 
 // ── lookup query objects ─────────────────────────────────────────────────────
@@ -84,7 +84,7 @@ pub fn pdf_on_disk_name(source_id: &str, version: i64) -> String {
 /// `Source` resolve to the latest version.
 pub fn get(conn: &Connection, paper: &PaperRef) -> Result<Option<PaperDetails>> {
     match paper {
-        PaperRef::Id(pid) => store::get_paper_by_id(conn, *pid),
+        PaperRef::Id(pid) => store::PaperById { paper_id: *pid }.row(conn),
         PaperRef::SourceFk(sfk) => Ok(store::get_papers_by_source_fks(conn, &[*sfk])?.pop()),
         PaperRef::Source { source_id, version } => {
             store::get_paper(conn, &canonical_source_id(conn, source_id), *version)
@@ -138,7 +138,7 @@ pub struct RepairFields {
     #[arg(long)]
     pub published: String,
     #[serde(default)]
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value_t)]
     #[ts(as = "Option<String>", optional)]
     pub summary: String,
     #[serde(default)]
@@ -232,7 +232,9 @@ pub(crate) fn resolve_source_id(conn: &Connection, paper: &PaperRef) -> Result<O
     match paper {
         PaperRef::Source { source_id, .. } => Ok(Some(canonical_source_id(conn, source_id))),
         PaperRef::SourceFk(sfk) => store::get_source_id(conn, *sfk),
-        PaperRef::Id(pid) => Ok(store::get_paper_by_id(conn, *pid)?.map(|p| p.source_id)),
+        PaperRef::Id(pid) => {
+            Ok((store::PaperById { paper_id: *pid }.row(conn)?).map(|p| p.source_id))
+        }
     }
 }
 
@@ -350,10 +352,14 @@ pub fn canonical_source_id(conn: &Connection, raw: &str) -> String {
     let candidates = id_candidates(raw);
     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
     // A query error degrades to unresolved rather than propagating.
-    let existing = store::source_fks_by_id(conn, &refs).unwrap_or_default();
+    let existing = FksOfIds {
+        source_ids: &refs,
+        trashed: true,
+    };
+    let existing = existing.rows(conn).unwrap_or_default();
     candidates
         .into_iter()
-        .find(|c| existing.contains_key(c))
+        .find(|c| existing.iter().any(|(id, _)| id == c))
         .unwrap_or_else(|| raw.to_string())
 }
 
@@ -391,7 +397,7 @@ pub fn pdf_custom_path(
 
 /// Delete every version's local PDF, clearing HAS_PDF/PDF_PATH as it goes;
 /// `Ok(false)` stops at the first file outside the managed dir, earlier flags
-/// cleared. Backs `DELETE /api/pdfs/{id}`, CLI `pdf delete`, MCP `delete_pdf`.
+/// cleared.
 pub fn delete_saved_pdfs(conn: &Connection, pdf_dir: &Path, source_id: &str) -> Result<bool> {
     let key = GivenId(source_id.to_string());
     let versions = PaperVersions { source_id: key }.rows(conn)?;
@@ -528,7 +534,11 @@ impl FetchedFullText {
     /// extract is stored (marks DOWNLOADED_SOURCE so backfill stops retrying) but
     /// never clobbers an indexed body, which would drop the paper from search.
     pub fn commit(self, conn: &mut Connection) -> Result<FullTextReceipt> {
-        if self.text.is_empty() && store::has_full_text(conn, &self.source_id, self.version)? {
+        let stored = store::HasFullText {
+            source_id: &self.source_id,
+            version: self.version,
+        };
+        if self.text.is_empty() && stored.scalar(conn)?.unwrap_or(false) {
             return Ok(FullTextReceipt {
                 source_id: self.source_id,
                 version: self.version,
@@ -553,7 +563,7 @@ impl FetchedFullText {
 pub fn set_supplied_full_text(
     conn: &mut Connection,
     paper: &PaperDetails,
-    text: &str,
+    text: String,
 ) -> Result<FullTextReceipt> {
     if text.trim().is_empty() {
         return Err(CoreError::Validation(format!(
@@ -561,14 +571,12 @@ pub fn set_supplied_full_text(
             paper.source_id
         )));
     }
-    set_full_text(conn, &paper.source_id, paper.version, text)?;
-    Ok(FullTextReceipt {
+    FetchedFullText {
         source_id: paper.source_id.clone(),
         version: paper.version,
-        indexed: true,
-        chars: Some(text.chars().count()),
-        reason: None,
-    })
+        text,
+    }
+    .commit(conn)
 }
 
 /// Backfill work list: SOURCE_IDs of papers whose source's full text isn't indexed,
@@ -1126,7 +1134,11 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(store::has_full_text(&conn, "arxiv:p", 1).unwrap());
+        let stored = store::HasFullText {
+            source_id: "arxiv:p",
+            version: 1,
+        };
+        assert_eq!(stored.scalar(&conn).unwrap(), Some(true));
         assert!(got.downloaded_source);
     }
 
@@ -1171,7 +1183,7 @@ mod tests {
     }
 
     /// A re-fetch that extracts nothing must not wipe a body that already
-    /// indexes — `extract_source` returns "" for a corrupt download too.
+    /// indexes — the fetch returns "" for a corrupt download too.
     #[test]
     fn commit_refuses_to_clobber_indexed_text_with_empty() {
         let commit = |conn: &mut Connection, text: &str| {
@@ -1195,7 +1207,11 @@ mod tests {
         let refused = commit(&mut conn, "");
         assert!(!refused.indexed);
         assert!(refused.reason.unwrap().contains("kept the text"));
-        assert!(store::has_full_text(&conn, "arxiv:clob", 1).unwrap());
+        let stored = store::HasFullText {
+            source_id: "arxiv:clob",
+            version: 1,
+        };
+        assert_eq!(stored.scalar(&conn).unwrap(), Some(true));
 
         // …but a real re-fetch still replaces it.
         assert!(commit(&mut conn, "newer body text").indexed);

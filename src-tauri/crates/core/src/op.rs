@@ -478,7 +478,7 @@ pub trait Run<P, O, M> {
 }
 
 fn to_value<O: Serialize>(out: Result<O>) -> Result<Value> {
-    serde_json::to_value(out?).map_err(|e| CoreError::Internal(e.to_string()))
+    Ok(serde_json::to_value(out?)?)
 }
 
 impl<P, O, F> Run<P, O, ByRef> for F
@@ -721,6 +721,15 @@ pub(crate) const BINARY: &str = "binary";
 /// CLI value parser for a JSON-typed field (`--field '{"k": 1}'`).
 pub fn json_arg<T: DeserializeOwned>(s: &str) -> std::result::Result<T, String> {
     serde_json::from_str(s).map_err(|e| e.to_string())
+}
+
+/// `value` when it is 1 to `most`; `what` starts the refusal ("limit must be").
+pub fn up_to(most: i64, what: &str, value: i64) -> Result<i64> {
+    if (1..=most).contains(&value) {
+        return Ok(value);
+    }
+    let why = format!("{what} between 1 and {most}");
+    Err(CoreError::Validation(why))
 }
 
 /// "Note 5 not found": no row for this param.

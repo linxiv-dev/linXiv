@@ -5,12 +5,11 @@
 //! The per-URL fetch throttle lives here too, so every long-lived surface shares it.
 //! The feed ops come first: the window, dismissals, filter rules.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDateTime, Timelike};
 use clap::Args;
 use junc_opt::{Delete, Insert, Select};
 use rusqlite::Connection;
@@ -21,7 +20,7 @@ use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::models::{parse_time, OkReceipt};
+use crate::models::{parse_feed_time, OkReceipt};
 use crate::op::{register_op, Host, Op};
 use crate::service::paper_ops::PaperSaved;
 use crate::sources::reply::{Each, Lenient};
@@ -46,7 +45,8 @@ pub async fn get(host: Host, p: FeedGet) -> Result<FeedResponse> {
         return Err(CoreError::Validation("url is required".into()));
     }
     let (due, mut title) = throttle_state(url);
-    let days = retention_days();
+    let settings = config::UserSettings::load().unwrap_or_default();
+    let days = settings.rss_cache_retention_days();
     let mut fetch_err = None;
     if due {
         if let Err(e) = host.db.with(|c| prune_dismissed(c, days)) {
@@ -96,7 +96,12 @@ pub struct FeedDismiss {
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/feed/undismiss", verb = undismiss, remote = Write,
      run = {
-         undismiss(conn, &p.entry.source_id, p.entry.version, p.entry.permanent)?;
+         let FeedDismiss { source_id, version, permanent } = &p.entry;
+         let source_id = &*stored_id(source_id);
+         match permanent {
+             true => rss::RestoredRoot { source_id }.execute(conn)?,
+             false => rss::RestoredVersion { source_id, version: *version }.execute(conn)?,
+         };
          Ok(OkReceipt { ok: true })
      })]
 pub struct FeedUndismiss {
@@ -185,12 +190,6 @@ pub fn record_fetched(url: &str, title: &str) {
         .insert(url.to_string(), (Instant::now(), title.to_string()));
 }
 
-/// Retention window from user settings; unreadable settings fall back to the default.
-pub fn retention_days() -> i64 {
-    let settings = crate::config::UserSettings::load();
-    settings.unwrap_or_default().rss_cache_retention_days()
-}
-
 /// A fetched feed reduced to what the cache window persists.
 pub struct FetchedFeed {
     pub title: String,
@@ -247,16 +246,6 @@ pub struct CreatedFeedRule {
     pub rule_id: i64,
 }
 
-/// Parse a feed entry's `published` string (RSS is RFC 822, Atom is RFC 3339).
-/// `None` if neither parses -- caller then falls back to `FETCHED_AT`.
-fn parse_published(s: &str) -> Option<NaiveDateTime> {
-    DateTime::parse_from_rfc2822(s)
-        .map(|t| t.to_utc())
-        .or_else(|_| parse_time(s))
-        .ok()
-        .and_then(|t| t.naive_utc().with_nanosecond(0))
-}
-
 /// Build the DB row for a freshly-fetched entry. Dedup key is the
 /// stored `id+version` when present (so v2 doesn't overwrite v1), else link, else
 /// title. `None` if the entry has none of those to key by.
@@ -274,7 +263,7 @@ fn to_cache_entry(url: &str, entry: &src_feed::FeedEntry) -> Option<rss::CacheEn
         dedup_key,
         source_id,
         entry_json,
-        published_at: parse_published(&entry.published),
+        published_at: parse_feed_time(&entry.published),
     })
 }
 
@@ -338,7 +327,11 @@ pub fn apply_fetch(
     retention_days: i64,
 ) -> Result<()> {
     rss::merge_cache_entries(conn, fresh)?;
-    rss::prune_cache_entries(conn, url, retention_days)?;
+    rss::StaleEntries {
+        feed_url: url,
+        days: retention_days,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -379,8 +372,10 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
             return Vec::new();
         }
     };
-    let blocked = rss::blocked_source_ids(&tx).unwrap_or_default();
-    let dismissed_versions = rss::dismissed_versions(&tx).unwrap_or_default();
+    let blocked = rss::BlockedRoots.scalars(&tx).unwrap_or_default();
+    let blocked: HashSet<String> = blocked.into_iter().collect();
+    let dismissed_versions = rss::DismissedVersions.rows(&tx).unwrap_or_default();
+    let dismissed_versions: HashSet<_> = dismissed_versions.into_iter().collect();
     let rules = rss::compile_rules(FeedRuleList {}.rows(&tx).unwrap_or_default());
 
     entries.retain(|entry| {
@@ -447,11 +442,6 @@ pub fn dismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Re
         return Err(CoreError::Validation("source_id is required".into()));
     }
     rss::dismiss(conn, &stored_id(id), version, permanent)
-}
-
-/// Undo a `dismiss` made with the same arguments.
-pub fn undismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Result<()> {
-    rss::undismiss(conn, &stored_id(id), version, permanent)
 }
 
 #[cfg(test)]

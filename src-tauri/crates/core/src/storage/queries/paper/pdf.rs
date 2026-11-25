@@ -7,7 +7,7 @@ use crate::error::{CoreError, Result};
 use crate::storage::db::transaction;
 use crate::storage::query::{DbCommand, DbStatement};
 
-use super::merge::version_snapshot;
+use super::merge::PdfsOfRoot;
 
 #[derive(FromRow)]
 #[table("papers", "latest_papers")]
@@ -85,7 +85,7 @@ pub fn pdf_path_for_version(
     source_fk: i64,
     version: i64,
 ) -> Result<Option<String>> {
-    let mut versions = version_snapshot(conn, source_fk)?.into_iter();
+    let mut versions = (PdfsOfRoot { source_fk }).rows(conn)?.into_iter();
     Ok(versions.find(|(v, _)| *v == version).and_then(|(_, p)| p))
 }
 

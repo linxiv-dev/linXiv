@@ -64,11 +64,6 @@ pub fn strip_doi_url(doi: &str) -> String {
     .to_string()
 }
 
-/// A source's error is a rate-limit iff its message mentions `429`.
-fn is_ratelimited(e: &CoreError) -> bool {
-    e.to_string().contains("429")
-}
-
 impl S2Paper {
     /// A valid ISO `publicationDate` wins (an invalid one falls to `year`), else
     /// `year` -> Jan 1, else today.
@@ -111,9 +106,10 @@ impl S2Paper {
 async fn try_source(source: SourceName, id: &str, env: &Env) -> Result<Option<PaperMetadata>> {
     match env.fetch(source, id).await {
         Ok(m) => Ok(Some(m)),
-        Err(e) if is_ratelimited(&e) => Err(CoreError::BadRequest(format!(
-            "{} rate limit reached. Please wait ~60 s and try again.",
-            source.label
+        Err(CoreError::SourceRateLimited(_)) => Err(CoreError::BadRequest(format!(
+            "{} rate limit reached. Please wait ~{} s and try again.",
+            source.label,
+            http::COOLDOWN.as_secs()
         ))),
         Err(_) => Ok(None),
     }
@@ -224,6 +220,7 @@ pub async fn resolve_doi(doi: &str, env: &Env) -> Result<PaperMetadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::Source;
     use serde_json::Value;
 
     // ---- strip_doi_url ----
@@ -239,18 +236,32 @@ mod tests {
         assert_eq!(strip_doi_url("  10.1000/xyz  "), "10.1000/xyz");
     }
 
-    // ---- is_ratelimited ----
-    #[test]
-    fn ratelimit_detects_429_only() {
-        assert!(is_ratelimited(&CoreError::Upstream(
-            "arXiv returned 429 — rate limited; retry in 60s".into()
-        )));
-        assert!(!is_ratelimited(&CoreError::Upstream(
-            "HTTP 404 Not Found".into()
-        )));
-        assert!(!is_ratelimited(&CoreError::Upstream(
-            "Connection reset".into()
-        )));
+    // ---- try_source ----
+    /// Every wording of arXiv's 429 is re-raised; an id with 429 in it is no 429.
+    #[tokio::test]
+    async fn only_a_429_is_raised() {
+        static ASKED: Source = Source::new(
+            "asked",
+            "Asked",
+            0,
+            "asked:",
+            |id| Ok(id.into()),
+            |_, id| {
+                let arxiv = crate::sources::of_id("arxiv:").unwrap();
+                let wording = arxiv.host_policy.as_ref().unwrap().rate_limited;
+                Box::pin(async move {
+                    Err(match id.as_str() {
+                        "Rate exceeded" | "" => CoreError::SourceRateLimited(wording(&arxiv, &id)),
+                        _ => CoreError::NotFound(format!("Paper '{id}' not found on arXiv.")),
+                    })
+                })
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        for (id, raised) in [("", true), ("Rate exceeded", true), ("2401.04290", false)] {
+            let got = try_source(SourceName(&ASKED), id, &env(dir.path())).await;
+            assert_eq!(got.is_err(), raised, "{id:?}");
+        }
     }
 
     // ---- S2Paper ----

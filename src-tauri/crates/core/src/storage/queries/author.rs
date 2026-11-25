@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use junc_opt::{Delete, FromRow, Insert, Select, Update};
+use junc_opt::{Delete, FromRow, Select, Update};
 use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
@@ -102,21 +102,13 @@ struct MetaOfAuthors<'a> {
     author_fks: &'a [i64],
 }
 
+/// Distinct paper roots linked to this author, regardless of paper status.
 #[derive(Select)]
 #[table("PAPER_TO_AUTHOR")]
 #[columns("COUNT(DISTINCT PAPER.SOURCE_FK)")]
 #[join("PAPER", "PAPER.PAPER_ID", "PAPER_TO_AUTHOR.PAPER_ID")]
-struct LinkedPapers {
-    author_fk: i64,
-}
-
-#[derive(Insert)]
-#[table("AUTHOR")]
-struct NewAuthor<'a> {
-    author_full_name: &'a str,
-    author_first: Option<&'a str>,
-    author_last: Option<&'a str>,
-    author_orcid: Option<&'a str>,
+pub struct LinkedPapers {
+    pub author_fk: i64,
 }
 
 #[derive(Update)]
@@ -202,12 +194,6 @@ pub fn paper_author_orcids(
     Ok(by_paper)
 }
 
-/// Distinct paper roots linked to this author, regardless of paper status.
-pub fn count_paper_links(conn: &Connection, author_fk: i64) -> Result<i64> {
-    let count = LinkedPapers { author_fk };
-    Ok(count.scalar(conn)?.unwrap_or(0))
-}
-
 /// An ORCID-less author linked to a DOI-bearing paper, for `service::orcid_backfill`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 #[table("AUTHOR")]
@@ -243,25 +229,6 @@ pub fn fill_orcid_if_null(conn: &Connection, author_fk: i64, orcid: &str) -> Res
         author_orcid: orcid,
     };
     Ok(found.execute(conn)? > 0)
-}
-
-/// Plain INSERT (no dedup; the full-name index is non-unique by design).
-/// Returns the new AUTHOR_FK.
-pub fn create_author(
-    conn: &Connection,
-    full_name: &str,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    orcid: Option<&str>,
-) -> Result<i64> {
-    NewAuthor {
-        author_full_name: full_name,
-        author_first: first_name,
-        author_last: last_name,
-        author_orcid: orcid,
-    }
-    .execute(conn)?;
-    Ok(conn.last_insert_rowid())
 }
 
 /// Merge `dup_ids` into `canonical_id` in one transaction: resync
@@ -349,6 +316,7 @@ mod tests {
     use crate::service::author::{
         AuthorDelete, AuthorLinkPaper, AuthorUnlinkPaper, AuthorUpdate, DeletedAuthor,
     };
+    use crate::test_support::create_author;
 
     fn link_author_to_paper(
         conn: &Connection,
@@ -495,8 +463,14 @@ mod tests {
         assert_eq!(prev[0].title.as_deref(), Some("T1"));
 
         // counts.
-        assert_eq!(count_paper_links(&conn, a1).unwrap(), 1);
-        assert_eq!(count_paper_links(&conn, 9999).unwrap(), 0);
+        assert_eq!(
+            LinkedPapers { author_fk: a1 }.scalar(&conn).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            LinkedPapers { author_fk: 9999 }.scalar(&conn).unwrap(),
+            Some(0)
+        );
 
         // list_with_paper_count: both have 1 active paper; ordered by last name.
         let withc = AuthorList { min_papers: 1 }.rows(&conn).unwrap();
@@ -552,7 +526,10 @@ mod tests {
 
         assert!(!unlink_author_from_paper(&conn, a1, 99_999).unwrap()); // unknown paper → false
         assert!(unlink_author_from_paper(&conn, a1, pid_v2).unwrap()); // any version's id works
-        assert_eq!(count_paper_links(&conn, a1).unwrap(), 0);
+        assert_eq!(
+            LinkedPapers { author_fk: a1 }.scalar(&conn).unwrap(),
+            Some(0)
+        );
         let left = "SELECT COUNT(*) FROM PAPER_TO_AUTHOR WHERE PAPER_ID = ?";
         let left: i64 = conn.query_row(left, [pid], |r| r.get(0)).unwrap();
         assert_eq!(left, 1); // only Alice

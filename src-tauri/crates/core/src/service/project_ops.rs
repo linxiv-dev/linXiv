@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::models::{ProjectIn, ProjectOut, ProjectUpdateIn, Status};
+use crate::models::{ProjectIn, ProjectOut, Status};
 use crate::op::{register_op, Op};
 use crate::service::paper as svc_paper;
 use crate::service::project::{self as svc};
@@ -19,11 +19,6 @@ use crate::service::trash::RestoredProject;
 use crate::storage::db::{list_from_sql, Now};
 use crate::storage::queries::project as pq;
 use crate::storage::query::DbStatement;
-
-/// `--status` parser: `Status: FromStr` owns the message.
-fn status_arg(s: &str) -> Result<Status> {
-    s.parse()
-}
 
 /// `""` means no color; anything else must be hex.
 fn parse_color(hex: &str) -> Result<Option<i32>> {
@@ -45,19 +40,19 @@ fn out(conn: &Connection, project_id: i64) -> Result<ProjectOut> {
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(GET "/api/projects", remote = Read, alias(mcp = list_projects))]
-#[table("PROJECT")]
+#[table("project_lists")]
 #[row(ProjectOut)]
 #[filter("CASE WHEN :status IS NULL THEN STATUS <> 'deleted' ELSE STATUS = :status END")]
 pub struct ProjectList {
     /// active, archived, or deleted
-    #[arg(long, value_parser = status_arg)]
+    #[arg(long, value_parser = str::parse::<Status>)]
     pub status: Option<Status>,
 }
 
 /// Get one project by id.
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/projects/{project_id}", remote = Read, alias(mcp = get_project))]
-#[table("PROJECT")]
+#[table("project_lists")]
 #[row(ProjectOut)]
 pub struct ProjectGet {
     /// Numeric project id.
@@ -73,7 +68,7 @@ pub struct ProjectCreate {
     /// Project name.
     pub name: String,
     /// Project description.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value_t)]
     #[serde(default)]
     #[ts(as = "Option<String>", optional)]
     pub description: String,
@@ -93,6 +88,7 @@ pub fn create(conn: &mut Connection, p: &ProjectCreate) -> Result<ProjectOut> {
         description: p.description.trim().to_string(),
         color: parse_color(p.color_hex.as_deref().unwrap_or(""))?,
         tags: p.project_tags.clone(),
+        now: Now,
     };
     let id = svc::create(conn, &pin)?;
     out(conn, id)
@@ -120,24 +116,21 @@ pub struct ProjectUpdate {
     #[serde(alias = "tags")]
     pub project_tags: Option<Vec<String>>,
     /// active, archived, or deleted
-    #[arg(long, value_parser = status_arg)]
+    #[arg(long, value_parser = str::parse::<Status>)]
     pub status: Option<Status>,
 }
 
 pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
-    let upd = ProjectUpdateIn {
+    let upd = svc::ChangedProject {
         project_fk: p.project_id,
-        name: p
-            .name
-            .as_deref()
-            .map(|n| svc::clean_name(n).map(String::from))
-            .transpose()?,
-        description: p.description.as_deref().map(|d| d.trim().to_string()),
-        color: p.color_hex.as_deref().map(parse_color).transpose()?,
-        project_tags: p.project_tags.clone(),
+        name: p.name.as_deref().map(svc::clean_name).transpose()?,
+        description: p.description.as_deref().map(str::trim),
+        recolored: p.color_hex.is_some(),
+        color: p.color_hex.as_deref().map_or(Ok(None), parse_color)?,
         status: p.status,
+        now: Now,
     };
-    svc::update(conn, &upd)?;
+    svc::update(conn, &upd, p.project_tags.as_deref())?;
     out(conn, p.project_id)
 }
 

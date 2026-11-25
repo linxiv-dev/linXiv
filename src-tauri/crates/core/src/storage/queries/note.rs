@@ -28,21 +28,25 @@ struct IdsOfUuids<'a> {
 #[filter("instr(NOTE, :needle) > 0")]
 #[filter(":project_fk IS NULL OR PROJECT_FK = :project_fk")]
 #[order_by("CREATED_AT")]
-struct NotesContaining<'a> {
-    needle: &'a str,
-    project_fk: Option<i64>,
+pub struct NotesContaining<'a> {
+    pub needle: &'a str,
+    pub project_fk: Option<i64>,
 }
 
 /// Selects a project's notes or annotations by paper, or (None) the library's
 /// own by age; `in PAPER_ROOTS` leaves out those whose paper is gone.
 macro_rules! of_project {
     ($name:ident in PAPER_ROOTS, $($attrs:tt)*) => {
-        of_project!($name, #[filter("SOURCE_FK IN (SELECT r.SOURCE_FK FROM PAPER_ROOTS r)")] $($attrs)*);
+        of_project!($name by "CASE WHEN :project_fk IS NOT NULL THEN PAPER_ROOTS.SOURCE_FK END",
+            #[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "SOURCE_FK")] $($attrs)*);
     };
-    ($name:ident, $(#[$($attr:tt)*])*) => {
+    ($name:ident, $($attrs:tt)*) => {
+        of_project!($name by "CASE WHEN :project_fk IS NOT NULL THEN SOURCE_FK END", $($attrs)*);
+    };
+    ($name:ident by $paper:literal, $(#[$($attr:tt)*])*) => {
         #[derive(Select)]
         #[filter("PROJECT_FK IS :project_fk")]
-        #[order_by("CASE WHEN :project_fk IS NOT NULL THEN SOURCE_FK END", "CREATED_AT")]
+        #[order_by($paper, "CREATED_AT")]
         $(#[$($attr)*])*
         pub struct $name {
             pub project_fk: Option<i64>,
@@ -78,24 +82,6 @@ pub fn ids_by_uuid(
     uuids: &[String],
 ) -> Result<std::collections::HashMap<String, i64>> {
     Ok(IdsOfUuids { uuids }.rows(conn)?.into_iter().collect())
-}
-
-pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
-    Ok(!ids_by_uuid(conn, &[uuid.to_owned()])?.is_empty())
-}
-
-/// Notes whose body contains `needle` (optionally project-scoped), CREATED_AT ASC.
-/// A prefilter — callers must still verify the match exactly.
-pub fn list_notes_containing(
-    conn: &Connection,
-    needle: &str,
-    project_id: Option<i64>,
-) -> Result<Vec<NoteDetails>> {
-    NotesContaining {
-        needle,
-        project_fk: project_id,
-    }
-    .rows(conn)
 }
 
 #[cfg(test)]
@@ -148,7 +134,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::storage::db::{open_in_memory, timestamp_to_sql};
+    use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
     use chrono::NaiveDate;
 
@@ -169,12 +155,7 @@ mod tests {
         )
         .unwrap();
 
-        let ts = timestamp_to_sql(
-            NaiveDate::from_ymd_opt(2024, 3, 5)
-                .unwrap()
-                .and_hms_opt(12, 0, 0)
-                .unwrap(),
-        );
+        let ts = "2024-03-05T12:00:00";
         // Library note (PROJECT_FK NULL) + project-scoped note on the same paper.
         conn.execute(
             "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \

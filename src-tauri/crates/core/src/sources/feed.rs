@@ -4,7 +4,6 @@
 //! so it is guarded: http(s) only, hosts must resolve to public addresses
 //! (re-checked per redirect hop), a total timeout, and a streamed body cap.
 
-use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{CoreError, Result};
 use crate::recognize;
-use crate::sources::{self, http, reply};
+use crate::sources::{self, download, http, reply};
 
 /// Body ceiling — arXiv daily feeds run ~1 MB; anything bigger is not a feed.
 const MAX_FEED_BYTES: u64 = 2 * 1024 * 1024;
@@ -295,7 +294,7 @@ pub fn parse_feed(xml: &[u8]) -> Result<Feed> {
     Ok(Feed { title, entries })
 }
 
-/// Reject anything but http(s) — this endpoint fetches arbitrary user URLs.
+/// Reject anything but http(s): this endpoint fetches arbitrary user URLs.
 fn assert_scheme_http(url: &str) -> Result<Url> {
     let parsed = http::parse_url(url)?;
     match parsed.scheme() {
@@ -306,41 +305,25 @@ fn assert_scheme_http(url: &str) -> Result<Url> {
     }
 }
 
-/// SSRF guard for user-supplied feed URLs: http(s) only, host must resolve to
-/// public addresses per `download::is_public_addr`; `get_checked` re-runs this
-/// on every redirect hop. Lookup via `tokio::net::lookup_host` stays
-/// preemptible by the caller's `FETCH_TIMEOUT`.
-/// ponytail: first-cut — resolution here and reqwest's connect are separate
-/// lookups, so DNS-rebinding can slip through; pinning needs a custom resolver.
+/// http(s) only, to a host that `download::host_is_public`; `get_checked` re-runs
+/// this on every redirect hop.
 async fn assert_feed_url(url: &str) -> Result<()> {
     let parsed = assert_scheme_http(url)?;
     // Tests fetch from a loopback wiremock — this crate's own under cfg(test),
-    // downstream crates' via the allow-private-feeds dev-only feature. The
-    // reject step stays covered by `non_public_addrs_rejected`.
-    if cfg!(any(test, feature = "allow-private-feeds")) {
+    // downstream crates' via the allow-private-feeds dev-only feature.
+    let loopback = parsed.host_str() == Some("127.0.0.1");
+    if cfg!(any(test, feature = "allow-private-feeds")) && loopback {
         return Ok(());
     }
-    let host = parsed.host_str().expect("http(s) URLs always carry a host");
-    // host_str keeps brackets on IPv6 literals ("[::1]"). An IP literal resolves to itself.
-    let bare = host.trim_matches(['[', ']']);
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<IpAddr> = tokio::net::lookup_host((bare, port))
-        .await
-        .map_err(|e| CoreError::Upstream(format!("resolve feed host for {url:?}: {e}")))?
-        .map(|a| a.ip())
-        .collect();
-    reject_non_public(&addrs)
-}
-
-/// The reject step of the guard, split from the resolve step so it stays testable
-/// under the test escapes above. Unresolved (empty) counts as unsafe.
-fn reject_non_public(addrs: &[IpAddr]) -> Result<()> {
-    if addrs.is_empty() || addrs.iter().any(|ip| !super::download::is_public_addr(*ip)) {
-        return Err(CoreError::BadRequest(
+    match download::host_is_public(&parsed).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CoreError::BadRequest(
             "feed URL resolves to a private address".into(),
-        ));
+        )),
+        Err(e) => Err(CoreError::Upstream(format!(
+            "resolve feed host for {url:?}: {e}"
+        ))),
     }
-    Ok(())
 }
 
 /// Fetch and parse a feed URL under `FETCH_TIMEOUT`. `data_dir` carries the pacing
@@ -509,21 +492,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_public_addrs_rejected() {
-        // Classification breadth lives with the shared classifier
-        // (`download::is_public_addr_classifies_ssrf_vectors`); this covers
-        // the feed guard's reject wiring.
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert!(reject_non_public(&[ip("93.184.216.34"), ip("2606:2800::1")]).is_ok());
-        // One private address among publics is enough to reject.
-        let err = reject_non_public(&[ip("93.184.216.34"), ip("127.0.0.1")]).unwrap_err();
-        assert!(matches!(err, CoreError::BadRequest(_)), "got {err:?}");
-        assert!(err.to_string().contains("private address"));
-        // CGNAT comes from the shared classifier, not the old local one.
-        assert!(reject_non_public(&[ip("100.64.0.5")]).is_err());
-        // Unresolved == unsafe.
-        assert!(reject_non_public(&[]).is_err());
+    #[tokio::test]
+    async fn private_hosts_are_refused() {
+        // The shared guard classifies (`download`); this is the feed's refusal.
+        for host in ["100.64.0.5", "[::1]", "169.254.169.254"] {
+            let err = assert_feed_url(&format!("http://{host}/")).await;
+            let err = err.unwrap_err();
+            assert!(matches!(err, CoreError::BadRequest(_)), "got {err:?}");
+            assert!(err.to_string().contains("private address"));
+        }
     }
 
     #[tokio::test]

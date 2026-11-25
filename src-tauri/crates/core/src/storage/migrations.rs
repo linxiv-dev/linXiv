@@ -150,11 +150,6 @@ fn has_foreign_key(conn: &Connection, table: &str, col: &str, to: &str) -> Resul
     Ok(keys.exists([table, col, to])?)
 }
 
-/// Whether PAPER_TO_READING already has a FK referencing PROJECT_TO_PAPER.
-fn paper_to_reading_has_cascade_fk(conn: &Connection) -> Result<bool> {
-    has_foreign_key(conn, "PAPER_TO_READING", "PROJECT_FK", "PROJECT_TO_PAPER")
-}
-
 // ── 4. TAG case-insensitive unique label ─────────────────────────────────────
 
 #[derive(Select)]
@@ -349,7 +344,7 @@ struct KeptStatuses;
 /// no ADD CONSTRAINT; fresh installs get it from TABLE_DDL, guard no-ops). MUST
 /// follow 06; the JOIN drops pre-existing orphans.
 fn paper_to_reading_cascade_fk(conn: &Connection) -> Result<()> {
-    if paper_to_reading_has_cascade_fk(conn)? {
+    if has_foreign_key(conn, "PAPER_TO_READING", "PROJECT_FK", "PROJECT_TO_PAPER")? {
         return Ok(());
     }
     // The rebuild quarantines its orphan drops; the table must already exist.
@@ -489,7 +484,9 @@ mod tests {
         assert!(index_exists(&conn, "idx_note_uuid_unique").unwrap());
         assert!(index_exists(&conn, "idx_annotation_uuid_unique").unwrap());
         assert!(index_exists(&conn, "idx_project_share_id_unique").unwrap());
-        assert!(paper_to_reading_has_cascade_fk(&conn).unwrap());
+        assert!(
+            has_foreign_key(&conn, "PAPER_TO_READING", "PROJECT_FK", "PROJECT_TO_PAPER").unwrap()
+        );
         assert!(index_exists(&conn, "idx_tag_label_unique").unwrap());
         assert!(index_exists(&conn, "idx_project_to_paper_unique").unwrap());
         assert!(index_exists(&conn, "idx_author_full_name").unwrap());
@@ -692,7 +689,13 @@ mod tests {
         crate::storage::init_db(&legacy).unwrap();
 
         assert!(has_column(&legacy, "PROJECT", "IS_READING_LIST").unwrap());
-        assert!(paper_to_reading_has_cascade_fk(&legacy).unwrap());
+        assert!(has_foreign_key(
+            &legacy,
+            "PAPER_TO_READING",
+            "PROJECT_FK",
+            "PROJECT_TO_PAPER"
+        )
+        .unwrap());
         assert_eq!(
             table_info(&fresh, "PROJECT"),
             table_info(&legacy, "PROJECT"),
@@ -1422,7 +1425,9 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(paper_to_reading_has_cascade_fk(&conn).unwrap());
+        assert!(
+            has_foreign_key(&conn, "PAPER_TO_READING", "PROJECT_FK", "PROJECT_TO_PAPER").unwrap()
+        );
         assert!(index_exists(&conn, "idx_paper_to_reading_source_fk").unwrap());
 
         let rows: Vec<(i64, i64, String, String)> = conn

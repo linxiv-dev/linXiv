@@ -1,6 +1,7 @@
 //! Subprocess boundary — a native libpdfium crash kills the worker, not the app.
 //! Temp-file handoff, spawn/timeout process management, and the JSON IPC record.
 
+use std::io::Write;
 use std::path::Path;
 
 use super::extract::{extract_pdf_metadata, pdfium_lib_path, Extracted};
@@ -94,28 +95,14 @@ fn extract_via_worker(
     timeout: std::time::Duration,
 ) -> Option<Extracted> {
     sweep_stale_pdfmeta_temps();
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "linxiv-pdfmeta-{}-{}.pdf",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_result = opts.open(&tmp).and_then(|mut f| f.write_all(bytes));
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    let result = run_worker(worker, &tmp, timeout);
-    let _ = std::fs::remove_file(&tmp);
-    result
+    let mut tmp = tempfile::Builder::new();
+    let mut tmp = tmp
+        .prefix("linxiv-pdfmeta-")
+        .suffix(".pdf")
+        .tempfile()
+        .ok()?;
+    tmp.write_all(bytes).ok()?;
+    run_worker(worker, &tmp.into_temp_path(), timeout)
 }
 
 fn run_worker(worker: &Path, pdf: &Path, timeout: std::time::Duration) -> Option<Extracted> {

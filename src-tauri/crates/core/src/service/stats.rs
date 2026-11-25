@@ -6,9 +6,9 @@ use crate::models::PaperDetails;
 use crate::op::{register_op, Op};
 use crate::service::paper_ops::{Category, PaperList};
 use crate::service::tag::TagLabel;
-use crate::storage::queries::paper::paper_counts;
-use crate::storage::query::{self, DbCommand};
+use crate::storage::query::{self, DbCommand, DbStatement};
 use clap::Args;
+use junc_opt::Select;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -31,10 +31,15 @@ pub struct Stats {
     pub recent_papers: Vec<PaperDetails>,
 }
 
+/// How many latest papers there are, and how many of them have a PDF.
+#[derive(Select)]
+#[table("latest_papers")]
+#[columns("COUNT(*)", "COUNT(*) FILTER (WHERE has_pdf <> 0)")]
+#[row((i64, i64))]
+struct PaperCounts;
+
 pub fn stats(conn: &Connection) -> Result<Stats> {
-    // Counts stay in SQL; only the 10 recent rows are materialized (this used
-    // to haul the whole library into memory just to count it).
-    let (paper_count, pdf_count) = paper_counts(conn)?;
+    let (paper_count, pdf_count) = PaperCounts.row(conn)?.unwrap_or_default();
     let tag_count = query::fetch::<TagLabel>(conn, [])?.len();
     let category_count = query::fetch::<Category>(conn, [])?.len();
     let recent = PaperList {

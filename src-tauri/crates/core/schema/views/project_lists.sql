@@ -1,10 +1,10 @@
 DROP VIEW IF EXISTS project_lists;
 
--- A project's tags by label, and its active papers in the order they were
--- added, each as a JSON array; and how many papers those are.
+-- A project with its tags by label, and its active papers in the order they
+-- were added, each as a JSON array; and how many papers those are.
 CREATE VIEW project_lists AS
 SELECT
-    p.PROJECT_FK AS project_fk,
+    p.*,
     (
         SELECT json_group_array(t.TAG ORDER BY t.TAG)
         FROM PROJECT_TO_TAG ptt

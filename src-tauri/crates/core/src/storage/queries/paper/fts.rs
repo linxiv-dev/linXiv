@@ -1,5 +1,4 @@
-//! Full-text storage and FTS index maintenance, plus the TeX-source backfill
-//! candidate queries.
+//! Full-text storage and FTS index maintenance.
 
 use junc_opt::{Delete, Insert, Select, Update};
 use rusqlite::{Connection, Transaction};
@@ -50,20 +49,23 @@ struct IdOfVersion<'a> {
     version: i64,
 }
 
+/// Whether this exact active version stores a non-empty TeX body: one boolean
+/// column, as the body can run to megabytes.
 #[derive(Select)]
 #[table("papers")]
 #[columns("full_text IS NOT NULL AND full_text != ''")]
-struct HasFullText<'a> {
-    source_id: &'a str,
-    version: i64,
+pub struct HasFullText<'a> {
+    pub source_id: &'a str,
+    pub version: i64,
 }
 
+/// One active version's stored TeX body.
 #[derive(Select)]
 #[table("papers")]
 #[columns("full_text")]
-struct FullText<'a> {
-    source_id: &'a str,
-    version: i64,
+pub struct StoredText<'a> {
+    pub source_id: &'a str,
+    pub version: i64,
 }
 
 /// Re-derive a lineage's FTS rows from `paper_index_text` (dropped when the
@@ -99,26 +101,11 @@ pub fn set_full_text(
     })
 }
 
-/// Whether this exact active version already stores a non-empty TeX body — the
-/// commit-time guard that keeps an empty re-fetch from erasing an indexed one.
-/// One boolean column: the body can run to megabytes and no caller wants it.
-pub fn has_full_text(conn: &Connection, source_id: &str, version: i64) -> Result<bool> {
-    let found = HasFullText { source_id, version }.scalar(conn)?;
-    Ok(found.unwrap_or(false))
-}
-
-/// One active version's stored TeX body, `None` when the version isn't stored
-/// (or the root is trashed — inherited from `papers`). The full-text-diff
-/// endpoint is the caller; `PaperDetails` reads never select the body.
-pub fn get_full_text(conn: &Connection, source_id: &str, version: i64) -> Result<Option<String>> {
-    let found = FullText { source_id, version }.scalar(conn)?;
-    Ok(found.flatten())
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::testutil::{count, meta};
     use super::super::*;
+    use super::DbStatement;
     use crate::storage::{db::open_in_memory, init_db};
     use rusqlite::{params, Connection};
 
@@ -128,10 +115,14 @@ mod tests {
         init_db(&conn).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:ft", 1), None).unwrap();
 
-        assert!(!has_full_text(&conn, "arxiv:ft", 1).unwrap());
+        let has_text = HasFullText {
+            source_id: "arxiv:ft",
+            version: 1,
+        };
+        assert_eq!(has_text.scalar(&conn).unwrap(), Some(false));
         set_full_text(&mut conn, "arxiv:ft", 1, Some("the full tex body")).unwrap();
         let p = get_paper(&conn, "arxiv:ft", Some(1)).unwrap().unwrap();
-        assert!(has_full_text(&conn, "arxiv:ft", 1).unwrap());
+        assert_eq!(has_text.scalar(&conn).unwrap(), Some(true));
         assert!(p.downloaded_source);
         // FTS searchable under the SOURCE_ID string.
         let hit: i64 = conn

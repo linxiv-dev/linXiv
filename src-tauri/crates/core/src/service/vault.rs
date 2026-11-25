@@ -17,19 +17,15 @@
 
 use std::path::{Path, PathBuf};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 
-/// Map a filesystem error to `Internal` — same as core's `From<io::Error>`.
-fn io(e: std::io::Error) -> CoreError {
-    CoreError::Internal(e.to_string())
-}
-
 // ── wire types (canonical for editorBridgeTypes.ts FsOp/FsResult) ───────────────
 // Tagged by `kind`; camelCase matches the wire ("readFile"/"writeFile"/"mkdir").
-// An unknown kind fails at deserialize time (the route's `parse_body` answers
-// 422), which is why `run_fs_op` needs no unknown-kind arm.
+// An unknown kind fails to deserialize (422), so `run_fs_op` needs no arm for it.
 // `path`/`data` carry serde(default) as server-side leniency only; the client
 // contract keeps them required, so they are NOT ts(optional).
 
@@ -71,8 +67,16 @@ pub enum FsOp {
 pub struct DirEntry {
     pub name: String,
     /// The guest re-joins each basename to the parent.
-    #[ts(type = "\"file\" | \"directory\"")]
-    pub kind: String,
+    #[schemars(with = "String")]
+    #[ts(inline)]
+    pub kind: EntryKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    File,
+    Directory,
 }
 
 /// `POST /api/editor/vault/{note_id}/fs` response; the write ops all answer `ok`.
@@ -153,16 +157,15 @@ pub fn list_dir(vault_root: &Path, relpath: &str) -> Result<FsResult> {
     let target = safe_path(vault_root, relpath)?;
     let mut entries: Vec<DirEntry> = Vec::new();
     if target.is_dir() {
-        for child in std::fs::read_dir(&target).map_err(io)? {
-            let child = child.map_err(io)?;
-            let kind = if child.file_type().map_err(io)?.is_dir() {
-                "directory"
-            } else {
-                "file"
+        for child in std::fs::read_dir(&target)? {
+            let child = child?;
+            let kind = match child.file_type()?.is_dir() {
+                true => EntryKind::Directory,
+                false => EntryKind::File,
             };
             entries.push(DirEntry {
                 name: child.file_name().to_string_lossy().into_owned(),
-                kind: kind.into(),
+                kind,
             });
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -179,7 +182,7 @@ pub fn read_file(vault_root: &Path, relpath: &str) -> Result<FsResult> {
     if !target.is_file() {
         return Err(CoreError::NotFound(relpath.to_string()));
     }
-    let raw = std::fs::read(&target).map_err(io)?;
+    let raw = std::fs::read(&target)?;
     match ext_is_text(relpath) {
         Some(true) => {
             // utf-8, else latin-1 (each byte -> U+00xx); save round-trips to utf-8.
@@ -191,7 +194,7 @@ pub fn read_file(vault_root: &Path, relpath: &str) -> Result<FsResult> {
             })
         }
         Some(false) => Ok(FsResult::ReadFile {
-            data: b64_encode(&raw),
+            data: BASE64.encode(&raw),
             binary: true,
         }),
         None => match String::from_utf8(raw) {
@@ -200,7 +203,7 @@ pub fn read_file(vault_root: &Path, relpath: &str) -> Result<FsResult> {
                 binary: false,
             }),
             Err(e) => Ok(FsResult::ReadFile {
-                data: b64_encode(&e.into_bytes()),
+                data: BASE64.encode(&e.into_bytes()),
                 binary: true,
             }),
         },
@@ -217,19 +220,21 @@ pub fn write_file(vault_root: &Path, relpath: &str, data: &str, binary: bool) ->
         ));
     }
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(io)?;
+        std::fs::create_dir_all(parent)?;
     }
     if binary {
-        std::fs::write(&target, b64_decode(data)?).map_err(io)?;
+        let bytes = BASE64.decode(data);
+        let bytes = bytes.map_err(|_| CoreError::BadRequest("invalid base64 data".into()))?;
+        std::fs::write(&target, bytes)?;
     } else {
-        std::fs::write(&target, data.as_bytes()).map_err(io)?;
+        std::fs::write(&target, data.as_bytes())?;
     }
     Ok(FsResult::Ok)
 }
 
 pub fn make_dir(vault_root: &Path, relpath: &str) -> Result<FsResult> {
     let target = safe_path(vault_root, relpath)?;
-    std::fs::create_dir_all(&target).map_err(io)?;
+    std::fs::create_dir_all(&target)?;
     Ok(FsResult::Ok)
 }
 
@@ -240,13 +245,13 @@ pub fn remove_entry(vault_root: &Path, relpath: &str, recursive: bool) -> Result
     }
     if target.is_dir() {
         if recursive {
-            std::fs::remove_dir_all(&target).map_err(io)?;
+            std::fs::remove_dir_all(&target)?;
         } else {
             // Errors if non-empty — mirrors removeEntry(recursive: false).
-            std::fs::remove_dir(&target).map_err(io)?;
+            std::fs::remove_dir(&target)?;
         }
     } else if target.exists() {
-        std::fs::remove_file(&target).map_err(io)?;
+        std::fs::remove_file(&target)?;
     } else {
         return Err(CoreError::NotFound(relpath.to_string()));
     }
@@ -280,10 +285,10 @@ pub fn list_files(vault_root: &Path) -> Result<Vec<String>> {
 }
 
 fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
-    for child in std::fs::read_dir(dir).map_err(io)? {
-        let child = child.map_err(io)?;
+    for child in std::fs::read_dir(dir)? {
+        let child = child?;
         let path = child.path();
-        if child.file_type().map_err(io)?.is_dir() {
+        if child.file_type()?.is_dir() {
             walk_files(root, &path, out)?;
         } else if let Ok(rel) = path.strip_prefix(root) {
             // posix-relative: components joined with '/'.
@@ -302,20 +307,6 @@ pub fn delete_vault(vault_root: &Path) {
     if vault_root.is_dir() {
         let _ = std::fs::remove_dir_all(vault_root);
     }
-}
-
-// ── base64 (standard alphabet, padded) ──────────────────────────────────────────
-
-use base64::Engine as _;
-
-fn b64_encode(data: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(data)
-}
-
-fn b64_decode(s: &str) -> Result<Vec<u8>> {
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .map_err(|_| CoreError::BadRequest("invalid base64 data".into()))
 }
 
 // ── tests (tempdir asserts real FS effects + the security rejections) ───────────
@@ -382,13 +373,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         let bytes: Vec<u8> = (0u8..=255).collect();
-        write_file(root, "img.png", &b64_encode(&bytes), true).unwrap();
+        write_file(root, "img.png", &BASE64.encode(&bytes), true).unwrap();
         // bytes hit disk raw, not base64-text.
         assert_eq!(std::fs::read(root.join("img.png")).unwrap(), bytes);
         match read_file(root, "img.png").unwrap() {
             FsResult::ReadFile { data, binary } => {
                 assert!(binary);
-                assert_eq!(b64_decode(&data).unwrap(), bytes);
+                assert_eq!(BASE64.decode(&data).unwrap(), bytes);
             }
             other => panic!("expected readFile, got {other:?}"),
         }
@@ -441,15 +432,15 @@ mod tests {
                     vec![
                         DirEntry {
                             name: "a.tex".into(),
-                            kind: "file".into()
+                            kind: EntryKind::File
                         },
                         DirEntry {
                             name: "b.tex".into(),
-                            kind: "file".into()
+                            kind: EntryKind::File
                         },
                         DirEntry {
                             name: "sub".into(),
-                            kind: "directory".into()
+                            kind: EntryKind::Directory
                         },
                     ]
                 );

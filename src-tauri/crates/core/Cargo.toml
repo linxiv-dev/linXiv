@@ -38,7 +38,7 @@ http = "1"
 bytes = "1"
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "time", "net"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "time", "net", "sync"] }
 # pdfium-render: native libpdfium for first-page text + Info dict. ~22x faster than
 # lopdf on large PDFs (0.3s vs 6.8s on a 76-page/29MB PDF) with cleaner text (proper
 # newlines). The native lib is fetched by scripts/fetch_pdfium.sh (D10). thread_safe
@@ -56,6 +56,8 @@ biblatex = "0.12"
 base64 = "0.22"
 # Stable ids: PROJECT.SHARE_ID + NOTE/ANNOTATION uuids (v4, generated at insert).
 uuid = { version = "1", features = ["v4"] }
+# Maps that keep insertion order on the wire; serde_json's own.
+indexmap = { version = "2", features = ["serde"] }
 # NFC-folds base letter + combining accent into precomposed chars (sources::feed's
 # LaTeX-accent decoder). Already in the tree transitively; promoted to a direct dep.
 unicode-normalization = "0.1"

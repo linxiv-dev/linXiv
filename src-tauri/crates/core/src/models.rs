@@ -7,8 +7,9 @@
 //! Dates/datetimes serialize as ISO strings. LIST columns (categories/authors/
 //! tags) are `Vec<String>` here — JSON-string (de)serialization is storage's concern.
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, ParseResult, Utc};
-use junc_opt::FromRow;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, ParseResult, Timelike, Utc};
+use clap::ValueEnum;
+use junc_opt::{FromRow, Insert};
 use rusqlite::types::{FromSqlResult, ValueRef};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,9 +17,10 @@ use ts_rs::TS;
 
 use crate::sources;
 use crate::storage::db::{
-    color_from_sql, count_from_sql, date_from_sql, enum_from_sql, list_from_sql, or_default,
-    timestamp_from_sql,
+    color_from_sql, count_from_sql, date_from_sql, list_from_sql, or_default, timestamp_from_sql,
+    Now,
 };
+use crate::storage::query::DbStatement;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -103,6 +105,15 @@ pub fn parse_time(s: &str) -> ParseResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s).map(|t| t.to_utc())
 }
 
+/// A feed entry's time in whole seconds: RSS is RFC 822, Atom is RFC 3339.
+pub(crate) fn parse_feed_time(s: &str) -> Option<NaiveDateTime> {
+    DateTime::parse_from_rfc2822(s)
+        .map(|t| t.to_utc())
+        .or_else(|_| parse_time(s))
+        .ok()
+        .and_then(|t| t.naive_utc().with_nanosecond(0))
+}
+
 // ---------------------------------------------------------------------------
 // PaperMetadata — normalized, source-agnostic record
 // ---------------------------------------------------------------------------
@@ -110,12 +121,20 @@ pub fn parse_time(s: &str) -> ParseResult<DateTime<Utc>> {
 /// Normalized paper shape the `sources/` fetchers produce.
 /// `categories`/`tags` stay `Option` here, unlike the DB-row `PaperDetails`
 /// where they default to an empty `Vec`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+// Inserted as the PAPER_META row of the PAPER version last inserted.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, Insert)]
+#[table("PAPER_META")]
+#[set("PAPER_ID", "last_insert_rowid()")]
+#[set("PROVIDER", "COALESCE(:source, '')")]
+#[set("DOWNLOADED_SOURCE", "NULL")]
 pub struct PaperMetadata {
     /// Namespaced ID, e.g. "arxiv:2204.12985", "openalex:W31...", "local:{hash}".
+    #[skip]
     pub source_id: String,
     /// Defaults to 1 for non-arxiv sources.
+    #[skip]
     pub version: i64,
+    #[skip]
     pub title: String,
     pub authors: Vec<String>,
     pub published: NaiveDate,
@@ -123,6 +142,7 @@ pub struct PaperMetadata {
     pub updated: Option<NaiveDate>,
     pub summary: String,
     #[serde(default)]
+    #[skip]
     pub category: Option<String>,
     #[serde(default)]
     pub categories: Option<Vec<String>>,
@@ -142,6 +162,7 @@ pub struct PaperMetadata {
     /// Index-aligned with `authors` (same length when present); `None` per-author
     /// where the source didn't carry one. crossref/openalex + import set it.
     #[serde(default)]
+    #[skip]
     pub author_orcids: Option<Vec<Option<String>>>,
 }
 
@@ -396,7 +417,9 @@ pub struct AuthorMergeResponse {
 // ---------------------------------------------------------------------------
 
 /// One of "active"/"archived"/"deleted" — validates at deserialize.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema, TS)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema, TS, ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     #[default]
@@ -411,17 +434,24 @@ impl std::str::FromStr for Status {
     type Err = crate::error::CoreError;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        enum_from_sql(s.into()).map_err(|_| {
-            crate::error::CoreError::Validation(format!(
-                "Invalid status {}. Use 'active', 'archived', or 'deleted'.",
-                crate::formats::pyrepr(s)
-            ))
-        })
+        named(s, format!("status {}", crate::formats::pyrepr(s)))
     }
 }
 
+/// The variant of that name, or a refusal of `what` that lists them all.
+pub(crate) fn named<T: ValueEnum>(name: &str, what: String) -> crate::error::Result<T> {
+    T::from_str(name, false).map_err(|_| {
+        let values = T::value_variants().iter();
+        let names = values.filter_map(|v| Some(format!("'{}'", v.to_possible_value()?.get_name())));
+        let mut names: Vec<String> = names.collect();
+        let last = names.pop().unwrap_or_default();
+        let names = names.join(", ");
+        crate::error::CoreError::Validation(format!("Invalid {what}. Use {names}, or {last}."))
+    })
+}
+
 #[derive(Debug, Clone, FromRow)]
-#[table("PROJECT")]
+#[table("project_lists")]
 pub struct ProjectDetails {
     #[column("PROJECT_FK")]
     pub id: i64,
@@ -430,10 +460,9 @@ pub struct ProjectDetails {
     pub description: String,
     #[from_sql(color_from_sql)]
     pub color: Option<i32>,
-    #[expr("(SELECT l.tags FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
+    #[column("tags")]
     #[from_sql(list_from_sql)]
     pub project_tags: Vec<String>,
-    #[expr("(SELECT l.source_fks FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
     #[from_sql(list_from_sql)]
     pub source_fks: Vec<i64>,
     pub status: Status,
@@ -447,15 +476,11 @@ pub struct ProjectDetails {
     pub share_id: Option<String>,
 }
 
-// SERIALIZER 3 — ProjectOut: the one project wire shape, emitted identically by
-// the route, the CLI and MCP (ADR-0011 scope). `ProjectDetails` itself is
-// deliberately NOT Serialize so no surface can bypass this shape: `source_fks` →
-// namespaced `source_ids`, `color` → `color_hex`.
+// The one project wire shape: `ProjectDetails` is NOT Serialize, so no surface can
+// bypass its namespaced `source_ids` and `color_hex`.
 #[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
-#[table("PROJECT")]
+#[table("project_lists")]
 pub struct ProjectOut {
-    /// Never null: `ProjectDetails.id` is optional only because that struct
-    /// doubles as the pre-insert shape.
     #[column("PROJECT_FK")]
     pub id: i64,
     pub name: String,
@@ -464,13 +489,11 @@ pub struct ProjectOut {
     #[column("COLOR")]
     #[from_sql(color_hex_from_sql)]
     pub color_hex: Option<String>,
-    #[expr("(SELECT l.tags FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
+    #[column("tags")]
     #[from_sql(list_from_sql)]
     pub project_tags: Vec<String>,
-    #[expr("(SELECT l.source_ids FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
     #[from_sql(list_from_sql)]
     pub source_ids: Vec<String>,
-    #[expr("(SELECT l.paper_count FROM project_lists l WHERE l.project_fk = PROJECT.PROJECT_FK)")]
     #[from_sql(count_from_sql)]
     pub paper_count: usize,
     pub status: Status,
@@ -599,23 +622,18 @@ where
     T::deserialize(de).map(Some)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Insert)]
+#[table("PROJECT")]
+#[set("STATUS", "'active'")]
+#[set("CREATED_AT", ":now")]
+#[set("UPDATED_AT", ":now")]
 pub struct ProjectIn {
     pub name: String,
     pub description: String,
     pub color: Option<i32>,
+    #[skip]
     pub tags: Vec<String>,
-}
-
-/// What changes in a project; `color` is the D16 UNSET case: `Some(None)` clears.
-#[derive(Debug, Clone)]
-pub struct ProjectUpdateIn {
-    pub project_fk: i64,
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub color: Option<Option<i32>>,
-    pub project_tags: Option<Vec<String>>,
-    pub status: Option<Status>,
+    pub now: Now,
 }
 
 // ---------------------------------------------------------------------------

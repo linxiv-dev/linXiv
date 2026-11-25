@@ -10,14 +10,14 @@ use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::models::{resolve_uuid, NoteDetails};
-use crate::op::{register_op, Host, Op};
+use crate::op::{not_found, register_op, Host, Op};
 use crate::service::paper::GivenId;
 use crate::service::{editor_project as svc_editor, paper as svc_paper, project as svc_project};
 use crate::storage::db::Now;
 use crate::storage::queries::note as q;
 use crate::storage::query::{DbCommand, DbStatement};
 
-pub use q::{delete_note as delete, ids_by_uuid, uuid_taken};
+pub use q::{delete_note as delete, ids_by_uuid};
 
 /// The declaration notes and annotations share: a list by paper and/or project.
 // A bare array (weblx reads it); an unknown paper is `[]`.
@@ -43,6 +43,60 @@ macro_rules! scoped_list {
     };
 }
 pub(crate) use scoped_list;
+
+/// How notes and annotations are created, each under a uuid of its own. `on_paper`
+/// is checked before the op looks its paper up, `always` for every new row.
+macro_rules! scoped_create {
+    ($new:ident -> $row:ident, $table:literal, $uuid:literal,
+     on_paper = $on_paper:expr, always = $always:expr) => {
+        #[derive(Select)]
+        #[table($table)]
+        #[columns($uuid)]
+        struct TakenUuid<'a> {
+            #[column($uuid)]
+            uuid: &'a str,
+        }
+
+        pub fn uuid_taken(conn: &Connection, uuid: &str) -> Result<bool> {
+            Ok(TakenUuid { uuid }.scalar::<String>(conn)?.is_some())
+        }
+
+        fn create_on_paper(conn: &Connection, p: &$new) -> Result<$row> {
+            if p.source_id.is_empty() {
+                return Err(CoreError::Validation("source_id must not be empty".into()));
+            }
+            $on_paper(conn, p)?;
+            let new = $new {
+                source_fk: svc_paper::resolve_source_fk(conn, &p.source_id)?,
+                ..p.clone()
+            };
+            create(conn, &new)
+        }
+
+        /// The stored row.
+        pub fn create(conn: &Connection, new: &$new) -> Result<$row> {
+            $always(conn, new)?;
+            let uuid = resolve_uuid(new.uuid.as_deref(), |u| uuid_taken(conn, u))?;
+            let new = $new {
+                uuid: Some(uuid),
+                ..new.clone()
+            };
+            Ok(new.row(conn)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
+        }
+    };
+}
+pub(crate) use scoped_create;
+
+/// `ProjectNotFound` if it names a project that isn't there.
+pub(crate) fn check_project(conn: &Connection, project_id: Option<i64>) -> Result<()> {
+    project_id.map_or(Ok(()), |pid| svc_project::require(conn, pid))
+}
+
+scoped_create!(
+    NoteCreate -> NoteDetails, "NOTE", "NOTE_UUID",
+    on_paper = |conn, p: &NoteCreate| check_project(conn, p.project_id),
+    always = |_, _| Ok::<_, CoreError>(())
+);
 
 scoped_list!(
     NoteList,
@@ -78,13 +132,13 @@ pub struct NoteCreate {
     #[skip]
     pub source_id: String,
     /// Note body.
-    #[arg(default_value = "")]
+    #[arg(default_value_t)]
     #[serde(default)]
     #[column("NOTE")]
     #[ts(as = "Option<String>", optional)]
     pub content: String,
     /// Note title.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value_t)]
     #[serde(default)]
     #[ts(as = "Option<String>", optional)]
     pub title: String,
@@ -108,23 +162,6 @@ pub struct NoteCreate {
     #[arg(skip)]
     #[serde(skip)]
     pub now: Now,
-}
-
-fn create_on_paper(conn: &Connection, p: &NoteCreate) -> Result<NoteDetails> {
-    if p.source_id.is_empty() {
-        return Err(CoreError::Validation("source_id must not be empty".into()));
-    }
-    if let Some(pid) = p.project_id {
-        svc_project::require(conn, pid)?;
-    }
-    let source_fk = svc_paper::resolve_source_fk(conn, &p.source_id)?;
-    create(
-        conn,
-        &NoteCreate {
-            source_fk,
-            ..p.clone()
-        },
-    )
 }
 
 /// Set a note's title and/or content; returns the updated row.
@@ -171,7 +208,7 @@ async fn delete_with_vault(host: Host, p: NoteDelete) -> Result<DeletedNote> {
     let vault_dir = host.vault_dir.clone();
     host.blocking(move |conn| {
         if !svc_editor::delete_note(conn, &vault_dir, p.note_id)? {
-            return Err(not_found(p.note_id));
+            return Err(not_found("note", &p.note_id));
         }
         Ok(DeletedNote {
             deleted_note_id: p.note_id,
@@ -180,36 +217,18 @@ async fn delete_with_vault(host: Host, p: NoteDelete) -> Result<DeletedNote> {
     .await
 }
 
-/// The one "Note {id} not found" error all three surfaces word identically.
-pub fn not_found(note_id: i64) -> CoreError {
-    CoreError::NotFound(format!("Note {note_id} not found"))
-}
-
 /// `get`, but an absent note is a typed `NotFound` error — the shared missing-note
 /// contract for route/CLI/MCP (404 / exit 1 / invalid-params respectively).
 pub fn get_required(conn: &Connection, note_id: i64) -> Result<NoteDetails> {
     NoteGet { note_id }
         .row(conn)?
-        .ok_or_else(|| not_found(note_id))
+        .ok_or_else(|| not_found("note", &note_id))
 }
 
 /// Delete-note wire envelope, shared by all three surfaces.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedNote {
     pub deleted_note_id: i64,
-}
-
-/// Insert a new note. Returns the created row (the canonical create envelope),
-/// straight from the INSERT's RETURNING — no re-SELECT.
-pub fn create(conn: &Connection, note: &NoteCreate) -> Result<NoteDetails> {
-    let uuid = resolve_uuid(note.uuid.as_deref(), |n| q::uuid_taken(conn, n))?;
-    let note = NoteCreate {
-        uuid: Some(uuid),
-        ..note.clone()
-    };
-    Ok(note
-        .row(conn)?
-        .ok_or(rusqlite::Error::QueryReturnedNoRows)?)
 }
 
 #[cfg(test)]

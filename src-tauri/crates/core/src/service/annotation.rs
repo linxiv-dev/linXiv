@@ -12,13 +12,19 @@ use ts_rs::TS;
 use crate::error::{CoreError, Result};
 use crate::models::{resolve_uuid, validate_anchor, AnnotationDetails};
 use crate::op::{register_op, Op};
-use crate::service::note::scoped_list;
+use crate::service::note::{check_project, scoped_create, scoped_list};
 use crate::service::paper::{self as svc_paper, GivenId};
 use crate::storage::db::Now;
-use crate::storage::queries::annotation as q;
 use crate::storage::query::{DbCommand, DbStatement};
 
-pub use q::uuid_taken;
+scoped_create!(
+    AnnotationCreate -> AnnotationDetails, "ANNOTATION", "ANNOTATION_UUID",
+    on_paper = |_, _| Ok::<_, CoreError>(()),
+    always = |conn, p: &AnnotationCreate| {
+        validate_anchor(&p.anchor)?;
+        check_project(conn, p.project_id)
+    }
+);
 
 scoped_list!(
     AnnotationList,
@@ -55,7 +61,7 @@ pub struct AnnotationCreate {
     /// Opaque highlight anchor JSON ({v,version,page,color,quote,rects}).
     pub anchor: String,
     /// Written comment ("" = highlight only).
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value_t)]
     #[serde(default)]
     #[ts(as = "Option<String>", optional)]
     pub comment: String,
@@ -75,20 +81,6 @@ pub struct AnnotationCreate {
     #[arg(skip)]
     #[serde(skip)]
     pub now: Now,
-}
-
-fn create_on_paper(conn: &Connection, p: &AnnotationCreate) -> Result<AnnotationDetails> {
-    if p.source_id.is_empty() {
-        return Err(CoreError::Validation("source_id must not be empty".into()));
-    }
-    let source_fk = svc_paper::resolve_source_fk(conn, &p.source_id)?;
-    create(
-        conn,
-        &AnnotationCreate {
-            source_fk,
-            ..p.clone()
-        },
-    )
 }
 
 /// [`AnnotationUpdate`] reply: the updated row plus `updated: true`.
@@ -148,21 +140,6 @@ pub struct AnnotationDelete {
     /// Numeric annotation id.
     #[column("ANNOTATION_SK")]
     pub annotation_id: i64,
-}
-
-/// Insert a new annotation. Returns the created row. `Validation` if the anchor
-/// is invalid, `ProjectNotFound` if `project_id` is set and does not exist.
-pub fn create(conn: &Connection, ann: &AnnotationCreate) -> Result<AnnotationDetails> {
-    validate_anchor(&ann.anchor)?;
-    if let Some(pid) = ann.project_id {
-        crate::service::project::require(conn, pid)?;
-    }
-    let uuid = resolve_uuid(ann.uuid.as_deref(), |n| q::uuid_taken(conn, n))?;
-    let ann = AnnotationCreate {
-        uuid: Some(uuid),
-        ..ann.clone()
-    };
-    Ok(ann.row(conn)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
 }
 
 #[cfg(test)]

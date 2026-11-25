@@ -22,7 +22,7 @@ use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::models::{DoiSaveResponse, PaperMetadata, SearchResultOut};
-use crate::op::{register_op, Host, Op};
+use crate::op::{register_op, up_to, Host, Op};
 use crate::service::{files, paper};
 use crate::sources::http::assert_host_allowed;
 use crate::sources::{doi_resolve, Ctx, Env, QuerySyntax, Sort, SourceName};
@@ -219,11 +219,7 @@ pub struct SourceSearch {
 pub async fn search(_: Host, p: SourceSearch) -> Result<Vec<SearchResultOut>> {
     let query = required("query", &p.query)?;
     // The value is sent upstream as a u32: a negative would wrap to a huge page.
-    if !(1..=100).contains(&p.max_results) {
-        return Err(CoreError::Validation(
-            "max_results must be between 1 and 100".into(),
-        ));
-    }
+    let most = up_to(100, "max_results must be", p.max_results)?;
     let source = p.source;
     let search = source
         .search
@@ -231,7 +227,7 @@ pub async fn search(_: Host, p: SourceSearch) -> Result<Vec<SearchResultOut>> {
         .ok_or_else(|| CoreError::Validation(format!("{} has no keyword search.", source.label)))?;
     let sort = Sort::find(search.sorts, &p.sort)
         .ok_or_else(|| CoreError::Validation(format!("Invalid sort value: {:?}", p.sort)))?;
-    let results = (search.run)(ctx(source), query.into(), p.max_results as u32, sort)
+    let results = (search.run)(ctx(source), query.into(), most as u32, sort)
         .await
         .map_err(upstream)?;
     Ok(results.into_iter().map(SearchResultOut::from).collect())

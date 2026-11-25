@@ -169,6 +169,7 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec!["keep".into()],
+                now: Default::default(),
             },
         )
         .unwrap();

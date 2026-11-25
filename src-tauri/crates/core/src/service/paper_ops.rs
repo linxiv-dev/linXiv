@@ -89,7 +89,7 @@ pub struct PaperList {
     #[limit]
     pub limit: Option<i64>,
     /// Papers to skip, for paging.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t)]
     #[serde(default)]
     #[ts(as = "Option<i64>", optional)]
     #[offset]
@@ -101,7 +101,7 @@ pub struct PaperList {
     #[arg(long)]
     pub project: Option<i64>,
     /// Sort metric.
-    #[arg(long, value_enum, default_value_t = PaperSort::Published)]
+    #[arg(long, value_enum, default_value_t)]
     #[serde(default)]
     #[ts(as = "Option<PaperSort>", optional)]
     #[order_by(
@@ -323,7 +323,7 @@ pub struct PaperSearch {
     #[skip]
     pub q: String,
     /// Most results, 1 to 500.
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = search_limit())]
     #[serde(default = "search_limit")]
     #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
@@ -480,7 +480,7 @@ pub struct PaperFetchSource {
 pub async fn fetch_source(host: Host, p: PaperFetchSource) -> Result<FullTextReceipt> {
     let found = host
         .db
-        .with(|conn| paper::get_required(conn, &paper::canonical_source_id(conn, &p.source_id)))?;
+        .with(|conn| paper::get_required(conn, &p.source_id))?;
     if found.downloaded_source && !p.force {
         return Ok(FullTextReceipt::already_indexed(&found));
     }
@@ -505,14 +505,14 @@ pub struct PaperSetText {
 }
 
 pub fn set_text(conn: &mut Connection, p: &PaperSetText) -> Result<FullTextReceipt> {
-    let found = paper::get_required(conn, &paper::canonical_source_id(conn, &p.source_id))?;
+    let found = paper::get_required(conn, &p.source_id)?;
     let text = if p.file.as_os_str() == "-" {
         std::io::read_to_string(std::io::stdin())
     } else {
         std::fs::read_to_string(&p.file)
     }
     .map_err(|e| CoreError::Validation(format!("{}: {e}", p.file.display())))?;
-    paper::set_supplied_full_text(conn, &found, &text)
+    paper::set_supplied_full_text(conn, &found, text)
 }
 
 /// Backfill full-text search over stored papers whose source serves full text.
@@ -521,7 +521,7 @@ pub fn set_text(conn: &mut Connection, p: &PaperSetText) -> Result<FullTextRecei
      remote = Provider)]
 pub struct PaperIndexSources {
     /// Stop after this many papers; each source paces its own fetches.
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = index_limit())]
     #[serde(default = "index_limit")]
     #[ts(as = "Option<usize>", optional)]
     pub limit: usize,
@@ -666,8 +666,12 @@ pub fn full_text_diff(conn: &Connection, p: &PaperFullTextDiff) -> Result<FullTe
         ));
     }
     let body = |version: i64| -> Result<String> {
-        paper::get_full_text(conn, &p.source_id, version)?
-            .filter(|t| !t.is_empty())
+        let stored = paper::StoredText {
+            source_id: &p.source_id,
+            version,
+        };
+        (stored.scalar(conn)?.flatten())
+            .filter(|t: &String| !t.is_empty())
             .ok_or_else(|| {
                 CoreError::NotFound(format!(
                     "No stored full text for {} v{version}",

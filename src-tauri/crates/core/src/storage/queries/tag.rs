@@ -21,34 +21,28 @@ struct TagFkByLabel<'a> {
 #[derive(Select)]
 #[table("TAG")]
 #[row(TagDetails)]
-struct TagById {
-    tag_fk: i64,
+pub struct TagById {
+    pub tag_fk: i64,
 }
 
-#[derive(Select)]
-#[table("TAG")]
-#[columns("TAG")]
-struct LabelById {
-    tag_fk: i64,
-}
-
-/// The stored label matching `label` (COLLATE NOCASE).
+/// The stored label matching `label` (COLLATE NOCASE), but for [`READING_LIST_TAG`].
 #[derive(Select)]
 #[table("visible_tags")]
 #[columns("label")]
-struct VisibleLabel<'a> {
+pub struct VisibleLabel<'a> {
     #[nocase]
-    label: &'a str,
+    pub label: &'a str,
 }
 
+/// The projects with that tag, any status.
 #[derive(Select)]
 #[table("PROJECT_TO_TAG")]
 #[columns("PROJECT_FK")]
 #[order_by("PROJECT_FK")]
-struct ProjectsTagged<'a> {
+pub struct ProjectsTagged<'a> {
     #[column("TAG.TAG")]
     #[nocase]
-    label: &'a str,
+    pub label: &'a str,
 }
 
 #[derive(FromRow)]
@@ -116,23 +110,6 @@ struct Untagged {
 /// `src/lib/readingStatus.ts::READING_LIST_TAG`). Hidden from index listings.
 pub const READING_LIST_TAG: &str = "reading-list";
 
-/// Single tag by id, or `None` if absent.
-pub fn get_tag(conn: &Connection, tag_id: i64) -> Result<Option<TagDetails>> {
-    TagById { tag_fk: tag_id }.row(conn)
-}
-
-/// Stored-case label for a COLLATE NOCASE match, or `None`. Excludes the
-/// internal `READING_LIST_TAG` marker, as the tag listings do.
-pub fn canonical_tag_label(conn: &Connection, label: &str) -> Result<Option<String>> {
-    VisibleLabel { label }.scalar(conn)
-}
-
-/// PROJECT_FKs of every project linked (PROJECT_TO_TAG) to a COLLATE NOCASE
-/// label match. Any project status — callers filter.
-pub fn project_fks_by_tag(conn: &Connection, label: &str) -> Result<Vec<i64>> {
-    ProjectsTagged { label }.scalars(conn)
-}
-
 /// Find (COLLATE NOCASE) or create a TAG row.
 pub fn tag_fk_for_label(conn: &Connection, label: &str) -> Result<i64> {
     let label = label.to_string();
@@ -146,9 +123,7 @@ pub fn tag_fk_for_label(conn: &Connection, label: &str) -> Result<i64> {
 /// `db::transaction`.
 pub fn delete_tag(conn: &mut Connection, tag_fk: i64) -> Result<bool> {
     db::transaction(conn, |tx| {
-        let label: Option<String> = LabelById { tag_fk }.scalar(tx)?.flatten();
-
-        if let Some(label) = label {
+        if let Some(label) = (TagById { tag_fk }).row(tx)?.and_then(|t| t.label) {
             // Strip the label from PAPER_META.TAGS directly rather than via
             // `remove_paper_tags`, whose `latest_papers` read skips trashed papers —
             // a tag on a soft-deleted paper would otherwise be undeletable.
@@ -177,7 +152,15 @@ pub fn get_project_tags(conn: &Connection, project_id: i64) -> Result<Vec<String
     Ok(found.map(|p| p.tags).unwrap_or_default())
 }
 
-/// Get-or-create each (trimmed, case-insensitively deduped) label, then link it
+/// Trimmed, blanks dropped, case-deduped.
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let labels = tags.iter().map(|t| t.trim());
+    let labels = labels.filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()));
+    labels.map(str::to_string).collect()
+}
+
+/// Get-or-create each ([`normalize_tags`]) label, then link it
 /// to the project; returns the project's tags after the write. One transaction.
 pub fn add_project_tags(
     conn: &mut Connection,
@@ -185,15 +168,10 @@ pub fn add_project_tags(
     tags: &[String],
 ) -> Result<Vec<String>> {
     db::transaction(conn, |tx| {
-        let mut seen = std::collections::HashSet::new();
-        for raw in tags {
-            let label = raw.trim();
-            if label.is_empty() || !seen.insert(label.to_lowercase()) {
-                continue;
-            }
+        for label in normalize_tags(tags) {
             NewProjectTag {
                 project_fk: project_id,
-                tag_fk: tag_fk_for_label(tx, label)?,
+                tag_fk: tag_fk_for_label(tx, &label)?,
             }
             .execute(tx)?;
         }
@@ -252,28 +230,37 @@ mod tests {
     }
 
     #[test]
-    fn canonical_tag_label_matches_nocase_and_hides_reading_list() {
+    fn visible_label_matches_nocase_and_hides_reading_list() {
         let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         tag_fk_for_label(&conn, "Neural").unwrap();
         tag_fk_for_label(&conn, READING_LIST_TAG).unwrap();
 
         assert_eq!(
-            canonical_tag_label(&conn, "nEuRaL").unwrap().as_deref(),
+            (VisibleLabel { label: "nEuRaL" })
+                .scalar::<String>(&conn)
+                .unwrap()
+                .as_deref(),
             Some("Neural"),
             "NOCASE match returns the stored casing"
         );
-        assert!(canonical_tag_label(&conn, "nope").unwrap().is_none());
+        assert!((VisibleLabel { label: "nope" })
+            .scalar::<String>(&conn)
+            .unwrap()
+            .is_none());
         assert!(
-            canonical_tag_label(&conn, READING_LIST_TAG)
-                .unwrap()
-                .is_none(),
+            (VisibleLabel {
+                label: READING_LIST_TAG
+            })
+            .scalar::<String>(&conn)
+            .unwrap()
+            .is_none(),
             "internal marker stays hidden, matching the tag list"
         );
     }
 
     #[test]
-    fn project_fks_by_tag_matches_nocase_any_status() {
+    fn projects_tagged_matches_nocase_any_status() {
         let mut conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         for (fk, status) in [(1, "active"), (2, "deleted"), (3, "active")] {
@@ -288,11 +275,16 @@ mod tests {
         add_project_tags(&mut conn, 3, &["Other".into()]).unwrap();
 
         assert_eq!(
-            project_fks_by_tag(&conn, "nEuRaL").unwrap(),
+            (ProjectsTagged { label: "nEuRaL" })
+                .scalars::<i64>(&conn)
+                .unwrap(),
             vec![1, 2],
             "NOCASE match, any status, ordered by fk"
         );
-        assert!(project_fks_by_tag(&conn, "nope").unwrap().is_empty());
+        assert!((ProjectsTagged { label: "nope" })
+            .scalars::<i64>(&conn)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -341,7 +333,12 @@ mod tests {
         assert!(id > 0);
         // re-read the row actually exists
         assert_eq!(
-            get_tag(&conn, id).unwrap().unwrap().label.as_deref(),
+            (TagById { tag_fk: id })
+                .row(&conn)
+                .unwrap()
+                .unwrap()
+                .label
+                .as_deref(),
             Some("Neural")
         );
         // dup (different case) returns the same id, no second row
@@ -358,7 +355,7 @@ mod tests {
         storage::init_db(&conn).unwrap();
         let id = tag_fk_for_label(&conn, "doomed").unwrap();
         delete_tag(&mut conn, id).unwrap();
-        assert!(get_tag(&conn, id).unwrap().is_none());
+        assert!((TagById { tag_fk: id }).row(&conn).unwrap().is_none());
     }
 
     // A tag still applied to a paper deletes too — the TAG_FK foreign keys are
@@ -375,13 +372,14 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec!["inuse".into()],
+                now: Default::default(),
             },
         )
         .unwrap();
         assert!(!get_project_tags(&conn, project_id).unwrap().is_empty());
 
         delete_tag(&mut conn, id).unwrap();
-        assert!(get_tag(&conn, id).unwrap().is_none());
+        assert!((TagById { tag_fk: id }).row(&conn).unwrap().is_none());
         assert!(get_project_tags(&conn, project_id).unwrap().is_empty());
     }
 
@@ -467,7 +465,7 @@ mod tests {
             .unwrap();
         delete_tag(&mut conn, doomed).unwrap();
 
-        assert!(get_tag(&conn, doomed).unwrap().is_none());
+        assert!((TagById { tag_fk: doomed }).row(&conn).unwrap().is_none());
         let remaining: Option<String> = conn
             .query_row(
                 "SELECT TAGS FROM PAPER_META WHERE PAPER_ID = ?",
@@ -590,6 +588,6 @@ mod tests {
             vec!["ml".to_string(), READING_LIST_TAG.to_string()]
         );
         let id = tag_fk_for_label(&conn, READING_LIST_TAG).unwrap();
-        assert!(get_tag(&conn, id).unwrap().is_some());
+        assert!((TagById { tag_fk: id }).row(&conn).unwrap().is_some());
     }
 }

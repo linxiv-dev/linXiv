@@ -238,16 +238,16 @@ pub async fn search(
     Ok(parse_search_results(&works))
 }
 
-/// Fetch a single Work by source_id (`openalex:Wnnn`, bare `Wnnn`, or a URL).
-pub async fn fetch_by_id(cx: Ctx, source_id: String) -> Result<PaperMetadata> {
+/// Fetch a single Work by canonical id.
+async fn fetch_by_id(cx: Ctx, id: String) -> Result<PaperMetadata> {
     let request = GetWork {
-        id: work_id(&source_id)?,
+        id: id.clone(),
         select: Work::FIELDS.join(","),
     };
-    let what = format!("OpenAlex fetch for '{source_id}'");
-    let work = http::find(&request, &cx, &what).await?.ok_or_else(|| {
-        CoreError::NotFound(format!("Paper '{source_id}' not found on OpenAlex."))
-    })?;
+    let what = format!("OpenAlex fetch for '{id}'");
+    let work = http::find(&request, &cx, &what)
+        .await?
+        .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on OpenAlex.")))?;
     work_to_metadata(&work)
 }
 
@@ -510,7 +510,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = fetch_by_id(at(&server, ""), "openalex:W3123456789".into())
+        let err = fetch_by_id(at(&server, ""), "W3123456789".into())
             .await
             .expect_err("404 maps to NotFound");
         assert!(matches!(err, CoreError::NotFound(_)), "got {err}");
