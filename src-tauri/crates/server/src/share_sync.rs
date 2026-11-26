@@ -16,8 +16,8 @@ use linxiv_core::service::project::LiveSharing;
 use linxiv_core::storage::query::DbStatement;
 use linxiv_share::{
     apply_removals, build_project_snapshot, build_shared_project, check_share_id, doc_dirs,
-    doc_ids, doc_path, e2ee_dir, e2ee_received_dir, import_shared_project, load, received_dir,
-    save, share_not_found, ShareNode, ShareTicket, SharedProject,
+    doc_ids, doc_path, e2ee_dir, e2ee_received_dir, import_shared_project, load, load_opt,
+    received_dir, save, share_not_found, ShareNode, ShareTicket, SharedProject,
 };
 
 use crate::route::share::{
@@ -108,10 +108,9 @@ async fn presence_heartbeat(node: &ShareNode, share_id: &str) {
 /// Per-share sync settings, stored as `share_dir/settings/<id>.json` — share-local
 /// sidecar state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, schemars::JsonSchema, ts_rs::TS)]
+#[serde(default)]
 pub struct ShareSettings {
-    #[serde(default)]
     pub paused: bool,
-    #[serde(default)]
     pub direction: SyncDirection,
 }
 
@@ -189,12 +188,8 @@ pub(crate) async fn populate_pdf_blobs(
 ) -> Result<(), linxiv_share::ShareError> {
     // Prior doc loads even on rekey: its tickets are the re-encrypt source for
     // papers with no local PDF.
-    let prior = match load(&e2ee_dir(share_dir), &sp.share_id) {
-        Ok(d) => Some(d),
-        // NotFound = no prior doc (first publish); other load errors abort the pass.
-        Err(linxiv_share::ShareError::NotFound(_)) => None,
-        Err(e) => return Err(e),
-    };
+    // None = no prior doc (first publish); other load errors abort the pass.
+    let prior = load_opt(&e2ee_dir(share_dir), &sp.share_id)?;
     let prior_blobs: std::collections::HashMap<(&str, i64), &str> = prior
         .as_ref()
         .map(|d| {
@@ -444,17 +439,40 @@ pub async fn sync_share(
             "share {share_id} has doc files in more than one role"
         )));
     }
+    // A hoster leg only pushes, a reader leg only pulls.
+    let hosting = hoster_doc.is_file() || e2ee_hoster_doc.is_file();
+    let (blocked, role) = match hosting {
+        true => (SyncDirection::SharedToLocal, SyncRole::Hoster),
+        false => (SyncDirection::LocalToShared, SyncRole::Reader),
+    };
+    if docs.iter().any(|p| p.is_file()) && settings.direction == blocked {
+        return skipped(SyncReason::Direction, Some(role));
+    }
+    macro_rules! live_or_skip {
+        () => {
+            match host.db.with(|c| LiveSharing { share_id }.scalar(c))? {
+                Some(fk) => fk,
+                // Doc + settings stay on disk; only explicit unpublish deletes them.
+                None => return skipped(SyncReason::ProjectGone, None),
+            }
+        };
+    }
+    macro_rules! node_or_skip {
+        () => {
+            match share.node().await {
+                Some(node) => node,
+                None => {
+                    eprintln!("share sync {share_id}: p2p offline");
+                    return skipped(SyncReason::P2pOffline, None);
+                }
+            }
+        };
+    }
 
     if hoster_doc.is_file() {
         // Hoster leg = local_to_shared: rebuild + save + re-register the doc.
         // Its shared_to_local leg is a no-op until W4 editors give readers edits.
-        if settings.direction == SyncDirection::SharedToLocal {
-            return skipped(SyncReason::Direction, Some(SyncRole::Hoster));
-        }
-        let Some(fk) = host.db.with(|c| LiveSharing { share_id }.scalar(c))? else {
-            // Doc + settings stay on disk; only explicit unpublish deletes them.
-            return skipped(SyncReason::ProjectGone, None);
-        };
+        let fk = live_or_skip!();
         let sp = host.db.with(|c| build_shared_project(c, fk))?;
         let doc = save(&dir, &sp)?;
         if let Some(node) = share.node().await {
@@ -467,9 +485,6 @@ pub async fn sync_share(
     if reader_doc.is_file() {
         // Reader leg = shared_to_local: refetch from the stored ticket, then
         // import into the linked project.
-        if settings.direction == SyncDirection::LocalToShared {
-            return skipped(SyncReason::Direction, Some(SyncRole::Reader));
-        }
         let Ok(raw) = std::fs::read_to_string(ticket_path(&dir, share_id)) else {
             eprintln!("share sync {share_id}: no ticket file");
             return skipped(SyncReason::NoTicket, None);
@@ -478,10 +493,7 @@ pub async fn sync_share(
             eprintln!("share sync {share_id}: bad ticket");
             return skipped(SyncReason::BadTicket, None);
         };
-        let Some(node) = share.node().await else {
-            eprintln!("share sync {share_id}: p2p offline");
-            return skipped(SyncReason::P2pOffline, None);
-        };
+        let node = node_or_skip!();
         // Deletion-propagation baseline: the last mirror state actually APPLIED
         // to the DB (sidecar under applied/), falling back to the pre-fetch
         // mirror before any sidecar exists. The mirror file itself is refreshed
@@ -507,18 +519,9 @@ pub async fn sync_share(
         // on-disk e2ee doc, then evolves the encrypted state (never dials).
         // Editor merges in the beelay doc are not hydrated back into SQLite;
         // TwoWay behaves as local_to_shared.
-        if settings.direction == SyncDirection::SharedToLocal {
-            return skipped(SyncReason::Direction, Some(SyncRole::Hoster));
-        }
-        let Some(fk) = host.db.with(|c| LiveSharing { share_id }.scalar(c))? else {
-            // Doc + settings stay on disk; only explicit unpublish deletes them.
-            return skipped(SyncReason::ProjectGone, None);
-        };
+        let fk = live_or_skip!();
         let mut sp = host.db.with(|c| build_shared_project(c, fk))?;
-        let Some(node) = share.node().await else {
-            eprintln!("share sync {share_id}: p2p offline");
-            return skipped(SyncReason::P2pOffline, None);
-        };
+        let node = node_or_skip!();
         // Presence heartbeat: flushed to members on their next session.
         presence_heartbeat(&node, share_id).await;
         // ponytail: a failed publish below orphans just-stored blobs (random
@@ -548,13 +551,7 @@ pub async fn sync_share(
     if e2ee_reader_doc.is_file() {
         // E2ee reader leg: dial the host, refresh the mirror, then import into
         // the linked project. A revoked device surfaces as sync_e2ee's NotFound.
-        if settings.direction == SyncDirection::LocalToShared {
-            return skipped(SyncReason::Direction, Some(SyncRole::Reader));
-        }
-        let Some(node) = share.node().await else {
-            eprintln!("share sync {share_id}: p2p offline");
-            return skipped(SyncReason::P2pOffline, None);
-        };
+        let node = node_or_skip!();
         // Deletion-propagation baseline: last-applied sidecar, falling back to
         // the pre-sync mirror (same rationale as the plain reader leg).
         let prior = baseline(&e2ee_received_dir(&dir), share_id);
@@ -582,8 +579,8 @@ pub async fn sync_share(
         // nothing to import — and a manual retry needs told that, or it reads
         // as a silent success that changed nothing.
         let mut pending = false;
-        match load(&e2ee_received_dir(&dir), share_id) {
-            Ok(sp) => {
+        match load_opt(&e2ee_received_dir(&dir), share_id)? {
+            Some(sp) => {
                 if let Some(fk) = linked {
                     host.db
                         .with(|c| import_shared_project(c, &sp))
@@ -599,8 +596,7 @@ pub async fn sync_share(
                     }
                 }
             }
-            Err(linxiv_share::ShareError::NotFound(_)) => pending = true,
-            Err(e) => return Err(e.into()),
+            None => pending = true,
         }
         let linked = linked.is_some();
         touch(e2ee_reader_doc);

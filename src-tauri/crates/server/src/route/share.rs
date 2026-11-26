@@ -1316,17 +1316,11 @@ async fn join_invite(
         );
     }
     let share_id = accepted.share_id;
-    let sp = match linxiv_share::load(&e2ee_received_dir(share.share_dir()), &share_id) {
-        Ok(sp) => sp,
+    let Some(sp) = linxiv_share::load_opt(&e2ee_received_dir(share.share_dir()), &share_id)? else {
         // Dialled the host, but nothing decrypted into the mirror yet (no key
         // for our epoch). Same shape as the asleep-host case: adopted, pending.
-        Err(ShareError::NotFound(_)) => {
-            return pending(
-                share_id,
-                "joined, but no content has decrypted yet; it will finish syncing shortly",
-            )
-        }
-        Err(e) => return Err(e.into()),
+        let why = "joined, but no content has decrypted yet; it will finish syncing shortly";
+        return pending(share_id, why);
     };
     Ok(joined(sp, Some(true)))
 }
@@ -1347,6 +1341,11 @@ impl From<Dial> for CoreError {
 // ── W4: e2ee arms ────────────────────────────────────────────────────────────
 
 /// [`timed`] over [`E2EE_NET_TIMEOUT`], with a live dial's errors.
+/// Publish `sp` as e2ee, within the e2ee timeout.
+async fn publish_e2ee(node: &ShareNode, sp: &SharedProject) -> Result<(), CoreError> {
+    e2ee_timeout(node.publish_secure(sp), "secure publish").await
+}
+
 async fn e2ee_timeout<T>(
     fut: impl Future<Output = Result<T, ShareError>>,
     what: &str,
@@ -1435,15 +1434,15 @@ async fn publish_secure(host: Host, p: SharePublishSecure) -> Result<PublishedRe
     if has_doc(&e2ee_dir(&dir), &sp.share_id) {
         // Republish: populate reads the doc's tickets before publish overwrites it.
         share_sync::populate_pdf_blobs(&host, &node, &dir, &mut sp, false).await?;
-        e2ee_timeout(node.publish_secure(&sp), "secure publish").await?;
+        publish_e2ee(&node, &sp).await?;
     } else {
         // Brand-new share: the beelay project must exist before blob storage
         // can succeed. A populate failure after this point still errors the
         // request; the share exists and a retry recovers via the republish arm.
-        e2ee_timeout(node.publish_secure(&sp), "secure publish").await?;
+        publish_e2ee(&node, &sp).await?;
         share_sync::populate_pdf_blobs(&host, &node, &dir, &mut sp, false).await?;
         if sp.papers.iter().any(|p| p.pdf_blob.is_some()) {
-            e2ee_timeout(node.publish_secure(&sp), "secure publish").await?;
+            publish_e2ee(&node, &sp).await?;
         }
     }
     if !list.iter().any(|m| m.role == EntryRole::Hoster) {
@@ -1663,7 +1662,7 @@ async fn rekey_blobs(
     let mut sp = linxiv_share::load(&e2ee_dir(dir), id).map_err(Dial)?;
     if sp.papers.iter().any(|p| p.pdf_blob.is_some()) {
         match share_sync::populate_pdf_blobs(host, node, dir, &mut sp, true).await {
-            Ok(()) => e2ee_timeout(node.publish_secure(&sp), "secure publish").await?,
+            Ok(()) => publish_e2ee(&node, &sp).await?,
             Err(e) => eprintln!("share {id}: blob re-key after {after}: {e}"),
         }
     }
@@ -2244,7 +2243,7 @@ async fn rekey(host: Host, p: ShareRekey) -> Result<RekeyedReceipt, CoreError> {
             .await
             .map_err(Dial)?;
     }
-    e2ee_timeout(node.publish_secure(&sp), "secure publish").await?;
+    publish_e2ee(&node, &sp).await?;
     println!(
         "share {id}: re-keyed and republished papers={} members={}",
         sp.papers.len(),

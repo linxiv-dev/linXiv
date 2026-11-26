@@ -27,6 +27,24 @@ fn net<E: std::fmt::Display>(e: E) -> ShareError {
     ShareError::Transport(format!("share transport: {e}"))
 }
 
+/// `id`, from `whose` side, may name files.
+fn safe_id(id: &str, whose: &str) -> Result<()> {
+    match valid_share_id(id) {
+        true => Ok(()),
+        false => Err(net(format!("{whose} share_id is unsafe: {id:?}"))),
+    }
+}
+
+/// A doc's own `found` share_id is the one the `via` named.
+fn same_id(found: &str, expected: &str, via: &str) -> Result<()> {
+    match found == expected {
+        true => Ok(()),
+        false => Err(net(format!(
+            "remote share_id {found:?} does not match {via} id {expected:?}"
+        ))),
+    }
+}
+
 /// What one [`ShareNode::accept_invite`] achieved.
 #[cfg(feature = "sync-beelay")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,15 +285,8 @@ impl ShareNode {
             .ok_or_else(|| net("synced doc missing from registry"))?;
         let sp: SharedProject = autosurgeon::hydrate(&doc).map_err(crate::crdt)?;
         // The doc-internal share_id is host-controlled and feeds caller paths.
-        if !valid_share_id(&sp.share_id) {
-            return Err(net(format!("remote share_id is unsafe: {:?}", sp.share_id)));
-        }
-        if sp.share_id != share_id {
-            return Err(net(format!(
-                "remote share_id {:?} does not match ticket id {share_id:?}",
-                sp.share_id
-            )));
-        }
+        safe_id(&sp.share_id, "remote")?;
+        same_id(&sp.share_id, share_id, "ticket")?;
         // Namespaced mirror dir; raw bytes so the host's actors/timestamps
         // survive instead of being re-authored as this device.
         let mirror = doc_path(&received_dir(dest_share_dir), share_id);
@@ -500,12 +511,7 @@ impl ShareNode {
         let beelay = self.beelay()?;
         // The invite's project id feeds file paths below; reject it first.
         let parsed: linxiv_p2p::ProjectInvite = invite.parse().map_err(net)?;
-        if !valid_share_id(parsed.project_id()) {
-            return Err(net(format!(
-                "invite share_id is unsafe: {:?}",
-                parsed.project_id()
-            )));
-        }
+        safe_id(parsed.project_id(), "invite")?;
         let share_id = beelay.accept_invite(invite).await.map_err(net)?;
         // Mirror before the first sync so the interval loop retries on failure.
         if let Some(doc) = beelay.doc(&share_id).await {
@@ -524,12 +530,7 @@ impl ShareNode {
     /// is the host's to set, so one that differs is refused; a fresh adopt has none.
     async fn mirror(&self, share_id: &str, doc: Automerge) -> Result<()> {
         if !doc.get_heads().is_empty() {
-            let doc_id = doc_share_id(&doc)?;
-            if doc_id != share_id {
-                return Err(net(format!(
-                    "remote share_id {doc_id:?} does not match invite id {share_id:?}"
-                )));
-            }
+            same_id(&doc_share_id(&doc)?, share_id, "invite")?;
         }
         let path = doc_path(&e2ee_received_dir(&self.share_dir), share_id);
         let written = tokio::task::spawn_blocking(move || replace(&path, &doc.save()));
