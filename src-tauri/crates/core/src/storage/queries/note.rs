@@ -15,9 +15,9 @@ struct DeletedNote {
 #[table("NOTE")]
 #[columns("NOTE_UUID", "NOTE_SK")]
 #[row((String, i64))]
-struct IdsOfUuids<'a> {
+pub struct IdsOfUuids<'a> {
     #[column("NOTE_UUID")]
-    uuids: &'a [String],
+    pub uuids: &'a [String],
 }
 
 /// Selects a project's notes or annotations by paper, or (None) the library's
@@ -61,14 +61,6 @@ pub fn get_note_content(conn: &Connection, note_id: i64) -> Result<Option<String
 /// Hard-delete one note row; false if absent.
 pub fn delete_note(conn: &Connection, note_sk: i64) -> Result<bool> {
     Ok(DeletedNote { note_sk }.execute(conn)? > 0)
-}
-
-/// NOTE_UUID -> NOTE_SK for many uuids in one pass.
-pub fn ids_by_uuid(
-    conn: &Connection,
-    uuids: &[String],
-) -> Result<std::collections::HashMap<String, i64>> {
-    Ok(IdsOfUuids { uuids }.rows(conn)?.into_iter().collect())
 }
 
 #[cfg(test)]

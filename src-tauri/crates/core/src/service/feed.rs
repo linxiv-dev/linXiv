@@ -74,7 +74,10 @@ pub async fn get(host: Host, p: FeedGet) -> Result<FeedResponse> {
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/feed/dismiss", verb = dismiss, remote = Write, alias(mcp = dismiss_feed_entry),
      run = {
-         dismiss(conn, &p.source_id, p.version, p.permanent)?;
+         if p.source_id.trim().is_empty() {
+             return Err(CoreError::Validation("source_id is required".into()));
+         }
+         rss::dismiss(conn, &stored_id(&p.source_id), p.version, p.permanent)?;
          Ok(OkReceipt { ok: true })
      })]
 pub struct FeedDismiss {
@@ -447,15 +450,6 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
     saved
 }
 
-/// Hide an entry. `permanent` blocks the whole paper; otherwise dismisses
-/// just this `version`.
-pub fn dismiss(conn: &Connection, id: &str, version: i64, permanent: bool) -> Result<()> {
-    if id.trim().is_empty() {
-        return Err(CoreError::Validation("source_id is required".into()));
-    }
-    rss::dismiss(conn, &stored_id(id), version, permanent)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,7 +507,7 @@ mod tests {
             30,
         )
         .unwrap();
-        dismiss(&c, "2222.00002", 1, false).unwrap();
+        rss::dismiss(&c, &stored_id("2222.00002"), 1, false).unwrap();
 
         let page = read_page(&mut c, url, 30).unwrap();
         assert!(!page.window_was_empty);
@@ -656,20 +650,12 @@ mod tests {
     /// An old entry gets `source_id` appended; a present one, even null, stays.
     #[test]
     fn read_old_key_keeps_bytes() {
+        #[rustfmt::skip]
         let cases = [
-            (
-                r#"{"title":"T","arxiv_id":"2401.00001","version":1}"#,
-                r#"{"title":"T","arxiv_id":"2401.00001","version":1,"source_id":"arxiv:2401.00001"}"#,
-            ),
-            (r#"{"title":"T"}"#, r#"{"title":"T","source_id":null}"#),
-            (
-                r#"{"title":"T","source_id":null,"arxiv_id":"2401.00001"}"#,
-                r#"{"title":"T","source_id":null,"arxiv_id":"2401.00001"}"#,
-            ),
-            (
-                r#"{"source_id":"doi:10.1/x","title":"T","arxiv_id":"2401.00001"}"#,
-                r#"{"source_id":"doi:10.1/x","title":"T","arxiv_id":"2401.00001"}"#,
-            ),
+            (r#"{"t":1,"arxiv_id":"1"}"#, r#"{"t":1,"arxiv_id":"1","source_id":"arxiv:1"}"#),
+            (r#"{"t":1}"#, r#"{"t":1,"source_id":null}"#),
+            (r#"{"source_id":null,"arxiv_id":"1"}"#, r#"{"source_id":null,"arxiv_id":"1"}"#),
+            (r#"{"source_id":"doi:x","arxiv_id":"1"}"#, r#"{"source_id":"doi:x","arxiv_id":"1"}"#),
             (r#"["not","an","object"]"#, r#"["not","an","object"]"#),
         ];
         for (before, after) in cases {

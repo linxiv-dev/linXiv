@@ -261,7 +261,7 @@ impl Item {
                 Part::Author(a) => e.authors.extend(a.name),
                 // `<dc:creator>` holds a comma-separated author list.
                 Part::Creator(t) => {
-                    let names = t.split(',').map(str::trim).filter(|s| !s.is_empty());
+                    let names = crate::models::parts(&t, ',');
                     e.authors.extend(names.map(str::to_string));
                 }
                 Part::PubDate(t) if !t.is_empty() => e.published = t,

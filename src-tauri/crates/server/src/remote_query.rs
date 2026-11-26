@@ -38,12 +38,11 @@ pub const MAX_API_REQUEST_RW: usize = 150 * 1024 * 1024;
 
 /// linxiv-api/1 response envelope: `{status, body}` on success, `{status,
 /// detail}` on error.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ApiEnvelope {
     pub status: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Of the byte lane's header.
     #[serde(default, skip_serializing)]

@@ -312,12 +312,8 @@ pub fn compile_rules(rules: Vec<FilterRule>) -> Vec<CompiledRule> {
         .into_iter()
         .filter(|r| r.enabled)
         .filter_map(|r| {
-            let keywords: Vec<String> = r
-                .keywords
-                .split(',')
-                .map(|k| k.trim().to_lowercase())
-                .filter(|k| !k.is_empty())
-                .collect();
+            let keywords = crate::models::parts(&r.keywords, ',');
+            let keywords: Vec<String> = keywords.map(str::to_lowercase).collect();
             // Separators-only keywords (e.g. ",") would make `.all()` vacuously
             // true and match every entry -- require at least one real keyword.
             (!keywords.is_empty()).then_some(CompiledRule {

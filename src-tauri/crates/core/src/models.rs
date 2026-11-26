@@ -95,6 +95,11 @@ pub(crate) fn date_of(year: i64, month: Option<i64>, day: Option<i64>) -> Option
     NaiveDate::from_ymd_opt(year.try_into().ok()?, part(month)?, part(day)?)
 }
 
+/// `s` split at `sep`, each part trimmed, blank ones dropped.
+pub(crate) fn parts(s: &str, sep: char) -> impl Iterator<Item = &str> {
+    s.split(sep).map(str::trim).filter(|p| !p.is_empty())
+}
+
 /// Each 4-digit window of `s` as a year, in order: "D:20210315" starts 2021, 0210.
 pub(crate) fn years(s: &str) -> impl Iterator<Item = i32> + '_ {
     let digits = |w: &&[u8]| w.iter().all(u8::is_ascii_digit);

@@ -21,6 +21,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 # preserve_order: serde_json Value/Map keep insertion order (IndexMap), so UserSettings::all()
 # and any json! object emit keys as written, not alphabetically.
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
+serde_with = "3"
 # Op query fields (`core::op::input::query`); already in the tree via reqwest.
 serde_urlencoded = "0.7"
 # Share and journal documents (share_doc): autosurgeon 0.13 derives Reconcile/Hydrate

@@ -20,6 +20,9 @@ use ts_rs::TS;
 /// 504 instead of hanging on an unreachable peer.
 pub(crate) const SHARE_NET_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Keyhive/BeeKEM ops run slower than plain sync: double the budget.
+pub(crate) const E2EE_NET_TIMEOUT: Duration = SHARE_NET_TIMEOUT.saturating_mul(2);
+
 use linxiv_core::config;
 use linxiv_core::error::CoreError;
 use linxiv_core::models::{given, parse_time, OkReceipt};
@@ -27,9 +30,10 @@ use linxiv_core::op::{op_state, register_op, Host, Op};
 use linxiv_core::service::paper::{self as paper_svc, pdf_on_disk_name};
 use linxiv_core::service::project as project_svc;
 use linxiv_core::service::{files, paper_import};
+use linxiv_core::storage::query::DbStatement;
 use linxiv_share::{
     build_shared_project, check_share_id, doc_dir, doc_ids, doc_path, e2ee_dir, e2ee_received_dir,
-    has_doc, load, member_id_from_hex, member_id_hex, received_dir, save, share_not_found,
+    has_doc, member_id_from_hex, member_id_hex, received_dir, save, share_not_found,
     valid_share_id, AutoCommit, CustomRelay, MemberId, MemberMeta, ProjectInvite, Role, ShareError,
     ShareNode, ShareTicket, SharedProject, SharedSummary,
 };
@@ -203,25 +207,24 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
 // Serialize field order IS the wire key order (preserve_order) — never reorder.
 
 /// One row of `GET /api/share/{projects,received}` (`SharedSummary` in src/api/share.ts).
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Serialize, JsonSchema, TS)]
 #[ts(optional_fields)]
 pub struct SummaryRow {
     #[serde(flatten)]
     summary: SharedSummary,
+    #[serialize_always]
     #[ts(optional = false)]
     pub synced_at: Option<String>,
     paused: bool,
     // Always serialized, but optional in the TS contract so partial rows
     // (tests, optimistic caches) can omit it.
+    #[serialize_always]
     #[ts(optional = nullable)]
     project_fk: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     e2ee: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     member_count: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pending: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<MemberRole>,
 }
 
@@ -240,12 +243,12 @@ pub struct ImportedReceipt {
     project_fk: i64,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Serialize, JsonSchema, TS)]
+#[ts(optional_fields)]
 pub struct UnpublishedReceipt {
     unpublished: bool,
     share_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     e2ee: Option<bool>,
 }
 
@@ -260,11 +263,11 @@ pub struct UnlinkedReceipt {
     unlinked: bool,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Serialize, JsonSchema, TS)]
+#[ts(optional_fields)]
 pub struct PublishedReceipt {
     share_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     e2ee: Option<bool>,
 }
 
@@ -282,12 +285,12 @@ pub enum JoinReply {
     Pending(JoinPending),
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Serialize, JsonSchema, TS)]
+#[ts(optional_fields)]
 pub struct JoinedSummary {
     #[serde(flatten)]
     summary: SharedSummary,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     e2ee: Option<bool>,
 }
 
@@ -311,16 +314,15 @@ pub struct InviteMinted {
     invite: String,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Serialize, JsonSchema, TS)]
 #[ts(optional_fields)]
 pub struct MembersListing {
     members: Vec<MemberRow>,
     /// This device's member id — how the UI finds "this device" in `members`.
     /// Absent on the store-only legacy path (no live node).
-    #[serde(skip_serializing_if = "Option::is_none")]
     self_member_id: Option<String>,
     /// This device's admin-tier standing; member routes require admin-tier.
-    #[serde(skip_serializing_if = "Option::is_none")]
     self_role: Option<MemberRole>,
 }
 
@@ -428,7 +430,9 @@ fn doc_rows(
         Ok(SummaryRow {
             synced_at: synced_at(&doc_path(docs, id)),
             paused: share_sync::load_settings(share_dir, id).paused,
-            project_fk: share_sync::project_of(host, id)?,
+            project_fk: host
+                .db
+                .with(|c| project_svc::LiveSharing { share_id: id }.scalar(c))?,
             e2ee: e2ee.then_some(true),
             summary,
             ..Default::default()
@@ -636,7 +640,9 @@ fn roster_cache_path(share_dir: &Path, share_id: &str) -> PathBuf {
 }
 
 /// A JSON sidecar; missing is the default.
-fn read_sidecar<T: Default + serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<T> {
+pub(crate) fn read_sidecar<T: Default + serde::de::DeserializeOwned>(
+    path: &Path,
+) -> std::io::Result<T> {
     match std::fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         read => Ok(serde_json::from_slice(&read?)?),
@@ -644,7 +650,7 @@ fn read_sidecar<T: Default + serde::de::DeserializeOwned>(path: &Path) -> std::i
 }
 
 /// Write to a sibling temp file then rename.
-fn write_sidecar(path: &Path, v: &(impl Serialize + ?Sized)) -> std::io::Result<()> {
+pub(crate) fn write_sidecar(path: &Path, v: &(impl Serialize + ?Sized)) -> std::io::Result<()> {
     let body = serde_json::to_vec(v).expect("sidecar serialize");
     files::replace(path, &body)
 }
@@ -752,7 +758,7 @@ async fn admin_standing(
     id: &str,
     roster: &[MemberMeta],
 ) -> Result<Standing, CoreError> {
-    let self_id = node.self_member_id().map_err(fetch_error)?;
+    let self_id = node.self_member_id().map_err(Dial)?;
     let self_hex = member_id_hex(&self_id);
     // Fail closed: an authorization input that can't be read is an error,
     // never a silent fallback to a weaker answer.
@@ -1114,7 +1120,7 @@ pub struct ShareUnlink {
 }
 
 /// The interval sync keeps refreshing the mirror but stops importing (its import legs are
-/// gated on `find_by_share_id`). Re-importing creates a fresh link.
+/// gated on `LiveSharing`). Re-importing creates a fresh link.
 async fn unlink(host: Host, p: ShareUnlink) -> Result<UnlinkedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     check_share_id(id)?;
@@ -1136,14 +1142,9 @@ pub struct ShareGet {
     pub id: String,
 }
 
-/// The plain mirror, falling back to the e2ee mirror of the same id.
 async fn get_received(host: Host, p: ShareGet) -> Result<SharedProject, CoreError> {
     let share = host.state::<ShareState>()?;
-    let dir = share.share_dir();
-    Ok(match load(&received_dir(dir), &p.id) {
-        Err(ShareError::NotFound(_)) => load(&e2ee_received_dir(dir), &p.id),
-        other => other,
-    }?)
+    Ok(share_sync::received(share.share_dir(), &p.id)?)
 }
 
 /// Share a project, readable by anyone with its ticket.
@@ -1264,7 +1265,7 @@ async fn join(host: Host, p: ShareJoin) -> Result<JoinReply, CoreError> {
     let node = live_node(&share).await?;
     // Held across the fetch, covering the mirror write for this share id.
     let _lock = share.lock_writes(ticket.project_id()).await;
-    let fetched = node.fetch(&ticket, share.share_dir()).map_err(fetch_error);
+    let fetched = node.fetch(&ticket, share.share_dir()).map_err(Dial);
     let sp = timed(SHARE_NET_TIMEOUT, fetched, "share join").await?;
     // Ticket sidecar: re-sync needs the origin address. Failed write is logged.
     let tpath = share_sync::ticket_path(share.share_dir(), &sp.share_id);
@@ -1344,29 +1345,31 @@ async fn join_invite(
     Ok(joined(sp, Some(true)))
 }
 
-/// Map a `fetch` failure to a status: refused/unknown capability → 404 (the peer
-/// answered, the doc just isn't served to us); typed capability conflicts keep
-/// their 409; anything else in the live dial is a transport fault → 502, never 500.
-fn fetch_error(e: ShareError) -> CoreError {
-    match e {
-        ShareError::NotFound(_) => CoreError::NotFound(e.to_string()),
-        ShareError::RoleConflict | ShareError::LastReader => CoreError::Conflict(e.to_string()),
-        _ => CoreError::Upstream(e.to_string()),
+/// A live dial's failure: NotFound (404) and the typed conflicts (409) convert as
+/// everywhere; anything else is a transport fault, 502, never 500.
+struct Dial(ShareError);
+
+impl From<Dial> for CoreError {
+    fn from(Dial(e): Dial) -> Self {
+        match e {
+            ShareError::NotFound(_) | ShareError::RoleConflict | ShareError::LastReader => e.into(),
+            _ => CoreError::Upstream(e.to_string()),
+        }
     }
 }
 
 // ── W4: e2ee arms ────────────────────────────────────────────────────────────
 
-/// Keyhive/BeeKEM ops run slower than plain sync; e2ee arms double the budget.
+/// [`timed`] over [`E2EE_NET_TIMEOUT`], with a live dial's errors.
 async fn e2ee_timeout<T>(
     fut: impl Future<Output = Result<T, ShareError>>,
     what: &str,
 ) -> Result<T, CoreError> {
-    timed(SHARE_NET_TIMEOUT * 2, fut.map_err(fetch_error), what).await
+    timed(E2EE_NET_TIMEOUT, fut.map_err(Dial), what).await
 }
 
 /// `fut`, or a timeout naming `what`.
-async fn timed<T, E: Into<CoreError>>(
+pub(crate) async fn timed<T, E: Into<CoreError>>(
     limit: Duration,
     fut: impl Future<Output = Result<T, E>>,
     what: &str,
@@ -1591,7 +1594,7 @@ async fn invite(host: Host, p: ShareInvite) -> Result<InviteMinted, CoreError> {
     let standing = admin_standing(&node, side, id, &roster).await?;
     standing.require_admin_tier()?;
     let mut list = load_members(&dir, id)?;
-    // A typed ShareError::RoleConflict surfaces as 409 via fetch_error.
+    // A typed ShareError::RoleConflict surfaces as 409 via Dial.
     let (member, invite) = e2ee_timeout(node.invite_member(id, code, role), "invite").await?;
     // Keyhive accepted the grant, so a sidecar entry disagreeing on role is
     // stale — overwritten below, never a post-grant 409.
@@ -1671,7 +1674,7 @@ async fn rekey_blobs(
     id: &str,
     after: &str,
 ) -> Result<(), CoreError> {
-    let mut sp = linxiv_share::load(&e2ee_dir(dir), id).map_err(fetch_error)?;
+    let mut sp = linxiv_share::load(&e2ee_dir(dir), id).map_err(Dial)?;
     if sp.papers.iter().any(|p| p.pdf_blob.is_some()) {
         match share_sync::populate_pdf_blobs(host, node, dir, &mut sp, true).await {
             Ok(()) => e2ee_timeout(node.publish_secure(&sp), "secure publish").await?,
@@ -1892,7 +1895,7 @@ async fn presence(host: Host, p: SharePresence) -> Result<PresenceListing, CoreE
         .collect();
     Ok(PresenceListing {
         members,
-        self_member_id: member_id_hex(&node.self_member_id().map_err(fetch_error)?),
+        self_member_id: member_id_hex(&node.self_member_id().map_err(Dial)?),
     })
 }
 
@@ -2023,7 +2026,7 @@ async fn set_member_role(host: Host, p: ShareSetRole) -> Result<RoleChanged, Cor
         return Err(seniority_err());
     }
     let mut list = load_members(&dir, id)?;
-    // ShareError::LastReader surfaces as 409 via fetch_error.
+    // ShareError::LastReader surfaces as 409 via Dial.
     e2ee_timeout(node.set_role(id, member, role), "role change").await?;
     // A downgrade rotated the project key, so old-epoch blobs must re-key +
     // republish. The role change already happened, so a re-key failure must not
@@ -2249,11 +2252,11 @@ async fn rekey(host: Host, p: ShareRekey) -> Result<RekeyedReceipt, CoreError> {
     e2ee_timeout(node.rekey_e2ee(id), "re-key").await?;
     // Blobs are sealed per epoch too, so a doc-only re-key would leave every
     // shared PDF unreadable to the same members.
-    let mut sp = linxiv_share::load(&e2ee_dir(&dir), id).map_err(fetch_error)?;
+    let mut sp = linxiv_share::load(&e2ee_dir(&dir), id).map_err(Dial)?;
     if sp.papers.iter().any(|p| p.pdf_blob.is_some()) {
         share_sync::populate_pdf_blobs(&host, &node, &dir, &mut sp, true)
             .await
-            .map_err(fetch_error)?;
+            .map_err(Dial)?;
     }
     e2ee_timeout(node.publish_secure(&sp), "secure publish").await?;
     println!(
@@ -2369,7 +2372,7 @@ async fn shared_pdf(host: Host, p: SharePdf) -> Result<SharedPdfSaved, CoreError
     let max = config::UserSettings::load()?.pdf_save_limit_bytes();
     let remaining = max.saturating_sub(files::pdf_storage_bytes(&pdf_dir));
     let read = node.read_pdf_blob(id, &ticket, remaining);
-    let bytes = timed(SHARE_NET_TIMEOUT * 2, read, "shared PDF fetch").await?;
+    let bytes = timed(E2EE_NET_TIMEOUT, read, "shared PDF fetch").await?;
     let _lock = share.lock_writes(id).await;
     let mut wrote = false;
     if !dest.is_file() {
@@ -2737,13 +2740,13 @@ mod tests {
     }
 
     // Needs one bound endpoint for its own loopback addr; relays/discovery are off
-    // (bind_offline), so it never contacts an external host. Gated like the
+    // (`offline` bind), so it never contacts an external host. Gated like the
     // crate's network tests: multi-thread runtime, no n0 relay.
     #[tokio::test(flavor = "multi_thread")]
     async fn ticket_route_mints_parseable_ticket() {
         let (state, pid) = seeded_state();
         let dir = tempfile::tempdir().unwrap();
-        let node = ShareNode::bind_offline(dir.path(), &dir.path().join("p2p"))
+        let node = ShareNode::bind(dir.path(), &dir.path().join("p2p"), true, None, None)
             .await
             .unwrap();
         let share = Arc::new(ShareState::with_node(dir.path(), node));
@@ -2788,6 +2791,13 @@ mod tests {
     const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
 
     const SID: &str = "33333333-3333-4333-8333-333333333333";
+
+    /// The live project holding SID.
+    fn live(c: &rusqlite::Connection) -> Option<i64> {
+        project_svc::LiveSharing { share_id: SID }
+            .scalar(c)
+            .unwrap()
+    }
 
     // A remote doc as a reader would have mirrored it after join.
     fn remote_shared(share_id: &str, note_body: &str) -> linxiv_share::SharedProject {
@@ -2840,7 +2850,7 @@ mod tests {
         let fk = share_sync::import_received(&state, dir.path(), SID).unwrap();
 
         state.db.with(|c| {
-            assert_eq!(project_svc::find_by_share_id(c, SID).unwrap(), Some(fk));
+            assert_eq!(live(c), Some(fk));
             let p = project_svc::get_required(c, fk).unwrap();
             assert_eq!(p.name, "Shared P");
             assert_eq!(p.project_tags, vec!["RL".to_string()]);
@@ -2919,7 +2929,7 @@ mod tests {
 
         assert_eq!(v["unlinked"], json!(true));
         state.db.with(|c| {
-            assert_eq!(project_svc::find_by_share_id(c, SID).unwrap(), None);
+            assert_eq!(live(c), None);
             // The project itself survives the unlink.
             assert!(project_svc::get_required(c, fk).is_ok());
         });
@@ -2990,7 +3000,7 @@ mod tests {
             404
         );
         state.db.with(|c| {
-            assert_eq!(project_svc::find_by_share_id(c, SID).unwrap(), Some(fk));
+            assert_eq!(live(c), Some(fk));
         });
     }
 
@@ -3083,7 +3093,7 @@ mod tests {
     async fn unpublish_then_fetch_is_not_found() {
         let (state, pid) = seeded_state();
         let a_dir = tempfile::tempdir().unwrap();
-        let node = ShareNode::bind_offline(a_dir.path(), &a_dir.path().join("p2p"))
+        let node = ShareNode::bind(a_dir.path(), &a_dir.path().join("p2p"), true, None, None)
             .await
             .unwrap();
         let share = Arc::new(ShareState::with_node(a_dir.path(), node));
@@ -3126,7 +3136,7 @@ mod tests {
         );
 
         let b_dir = tempfile::tempdir().unwrap();
-        let b = ShareNode::bind_offline(b_dir.path(), &b_dir.path().join("p2p"))
+        let b = ShareNode::bind(b_dir.path(), &b_dir.path().join("p2p"), true, None, None)
             .await
             .unwrap();
         let result = tokio::time::timeout(
@@ -3429,10 +3439,10 @@ mod tests {
             std::env::temp_dir(),
         );
 
-        let node_a = ShareNode::bind_offline(a_dir.path(), &a_dir.path().join("p2p"))
+        let node_a = ShareNode::bind(a_dir.path(), &a_dir.path().join("p2p"), true, None, None)
             .await
             .unwrap();
-        let node_b = ShareNode::bind_offline(b_dir.path(), &b_dir.path().join("p2p"))
+        let node_b = ShareNode::bind(b_dir.path(), &b_dir.path().join("p2p"), true, None, None)
             .await
             .unwrap();
         let share_a = Arc::new(ShareState::with_node(a_dir.path(), node_a));
@@ -3648,19 +3658,19 @@ mod tests {
 
         let share_a = Arc::new(ShareState::with_node(
             a_dir.path(),
-            ShareNode::bind_offline(a_dir.path(), &a_dir.path().join("p2p"))
+            ShareNode::bind(a_dir.path(), &a_dir.path().join("p2p"), true, None, None)
                 .await
                 .unwrap(),
         ));
         let share_b = Arc::new(ShareState::with_node(
             b_dir.path(),
-            ShareNode::bind_offline(b_dir.path(), &b_dir.path().join("p2p"))
+            ShareNode::bind(b_dir.path(), &b_dir.path().join("p2p"), true, None, None)
                 .await
                 .unwrap(),
         ));
         let share_c = Arc::new(ShareState::with_node(
             c_dir.path(),
-            ShareNode::bind_offline(c_dir.path(), &c_dir.path().join("p2p"))
+            ShareNode::bind(c_dir.path(), &c_dir.path().join("p2p"), true, None, None)
                 .await
                 .unwrap(),
         ));
@@ -3969,5 +3979,28 @@ mod tests {
         share_a.shutdown().await.unwrap();
         share_b.shutdown().await.unwrap();
         share_c.shutdown().await.unwrap();
+    }
+
+    /// A live dial's ShareError: 404 and 409 as typed, anything else 502.
+    #[tokio::test]
+    async fn dial_error_keeps_status_and_detail() {
+        #[rustfmt::skip]
+        let cases = [
+            (ShareError::NotFound("p".into()), 404, "shared project not found: p"),
+            (ShareError::Core(CoreError::NotFound("c".into())), 502, "c"),
+            (ShareError::Io(std::io::Error::other("disk")), 502, "share io error: disk"),
+            (ShareError::Transport("t".into()), 502, "transport error: t"),
+            (ShareError::Crdt("c".into()), 502, "crdt error: c"),
+            (ShareError::TooLarge("big".into()), 502, "too large: big"),
+            (ShareError::RoleConflict, 409, "member already holds a different role; revoke them first, then re-invite"),
+            (ShareError::LastReader, 409, "role change would remove the project's last reader"),
+        ];
+        for (e, status, detail) in cases {
+            let e = e2ee_timeout(async { Err::<(), _>(e) }, "x")
+                .await
+                .unwrap_err();
+            let e = ApiError::from(e);
+            assert_eq!((e.status, e.detail.as_str()), (status, detail));
+        }
     }
 }

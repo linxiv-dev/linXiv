@@ -11,8 +11,8 @@ use rusqlite::Connection;
 use crate::error::{CoreError, Result};
 use crate::models::{ProjectDetails, ProjectIn, Status};
 pub use crate::storage::queries::project::{
-    find_by_share_id, get_project as get, hard_delete_project as hard_delete, release_share_id,
-    remove_paper_from_all_projects, ChangedProject, ProjectById, Projects,
+    hard_delete_project as hard_delete, release_share_id, remove_paper_from_all_projects,
+    ChangedProject, LiveSharing, ProjectById, Projects,
 };
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
 pub use crate::storage::query::DbCommand;
@@ -269,6 +269,7 @@ pub fn membership_receipt(
     source_id: &str,
     op: fn(&Connection, i64, &[String]) -> Result<Vec<String>>,
 ) -> Result<PaperMembershipReceipt> {
+    let source_id = &crate::service::paper::canonical_source_id(conn, source_id);
     let failed = op(conn, project_fk, &[source_id.to_string()])?;
     if !failed.is_empty() {
         return Err(CoreError::PaperNotFound(source_id.to_string()));
@@ -772,26 +773,27 @@ mod tests {
     /// Reverse lookup used by the share layer to route an inbound share_id to a
     /// project. Trashed holders are invisible; archived ones are not.
     #[test]
-    fn find_by_share_id_hits_live_misses_unknown_and_trashed() {
+    fn live_sharing_hits_live_misses_unknown_and_trashed() {
         let mut conn = setup();
         let id = made(&mut conn, "P", vec![], vec![]).unwrap();
         let share_id = ensure_share_id(&conn, id).unwrap();
+        let live = |share_id| LiveSharing { share_id }.scalar::<i64>(&conn).unwrap();
 
-        assert_eq!(find_by_share_id(&conn, &share_id).unwrap(), Some(id));
-        assert_eq!(find_by_share_id(&conn, "nobody-holds-this").unwrap(), None);
-        assert_eq!(find_by_share_id(&conn, "").unwrap(), None);
+        assert_eq!(live(&share_id), Some(id));
+        assert_eq!(live("nobody-holds-this"), None);
+        assert_eq!(live(""), None);
 
         // Archived still resolves — the query only excludes STATUS = 'deleted'.
         archive(&conn, id).unwrap();
-        assert_eq!(find_by_share_id(&conn, &share_id).unwrap(), Some(id));
+        assert_eq!(live(&share_id), Some(id));
 
         // Trashed disappears, even though SHARE_ID is still on the row.
         delete(&conn, id).unwrap();
-        assert_eq!(find_by_share_id(&conn, &share_id).unwrap(), None);
+        assert_eq!(live(&share_id), None);
 
         // ...and comes back on restore.
         restore(&conn, id).unwrap();
-        assert_eq!(find_by_share_id(&conn, &share_id).unwrap(), Some(id));
+        assert_eq!(live(&share_id), Some(id));
     }
 
     #[test]

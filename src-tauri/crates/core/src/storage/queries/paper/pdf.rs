@@ -5,7 +5,7 @@ use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
 use crate::storage::db::transaction;
-use crate::storage::query::{DbCommand, DbStatement};
+use crate::storage::query::DbStatement;
 
 use super::merge::PdfsOfRoot;
 
@@ -16,15 +16,19 @@ struct StoredPdf {
     pdf_path: Option<String>,
 }
 
-/// One version's, or without one the latest's.
 #[derive(Select)]
-#[dynamic]
+#[table("papers")]
 #[row(StoredPdf)]
-struct PdfOf<'a> {
+struct PdfAt<'a> {
     source_id: &'a str,
-    #[column("version")]
-    #[table(Some(_) => "papers", None => "latest_papers")]
-    version: Option<i64>,
+    version: i64,
+}
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(StoredPdf)]
+struct LatestPdf<'a> {
+    source_id: &'a str,
 }
 
 /// For one version, or without one for all.
@@ -61,7 +65,7 @@ pub fn set_pdf_path(
 ) -> Result<()> {
     NewPath {
         source_id,
-        version: version.filter(|v| *v != 0),
+        version: super::given(version),
         pdf_path: path,
     }
     .execute(conn)?;
@@ -87,9 +91,12 @@ pub fn pdf_path_for_source(
     source_id: &str,
     version: Option<i64>,
 ) -> Result<Option<(i64, Option<String>)>> {
-    let version = version.filter(|v| *v != 0);
-    let found = PdfOf { source_id, version }.rows(conn)?;
-    Ok(found.into_iter().next().map(|p| (p.version, p.pdf_path)))
+    let version = super::given(version);
+    let found = match version {
+        Some(version) => PdfAt { source_id, version }.row(conn)?,
+        None => LatestPdf { source_id }.row(conn)?,
+    };
+    Ok(found.map(|p| (p.version, p.pdf_path)))
 }
 
 /// Write PDF_PATH and HAS_PDF=1 for one version in a single transaction so a

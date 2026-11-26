@@ -103,17 +103,13 @@ pub fn apply_results(
     })
 }
 
-fn default_limit() -> i64 {
-    20
-}
-
 /// Fill missing ORCIDs onto DOI-linked authors from the sources that look up DOIs
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/orcid/backfill", verb = backfill, run = backfill, remote = Provider)]
 pub struct OrcidBackfill {
     /// Random ORCID-less authors to check this pass (1 to 100)
-    #[arg(long, default_value_t = default_limit())]
-    #[serde(default = "default_limit")]
+    #[arg(long, default_value_t = crate::op::twenty())]
+    #[serde(default = "crate::op::twenty")]
     #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
 }

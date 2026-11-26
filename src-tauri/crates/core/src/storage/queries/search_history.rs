@@ -47,8 +47,20 @@ pub fn add_term(conn: &Connection, term: &str, max_history: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::search_state::suggestions as get_suggestions;
+    use crate::op::{Job, Op};
+    use crate::service::search_state::SearchHistory;
     use crate::storage::{self, db};
+
+    /// The history op's reply, run as a door runs it.
+    fn get_suggestions(c: &mut Connection, prefix: &str, limit: i64) -> Vec<String> {
+        let Job::Db(run) = SearchHistory::run(SearchHistory {
+            prefix: prefix.into(),
+            limit,
+        }) else {
+            unreachable!("a db op")
+        };
+        serde_json::from_value(run(c).unwrap()["suggestions"].take()).unwrap()
+    }
 
     fn conn() -> Connection {
         let c = db::open_in_memory().unwrap();
@@ -58,24 +70,24 @@ mod tests {
 
     #[test]
     fn blank_term_and_prefix_are_noops() {
-        let c = conn();
+        let mut c = conn();
         add_term(&c, "   ", 200).unwrap();
         let cnt: i64 = c
             .query_row("SELECT COUNT(*) FROM SEARCH_HISTORY", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt, 0);
-        assert_eq!(get_suggestions(&c, "  ", 10).unwrap(), Vec::<String>::new());
+        assert_eq!(get_suggestions(&mut c, "  ", 10), Vec::<String>::new());
     }
 
     #[test]
     fn prefix_match_is_case_insensitive_ranked_by_use_count() {
-        let c = conn();
+        let mut c = conn();
         add_term(&c, "Manifold learning", 200).unwrap();
         add_term(&c, "manifold hypothesis", 200).unwrap();
         add_term(&c, "manifold hypothesis", 200).unwrap(); // use_count 2 → ranks first
         add_term(&c, "quantum", 200).unwrap();
 
-        let s = get_suggestions(&c, "man", 10).unwrap();
+        let s = get_suggestions(&mut c, "man", 10);
         assert_eq!(
             s,
             vec![
@@ -84,7 +96,7 @@ mod tests {
             ]
         );
         // case-insensitive prefix
-        assert_eq!(get_suggestions(&c, "MAN", 10).unwrap().len(), 2);
+        assert_eq!(get_suggestions(&mut c, "MAN", 10).len(), 2);
         // exact, case-sensitive dedup: the two distinct-case "manifold ..." stay distinct rows
         let total: i64 = c
             .query_row("SELECT COUNT(*) FROM SEARCH_HISTORY", [], |r| r.get(0))

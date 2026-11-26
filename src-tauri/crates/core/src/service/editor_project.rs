@@ -249,12 +249,13 @@ pub fn create_project(
     vault_dir: &Path,
     p: &EditorCreate,
 ) -> Result<CreatedProject> {
-    let name = Some(sanitize_line(&p.project_name))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Untitled".to_string());
-    let main = Some(sanitize_line(&p.main_file))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(default_main_file);
+    let line_or = |s: &str, blank: fn() -> String| {
+        Some(sanitize_line(s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(blank)
+    };
+    let name = line_or(&p.project_name, || "Untitled".to_string());
+    let main = line_or(&p.main_file, default_main_file);
     // Validate main BEFORE creating the note, so a bad name fails clean instead of
     // orphaning a vault-less note. Note 0's root stands in; only the shape matters.
     vault::safe_path(&vault_root(vault_dir, 0), &main)?;
@@ -403,6 +404,8 @@ pub struct EditorCreate {
     pub project_id: Option<i64>,
 }
 
+const NOT_EDITOR: &str = "Editor project not found";
+
 fn default_main_file() -> String {
     "main.tex".to_string()
 }
@@ -413,7 +416,7 @@ fn default_main_file() -> String {
          let vault_dir = host.vault_dir.clone();
          host.blocking(move |c| get_doc(c, &vault_dir, p.note_id))
              .await?
-             .ok_or_else(|| CoreError::NotFound("Editor project not found".into()))
+             .ok_or_else(|| CoreError::NotFound(NOT_EDITOR.into()))
      })]
 pub struct EditorDoc {
     pub note_id: i64,
@@ -434,7 +437,7 @@ async fn fs(host: Host, p: EditorFs) -> Result<FsResult> {
     let vault_dir = host.vault_dir.clone();
     host.blocking(move |conn| {
         if !is_editor_project_note(conn, p.note_id)? {
-            return Err(CoreError::NotFound("Editor project not found".into()));
+            return Err(CoreError::NotFound(NOT_EDITOR.into()));
         }
         // run_fs_op only fails NotFound / BadRequest / Internal; all but NotFound answer 400.
         vault::run_fs_op(&vault_root(&vault_dir, p.note_id), &p.op).map_err(|e| match e {

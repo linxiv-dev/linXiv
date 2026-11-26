@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::config;
-use crate::error::{CoreError, Result};
+use crate::error::{at_path, CoreError, Result};
 use crate::formats::{self, with_default_ext};
 use crate::models::{OkReceipt, PaperDetails};
 use crate::op::{register_op, FileIn, Host, Op};
@@ -52,7 +52,7 @@ async fn attach(host: Host, p: PdfAttach) -> Result<OkReceipt> {
     host.blocking(move |conn| {
         let sid = p.source_id;
         let found = paper::get_required(conn, &sid)?;
-        if !content.starts_with(b"%PDF") {
+        if !content.starts_with(files::PDF_MAGIC) {
             return Err(CoreError::BadRequest("Not a valid PDF".into()));
         }
         let dest = pdf_dir.join(pdf_on_disk_name(&sid, found.version));
@@ -60,8 +60,8 @@ async fn attach(host: Host, p: PdfAttach) -> Result<OkReceipt> {
         if dest.parent() != Some(pdf_dir.as_path()) {
             return Err(CoreError::BadRequest("Invalid source_id".into()));
         }
-        std::fs::create_dir_all(&pdf_dir).map_err(io_at(&pdf_dir))?;
-        std::fs::write(&dest, &content).map_err(io_at(&dest))?;
+        std::fs::create_dir_all(&pdf_dir).map_err(at_path(&pdf_dir, CoreError::Internal))?;
+        std::fs::write(&dest, &content).map_err(at_path(&dest, CoreError::Internal))?;
         files::note_pdf_written(&dest, content.len() as u64);
         if let Err(e) = paper::mark_pdf_saved(conn, &sid, &dest.to_string_lossy(), found.version) {
             files::remove_pdf_counted(&dest);
@@ -70,11 +70,6 @@ async fn attach(host: Host, p: PdfAttach) -> Result<OkReceipt> {
         Ok(OkReceipt { ok: true })
     })
     .await
-}
-
-/// An IO error as Internal, after the path it happened at.
-fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> CoreError + '_ {
-    move |e| CoreError::Internal(format!("{}: {e}", path.display()))
 }
 
 /// Import a PDF, reading paper metadata from its contents.
@@ -99,7 +94,7 @@ async fn import_pdf(host: Host, p: PdfImport) -> Result<PaperImportResult> {
         ));
     }
     let content = p.file.read(&host)?;
-    if !content.starts_with(b"%PDF") {
+    if !content.starts_with(files::PDF_MAGIC) {
         return Err(CoreError::BadRequest(
             "File does not appear to be a valid PDF".into(),
         ));
@@ -138,7 +133,7 @@ async fn import_pdf_url(host: Host, p: PdfImportUrl) -> Result<PaperImportResult
     let dest = tmp.path().join("download.pdf");
     crate::sources::download::download_pdf(&dest, url, remaining).await?;
     let content = std::fs::read(&dest)?;
-    if !content.starts_with(b"%PDF") {
+    if !content.starts_with(files::PDF_MAGIC) {
         return Err(CoreError::BadRequest("URL did not return a PDF".into()));
     }
     import_pdf_bytes(host, content, p.project_id).await
@@ -346,6 +341,6 @@ async fn export_text(
         .rows(c)?))
     })?;
     let path = with_default_ext(dest, ext);
-    std::fs::write(&path, content).map_err(io_at(&path))?;
+    std::fs::write(&path, content).map_err(at_path(&path, CoreError::Internal))?;
     Ok(ExportedFile { path, project_id })
 }

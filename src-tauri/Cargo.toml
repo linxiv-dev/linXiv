@@ -41,6 +41,7 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order: write_mcp_config (src/integrations.rs) rewrites third-party MCP
 # client config files and must not re-sort their keys.
 serde_json = { version = "1", features = ["preserve_order"] }
+serde_with = "3"
 tokio = { version = "1", features = ["full"] }
 # The shared backend (router, state, share sync, remote-query node half) — the
 # Tauri-free half of what used to live in this crate.

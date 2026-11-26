@@ -51,13 +51,9 @@ fn require(conn: &Connection, author_id: i64) -> Result<()> {
 pub struct AuthorList {
     /// Fewest active papers an author needs to be listed.
     #[arg(long, default_value_t = 0)]
-    #[serde(default = "one")]
+    #[serde(default = "crate::op::one")]
     #[ts(as = "Option<i64>", optional)]
     pub min_papers: i64,
-}
-
-fn one() -> i64 {
-    1
 }
 
 /// An author's details with a preview of their papers.

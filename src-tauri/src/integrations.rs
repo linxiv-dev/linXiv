@@ -778,6 +778,7 @@ fn mcp_target(client_id: &str) -> Result<(&'static McpClient, PathBuf), String> 
 const MCP_SERVER: &str = "linxiv";
 
 /// That entry; of one already there only the command is read.
+#[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize)]
 struct McpEntry {
     command: String,
@@ -785,7 +786,7 @@ struct McpEntry {
     args: [String; 0],
     #[serde(skip_deserializing)]
     env: BTreeMap<&'static str, String>,
-    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_deserializing)]
     r#type: Option<&'static str>,
 }
 

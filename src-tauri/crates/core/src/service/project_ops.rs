@@ -210,12 +210,7 @@ project_status!(
 
 /// Add a paper to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/papers", verb = add_paper, run = svc::membership_receipt(
-         conn,
-         p.project_id,
-         &svc_paper::canonical_source_id(conn, &p.source_id),
-         svc::add_papers,
-     ),
+#[op(POST "/api/projects/{project_id}/papers", verb = add_paper,      run = svc::membership_receipt(conn, p.project_id, &p.source_id, svc::add_papers),
      remote = Write, alias(mcp = add_paper_to_project))]
 pub struct ProjectAddPaper {
     /// Numeric project id.
@@ -274,12 +269,8 @@ pub fn add_papers(conn: &Connection, p: &ProjectAddPapers) -> Result<AddedPapers
 /// Remove a paper from a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/papers/{source_id}", verb = remove_paper,
-     run = svc::membership_receipt(
-         conn,
-         p.project_id,
-         &svc_paper::canonical_source_id(conn, &p.source_id),
-         svc::remove_papers,
-     ), remote = Write, alias(mcp = remove_paper_from_project))]
+     run = svc::membership_receipt(conn, p.project_id, &p.source_id, svc::remove_papers),
+     remote = Write, alias(mcp = remove_paper_from_project))]
 pub struct ProjectRemovePaper {
     /// Numeric project id.
     pub project_id: i64,
@@ -314,10 +305,7 @@ pub struct ProjectTagList {
 /// Add tags to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/tags", noun = tag, verb = add_project,
-     run = Ok(ProjectTags {
-         project_id: p.project_id,
-         tags: svc::add_project_tags(conn, p.project_id, &clean_tags(&p.tags)?)?,
-     }), remote = Write, alias(mcp = add_tags_to_project))]
+     run = tags_after(conn, p.project_id, &p.tags, svc::add_project_tags), remote = Write, alias(mcp = add_tags_to_project))]
 pub struct ProjectTagAdd {
     /// Numeric project id.
     pub project_id: i64,
@@ -329,14 +317,22 @@ pub struct ProjectTagAdd {
 /// Remove tags from a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/tags", noun = tag, verb = remove_project,
-     run = Ok(ProjectTags {
-         project_id: p.project_id,
-         tags: svc::remove_project_tags(conn, p.project_id, &clean_tags(&p.tags)?)?,
-     }), remote = Write, alias(mcp = remove_tags_from_project))]
+     run = tags_after(conn, p.project_id, &p.tags, svc::remove_project_tags), remote = Write, alias(mcp = remove_tags_from_project))]
 pub struct ProjectTagRemove {
     /// Numeric project id.
     pub project_id: i64,
     /// Tag labels.
     #[arg(required = true, num_args = 1..)]
     pub tags: Vec<String>,
+}
+
+/// `change` run on the cleaned `tags`, and the project's tags after it.
+fn tags_after(
+    conn: &mut Connection,
+    project_id: i64,
+    tags: &[String],
+    change: fn(&mut Connection, i64, &[String]) -> Result<Vec<String>>,
+) -> Result<ProjectTags> {
+    let tags = change(conn, project_id, &clean_tags(tags)?)?;
+    Ok(ProjectTags { project_id, tags })
 }

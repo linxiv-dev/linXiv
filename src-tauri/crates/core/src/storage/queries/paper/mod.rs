@@ -1,6 +1,11 @@
 //! Paper storage queries, split by concern. The public API is flat
 //! (`storage::queries::paper::X`) via the re-exports below.
 
+/// A version of 0 is unset.
+fn given(version: Option<i64>) -> Option<i64> {
+    version.filter(|v| *v != 0)
+}
+
 mod fts;
 mod merge;
 mod pdf;

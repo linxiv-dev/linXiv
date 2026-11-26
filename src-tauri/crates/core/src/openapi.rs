@@ -63,22 +63,20 @@ struct SecurityScheme {
     scheme: &'static str,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Operation {
     /// None on an alias: ids are unique, and the declared path has it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     operation_id: Option<&'static str>,
     /// A back-compat alias of the op's declared path.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     deprecated: bool,
     summary: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'static str>,
     tags: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parameters: Vec<Parameter>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     request_body: Option<RequestBody>,
     responses: BTreeMap<&'static str, Response>,
     /// Who may call it over iroh Remote Query.
@@ -86,17 +84,16 @@ struct Operation {
     remote: Remote,
 }
 
+#[serde_with::skip_serializing_none]
 #[derive(Serialize, JsonSchema)]
 struct Parameter {
     name: String,
     #[serde(rename = "in")]
     location: &'static str,
     required: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     schema: Value,
     /// `false` for a query list: it is read comma-separated.
-    #[serde(skip_serializing_if = "Option::is_none")]
     explode: Option<bool>,
 }
 
