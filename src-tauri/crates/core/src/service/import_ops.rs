@@ -17,6 +17,7 @@ use crate::service::export_import::{self, ImportPreview, ImportedProject, OnConf
 use crate::service::paper::{self, pdf_on_disk_name};
 use crate::service::paper_import::{self, BibtexImportReceipt, PaperImportResult};
 use crate::service::{files, project};
+use crate::storage::query::DbStatement;
 
 /// The per-upload ceiling, under the user's total-storage cap.
 pub const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
@@ -59,11 +60,8 @@ async fn attach(host: Host, p: PdfAttach) -> Result<OkReceipt> {
         if dest.parent() != Some(pdf_dir.as_path()) {
             return Err(CoreError::BadRequest("Invalid source_id".into()));
         }
-        let io = |p: &std::path::Path, e: std::io::Error| {
-            CoreError::Internal(format!("{}: {e}", p.display()))
-        };
-        std::fs::create_dir_all(&pdf_dir).map_err(|e| io(&pdf_dir, e))?;
-        std::fs::write(&dest, &content).map_err(|e| io(&dest, e))?;
+        std::fs::create_dir_all(&pdf_dir).map_err(io_at(&pdf_dir))?;
+        std::fs::write(&dest, &content).map_err(io_at(&dest))?;
         files::note_pdf_written(&dest, content.len() as u64);
         if let Err(e) = paper::mark_pdf_saved(conn, &sid, &dest.to_string_lossy(), found.version) {
             files::remove_pdf_counted(&dest);
@@ -72,6 +70,11 @@ async fn attach(host: Host, p: PdfAttach) -> Result<OkReceipt> {
         Ok(OkReceipt { ok: true })
     })
     .await
+}
+
+/// An IO error as Internal, after the path it happened at.
+fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> CoreError + '_ {
+    move |e| CoreError::Internal(format!("{}: {e}", path.display()))
 }
 
 /// Import a PDF, reading paper metadata from its contents.
@@ -337,10 +340,12 @@ async fn export_text(
     required_dest(dest)?;
     let content = host.db.with(|c| -> Result<String> {
         let proj = project::get_required(c, project_id)?;
-        Ok(fmt(&paper::get_by_source_fks(c, &proj.source_fks)?))
+        Ok(fmt(&paper::PapersOfRoots {
+            source_fks: &proj.source_fks,
+        }
+        .rows(c)?))
     })?;
     let path = with_default_ext(dest, ext);
-    std::fs::write(&path, content)
-        .map_err(|e| CoreError::Internal(format!("{}: {e}", path.display())))?;
+    std::fs::write(&path, content).map_err(io_at(&path))?;
     Ok(ExportedFile { path, project_id })
 }

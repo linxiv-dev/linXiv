@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::error::{CoreError, Result};
 use crate::storage::db::transaction;
-use crate::storage::queries::paper::set_has_pdf;
+use crate::storage::queries::paper::HasPdf;
 use crate::storage::query::DbStatement;
 
 /// Rows inserted per entity by one `import_merge` run (`*_links` sums the
@@ -364,7 +364,12 @@ fn merge_attached(tx: &Transaction) -> Result<ImportReport> {
     stale.retain(|(.., path)| !path.as_ref().is_some_and(|p| Path::new(p).exists()));
     for &(paper_id, ref source_id, version, _) in &stale {
         LostPath { paper_id }.execute(tx)?;
-        set_has_pdf(tx, source_id, version, false)?;
+        HasPdf {
+            source_id,
+            version,
+            has_pdf: false,
+        }
+        .execute(tx)?;
     }
 
     report.pdf_refs_cleared = stale.len();

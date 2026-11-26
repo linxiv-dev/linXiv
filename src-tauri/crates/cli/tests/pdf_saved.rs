@@ -6,6 +6,7 @@ use std::process::Command;
 use linxiv_core::models::PaperMetadata;
 use linxiv_core::service::paper as svc_paper;
 use linxiv_core::storage;
+use linxiv_core::storage::query::DbStatement;
 
 fn arxiv_meta(source_id: &str, version: i64) -> PaperMetadata {
     serde_json::from_value(serde_json::json!({
@@ -39,7 +40,13 @@ fn pdf_list_then_delete_via_cli_dispatch() {
             .unwrap();
         let file = pdf_dir.join(svc_paper::pdf_on_disk_name("arxiv:saved", version));
         std::fs::write(&file, vec![b'x'; 100 * version as usize]).unwrap();
-        svc_paper::set_has_pdf(&conn, "arxiv:saved", version, true).unwrap();
+        svc_paper::HasPdf {
+            source_id: "arxiv:saved",
+            version,
+            has_pdf: true,
+        }
+        .execute(&conn)
+        .unwrap();
     }
     drop(conn);
 

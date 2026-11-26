@@ -390,7 +390,8 @@ pub fn find(method: &str, segs: &[impl AsRef<str>]) -> Option<Matched> {
         .map(|(op, (_, path))| Matched { op, path })
 }
 
-/// A route, CLI leaf or MCP tool that two ops of this binary claim, so one is hidden. For tests.
+/// A route, CLI leaf or MCP tool that two ops of this binary claim, so one is hidden.
+#[cfg(any(test, feature = "claimed-twice"))]
 pub fn claimed_twice() -> Option<String> {
     let mut seen = HashSet::new();
     let routes = || OPS.iter().flat_map(OpEntry::routes);

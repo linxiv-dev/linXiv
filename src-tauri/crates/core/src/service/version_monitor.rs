@@ -25,9 +25,7 @@ use crate::sources;
 use crate::storage::db::transaction;
 use crate::storage::queries::paper as store;
 use crate::storage::queries::version_check;
-pub use crate::storage::queries::version_check::{
-    record_check, Candidate, NewVersion, MAX_VERSION_CHECK_BATCH,
-};
+pub use crate::storage::queries::version_check::{Candidate, NewVersion, MAX_VERSION_CHECK_BATCH};
 use crate::storage::query::DbStatement;
 
 /// Busy message shared by every surface when a pass is already running.
@@ -86,7 +84,11 @@ fn process_candidate(
     cand: &Candidate,
     fetched: &[PaperMetadata],
 ) -> Result<Option<NewVersion>> {
-    let Some(root) = store::get_paper_root(conn, &cand.source_id)? else {
+    let Some(root) = store::RootById {
+        source_id: &cand.source_id,
+    }
+    .row(conn)?
+    else {
         return Ok(None);
     };
     if root.status != Status::Active {
@@ -101,7 +103,11 @@ fn process_candidate(
         // crash can't raise known_version with the discovery unflagged.
         transaction(conn, |tx| {
             store::write_paper_version_in_tx(tx, m, None)?;
-            record_check(tx, root.source_fk, Some(m.version))
+            version_check::Check {
+                source_fk: root.source_fk,
+                new_version: Some(m.version),
+            }
+            .execute(tx)
         })?;
         let result = NewVersion {
             source_fk: root.source_fk,
@@ -111,7 +117,11 @@ fn process_candidate(
         };
         return Ok(Some(result));
     }
-    record_check(conn, root.source_fk, None)?;
+    version_check::Check {
+        source_fk: root.source_fk,
+        new_version: None,
+    }
+    .execute(conn)?;
     Ok(None)
 }
 
@@ -221,7 +231,8 @@ mod tests {
     }
 
     fn fk(conn: &Connection, source_id: &str) -> i64 {
-        store::get_paper_root(conn, source_id)
+        store::RootById { source_id }
+            .row(conn)
             .unwrap()
             .unwrap()
             .source_fk
@@ -238,13 +249,23 @@ mod tests {
         store::soft_delete_paper(&mut conn, "arxiv:gone").unwrap(); // deleted: excluded
 
         // b checked long ago, c checked just now, a never checked.
-        record_check(&conn, fk(&conn, "arxiv:b"), None).unwrap();
+        version_check::Check {
+            source_fk: fk(&conn, "arxiv:b"),
+            new_version: None,
+        }
+        .execute(&conn)
+        .unwrap();
         conn.execute(
             "UPDATE VERSION_CHECK SET LAST_CHECKED_AT = '2000-01-01 00:00:00' WHERE SOURCE_FK = ?1",
             [fk(&conn, "arxiv:b")],
         )
         .unwrap();
-        record_check(&conn, fk(&conn, "arxiv:c"), None).unwrap();
+        version_check::Check {
+            source_fk: fk(&conn, "arxiv:c"),
+            new_version: None,
+        }
+        .execute(&conn)
+        .unwrap();
 
         let ids: Vec<String> = stale_candidates(&conn, 10)
             .unwrap()
@@ -299,7 +320,12 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].source_id, "arxiv:up");
         assert_eq!(listed[0].version, 2);
-        record_check(&conn, fk(&conn, "arxiv:up"), None).unwrap();
+        version_check::Check {
+            source_fk: fk(&conn, "arxiv:up"),
+            new_version: None,
+        }
+        .execute(&conn)
+        .unwrap();
         assert_eq!(new_listed(&conn).unwrap().len(), 1);
 
         assert!(ack(&conn, "arxiv:up"));
@@ -346,7 +372,7 @@ mod tests {
     }
 
     /// Real transaction, not just careful ordering: if the second write in the
-    /// pair (record_check) fails, the first (the version save) is rolled back
+    /// pair (the Check insert) fails, the first (the version save) is rolled back
     /// too, instead of being left committed with the flag never set.
     #[test]
     fn save_and_record_check_are_one_atomic_transaction() {
@@ -358,7 +384,11 @@ mod tests {
         let m = meta("arxiv:x", 2);
         let result = crate::storage::db::transaction(&mut conn, |tx| {
             store::write_paper_version_in_tx(tx, &m, None)?;
-            record_check(tx, bad_fk, Some(m.version))
+            version_check::Check {
+                source_fk: bad_fk,
+                new_version: Some(m.version),
+            }
+            .execute(tx)
         });
         assert!(result.is_err());
 

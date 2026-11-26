@@ -18,12 +18,15 @@ use crate::storage::queries::author as store;
 use crate::storage::query::DbStatement;
 
 pub use store::{merge_authors as merge, paper_author_orcids};
-use store::{LinkedPapers, PapersOfAuthor, SharingName, SharingOrcid};
+use store::{AuthorById, LinkedPapers, PapersOfAuthor, SharingName, SharingOrcid};
 
 fn require(conn: &Connection, author_id: i64) -> Result<()> {
-    store::get_author(conn, author_id)?
-        .map(|_| ())
-        .ok_or_else(|| not_found("author", &author_id))
+    AuthorById {
+        author_fk: author_id,
+    }
+    .row(conn)?
+    .map(|_| ())
+    .ok_or_else(|| not_found("author", &author_id))
 }
 
 /// Authors with their active-paper counts.
@@ -67,8 +70,11 @@ pub struct AuthorGet {
 }
 
 fn detail(conn: &Connection, author_id: i64) -> Result<AuthorWithPapers> {
-    let base =
-        store::get_author(conn, author_id)?.ok_or_else(|| not_found("author", &author_id))?;
+    let base = AuthorById {
+        author_fk: author_id,
+    }
+    .row(conn)?
+    .ok_or_else(|| not_found("author", &author_id))?;
     let author_fk = author_id;
     let papers = PapersOfAuthor { author_fk }.rows(conn)?;
     Ok(AuthorWithPapers {
@@ -269,7 +275,6 @@ pub struct MergeCandidates {
 
 #[cfg(test)]
 mod tests {
-    use super::store::get_author;
     use super::*;
     use crate::op::Job;
     use crate::test_support::{create_author, db};
@@ -353,7 +358,7 @@ mod tests {
             orcid: Some("0000-2".into()),
         };
         update(&conn, &patch).unwrap();
-        let a = get_author(&conn, id).unwrap().unwrap();
+        let a = AuthorById { author_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(a.full_name.as_deref(), Some("Jane Q Doe"));
         assert_eq!(a.last_name.as_deref(), Some("Doe"));
         assert_eq!(a.orcid.as_deref(), Some("0000-2"));
@@ -362,7 +367,7 @@ mod tests {
         (patch.full_name, patch.last_name) = (None, None);
         patch.orcid = Some("0000-9".into());
         update(&conn, &patch).unwrap();
-        let a = get_author(&conn, id).unwrap().unwrap();
+        let a = AuthorById { author_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(
             a.full_name.as_deref(),
             Some("Jane Q Doe"),
@@ -372,9 +377,9 @@ mod tests {
 
         // a key that resolves to no author errors; with id it removes the row
         assert!(delete(&mut conn, 0).is_err());
-        assert!(get_author(&conn, id).unwrap().is_some());
+        assert!(AuthorById { author_fk: id }.row(&conn).unwrap().is_some());
         delete(&mut conn, id).unwrap();
-        assert!(get_author(&conn, id).unwrap().is_none());
+        assert!(AuthorById { author_fk: id }.row(&conn).unwrap().is_none());
     }
 
     #[test]
@@ -401,8 +406,11 @@ mod tests {
         merge(&mut conn, bob, &[alice]).unwrap();
 
         // Duplicate author is gone; canonical remains.
-        assert!(get_author(&conn, alice).unwrap().is_none());
-        assert!(get_author(&conn, bob).unwrap().is_some());
+        assert!(AuthorById { author_fk: alice }
+            .row(&conn)
+            .unwrap()
+            .is_none());
+        assert!(AuthorById { author_fk: bob }.row(&conn).unwrap().is_some());
 
         // Bob now covers both paper roots, with exactly one link row per paper
         // (the shared paper did not double-link).
@@ -480,11 +488,11 @@ mod tests {
 
         assert_eq!(delete(&mut conn, 99_999).unwrap_err().http_status(), 404);
         assert_eq!(delete(&mut conn, bob).unwrap_err().http_status(), 409);
-        assert!(get_author(&conn, bob).unwrap().is_some());
+        assert!(AuthorById { author_fk: bob }.row(&conn).unwrap().is_some());
 
         unlink(&conn, bob, pid);
         delete(&mut conn, bob).unwrap();
-        assert!(get_author(&conn, bob).unwrap().is_none());
+        assert!(AuthorById { author_fk: bob }.row(&conn).unwrap().is_none());
     }
 
     #[test]

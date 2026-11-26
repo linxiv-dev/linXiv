@@ -15,6 +15,7 @@ use crate::service::project;
 pub use crate::sources::pdf_metadata::extract_pdf_metadata_json;
 use crate::sources::Env;
 use crate::storage::queries::paper as store;
+use crate::storage::query::DbStatement;
 use rusqlite::Connection;
 use serde::Serialize;
 use std::fs;
@@ -238,7 +239,10 @@ fn import_body(
             meta.version = ext_version;
         }
 
-        let existing_root = store::get_paper_root(conn, &meta.source_id)?;
+        let existing_root = store::RootById {
+            source_id: &meta.source_id,
+        }
+        .row(conn)?;
         if existing_root
             .as_ref()
             .is_some_and(|r| r.status == Status::Deleted)
@@ -516,7 +520,12 @@ mod tests {
         // Adopted the arxiv identity, not the local one.
         assert_eq!(res.source_id, "arxiv:2204.0001");
         // No local:xyz root was created.
-        assert!(store::get_paper_root(&conn, "local:xyz").unwrap().is_none());
+        assert!(store::RootById {
+            source_id: "local:xyz"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_none());
         // The arxiv version now has a PDF on disk.
         assert!(dir.path().join("arxiv_2204.0001v1.pdf").exists());
     }
@@ -539,7 +548,12 @@ mod tests {
         .unwrap();
         // Keyed on the arxiv identity, no local:<sha> root minted.
         assert_eq!(res.source_id, "arxiv:2308.0001");
-        assert!(store::get_paper_root(&conn, "local:xyz").unwrap().is_none());
+        assert!(store::RootById {
+            source_id: "local:xyz"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_none());
 
         // Direct arXiv save of the same paper afterwards.
         paper::save_paper_metadata(&mut conn, &meta("arxiv:2308.0001", 1), None).unwrap();
@@ -634,7 +648,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(store::get_paper_root(&conn, "local:new").unwrap().is_none());
+        assert!(store::RootById {
+            source_id: "local:new"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_none());
         // Temp upload cleaned up.
         let uploads = fs::read_dir(dir.path()).unwrap().filter(|e| {
             e.as_ref()
@@ -774,9 +793,12 @@ mod tests {
             resolver(meta("local:p3", 1), None),
         )
         .unwrap();
-        let root = store::get_paper_root(&conn, &res.source_id)
-            .unwrap()
-            .unwrap();
+        let root = store::RootById {
+            source_id: &res.source_id,
+        }
+        .row(&conn)
+        .unwrap()
+        .unwrap();
         assert_eq!(
             proj_store::get_paper_project_fks(&conn, root.source_fk).unwrap(),
             vec![pid]

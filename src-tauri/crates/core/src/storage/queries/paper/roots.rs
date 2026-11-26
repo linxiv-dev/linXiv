@@ -28,8 +28,8 @@ pub struct FksOfIds<'a, S: Serialize> {
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
 #[row(PaperRoot)]
-struct RootById<'a> {
-    source_id: &'a str,
+pub struct RootById<'a> {
+    pub source_id: &'a str,
 }
 
 #[derive(Insert)]
@@ -51,7 +51,7 @@ pub(super) struct RootStatus<'a> {
 #[table("PAPER_ROOTS")]
 #[columns("SOURCE_ID", "STATUS")]
 #[row((String, Status))]
-pub(super) struct RootByFk {
+pub struct RootByFk {
     pub source_fk: i64,
 }
 
@@ -98,11 +98,6 @@ pub fn ensure_paper_root(conn: &mut Connection, source_id: &str) -> Result<i64> 
     transaction(conn, |tx| ensure_paper_root_row(tx, source_id))
 }
 
-/// SOURCE_ID for a SOURCE_FK, or None.
-pub fn get_source_id(conn: &Connection, source_fk: i64) -> Result<Option<String>> {
-    RootByFk { source_fk }.scalar(conn)
-}
-
 /// A PAPER_ROOTS row.
 #[derive(Debug, Clone, Serialize, FromRow)]
 #[table("PAPER_ROOTS")]
@@ -116,11 +111,6 @@ pub struct PaperRoot {
     pub created_at: Option<NaiveDateTime>,
     #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
-}
-
-/// The PAPER_ROOTS row for a source_id, or None.
-pub fn get_paper_root(conn: &Connection, source_id: &str) -> Result<Option<PaperRoot>> {
-    RootById { source_id }.row(conn)
 }
 
 #[cfg(test)]
@@ -139,10 +129,18 @@ mod tests {
 
         let fk = ensure_paper_root(&mut conn, "arxiv:v").unwrap();
         assert_eq!(
-            get_source_id(&conn, fk).unwrap().as_deref(),
+            RootByFk { source_fk: fk }
+                .scalar::<String>(&conn)
+                .unwrap()
+                .as_deref(),
             Some("arxiv:v")
         );
-        assert_eq!(get_source_id(&conn, 999_999).unwrap(), None);
+        assert_eq!(
+            RootByFk { source_fk: 999_999 }
+                .scalar::<String>(&conn)
+                .unwrap(),
+            None
+        );
         let trashed = true;
         let by_id = |source_ids: &[&str]| {
             let by_id = FksOfIds {
@@ -164,7 +162,7 @@ mod tests {
         // ensure_paper_root reactivates a soft-deleted root.
         soft_delete_paper(&mut conn, "arxiv:v").unwrap();
         assert!(is_paper_deleted(&conn, "arxiv:v").unwrap());
-        // No status filter: trashed papers still resolve, like get_paper_root.
+        // No status filter: trashed papers still resolve, like RootById.
         let by_id = FksOfIds {
             source_ids: &["arxiv:v"],
             trashed,

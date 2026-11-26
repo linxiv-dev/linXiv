@@ -1,7 +1,6 @@
 //! A canonical project to and from its share document.
 
 use autosurgeon::Reconcile;
-use linxiv_core::error::CoreError;
 use linxiv_core::models::ProjectIn;
 use linxiv_core::service::project as project_svc;
 use linxiv_core::share_doc::{
@@ -48,7 +47,7 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
     };
     let project_fk = match project_svc::find_by_share_id(conn, &sp.share_id)? {
         Some(fk) => {
-            let existing = project_svc::get(conn, fk)?.ok_or(CoreError::ProjectNotFound(fk))?;
+            let existing = project_svc::get_required(conn, fk)?;
             // Union so remote tag removals stay local-only (additive rule).
             let mut tags = existing.project_tags.clone();
             for t in shared.tags {

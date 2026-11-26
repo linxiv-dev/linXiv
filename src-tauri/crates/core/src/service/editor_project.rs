@@ -618,9 +618,12 @@ mod tests {
         // The note is a real editor project, attached to the sentinel root.
         let (note, meta) = get_meta(&conn, created.note_id).unwrap().unwrap();
         assert!(is_editor_project(&meta));
-        let sid = paper::get_source_id(&conn, note.summary.source_fk)
-            .unwrap()
-            .unwrap();
+        let sid = paper::RootByFk {
+            source_fk: note.summary.source_fk,
+        }
+        .scalar::<String>(&conn)
+        .unwrap()
+        .unwrap();
         assert_eq!(sid, STANDALONE_SOURCE_ID);
 
         // The starter file is really on disk under the note's vault root.

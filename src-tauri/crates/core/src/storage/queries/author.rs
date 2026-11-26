@@ -14,8 +14,8 @@ use crate::storage::query::DbStatement;
 #[derive(Select)]
 #[table("AUTHOR")]
 #[row(BasicAuthorDetails)]
-struct AuthorById {
-    author_fk: i64,
+pub struct AuthorById {
+    pub author_fk: i64,
 }
 
 #[derive(Select)]
@@ -158,11 +158,6 @@ struct Repointed<'a> {
 
 // ── reads ─────────────────────────────────────────────────────────────────
 
-/// One author by FK, or None.
-pub fn get_author(conn: &Connection, author_fk: i64) -> Result<Option<BasicAuthorDetails>> {
-    AuthorById { author_fk }.row(conn)
-}
-
 /// Each paper's author ORCIDs, index-aligned with the authors list, keyed by
 /// PAPER_ID. ORCIDs are placed at their stored AUTHOR_INDEX: a repeated author only keeps its first link
 /// row (the unique link index), so the repeat's position reads `None` — the
@@ -246,7 +241,11 @@ pub fn merge_authors(
         .filter(|&d| d != canonical_id)
         .collect();
     db::transaction(conn, |tx| {
-        let Some(canonical) = get_author(tx, canonical_id)? else {
+        let Some(canonical) = AuthorById {
+            author_fk: canonical_id,
+        }
+        .row(tx)?
+        else {
             return Err(CoreError::NotFound(format!(
                 "author {canonical_id} not found"
             )));
@@ -384,7 +383,7 @@ mod tests {
         let id = create_author(&conn, "Jane Doe", None, None, None).unwrap();
         assert!(id > 0);
 
-        let a = get_author(&conn, id).unwrap().unwrap();
+        let a = AuthorById { author_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(a.full_name.as_deref(), Some("Jane Doe"));
         assert_eq!(a.first_name, None);
 
@@ -397,7 +396,7 @@ mod tests {
             orcid: Some("0000-2".into()),
         };
         patch.execute(&conn).unwrap();
-        let a = get_author(&conn, id).unwrap().unwrap();
+        let a = AuthorById { author_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(a.full_name.as_deref(), Some("Jane Doe")); // unchanged
         assert_eq!(a.last_name.as_deref(), Some("Doe"));
         assert_eq!(a.orcid.as_deref(), Some("0000-2"));
@@ -406,11 +405,16 @@ mod tests {
         (patch.full_name, patch.last_name, patch.orcid) = (None, None, None);
         patch.execute(&conn).unwrap();
         assert_eq!(
-            get_author(&conn, id).unwrap().unwrap().last_name.as_deref(),
+            AuthorById { author_fk: id }
+                .row(&conn)
+                .unwrap()
+                .unwrap()
+                .last_name
+                .as_deref(),
             Some("Doe")
         );
 
-        assert!(get_author(&conn, 9999).unwrap().is_none());
+        assert!(AuthorById { author_fk: 9999 }.row(&conn).unwrap().is_none());
     }
 
     #[test]
@@ -535,7 +539,7 @@ mod tests {
         assert_eq!(left, 1); // only Alice
 
         delete_author(&conn, a1).unwrap();
-        assert!(get_author(&conn, a1).unwrap().is_none());
+        assert!(AuthorById { author_fk: a1 }.row(&conn).unwrap().is_none());
     }
 
     #[test]
@@ -545,7 +549,7 @@ mod tests {
         let (_pid, a1, _a2) = seed(&conn); // a1 still linked via PAPER_TO_AUTHOR
 
         assert!(delete_author(&conn, a1).is_err());
-        assert!(get_author(&conn, a1).unwrap().is_some()); // row survives the failed delete
+        assert!(AuthorById { author_fk: a1 }.row(&conn).unwrap().is_some()); // row survives the failed delete
     }
 
     #[test]
@@ -642,21 +646,27 @@ mod tests {
 
         assert!(fill_orcid_if_null(&conn, no_orcid, "0000-9").unwrap());
         assert_eq!(
-            get_author(&conn, no_orcid)
-                .unwrap()
-                .unwrap()
-                .orcid
-                .as_deref(),
+            AuthorById {
+                author_fk: no_orcid
+            }
+            .row(&conn)
+            .unwrap()
+            .unwrap()
+            .orcid
+            .as_deref(),
             Some("0000-9")
         );
         // Already-filled orcid is never overwritten.
         assert!(!fill_orcid_if_null(&conn, no_orcid, "0000-8").unwrap());
         assert_eq!(
-            get_author(&conn, no_orcid)
-                .unwrap()
-                .unwrap()
-                .orcid
-                .as_deref(),
+            AuthorById {
+                author_fk: no_orcid
+            }
+            .row(&conn)
+            .unwrap()
+            .unwrap()
+            .orcid
+            .as_deref(),
             Some("0000-9")
         );
     }

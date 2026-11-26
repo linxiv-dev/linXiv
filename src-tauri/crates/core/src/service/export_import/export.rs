@@ -10,7 +10,7 @@ use super::dto::{
     AnnotationEntries, ArchivePdfName, Manifest, NoteEntries, PaperEntries, PaperEntry,
     ProjectEntry, Summary, FORMAT_VERSION,
 };
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::models::color_to_hex;
 use crate::service::{author, project};
 use crate::storage::query::DbStatement;
@@ -106,16 +106,14 @@ pub fn export_project(
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
 
-    let zerr = |e: zip::result::ZipError| CoreError::Internal(e.to_string());
-
-    zw.start_file("manifest.json", opts).map_err(zerr)?;
+    zw.start_file("manifest.json", opts)?;
     zw.write_all(manifest_json.as_bytes())?;
 
     for (archive_name, local_path) in &pdf_files {
         let bytes = std::fs::read(local_path)?;
-        zw.start_file(archive_name.as_str(), opts).map_err(zerr)?;
+        zw.start_file(archive_name.as_str(), opts)?;
         zw.write_all(&bytes)?;
     }
-    zw.finish().map_err(zerr)?;
+    zw.finish()?;
     Ok(dest)
 }

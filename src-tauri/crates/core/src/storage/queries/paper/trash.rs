@@ -137,7 +137,13 @@ mod tests {
         );
         assert_eq!(DeletedPapers.rows(&conn).unwrap().len(), 1);
         assert_eq!(
-            get_paper_root(&conn, "arxiv:d").unwrap().unwrap().status,
+            RootById {
+                source_id: "arxiv:d"
+            }
+            .row(&conn)
+            .unwrap()
+            .unwrap()
+            .status,
             Status::Deleted
         );
 
@@ -157,7 +163,12 @@ mod tests {
 
         // Hard delete: root gone, children cascade-deleted, FTS gone.
         hard_delete_paper(&mut conn, "arxiv:d").unwrap();
-        assert!(get_paper_root(&conn, "arxiv:d").unwrap().is_none());
+        assert!(RootById {
+            source_id: "arxiv:d"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_none());
         assert_eq!(
             count(
                 &conn,

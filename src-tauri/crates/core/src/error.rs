@@ -84,26 +84,18 @@ impl CoreError {
     }
 }
 
-/// rusqlite failures surface as Internal (500); `storage::backup` matches
-/// busy/locked handles into `Conflict` (409) before `?` reaches here.
-impl From<rusqlite::Error> for CoreError {
-    fn from(e: rusqlite::Error) -> Self {
-        CoreError::Internal(e.to_string())
-    }
+/// Library failures surface as Internal (500); `storage::backup` matches busy/locked
+/// rusqlite handles into `Conflict` (409) before `?` reaches here.
+macro_rules! internal_from {
+    ($($e:ty),*) => {$(
+        impl From<$e> for CoreError {
+            fn from(e: $e) -> Self {
+                CoreError::Internal(e.to_string())
+            }
+        }
+    )*};
 }
-
-/// IO/JSON failures likewise surface as Internal (500).
-impl From<std::io::Error> for CoreError {
-    fn from(e: std::io::Error) -> Self {
-        CoreError::Internal(e.to_string())
-    }
-}
-
-impl From<serde_json::Error> for CoreError {
-    fn from(e: serde_json::Error) -> Self {
-        CoreError::Internal(e.to_string())
-    }
-}
+internal_from! { rusqlite::Error, std::io::Error, serde_json::Error, zip::result::ZipError }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
 

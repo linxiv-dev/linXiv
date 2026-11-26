@@ -2810,7 +2810,7 @@ mod tests {
 
         state.db.with(|c| {
             assert_eq!(project_svc::find_by_share_id(c, SID).unwrap(), Some(fk));
-            let p = project_svc::get(c, fk).unwrap().unwrap();
+            let p = project_svc::get_required(c, fk).unwrap();
             assert_eq!(p.name, "Shared P");
             assert_eq!(p.project_tags, vec!["RL".to_string()]);
             assert_eq!(p.source_fks.len(), 1, "paper linked to project");
@@ -2863,7 +2863,7 @@ mod tests {
             .unwrap();
             assert_eq!(notes.len(), 1, "matched by uuid, not duplicated");
             assert_eq!(notes[0].content, "v2 body");
-            let p = project_svc::get(c, fk).unwrap().unwrap();
+            let p = project_svc::get_required(c, fk).unwrap();
             assert_eq!(p.source_fks.len(), 1, "paper not re-linked twice");
         });
     }
@@ -2890,7 +2890,7 @@ mod tests {
         state.db.with(|c| {
             assert_eq!(project_svc::find_by_share_id(c, SID).unwrap(), None);
             // The project itself survives the unlink.
-            assert!(project_svc::get(c, fk,).unwrap().is_some());
+            assert!(project_svc::get_required(c, fk).is_ok());
         });
         assert!(doc_path(&received_dir(dir.path()), SID).exists());
         // Idempotent: a second unlink reports no link; unknown id → 404.

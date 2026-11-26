@@ -13,6 +13,7 @@ use ts_rs::TS;
 use crate::error::{CoreError, Result};
 use crate::op::{comma_list, register_op, Op};
 use crate::storage::queries::paper as store;
+use crate::storage::query::DbStatement;
 
 const PREFIX: &str = "linxiv://paper/";
 
@@ -81,7 +82,8 @@ pub struct PaperRefOut {
 /// `PaperNotFound` when the paper or that version is not stored.
 pub fn paper_ref(conn: &Connection, source_id: &str, version: Option<i64>) -> Result<PaperRefOut> {
     let source_fk = crate::service::paper::resolve_source_fk(conn, source_id)?;
-    let sid = store::get_source_id(conn, source_fk)?
+    let sid = store::RootByFk { source_fk }
+        .scalar::<String>(conn)?
         .ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
     let paper = store::get_paper(conn, &sid, version)?
         .ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
@@ -116,7 +118,11 @@ fn resolve_one(conn: &Connection, r: &str) -> Result<RefResolution> {
         return Ok(out);
     };
     out.status = RefStatus::Unknown;
-    let Some(sid) = store::get_source_id(conn, pr.source_fk)? else {
+    let Some(sid) = store::RootByFk {
+        source_fk: pr.source_fk,
+    }
+    .scalar::<String>(conn)?
+    else {
         return Ok(out);
     };
     // `papers` hides trashed roots, so a trashed paper falls out here as unknown.

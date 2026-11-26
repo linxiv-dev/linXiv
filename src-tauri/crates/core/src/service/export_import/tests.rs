@@ -8,7 +8,7 @@ use super::*;
 use crate::error::CoreError;
 use crate::models::{PaperMetadata, ProjectIn, Status};
 use crate::service::{annotation, note, paper, project};
-use crate::storage::query::DbCommand;
+use crate::storage::query::{DbCommand, DbStatement};
 use crate::test_support::db;
 use chrono::{NaiveDate, Utc};
 use rusqlite::Connection;
@@ -324,7 +324,7 @@ fn commit_creates_project_links_papers_notes_and_writes_pdf() {
         .project_id;
 
     // Project created with tags + colour from the manifest.
-    let got = project::get(&conn, pid).unwrap().unwrap();
+    let got = project::get_required(&conn, pid).unwrap();
     assert_eq!(got.name, "Imported");
     assert_eq!(got.project_tags, vec!["imported"]);
     assert_eq!(got.color, Some(0x00ff00));
@@ -427,7 +427,7 @@ fn commit_merge_keeps_existing_metadata_overwrite_replaces_it() {
             .unwrap();
         assert_eq!(p.title, "Stored Title", "merge does not overwrite metadata");
         assert_eq!(
-            project::get(&conn, pid).unwrap().unwrap().source_fks.len(),
+            project::get_required(&conn, pid).unwrap().source_fks.len(),
             1
         );
     }
@@ -568,7 +568,13 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
     let pdf_path = export_pdf_dir.join("arxiv_1v1.pdf");
     std::fs::write(&pdf_path, b"PDFCONTENT").unwrap();
     paper::set_pdf_path(&conn, "arxiv:1", pdf_path.to_str().unwrap(), Some(1)).unwrap();
-    paper::set_has_pdf(&conn, "arxiv:1", 1, true).unwrap();
+    paper::HasPdf {
+        source_id: "arxiv:1",
+        version: 1,
+        has_pdf: true,
+    }
+    .execute(&conn)
+    .unwrap();
 
     let pid = project::create(
         &mut conn,
@@ -626,7 +632,7 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
         .unwrap()
         .project_id;
 
-    let proj = project::get(&conn2, new_pid).unwrap().unwrap();
+    let proj = project::get_required(&conn2, new_pid).unwrap();
     assert_eq!(proj.name, "Round Trip");
     assert_eq!(proj.source_fks.len(), 1);
 
@@ -791,7 +797,7 @@ fn commit_adopts_valid_share_id() {
         .unwrap()
         .project_id;
 
-    let proj = project::get(&conn, pid).unwrap().unwrap();
+    let proj = project::get_required(&conn, pid).unwrap();
     assert_eq!(
         proj.share_id,
         Some(share_id.into()),
@@ -813,7 +819,7 @@ fn commit_rejects_invalid_share_id() {
         let pid = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
             .unwrap()
             .project_id;
-        let proj = project::get(&conn, pid).unwrap().unwrap();
+        let proj = project::get_required(&conn, pid).unwrap();
         assert_eq!(
             proj.share_id, None,
             "invalid share_id '{}' rejected",
@@ -835,7 +841,7 @@ fn commit_rejects_duplicate_share_id() {
     let pid1 = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
         .unwrap()
         .project_id;
-    let proj1 = project::get(&conn, pid1).unwrap().unwrap();
+    let proj1 = project::get_required(&conn, pid1).unwrap();
     assert_eq!(proj1.share_id, Some(share_id.into()));
 
     // Second import with the same manifest (same share_id): adopt fails on the
@@ -844,7 +850,7 @@ fn commit_rejects_duplicate_share_id() {
     let pid2 = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
         .unwrap()
         .project_id;
-    let proj2 = project::get(&conn, pid2).unwrap().unwrap();
+    let proj2 = project::get_required(&conn, pid2).unwrap();
     assert_eq!(
         proj2.share_id, None,
         "second project does not claim the duplicate share_id"

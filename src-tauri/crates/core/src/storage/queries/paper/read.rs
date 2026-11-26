@@ -20,13 +20,14 @@ pub struct PaperById {
     pub paper_id: i64,
 }
 
+/// Latest-version rows of the given roots, in the `list_papers` default order.
 #[derive(Select)]
 #[table("latest_papers")]
 #[row(PaperDetails)]
 #[order_by("+published DESC", "paper_id DESC")]
-struct PapersOfRoots<'a> {
+pub struct PapersOfRoots<'a> {
     #[column("source_fk")]
-    source_fks: &'a [i64],
+    pub source_fks: &'a [i64],
 }
 
 #[derive(Select)]
@@ -84,15 +85,6 @@ pub enum PaperSort {
     Added,
     // Case-insensitive.
     Title,
-}
-
-/// Latest-version rows for the given roots, filtered in SQL so export/share
-/// never materializes the whole library, in the `list_papers` default order.
-pub fn get_papers_by_source_fks(
-    conn: &Connection,
-    source_fks: &[i64],
-) -> Result<Vec<PaperDetails>> {
-    PapersOfRoots { source_fks }.rows(conn)
 }
 
 /// One stored version in the versions listing.
