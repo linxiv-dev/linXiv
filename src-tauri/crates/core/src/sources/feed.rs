@@ -297,12 +297,13 @@ pub fn parse_feed(xml: &[u8]) -> Result<Feed> {
 /// Reject anything but http(s): this endpoint fetches arbitrary user URLs.
 fn assert_scheme_http(url: &str) -> Result<Url> {
     let parsed = http::parse_url(url)?;
-    match parsed.scheme() {
-        "http" | "https" => Ok(parsed),
-        s => Err(CoreError::BadRequest(format!(
-            "unsupported scheme {s:?} — only http(s) feed URLs are allowed"
-        ))),
+    if !http::is_web(&parsed) {
+        return Err(CoreError::BadRequest(format!(
+            "unsupported scheme {:?} — only http(s) feed URLs are allowed",
+            parsed.scheme()
+        )));
     }
+    Ok(parsed)
 }
 
 /// http(s) only, to a host that `download::host_is_public`; `get_checked` re-runs
@@ -347,9 +348,7 @@ async fn fetch_body(url: &str, data_dir: &Path) -> Result<Vec<u8>> {
         format!("feed GET {:?} returned {}", r.url().as_str(), r.status())
     })?;
     let over = CoreError::Upstream(format!("feed larger than {MAX_FEED_BYTES} bytes"));
-    let mut body = Vec::new();
-    http::copy_body(resp, &mut body, MAX_FEED_BYTES, over, "feed read body").await?;
-    Ok(body)
+    http::read_capped(resp, MAX_FEED_BYTES, over, "feed read body").await
 }
 
 #[cfg(test)]

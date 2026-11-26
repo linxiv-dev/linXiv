@@ -43,7 +43,7 @@ async fn check_in_progress_returns_409() {
     let _guard = TEST_MUTEX.lock().await;
     // Holding the core guard sets the flag and resets it on drop, including
     // on assertion panic, so a failed assert cannot leak a 409 into siblings.
-    let _busy = svc::try_begin_check().expect("no other pass running");
+    let _busy = svc::CHECK.try_lock().expect("no other pass running");
 
     let err = req(&state(), "POST", "/api/versions/check", None)
         .await

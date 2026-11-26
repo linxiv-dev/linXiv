@@ -89,6 +89,19 @@ pub(crate) fn parse_partial_date(s: &str) -> Option<NaiveDate> {
     date_of(year, Some(part()?), Some(part()?))
 }
 
+// A UTC time cut to the second, a plain string in the schema. Not a doc comment:
+// schemars would publish it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema, TS)]
+#[serde(transparent)]
+#[schemars(inline)]
+#[ts(type = "string", rename = "string")]
+pub struct Seconds(#[schemars(with = "String")] pub NaiveDateTime);
+
+/// The date, or today for an undated record.
+pub(crate) fn or_today(date: Option<NaiveDate>) -> NaiveDate {
+    date.unwrap_or_else(|| Utc::now().date_naive())
+}
+
 /// The date of its parts; a missing month or day is 1, one that can't be is `None`.
 pub(crate) fn date_of(year: i64, month: Option<i64>, day: Option<i64>) -> Option<NaiveDate> {
     let part = |p: Option<i64>| p.unwrap_or(1).try_into().ok();
@@ -215,6 +228,14 @@ impl PaperMetadata {
             author_orcids: None,
         }
     }
+}
+
+/// The ORCIDs beside their authors; none for a record with no authors.
+pub(crate) fn orcids_of(
+    authors: &[String],
+    orcids: Vec<Option<String>>,
+) -> Option<Vec<Option<String>>> {
+    (!authors.is_empty()).then_some(orcids)
 }
 
 /// Strip an `http(s)://orcid.org/` prefix + trailing slash/query/fragment,

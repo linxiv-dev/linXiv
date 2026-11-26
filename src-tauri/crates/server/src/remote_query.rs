@@ -25,7 +25,7 @@ use linxiv_core::op::{Host, Op, Remote};
 pub use linxiv_core::service::members::{
     load_members, member_list_path, save_members, valid_actor_hex, valid_endpoint_id, Member, Role,
 };
-use linxiv_core::service::pdf_ops::{self, ApiCommand, GetPdf, Lenient, PdfPath, VERSION_RULE};
+use linxiv_core::service::pdf_ops::{self, version_rule, ApiCommand, GetPdf, Lenient, PdfPath};
 
 /// Request cap for role `read` (1 MiB); the transport answers 413 past it.
 pub const MAX_API_REQUEST: usize = 1024 * 1024;
@@ -311,7 +311,7 @@ async fn handle(
         return match PdfPath::from_route(PdfPath::ROUTE.1, &segs, query, None) {
             Ok(p) => pdf_lane(state, p, &member.id, rate_bps, active).await,
             // Only `version` can fail to read.
-            Err(e) => ApiResponse::Json(err_env(e.http_status(), VERSION_RULE)),
+            Err(e) => ApiResponse::Json(err_env(e.http_status(), &version_rule("version"))),
         };
     }
     // Mutating requests journal their delta under the member's endpoint id

@@ -13,7 +13,7 @@ use ts_rs::TS;
 
 use crate::config;
 use crate::error::{CoreError, Result};
-use crate::models::{PaperDetails, PaperDetailsAll};
+use crate::models::{PaperDetails, PaperDetailsAll, Status};
 use crate::op::{register_op, Host, Op};
 use crate::service::db_admin::Db;
 use crate::service::paper::{
@@ -22,7 +22,7 @@ use crate::service::paper::{
     RepairFields,
 };
 use crate::service::paper_merge::{self};
-use crate::service::pdf_ops::check_version;
+use crate::service::pdf_ops::{check_version, version_rule};
 use crate::service::project::{self, RemovedFromProjects};
 use crate::storage::queries::search::{like_pattern, match_expr};
 use crate::storage::query::{DbCommand, DbStatement};
@@ -298,7 +298,7 @@ pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetail
      UNION ALL \
      SELECT r.SOURCE_ID, bm25(notes_fts) FROM notes_fts \
      JOIN PAPER_ROOTS r ON r.SOURCE_FK = notes_fts.source_fk \
-     WHERE notes_fts MATCH :fts AND r.STATUS = 'active'"
+     WHERE notes_fts MATCH :fts AND r.STATUS = :active"
 )]
 #[with(
     "hits",
@@ -308,7 +308,7 @@ pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetail
      FROM (SELECT COUNT(DISTINCT paper) AS papers \
      FROM found CROSS JOIN latest_papers ON source_id = paper) \
      CROSS JOIN NOTE n JOIN PAPER_ROOTS r ON r.SOURCE_FK = n.SOURCE_FK \
-     WHERE papers < :limit AND r.STATUS = 'active' \
+     WHERE papers < :limit AND r.STATUS = :active \
      AND (n.TITLE LIKE :pattern ESCAPE '\\' OR n.NOTE LIKE :pattern ESCAPE '\\')"
 )]
 #[with(
@@ -339,6 +339,10 @@ pub struct PaperSearch {
     #[arg(skip)]
     #[serde(skip)]
     pub pattern: String,
+    /// Status of a root that is searched.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub active: Status,
 }
 
 fn search_limit() -> i64 {
@@ -357,6 +361,7 @@ pub fn search(conn: &Connection, p: &PaperSearch) -> Result<Vec<PaperDetails>> {
         limit: p.limit.clamp(1, 500),
         fts: match_expr(q),
         pattern: like_pattern(q),
+        active: Status::Active,
     };
     search.rows(conn)
 }
@@ -404,11 +409,9 @@ pub fn repair(conn: &mut Connection, p: &PaperRepair) -> Result<PaperDetails> {
 /// Merge a duplicate into this paper: its notes, annotations, memberships, tags,
 /// missing versions and PDFs move over, then the duplicate is deleted.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/papers/sfk/{paper}/merge", verb = merge, run = host.db.with(|conn| {
-         let (winner, loser) = (p.paper.source_fk(conn)?, p.loser.source_fk(conn)?);
-         paper_merge::merge_papers(conn, &host.pdf_dir, winner, loser)
-     }), remote = Write,
-     alias(mcp = merge_papers))]
+#[op(POST "/api/papers/sfk/{paper}/merge", verb = merge,
+     run = host.db.with(|conn| paper_merge::merge_papers(conn, &host.pdf_dir, &p)),
+     remote = Write, alias(mcp = merge_papers))]
 pub struct PaperMerge {
     /// The paper that survives (source id or numeric source_fk).
     #[serde(alias = "winner_paper_id")]
@@ -658,9 +661,7 @@ pub struct DiffHunk {
 pub fn full_text_diff(conn: &Connection, p: &PaperFullTextDiff) -> Result<FullTextDiffResponse> {
     for (key, v) in [("from", p.from), ("to", p.to)] {
         if v < 1 {
-            return Err(CoreError::Validation(format!(
-                "{key} must be an integer >= 1"
-            )));
+            return Err(CoreError::Validation(version_rule(key)));
         }
     }
     if p.from == p.to {

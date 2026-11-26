@@ -8,12 +8,12 @@ use serde::Deserialize;
 
 use crate::error::{CoreError, Result};
 use crate::models::{
-    date_min, normalize_orcid, openalex_source_id, parse_date, strip_provider_prefix,
+    date_min, normalize_orcid, openalex_source_id, orcids_of, parse_date, strip_provider_prefix,
     PaperMetadata, OPENALEX_ID_PREFIX,
 };
 use crate::sources::http::{self, ApiCommand};
 use crate::sources::reply::{Each, Lenient};
-use crate::sources::{ByDoi, Ctx, Search, Sort, Source, SOURCES};
+use crate::sources::{ByDoi, Ctx, Required, Search, Sort, Source, SOURCES};
 
 const HOST: &str = "https://api.openalex.org";
 
@@ -91,13 +91,14 @@ static OPENALEX: Source = Source {
         order: 20,
         lookup: |cx, doi| Box::pin(fetch_by_doi(cx, doi)),
     }),
-    name: "openalex",
-    label: "OpenAlex",
-    rank: 20,
-    id_prefix: OPENALEX_ID_PREFIX,
-    canonical_id: work_id,
-    fetch: |cx, id| Box::pin(fetch_by_id(cx, id)),
-    ..Source::DEFAULT
+    ..Source::new(Required {
+        name: "openalex",
+        label: "OpenAlex",
+        rank: 20,
+        id_prefix: OPENALEX_ID_PREFIX,
+        canonical_id: work_id,
+        fetch: |cx, id| Box::pin(fetch_by_id(cx, id)),
+    })
 };
 
 #[derive(Default, GET)]
@@ -194,7 +195,7 @@ fn work_to_metadata(work: &Work) -> Result<PaperMetadata> {
             (a.display_name.clone(), orcid)
         })
         .unzip();
-    let author_orcids = (!authors.is_empty()).then_some(orcids);
+    let author_orcids = orcids_of(&authors, orcids);
 
     let published = work
         .publication_date

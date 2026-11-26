@@ -16,7 +16,7 @@ use linxiv_core::service::project::LiveSharing;
 use linxiv_core::storage::query::DbStatement;
 use linxiv_share::{
     apply_removals, build_project_snapshot, build_shared_project, check_share_id, doc_dirs,
-    doc_ids, doc_path, e2ee_dir, e2ee_received_dir, import_shared_project, load, load_opt,
+    doc_ids, doc_path, e2ee_dir, e2ee_received_dir, id_file, import_shared_project, load, load_opt,
     received_dir, save, share_not_found, ShareNode, ShareTicket, SharedProject,
 };
 
@@ -58,38 +58,17 @@ pub fn reading_opt_in() -> bool {
 /// once per share per process — an unclean exit never runs the UI's cleanup, so
 /// without this a killed app leaves "reading X" pinned for as long as it runs.
 fn heartbeat_reading(share_id: &str) -> Option<Option<String>> {
-    (presence_pass_pending(share_id) || !reading_opt_in()).then_some(None)
+    (presence_passes(|s| !s.contains(share_id)) || !reading_opt_in()).then_some(None)
 }
 
-fn with_presence_passes<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
+/// Shares whose stale-`reading` boot clear landed this run (absent: owed).
+/// Insert only on a landed write; remove on leaving or a failed write.
+pub fn presence_passes<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
     static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     f(SEEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashSet::new))
-}
-
-/// True while this process still owes `share_id` its boot clear. Peek only: the
-/// claim is recorded by `commit_presence_pass` once the write LANDS, or a single
-/// failed write burns the only clear this process ever does and a stale
-/// "reading X" from an unclean exit stays pinned for the whole run.
-pub fn presence_pass_pending(share_id: &str) -> bool {
-    with_presence_passes(|s| !s.contains(share_id))
-}
-
-/// Record a landed presence write. `set_reading` records it too: a member
-/// publishing a paper is itself proof that nothing stale is left, and without
-/// that the next pass would run the boot clear and wipe the fresh value.
-pub fn commit_presence_pass(share_id: &str) {
-    with_presence_passes(|s| s.insert(share_id.to_string()));
-}
-
-/// Drop the claim when a share is left: a rejoin (same share_id) merges the
-/// host's doc back with this member's stale `reading` still in it, and owes a
-/// fresh boot clear or it rides along forever. `set_reading` also calls it when
-/// its write fails — the doc keeps the old reading until a clear lands.
-pub fn forget_presence_pass(share_id: &str) {
-    with_presence_passes(|s| s.remove(share_id));
 }
 
 /// One liveness heartbeat, shared by both e2ee legs. Commits the boot clear only
@@ -100,7 +79,9 @@ async fn presence_heartbeat(node: &ShareNode, share_id: &str) {
         .touch_presence(share_id, heartbeat_reading(share_id))
         .await
     {
-        Ok(()) => commit_presence_pass(share_id),
+        Ok(()) => {
+            presence_passes(|s| s.insert(share_id.to_string()));
+        }
         Err(e) => eprintln!("share sync {share_id}: presence heartbeat: {e}"),
     }
 }
@@ -115,12 +96,12 @@ pub struct ShareSettings {
 }
 
 pub fn settings_path(share_dir: &Path, share_id: &str) -> PathBuf {
-    share_dir.join("settings").join(format!("{share_id}.json"))
+    id_file(&share_dir.join("settings"), share_id, "json")
 }
 
 /// Ticket sidecar written at join time so re-sync knows the origin address.
 pub fn ticket_path(share_dir: &Path, share_id: &str) -> PathBuf {
-    received_dir(share_dir).join(format!("{share_id}.ticket"))
+    id_file(&received_dir(share_dir), share_id, "ticket")
 }
 
 /// Missing sidecar → defaults (unpaused, two_way); unreadable/unparseable sidecar
@@ -784,18 +765,18 @@ mod tests {
     /// leaving a share puts the debt back for the rejoin.
     #[test]
     fn presence_pass_is_claimed_once_per_share() {
-        assert!(presence_pass_pending("share-a"));
+        assert!(presence_passes(|s| !s.contains("share-a")));
         // Peeking does not claim: a write that then fails still owes the clear.
-        assert!(presence_pass_pending("share-a"));
-        commit_presence_pass("share-a");
-        assert!(!presence_pass_pending("share-a"));
-        assert!(presence_pass_pending("share-b"));
+        assert!(presence_passes(|s| !s.contains("share-a")));
+        presence_passes(|s| s.insert("share-a".into()));
+        assert!(presence_passes(|s| s.contains("share-a")));
+        assert!(presence_passes(|s| !s.contains("share-b")));
 
         // Leaving share-a owes it a fresh clear; share-b is untouched.
-        forget_presence_pass("share-a");
-        assert!(presence_pass_pending("share-a"));
-        commit_presence_pass("share-b");
-        assert!(!presence_pass_pending("share-b"));
+        presence_passes(|s| s.remove("share-a"));
+        assert!(presence_passes(|s| !s.contains("share-a")));
+        presence_passes(|s| s.insert("share-b".into()));
+        assert!(presence_passes(|s| s.contains("share-b")));
     }
 
     use linxiv_core::storage;
@@ -1145,7 +1126,14 @@ mod tests {
         assert!(
             state_b
                 .db
-                .with(|c| project_svc::release_share_id(c, E2EE_SID))
+                .with(|c| {
+                    let share_id = E2EE_SID;
+                    project_svc::ReleasedShareId {
+                        share_id,
+                        trashed: false,
+                    }
+                    .execute(c)
+                })
                 .unwrap()
                 > 0
         );

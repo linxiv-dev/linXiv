@@ -11,7 +11,8 @@ const MAX_UPDATE_PACKAGE_BYTES: u64 = 300 * 1024 * 1024;
 
 /// The pinned repo's latest release.
 #[derive(junc_opt::GET)]
-#[endpoint(GET "/repos/linxiv-dev/linXiv/releases/latest", host = "https://api.github.com", reply = GhRelease)]
+#[endpoint(GET "/repos/linxiv-dev/linXiv/releases/latest", host = "https://api.github.com",
+           reply = GhRelease)]
 struct LatestRelease {
     #[header("Accept")]
     accept: &'static str,
@@ -50,10 +51,8 @@ pub async fn latest_release(client: &reqwest::Client) -> Result<GhRelease> {
 pub async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
     let failed = |e| CoreError::Upstream(format!("Download failed: {e}"));
     let resp = client.get(url).send().await.map_err(failed)?;
-    let resp = http::ok(resp, |r| format!("Download failed: HTTP {}", r.status()))?;
+    let resp = http::ok_as(resp, "Download failed")?;
     let over = "Release asset is larger than expected; refusing to install";
     let over = CoreError::Validation(over.into());
-    let (mut bytes, max) = (Vec::new(), MAX_UPDATE_PACKAGE_BYTES);
-    http::copy_body(resp, &mut bytes, max, over, "Download failed").await?;
-    Ok(bytes)
+    http::read_capped(resp, MAX_UPDATE_PACKAGE_BYTES, over, "Download failed").await
 }

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 use junc_opt::{Fields, GET};
 use serde::Deserialize;
 
@@ -16,7 +16,7 @@ use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
 use super::{ByDoi, Ctx, Env, SourceName};
 use crate::error::{CoreError, Result};
-use crate::models::{date_of, doi_source_id, parse_date, PaperMetadata, DOI_ID_PREFIX};
+use crate::models::{date_of, doi_source_id, or_today, parse_date, PaperMetadata, DOI_ID_PREFIX};
 
 /// A paper at Semantic Scholar, by `DOI:<doi>`.
 #[derive(GET)]
@@ -70,10 +70,11 @@ impl S2Paper {
     /// `year` -> Jan 1, else today.
     fn published(&self) -> NaiveDate {
         let exact = self.publication_date.as_deref();
-        exact
-            .and_then(|s| parse_date(s).ok())
-            .or_else(|| date_of((*self.year)?, None, None))
-            .unwrap_or_else(|| Utc::now().date_naive())
+        or_today(
+            exact
+                .and_then(|s| parse_date(s).ok())
+                .or_else(|| date_of((*self.year)?, None, None)),
+        )
     }
 
     /// The paper from Semantic Scholar's own fields; `None` without a title.
@@ -221,7 +222,8 @@ pub async fn resolve_doi(doi: &str, env: &Env) -> Result<PaperMetadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sources::Source;
+    use crate::sources::{Required, Source};
+    use chrono::Utc;
     use serde_json::Value;
 
     // ---- strip_doi_url ----
@@ -241,10 +243,12 @@ mod tests {
     /// Every wording of arXiv's 429 is re-raised; an id with 429 in it is no 429.
     #[tokio::test]
     async fn only_a_429_is_raised() {
-        static ASKED: Source = Source {
+        static ASKED: Source = Source::new(Required {
             name: "asked",
             label: "Asked",
+            rank: 0,
             id_prefix: "asked:",
+            canonical_id: |id| Ok(id.to_string()),
             fetch: |_, id| {
                 let arxiv = crate::sources::of_id("arxiv:").unwrap();
                 let wording = arxiv.host_policy.as_ref().unwrap().rate_limited;
@@ -255,8 +259,7 @@ mod tests {
                     })
                 })
             },
-            ..Source::DEFAULT
-        };
+        });
         let dir = tempfile::tempdir().unwrap();
         for (id, raised) in [("", true), ("Rate exceeded", true), ("2401.04290", false)] {
             let got = try_source(SourceName(&ASKED), id, &env(dir.path())).await;

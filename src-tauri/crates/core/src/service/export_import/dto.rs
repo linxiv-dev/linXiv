@@ -1,10 +1,9 @@
 //! Manifest wire model and the archive PDF-name codec.
 
-use chrono::Utc;
 use junc_opt::{FromRow, Select};
 use serde::{Deserialize, Serialize};
 
-use crate::models::PaperMetadata;
+use crate::models::{or_today, PaperMetadata};
 use crate::storage::db::{date_from_sql, list_from_sql, or_default};
 use crate::storage::queries::note::of_project;
 use crate::storage::query::DbStatement;
@@ -140,7 +139,7 @@ impl PaperEntry {
     /// empty list fields collapse to None.
     pub(super) fn to_metadata(&self) -> PaperMetadata {
         let e = self.clone();
-        let published = e.published.unwrap_or_else(|| Utc::now().date_naive());
+        let published = or_today(e.published);
         PaperMetadata {
             version: e.version,
             updated: e.updated,

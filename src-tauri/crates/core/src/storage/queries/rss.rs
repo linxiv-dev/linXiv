@@ -302,8 +302,7 @@ fn field_value<'a>(
 /// can never match (disabled, or no real keywords) dropped, so per-entry
 /// matching does no re-parsing. Compile once per rule set, match per entry.
 pub struct CompiledRule {
-    field: FilterField,
-    action: FilterAction,
+    rule: FilterRule,
     keywords: Vec<String>,
 }
 
@@ -316,11 +315,7 @@ pub fn compile_rules(rules: Vec<FilterRule>) -> Vec<CompiledRule> {
             let keywords: Vec<String> = keywords.map(str::to_lowercase).collect();
             // Separators-only keywords (e.g. ",") would make `.all()` vacuously
             // true and match every entry -- require at least one real keyword.
-            (!keywords.is_empty()).then_some(CompiledRule {
-                field: r.field,
-                action: r.action,
-                keywords,
-            })
+            (!keywords.is_empty()).then_some(CompiledRule { rule: r, keywords })
         })
         .collect()
 }
@@ -333,7 +328,7 @@ pub fn is_hidden(rules: &[CompiledRule], title: &str, summary: &str, authors: &s
     }
     // Lowercase each field at most once, and only when some rule targets it.
     let lower = |f: FilterField| {
-        if rules.iter().any(|r| r.field == f) {
+        if rules.iter().any(|r| r.rule.field == f) {
             field_value(f, title, summary, authors).to_lowercase()
         } else {
             String::new()
@@ -343,17 +338,17 @@ pub fn is_hidden(rules: &[CompiledRule], title: &str, summary: &str, authors: &s
     let summary = lower(FilterField::Summary);
     let authors = lower(FilterField::Author);
     let rule_matches = |r: &CompiledRule| -> bool {
-        let field = field_value(r.field, &title, &summary, &authors);
+        let field = field_value(r.rule.field, &title, &summary, &authors);
         r.keywords.iter().all(|kw| field.contains(kw.as_str()))
     };
     let denied = rules
         .iter()
-        .filter(|r| r.action == FilterAction::Deny)
+        .filter(|r| r.rule.action == FilterAction::Deny)
         .any(rule_matches);
     denied
         && !rules
             .iter()
-            .filter(|r| r.action == FilterAction::Allow)
+            .filter(|r| r.rule.action == FilterAction::Allow)
             .any(rule_matches)
 }
 

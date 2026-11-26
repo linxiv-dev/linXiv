@@ -48,10 +48,10 @@ async fn check_hop<Fut: Future<Output = bool>>(
     host_ok: &impl Fn(Url) -> Fut,
 ) -> Result<()> {
     let url = Url::parse(&url).map_err(|e| CoreError::BadRequest(format!("Invalid URL: {e}")))?;
-    let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" {
+    if !http::is_web(&url) {
         return Err(CoreError::Validation(format!(
-            "Unsafe URL scheme '{scheme}'. Only http/https are allowed."
+            "Unsafe URL scheme '{}'. Only http/https are allowed.",
+            url.scheme()
         )));
     }
     let host = url.host_str().unwrap_or("").to_string();
@@ -77,7 +77,7 @@ async fn fetch_to_dest<Fut: Future<Output = bool>>(
 
     // Non-2xx is an error, not a body: a 4xx/5xx error page served with a
     // pdf/octet content-type must not be saved as a corrupt "PDF".
-    let resp = http::ok(resp, |r| format!("download failed: HTTP {}", r.status()))?;
+    let resp = http::ok_as(resp, "download failed")?;
 
     // Content-Type: reject a present type that isn't a PDF/octet-stream (empty → allowed).
     let ct_main = resp

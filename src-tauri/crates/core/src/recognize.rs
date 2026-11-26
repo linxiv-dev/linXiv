@@ -4,7 +4,7 @@
 use reqwest::Url;
 
 use crate::sources::doi_resolve::strip_doi_url;
-use crate::sources::http::assert_host_allowed;
+use crate::sources::http::{assert_host_allowed, is_web};
 use crate::sources::{self, FoundId};
 
 /// `GET /api/papers/import/recognize` response: what a pasted string is.
@@ -69,7 +69,7 @@ pub fn recognize(input: &str) -> RecognizedInput {
     let Ok(url) = Url::parse(&url_str) else {
         return Unrecognized;
     };
-    if url.scheme() != "http" && url.scheme() != "https" {
+    if !is_web(&url) {
         return Unrecognized;
     }
     // A source's own link is never handed to the generic PDF downloader.

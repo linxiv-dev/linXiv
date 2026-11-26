@@ -17,7 +17,7 @@ async fn post(st: &Host, path: &str, body: Value) -> Result<Value, ApiError> {
 }
 
 fn b64(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    linxiv_core::op::BASE64.encode(bytes)
 }
 
 /// Synthetic PaperMetadata via serde (the app crate has no chrono dep).

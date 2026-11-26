@@ -9,7 +9,9 @@ use tracing::warn;
 
 use super::http::{self, ApiCommand};
 use super::reply::{self, Lenient};
-use super::{host_of, record_number, words, Ctx, HostPolicy, Search, Sort, Source, SOURCES};
+use super::{
+    host_of, record_number, words, Ctx, HostPolicy, Required, Search, Sort, Source, SOURCES,
+};
 use crate::error::{CoreError, Result};
 use crate::models::{date_min, date_of, normalize_orcid, PaperMetadata};
 
@@ -30,13 +32,14 @@ static PUBMED: Source = Source {
         spacing: Duration::from_millis(350),
         ..HostPolicy::DEFAULT
     }),
-    name: "pubmed",
-    label: "PubMed",
-    rank: 40,
-    id_prefix: ID_PREFIX,
-    canonical_id,
-    fetch: |cx, id| Box::pin(fetch(cx, id)),
-    ..Source::DEFAULT
+    ..Source::new(Required {
+        name: "pubmed",
+        label: "PubMed",
+        rank: 40,
+        id_prefix: ID_PREFIX,
+        canonical_id,
+        fetch: |cx, id| Box::pin(fetch(cx, id)),
+    })
 };
 
 /// The PMID in `123`, `pubmed:123` or a PubMed URL.

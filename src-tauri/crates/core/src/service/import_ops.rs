@@ -44,10 +44,9 @@ pub struct PdfAttach {
 
 async fn attach(host: Host, p: PdfAttach) -> Result<OkReceipt> {
     // Check order: 413 size, 404 paper, 400 not a PDF.
-    if p.file.size()? > MAX_PDF_BYTES {
-        return Err(CoreError::TooLarge("PDF exceeds size limit".into()));
-    }
-    let content = p.file.read(&host)?;
+    let content = p
+        .file
+        .read_within(&host, MAX_PDF_BYTES, "PDF exceeds size limit")?;
     let pdf_dir = host.pdf_dir.clone();
     host.blocking(move |conn| {
         let sid = p.source_id;
@@ -88,12 +87,8 @@ pub struct PdfImport {
 }
 
 async fn import_pdf(host: Host, p: PdfImport) -> Result<PaperImportResult> {
-    if p.file.size()? > MAX_PDF_BYTES {
-        return Err(CoreError::TooLarge(
-            "Upload rejected: file size exceeds 100 MB limit".into(),
-        ));
-    }
-    let content = p.file.read(&host)?;
+    let too_large = "Upload rejected: file size exceeds 100 MB limit";
+    let content = p.file.read_within(&host, MAX_PDF_BYTES, too_large)?;
     if !content.starts_with(files::PDF_MAGIC) {
         return Err(CoreError::BadRequest(
             "File does not appear to be a valid PDF".into(),

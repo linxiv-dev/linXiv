@@ -89,6 +89,24 @@ impl ToSql for Now {
     }
 }
 
+/// Binds as one fixed [`Status`], as [`Now`] binds the time.
+macro_rules! status_markers {
+    ($($marker:ident = $status:ident),*) => {$(
+        #[derive(Debug, Clone, Copy, Default)]
+        pub struct $marker;
+        impl ToSql for $marker {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+                name_of(&Status::$status).map(ToSqlOutput::from)
+            }
+        }
+    )*};
+}
+status_markers!(
+    ActiveStatus = Active,
+    ArchivedStatus = Archived,
+    DeletedStatus = Deleted
+);
+
 /// A TIMESTAMP, in the 'T' form or the space form `datetime('now')` emits.
 pub fn timestamp_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDateTime>> {
     v.as_str_or_null()?
@@ -141,8 +159,8 @@ macro_rules! by_name {
 by_name!(Status, ReadingStatus, FilterField, FilterAction);
 
 impl From<Status> for sea_query::Value {
-    fn from(status: Status) -> Self {
-        name_of(&status).ok().into()
+    fn from(v: Status) -> Self {
+        name_of(&v).ok().into()
     }
 }
 

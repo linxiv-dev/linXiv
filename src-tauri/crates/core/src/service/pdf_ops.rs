@@ -25,12 +25,14 @@ pub struct PdfStorageInfo {
     pub pdf_dir: PathBuf,
 }
 
-/// What a refused version is told.
-pub const VERSION_RULE: &str = "version must be an integer >= 1";
+/// What a refused version in `key` is told.
+pub fn version_rule(key: &str) -> String {
+    format!("{key} must be an integer >= 1")
+}
 
 pub(crate) fn check_version(version: Option<i64>) -> Result<()> {
     match version {
-        Some(v) if v < 1 => Err(CoreError::Validation(VERSION_RULE.into())),
+        Some(v) if v < 1 => Err(CoreError::Validation(version_rule("version"))),
         _ => Ok(()),
     }
 }

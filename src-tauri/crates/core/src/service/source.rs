@@ -277,10 +277,8 @@ pub async fn pdf(url: &str) -> Result<Vec<u8>> {
         return Err(CoreError::BadRequest(no));
     };
     let resp = http::ok((p.get)(url.into()).await?, |_| String::new())?;
-    let mut bytes = Vec::new();
     let over = CoreError::TooLarge(String::new());
-    http::copy_body(resp, &mut bytes, MAX_PDF_BYTES, over, "").await?;
-    Ok(bytes)
+    http::read_capped(resp, MAX_PDF_BYTES, over, "").await
 }
 
 /// Every record the DOI lookups hold for one DOI, plus whether any lookup

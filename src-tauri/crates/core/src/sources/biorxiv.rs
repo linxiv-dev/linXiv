@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::doi_resolve::strip_doi_url;
 use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
-use super::{given_first, host_of, Ctx, HostPolicy, Source, SOURCES};
+use super::{given_first, host_of, Ctx, HostPolicy, Required, Source, SOURCES};
 use crate::error::{CoreError, Result};
 use crate::models::{date_min, parse_date, strip_provider_prefix, PaperMetadata, DOI_ID_PREFIX};
 
@@ -29,13 +29,14 @@ static BIORXIV: Source = Source {
         spacing: Duration::from_secs(1),
         ..HostPolicy::DEFAULT
     }),
-    name: "biorxiv",
-    label: "bioRxiv",
-    rank: 50,
-    id_prefix: ID_PREFIX,
-    canonical_id,
-    fetch: |cx, id| Box::pin(fetch(cx, id)),
-    ..Source::DEFAULT
+    ..Source::new(Required {
+        name: "biorxiv",
+        label: "bioRxiv",
+        rank: 50,
+        id_prefix: ID_PREFIX,
+        canonical_id,
+        fetch: |cx, id| Box::pin(fetch(cx, id)),
+    })
 };
 
 /// The DOI, from a DOI, its link or a stored id; a `v2` suffix is dropped.

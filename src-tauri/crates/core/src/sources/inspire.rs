@@ -8,8 +8,8 @@ use serde::Deserialize;
 use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
 use super::{
-    given_first, host_of, record_number, strip_tags, words, Ctx, HostPolicy, Search, Sort, Source,
-    SOURCES,
+    given_first, host_of, record_number, strip_tags, words, Ctx, HostPolicy, Required, Search,
+    Sort, Source, SOURCES,
 };
 use crate::error::{CoreError, Result};
 use crate::models::{date_min, normalize_orcid, parse_partial_date, PaperMetadata};
@@ -31,13 +31,14 @@ static INSPIRE: Source = Source {
         spacing: Duration::from_millis(350),
         ..HostPolicy::DEFAULT
     }),
-    name: "inspire",
-    label: "INSPIRE",
-    rank: 60,
-    id_prefix: ID_PREFIX,
-    canonical_id,
-    fetch: |cx, id| Box::pin(fetch(cx, id)),
-    ..Source::DEFAULT
+    ..Source::new(Required {
+        name: "inspire",
+        label: "INSPIRE",
+        rank: 60,
+        id_prefix: ID_PREFIX,
+        canonical_id,
+        fetch: |cx, id| Box::pin(fetch(cx, id)),
+    })
 };
 
 /// The record id in `1124337`, `inspire:1124337` or a literature URL.

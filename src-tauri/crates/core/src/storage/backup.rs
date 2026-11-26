@@ -3,12 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, NaiveDateTime, SubsecRound, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use junc_opt::DbFile;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 use crate::error::{CoreError, Result};
+use crate::models::Seconds;
 use crate::storage::query::DbStatement;
 use crate::storage::schema::Definition;
 
@@ -64,8 +65,7 @@ pub struct PreMigrationBackup {
     pub name: String,
     pub path: PathBuf,
     pub bytes: u64,
-    #[schemars(with = "String")]
-    pub modified_at: NaiveDateTime,
+    pub modified_at: Seconds,
 }
 
 /// The `backups/` directory beside the DB file.
@@ -93,7 +93,7 @@ pub fn list_pre_migration_backups(db_path: &Path) -> Result<Vec<PreMigrationBack
             name,
             path: entry.path(),
             bytes: meta.len(),
-            modified_at: DateTime::<Utc>::from(modified).naive_utc().trunc_subsecs(0),
+            modified_at: Seconds(DateTime::<Utc>::from(modified).naive_utc().trunc_subsecs(0)),
         });
     }
     out.sort_by_key(|b| std::cmp::Reverse(b.modified_at));
@@ -324,6 +324,16 @@ pub fn restore(src: &Path, db_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_second_times_are_plain_strings_in_the_schema() {
+        use crate::service::editor_project::EditorProjectSummary;
+        let prop = |s: schemars::Schema, key: &str| s.as_value()["properties"][key].to_string();
+        let backup = prop(schemars::schema_for!(PreMigrationBackup), "modified_at");
+        let editor = prop(schemars::schema_for!(EditorProjectSummary), "updatedAt");
+        assert_eq!(backup, r#"{"type":"string"}"#);
+        assert_eq!(editor, r#"{"type":["string","null"]}"#);
+    }
 
     #[test]
     fn backup_snapshots_a_valid_db_with_the_row() {

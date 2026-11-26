@@ -142,7 +142,7 @@ pub fn delete_tag(conn: &mut Connection, tag_fk: i64) -> Result<bool> {
         }
         UntaggedPapers { tag_fk }.execute(tx)?;
         UntaggedProjects { tag_fk }.execute(tx)?;
-        Ok(DeletedTag { tag_fk }.execute(tx)? > 0)
+        DeletedTag { tag_fk }.changed(tx)
     })
 }
 

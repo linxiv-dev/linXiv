@@ -17,7 +17,7 @@ use automerge::ReadDoc;
 use rusqlite::Connection;
 
 use crate::error::CoreError;
-use crate::models::{parse_date, PaperMetadata};
+use crate::models::{or_today, parse_date, PaperMetadata};
 use crate::service::export_import::valid_share_id;
 use crate::service::paper_ops::PaperSaved;
 use crate::service::{author as author_svc, files, paper as paper_svc, project as project_svc};
@@ -37,6 +37,11 @@ const SHARE_EXT: &str = "automerge";
 const MAX_SHARED_TEXT: usize = 256 * 1024;
 pub const MAX_SHARED_ITEMS: usize = 10_000;
 const MAX_SOURCE_ID: usize = 512;
+
+/// A source id a shared paper may carry: non-empty, within [`MAX_SOURCE_ID`].
+fn sound_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_SOURCE_ID
+}
 
 // ── device actor (attribution) ──────────────────────────────────────────────
 
@@ -186,11 +191,7 @@ pub(crate) fn snapshot(
 /// Project a `SharedPaper` onto the metadata write DTO. Parse the published
 /// date if present; fall back to today like export_import's missing-date path.
 fn paper_meta(p: &SharedPaper) -> PaperMetadata {
-    let published = p
-        .published
-        .as_deref()
-        .and_then(|s| parse_date(s).ok())
-        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let published = or_today(p.published.as_deref().and_then(|s| parse_date(s).ok()));
     PaperMetadata {
         version: p.version,
         tags: (!p.tags.is_empty()).then(|| p.tags.iter().map(|t| truncate_text(t)).collect()),
@@ -222,11 +223,10 @@ pub fn apply_content(
     let mut linked: Vec<String> = Vec::new();
     // Two bulk queries up front instead of two per paper. Nothing in the loop
     // trashes papers, and each save inserts into `known`, so dupes stay current.
-    let source_ids: Vec<String> = sp
-        .papers
-        .iter()
-        .take(MAX_SHARED_ITEMS)
-        .filter(|p| !p.source_id.is_empty() && p.source_id.len() <= MAX_SOURCE_ID)
+    let papers = sp.papers.iter().take(MAX_SHARED_ITEMS);
+    let source_ids: Vec<String> = papers
+        .clone()
+        .filter(|p| sound_id(&p.source_id))
         .map(|p| p.source_id.clone())
         .collect();
     let trashed = paper_svc::DeletedIds {
@@ -235,9 +235,9 @@ pub fn apply_content(
     let trashed: HashSet<String> = trashed.scalars(conn)?.into_iter().collect();
     let known = PaperSaved { source_ids }.scalars(conn)?;
     let mut known: HashSet<String> = known.into_iter().collect();
-    for p in sp.papers.iter().take(MAX_SHARED_ITEMS) {
+    for p in papers {
         // Identity field: skipped, never truncated.
-        if p.source_id.is_empty() || p.source_id.len() > MAX_SOURCE_ID {
+        if !sound_id(&p.source_id) {
             tracing::warn!(
                 "share import: skipping paper with invalid source_id ({} bytes)",
                 p.source_id.len()
@@ -447,9 +447,14 @@ pub fn check_share_id(share_id: &str) -> crate::error::Result<()> {
     check_id(share_id).map_err(|_| share_not_found(share_id))
 }
 
+/// `dir/<id>.<ext>`: a share's file in one of its directories.
+pub fn id_file(dir: &Path, id: &str, ext: &str) -> PathBuf {
+    dir.join(format!("{id}.{ext}"))
+}
+
 /// Path of a published doc: `share_dir/<share_id>.automerge`.
 pub fn doc_path(share_dir: &Path, share_id: &str) -> PathBuf {
-    share_dir.join(format!("{share_id}.{SHARE_EXT}"))
+    id_file(share_dir, share_id, SHARE_EXT)
 }
 
 pub fn has_doc(share_dir: &Path, share_id: &str) -> bool {

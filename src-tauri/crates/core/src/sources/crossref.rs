@@ -8,10 +8,11 @@ use serde::Deserialize;
 
 use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
-use super::{strip_tags, ByDoi, Ctx, Search, Sort, Source, SOURCES};
+use super::{strip_tags, ByDoi, Ctx, Required, Search, Sort, Source, SOURCES};
 use crate::error::{CoreError, Result};
 use crate::models::{
-    date_of, doi_source_id, normalize_orcid, strip_provider_prefix, PaperMetadata, DOI_ID_PREFIX,
+    date_of, doi_source_id, normalize_orcid, or_today, orcids_of, strip_provider_prefix,
+    PaperMetadata, DOI_ID_PREFIX,
 };
 
 /// CrossRef is reached over exactly one host; the http guard enforces it.
@@ -31,13 +32,14 @@ static CROSSREF: Source = Source {
         order: 10,
         lookup: |cx, doi| Box::pin(fetch_by_doi_checked(cx, doi)),
     }),
-    name: "crossref",
-    label: "CrossRef",
-    rank: 30,
-    id_prefix: DOI_ID_PREFIX,
-    canonical_id: |id| Ok(strip_provider_prefix(id, DOI_ID_PREFIX).to_string()),
-    fetch: |cx, id| Box::pin(fetch(cx, id)),
-    ..Source::DEFAULT
+    ..Source::new(Required {
+        name: "crossref",
+        label: "CrossRef",
+        rank: 30,
+        id_prefix: DOI_ID_PREFIX,
+        canonical_id: |id| Ok(strip_provider_prefix(id, DOI_ID_PREFIX).to_string()),
+        fetch: |cx, id| Box::pin(fetch(cx, id)),
+    })
 };
 
 async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
@@ -172,7 +174,7 @@ impl Work {
         let url = url.or_else(|| Some(format!("https://doi.org/{}", doi.as_ref()?)));
         let source_id = doi.as_deref().map(doi_source_id).unwrap_or_default();
         PaperMetadata {
-            author_orcids: (!authors.is_empty()).then_some(orcids),
+            author_orcids: orcids_of(&authors, orcids),
             category: self.journal.first().cloned().filter(|j| !j.is_empty()),
             doi,
             url,
@@ -180,7 +182,7 @@ impl Work {
                 source_id,
                 self.title.first().map_or("", String::as_str),
                 authors,
-                published.unwrap_or_else(|| chrono::Utc::now().date_naive()),
+                or_today(published),
                 summary.trim(),
             )
         }

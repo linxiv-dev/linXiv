@@ -11,8 +11,8 @@ use rusqlite::Connection;
 use crate::error::{CoreError, Result};
 use crate::models::{ProjectDetails, ProjectIn, Status};
 pub use crate::storage::queries::project::{
-    hard_delete_project as hard_delete, release_share_id, remove_paper_from_all_projects,
-    ChangedProject, LiveSharing, ProjectById, Projects,
+    hard_delete_project as hard_delete, remove_paper_from_all_projects, ChangedProject,
+    LiveSharing, ProjectById, Projects, ReleasedShareId,
 };
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
 pub use crate::storage::query::DbCommand;
@@ -94,7 +94,7 @@ pub fn remove_project_tags(
 pub fn ensure_share_id(conn: &Connection, project_fk: i64) -> Result<String> {
     ensure_membership_writable(conn, project_fk)?;
     let candidate = uuid::Uuid::new_v4().to_string();
-    pq::ensure_share_id(conn, project_fk, &candidate)?.ok_or(CoreError::ProjectNotFound(project_fk))
+    pq::ensure_share_id(conn, project_fk, &candidate)
 }
 
 /// Adopt share_id for this project; errors if another live project claims it.
@@ -106,8 +106,7 @@ pub fn adopt_share_id(conn: &Connection, project_fk: i64, share_id: &str) -> Res
             "share id {share_id} already claimed by another live project"
         )));
     }
-    let stored = pq::ensure_share_id(conn, project_fk, share_id)?
-        .ok_or(CoreError::ProjectNotFound(project_fk))?;
+    let stored = pq::ensure_share_id(conn, project_fk, share_id)?;
     if stored != share_id {
         tracing::warn!(
             "adopt_share_id: project {project_fk} already has SHARE_ID {stored}; archive share id {share_id} not adopted"
@@ -225,12 +224,9 @@ pub fn add_papers(
     project_fk: i64,
     source_ids: &[String],
 ) -> Result<Vec<String>> {
-    ensure_membership_writable(conn, project_fk)?;
-    let (fks, failed) = resolve_source_ids(conn, source_ids)?;
-    if !fks.is_empty() {
-        pq::add_papers(conn, project_fk, &fks)?;
-    }
-    Ok(failed)
+    resolved(conn, project_fk, source_ids, |fks| {
+        pq::add_papers(conn, project_fk, fks)
+    })
 }
 
 /// Same contract as `add_papers`, per-row deletes.
@@ -239,14 +235,26 @@ pub fn remove_papers(
     project_fk: i64,
     source_ids: &[String],
 ) -> Result<Vec<String>> {
+    resolved(conn, project_fk, source_ids, |fks| {
+        let removed = pq::RemovedMembers {
+            project_fks: &[project_fk],
+            source_fks: fks,
+        };
+        removed.execute(conn).map(drop)
+    })
+}
+
+/// Membership guard, then `act` on the ids that resolve (if any); the rest back.
+fn resolved(
+    conn: &Connection,
+    project_fk: i64,
+    source_ids: &[String],
+    act: impl FnOnce(&[i64]) -> Result<()>,
+) -> Result<Vec<String>> {
     ensure_membership_writable(conn, project_fk)?;
     let (fks, failed) = resolve_source_ids(conn, source_ids)?;
     if !fks.is_empty() {
-        pq::RemovedMembers {
-            project_fks: &[project_fk],
-            source_fks: &fks,
-        }
-        .execute(conn)?;
+        act(&fks)?;
     }
     Ok(failed)
 }
@@ -274,8 +282,7 @@ pub fn membership_receipt(
     if !failed.is_empty() {
         return Err(CoreError::PaperNotFound(source_id.to_string()));
     }
-    let paper_count =
-        pq::active_paper_count(conn, project_fk)?.ok_or(CoreError::ProjectNotFound(project_fk))?;
+    let paper_count = pq::active_paper_count(conn, project_fk)?;
     Ok(PaperMembershipReceipt {
         ok: true,
         project_id: project_fk,
@@ -335,7 +342,10 @@ mod tests {
         ProjectArchive, ProjectDelete, ProjectGet, ProjectList, ProjectRestore,
     };
     use crate::service::trash::TrashedProjects;
-    use crate::storage::{db::Now, query::DbStatement};
+    use crate::storage::{
+        db::{ActiveStatus, ArchivedStatus, DeletedStatus, Now},
+        query::DbStatement,
+    };
     use crate::test_support::db;
 
     fn setup() -> Connection {
@@ -452,6 +462,7 @@ mod tests {
         ProjectArchive {
             project_id,
             now: Now,
+            status: ArchivedStatus,
         }
         .row(conn)?;
         Ok(())
@@ -461,6 +472,7 @@ mod tests {
         ProjectDelete {
             project_id,
             now: Now,
+            status: DeletedStatus,
         }
         .row(conn)?;
         Ok(())
@@ -470,6 +482,7 @@ mod tests {
         ProjectRestore {
             project_id,
             now: Now,
+            status: ActiveStatus,
         }
         .row(conn)?;
         Ok(())

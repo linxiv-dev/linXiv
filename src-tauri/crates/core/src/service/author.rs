@@ -17,17 +17,8 @@ use crate::service::paper::{self, PaperRef};
 use crate::storage::queries::author as store;
 use crate::storage::query::DbStatement;
 
+use store::{author_by_id, LinkedPapers, PapersOfAuthor, SharingName, SharingOrcid};
 pub use store::{merge_authors as merge, paper_author_orcids};
-use store::{AuthorById, LinkedPapers, PapersOfAuthor, SharingName, SharingOrcid};
-
-fn require(conn: &Connection, author_id: i64) -> Result<()> {
-    AuthorById {
-        author_fk: author_id,
-    }
-    .row(conn)?
-    .map(|_| ())
-    .ok_or_else(|| not_found("author", &author_id))
-}
 
 /// Authors with their active-paper counts.
 // By design the floor differs: the CLI lists paperless authors (weblx deletes them),
@@ -50,7 +41,7 @@ fn require(conn: &Connection, author_id: i64) -> Result<()> {
 )]
 pub struct AuthorList {
     /// Fewest active papers an author needs to be listed.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t)]
     #[serde(default = "crate::op::one")]
     #[ts(as = "Option<i64>", optional)]
     pub min_papers: i64,
@@ -66,11 +57,7 @@ pub struct AuthorGet {
 }
 
 fn detail(conn: &Connection, author_id: i64) -> Result<AuthorWithPapers> {
-    let base = AuthorById {
-        author_fk: author_id,
-    }
-    .row(conn)?
-    .ok_or_else(|| not_found("author", &author_id))?;
+    let base = author_by_id(conn, author_id)?;
     let author_fk = author_id;
     let papers = PapersOfAuthor { author_fk }.rows(conn)?;
     Ok(AuthorWithPapers {
@@ -90,7 +77,7 @@ pub struct AuthorMergeCandidates {
 }
 
 pub fn merge_candidates(conn: &Connection, p: &AuthorMergeCandidates) -> Result<MergeCandidates> {
-    require(conn, p.author_id)?;
+    author_by_id(conn, p.author_id)?;
     let author_fk = p.author_id;
     let candidates = SharingOrcid { author_fk }.rows(conn)?;
     let mut name_candidates = SharingName { author_fk }.rows(conn)?;
@@ -143,7 +130,7 @@ pub struct AuthorUpdated {
 }
 
 pub fn update(conn: &Connection, p: &AuthorUpdate) -> Result<AuthorUpdated> {
-    require(conn, p.author_id)?;
+    author_by_id(conn, p.author_id)?;
     if [&p.full_name, &p.first_name, &p.last_name, &p.orcid]
         .iter()
         .all(|f| f.is_none())
@@ -195,7 +182,6 @@ pub struct DeletedAuthor {
 /// Merge duplicate authors into one, re-pointing their papers; absent ids merge to nothing.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/authors/{canonical_id}/merge", verb = merge, run = {
-         require(conn, p.canonical_id)?;
          let merged_ids = merge(conn, p.canonical_id, &p.duplicate_ids)?;
          Ok(AuthorMergeResponse {
              detail: detail(conn, p.canonical_id)?,
@@ -214,7 +200,7 @@ pub struct AuthorMerge {
 }
 
 fn require_both(conn: &Connection, author_id: i64, paper_id: i64) -> Result<()> {
-    require(conn, author_id)?;
+    author_by_id(conn, author_id)?;
     paper::get(conn, &PaperRef::Id(paper_id))?
         .map(|_| ())
         .ok_or_else(|| not_found("paper", &paper_id))
@@ -275,6 +261,16 @@ mod tests {
     use crate::op::Job;
     use crate::test_support::{create_author, db};
     use rusqlite::params;
+    use store::AuthorById;
+
+    #[test]
+    fn min_papers_is_0_on_the_cli_and_1_on_the_wire() {
+        use clap::{Args, FromArgMatches};
+        let m = AuthorList::augment_args(clap::Command::new("list")).get_matches_from(["list"]);
+        assert_eq!(AuthorList::from_arg_matches(&m).unwrap().min_papers, 0);
+        let wire: AuthorList = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(wire.min_papers, 1);
+    }
 
     fn delete(conn: &mut Connection, author_id: i64) -> Result<serde_json::Value> {
         match AuthorDelete::run(AuthorDelete { author_id }) {

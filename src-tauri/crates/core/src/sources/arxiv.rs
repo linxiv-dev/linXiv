@@ -13,7 +13,8 @@ use crate::models::{date_of, parse_date, strip_namespace, strip_provider_prefix,
 use crate::sources::http::{self, ApiCommand};
 use crate::sources::{
     arxiv_downloads, host_of, reply, returned_429, words, Block, Ctx, DoiIssuer, FullText,
-    HostPolicy, Ids, Pdfs, QuerySyntax, QueryWord, Search, Sort, Source, Versions, SOURCES,
+    HostPolicy, Ids, Pdfs, QuerySyntax, QueryWord, Required, Search, Sort, Source, Versions,
+    SOURCES,
 };
 use tracing::warn;
 
@@ -288,13 +289,14 @@ static ARXIV: Source = Source {
         get: |url| Box::pin(arxiv_downloads::get_pdf(url)),
     }),
     host_policy: Some(POLICY),
-    name: "arxiv",
-    label: "arXiv",
-    rank: 10,
-    id_prefix: ARXIV_ID_PREFIX,
-    canonical_id,
-    fetch: |cx, id| Box::pin(fetch_by_id(cx, id)),
-    ..Source::DEFAULT
+    ..Source::new(Required {
+        name: "arxiv",
+        label: "arXiv",
+        rank: 10,
+        id_prefix: ARXIV_ID_PREFIX,
+        canonical_id,
+        fetch: |cx, id| Box::pin(fetch_by_id(cx, id)),
+    })
 };
 
 const POLICY: HostPolicy = HostPolicy {

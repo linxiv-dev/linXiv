@@ -263,6 +263,7 @@ mod tests {
     use crate::service::author::AuthorUpdate;
     use crate::service::paper::{self, PaperRef};
     use crate::service::paper_merge::merge_papers;
+    use crate::service::paper_ops::{PaperKey, PaperMerge};
     use crate::storage;
     use crate::storage::db::{self, list_from_sql};
 
@@ -600,7 +601,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let winner = paper::ensure_paper_root(&mut conn, "arxiv:2").unwrap();
         let loser = paper::ensure_paper_root(&mut conn, "local:3").unwrap();
-        merge_papers(&mut conn, dir.path(), winner, loser).unwrap();
+        let keys = PaperMerge {
+            paper: PaperKey(winner.to_string()),
+            loser: PaperKey(loser.to_string()),
+        };
+        merge_papers(&mut conn, dir.path(), &keys).unwrap();
         assert_eq!(
             canvas(&conn),
             [

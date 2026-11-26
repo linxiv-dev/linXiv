@@ -1,5 +1,5 @@
 //! orcid_backfill — fills ORCIDs onto existing authors via paper DOIs.
-//! `try_begin_backfill` → candidates (own conn)
+//! single flight on `BACKFILL` → candidates (own conn)
 //! → `fetch_orcid_records().await` → `apply_results` (own conn).
 
 use std::collections::HashMap;
@@ -9,18 +9,15 @@ use clap::Args;
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::Mutex;
 use ts_rs::TS;
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::models::PaperMetadata;
-use crate::op::{register_op, up_to, Host, Op};
+use crate::op::{register_op, single_flight, up_to, Host, Op};
 use crate::service::source::orcid_records_for_doi;
 use crate::storage::queries::author::fill_orcid_if_null;
 pub use crate::storage::queries::author::{orcid_backfill_candidates, OrcidCandidate};
-
-/// Worded once so every surface reports the single-flight refusal identically.
-pub const BUSY_MSG: &str = "an ORCID backfill is already in progress";
 
 /// Pause between distinct DOIs so a pass never bursts CrossRef/OpenAlex,
 /// neither of which is rate-limited by `sources::http` the way arXiv is.
@@ -28,12 +25,7 @@ const INTER_DOI_DELAY: Duration = Duration::from_millis(200);
 
 // ponytail: process-global single flight; a per-Db flag if one process ever
 // serves several libraries.
-static BACKFILL: Mutex<()> = Mutex::const_new(());
-
-/// Claim the single-flight slot for one pass; `None` while another holds it.
-pub fn try_begin_backfill() -> Option<MutexGuard<'static, ()>> {
-    BACKFILL.try_lock().ok()
-}
+pub static BACKFILL: Mutex<()> = Mutex::const_new(());
 
 /// Fetch the DOI lookups' records per distinct DOI, paced by
 /// `INTER_DOI_DELAY`. Returns records keyed by DOI plus the errored-DOI count.
@@ -117,7 +109,7 @@ pub struct OrcidBackfill {
 /// One paced pass; the network calls run with no DB lock held.
 pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillResponse> {
     let limit = up_to(100, "limit must be", p.limit)?;
-    let _guard = try_begin_backfill().ok_or_else(|| CoreError::Conflict(BUSY_MSG.into()))?;
+    let _guard = single_flight(&BACKFILL, "an ORCID backfill is already in progress")?;
     let candidates = host
         .blocking(move |conn| orcid_backfill_candidates(conn, limit))
         .await?;
@@ -136,6 +128,7 @@ pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillRespo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::CoreError;
     use crate::storage::queries::author::AuthorById;
     use crate::storage::query::DbStatement;
     use chrono::NaiveDate;
@@ -166,10 +159,13 @@ mod tests {
 
     #[test]
     fn guard_is_single_flight_and_releases_on_drop() {
-        let first = try_begin_backfill().expect("slot free");
-        assert!(try_begin_backfill().is_none());
+        let first = single_flight(&BACKFILL, "busy").expect("slot free");
+        assert!(matches!(
+            single_flight(&BACKFILL, "busy"),
+            Err(CoreError::Conflict(_))
+        ));
         drop(first);
-        assert!(try_begin_backfill().is_some());
+        assert!(single_flight(&BACKFILL, "busy").is_ok());
     }
 
     #[tokio::test]

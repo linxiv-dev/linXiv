@@ -9,7 +9,6 @@ use axum::{
 };
 
 use linxiv_core::op::Host;
-use linxiv_server::route::reply;
 use linxiv_server::{http, open_host};
 
 const ADDR: &str = "127.0.0.1:8000";
@@ -29,14 +28,7 @@ async fn main() {
 
 async fn dispatch(State(state): State<Host>, req: Request) -> Response {
     let label = format!("{} {}", req.method(), req.uri());
-    let (state, api_req) = match http::read_request(&state, req).await {
-        Ok(read) => read,
-        Err(e) => {
-            eprintln!("[dev shim] {label} -> {}: {}", e.status, e.detail);
-            return http::api_response(Err(e));
-        }
-    };
-    let result = reply(state, api_req).await;
+    let result = http::answer(&state, req).await;
     if let Err(e) = &result {
         eprintln!("[dev shim] {label} -> {}: {}", e.status, e.detail);
     }

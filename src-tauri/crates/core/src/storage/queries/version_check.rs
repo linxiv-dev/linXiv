@@ -7,6 +7,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
+use crate::models::Status;
 use crate::storage::query::DbStatement;
 
 pub const MAX_VERSION_CHECK_BATCH: i64 = 100;
@@ -37,7 +38,7 @@ pub struct NewVersion {
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
 #[row(Candidate)]
-#[filter("STATUS = 'active'")]
+#[filter("STATUS = :active")]
 #[filter("EXISTS (SELECT 1 FROM PAPER WHERE PAPER.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)")]
 #[filter(
     "EXISTS (WITH wanted AS MATERIALIZED (SELECT value || '*' AS ids FROM json_each(:prefixes)) \
@@ -49,6 +50,7 @@ pub struct NewVersion {
 )]
 struct StaleRoots<'a> {
     prefixes: &'a [&'a str],
+    active: Status,
     #[limit]
     limit: i64,
 }
@@ -78,6 +80,7 @@ pub fn stale_candidates(
 ) -> Result<Vec<Candidate>> {
     StaleRoots {
         prefixes,
+        active: Status::Active,
         limit: limit.clamp(1, MAX_VERSION_CHECK_BATCH),
     }
     .rows(conn)
@@ -123,7 +126,7 @@ mod tests {
         let root = "SELECT SOURCE_ID FROM PAPER_ROOTS WHERE SOURCE_FK = ?1";
         let source_id = conn.query_row(root, [source_fk], |r| r.get(0));
         let source_id = GivenId(source_id.unwrap_or_default());
-        Ok(VersionAck { source_id }.execute(conn)? > 0)
+        VersionAck { source_id }.changed(conn)
     }
 
     /// The `GLOB 'arxiv:*'` filter is an ANCHORED, CASE-SENSITIVE prefix match —

@@ -182,7 +182,7 @@ fn after_tag(s: &str) -> Option<&str> {
 }
 
 /// What one source is and can do.
-// Declared as one literal over [`Source::DEFAULT`].
+// Declared as one literal over [`Source::new`].
 #[derive(Serialize, JsonSchema, TS)]
 #[serde(rename = "SourceInfo")]
 #[ts(rename = "SourceInfo")]
@@ -276,28 +276,48 @@ fn prefix_of<S: Serializer>(issuer: &Option<DoiIssuer>, s: S) -> Ser<S> {
     issuer.as_ref().map(|d| d.prefix).serialize(s)
 }
 
+/// The parts every source names; leaving one out is a compile error.
+pub struct Required {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub rank: u32,
+    pub id_prefix: &'static str,
+    pub canonical_id: fn(&str) -> Result<String>,
+    pub fetch: fn(Ctx, String) -> BoxFuture<Result<PaperMetadata>>,
+}
+
 impl Source {
-    /// No parts; a source's literal names its own over `..Source::DEFAULT`.
-    pub const DEFAULT: Self = Self {
-        name: "",
-        label: "",
-        rank: 0,
-        id_prefix: "",
-        canonical_id: |id| Ok(id.to_string()),
-        fetch: |_, id| Box::pin(async move { Err(CoreError::NotFound(id)) }),
-        mailto_key: None,
-        search: None,
-        versions: None,
-        full_text: None,
-        by_doi: None,
-        doi_issuer: None,
-        ids: None,
-        id_of_bib_key: |key| (!key.contains('_')).then(|| key.to_string()),
-        feed_summary: |summary| summary,
-        s2_key: None,
-        pdfs: None,
-        host_policy: None,
-    };
+    /// `parts` and no optional part; a source's literal names its own over it.
+    pub const fn new(parts: Required) -> Self {
+        let Required {
+            name,
+            label,
+            rank,
+            id_prefix,
+            canonical_id,
+            fetch,
+        } = parts;
+        Self {
+            name,
+            label,
+            rank,
+            id_prefix,
+            canonical_id,
+            fetch,
+            mailto_key: None,
+            search: None,
+            versions: None,
+            full_text: None,
+            by_doi: None,
+            doi_issuer: None,
+            ids: None,
+            id_of_bib_key: |key| (!key.contains('_')).then(|| key.to_string()),
+            feed_summary: |summary| summary,
+            s2_key: None,
+            pdfs: None,
+            host_policy: None,
+        }
+    }
 }
 
 /// Newest versions of stored papers.

@@ -14,9 +14,9 @@ use crate::models::{ProjectIn, ProjectOut, Status};
 use crate::op::{register_op, Op};
 use crate::service::paper as svc_paper;
 use crate::service::project::{self as svc};
-use crate::service::tag::clean_tags;
+use crate::service::tag::{clean_tags, TagsIn};
 use crate::service::trash::RestoredProject;
-use crate::storage::db::{list_from_sql, Now};
+use crate::storage::db::{list_from_sql, ActiveStatus, ArchivedStatus, DeletedStatus, Now};
 use crate::storage::queries::project as pq;
 use crate::storage::query::DbStatement;
 
@@ -136,10 +136,10 @@ pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
 
 /// What moving a project to a status shares.
 macro_rules! project_status {
-    ($name:ident, $status:tt, $archived_at:tt, $(#[$($attr:tt)*])*) => {
+    ($name:ident, $status:ty, $archived_at:tt, $(#[$($attr:tt)*])*) => {
         $(#[$($attr)*])*
         #[table("PROJECT")]
-        #[set("STATUS", $status)]
+        #[set("STATUS", ":status")]
         #[set("UPDATED_AT", ":now")]
         #[set("ARCHIVED_AT", $archived_at)]
         pub struct $name {
@@ -150,6 +150,9 @@ macro_rules! project_status {
             #[arg(skip)]
             #[serde(skip)]
             pub now: Now,
+            #[arg(skip)]
+            #[serde(skip)]
+            pub status: $status,
         }
     };
 }
@@ -169,7 +172,7 @@ pub struct DeletedProject {
 
 project_status!(
     ProjectDelete,
-    "'deleted'",
+    DeletedStatus,
     ":now",
     /// Soft-delete a project (moves it to the trash).
     #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
@@ -188,7 +191,7 @@ pub struct ArchivedProject {
 
 project_status!(
     ProjectArchive,
-    "'archived'",
+    ArchivedStatus,
     ":now",
     /// Archive a project (read-only, still listed).
     #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
@@ -199,7 +202,7 @@ project_status!(
 
 project_status!(
     ProjectRestore,
-    "'active'",
+    ActiveStatus,
     "NULL",
     /// Restore an archived or deleted project to active.
     #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
@@ -210,7 +213,8 @@ project_status!(
 
 /// Add a paper to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/papers", verb = add_paper,      run = svc::membership_receipt(conn, p.project_id, &p.source_id, svc::add_papers),
+#[op(POST "/api/projects/{project_id}/papers", verb = add_paper,
+     run = svc::membership_receipt(conn, p.project_id, &p.source_id, svc::add_papers),
      remote = Write, alias(mcp = add_paper_to_project))]
 pub struct ProjectAddPaper {
     /// Numeric project id.
@@ -261,8 +265,7 @@ pub fn add_papers(conn: &Connection, p: &ProjectAddPapers) -> Result<AddedPapers
         ok: failed.is_empty(),
         added,
         failed,
-        paper_count: pq::active_paper_count(conn, p.project_id)?
-            .ok_or(CoreError::ProjectNotFound(p.project_id))?,
+        paper_count: pq::active_paper_count(conn, p.project_id)?,
     })
 }
 
@@ -305,25 +308,29 @@ pub struct ProjectTagList {
 /// Add tags to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/projects/{project_id}/tags", noun = tag, verb = add_project,
-     run = tags_after(conn, p.project_id, &p.tags, svc::add_project_tags), remote = Write, alias(mcp = add_tags_to_project))]
+     run = tags_after(conn, p.project_id, &p.tags.tags, svc::add_project_tags),
+     remote = Write, alias(mcp = add_tags_to_project))]
 pub struct ProjectTagAdd {
     /// Numeric project id.
     pub project_id: i64,
-    /// Tag labels.
-    #[arg(required = true, num_args = 1..)]
-    pub tags: Vec<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub tags: TagsIn,
 }
 
 /// Remove tags from a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/projects/{project_id}/tags", noun = tag, verb = remove_project,
-     run = tags_after(conn, p.project_id, &p.tags, svc::remove_project_tags), remote = Write, alias(mcp = remove_tags_from_project))]
+     run = tags_after(conn, p.project_id, &p.tags.tags, svc::remove_project_tags),
+     remote = Write, alias(mcp = remove_tags_from_project))]
 pub struct ProjectTagRemove {
     /// Numeric project id.
     pub project_id: i64,
-    /// Tag labels.
-    #[arg(required = true, num_args = 1..)]
-    pub tags: Vec<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub tags: TagsIn,
 }
 
 /// `change` run on the cleaned `tags`, and the project's tags after it.
