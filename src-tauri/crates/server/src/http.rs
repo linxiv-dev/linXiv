@@ -89,6 +89,12 @@ pub async fn read_request(state: &Host, req: Request) -> Result<(Host, ApiReques
     Ok((state, ApiRequest { method, path, body }))
 }
 
+/// The request read, then answered by its route.
+pub async fn answer(state: &Host, req: Request) -> Result<Reply, ApiError> {
+    let (state, api_req) = read_request(state, req).await?;
+    crate::route::reply(state, api_req).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

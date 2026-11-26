@@ -20,6 +20,10 @@ use crate::service::db_admin::Db;
 
 pub use crate::{op_state, register_op};
 pub use junc_opt::Op;
+
+/// The base64 of `file_b64` and the vault's binary data.
+pub use base64::engine::general_purpose::STANDARD as BASE64;
+
 #[doc(hidden)]
 pub use {clap, linkme, rusqlite::Connection, serde_json::Value};
 
@@ -679,6 +683,14 @@ impl FileIn {
         }
     }
 
+    /// The bytes, or 413 `too_large` when the size is past `max` (checked first).
+    pub fn read_within(&self, host: &Host, max: u64, too_large: &str) -> Result<Vec<u8>> {
+        if self.size()? > max {
+            return Err(CoreError::TooLarge(too_large.into()));
+        }
+        self.read(host)
+    }
+
     /// The file's bytes; `path` is refused for a remote caller.
     pub fn read(&self, host: &Host) -> Result<Vec<u8>> {
         use base64::Engine;
@@ -686,7 +698,7 @@ impl FileIn {
             (Some(_), Some(_)) => Err(CoreError::Validation(
                 "give path or file_b64, not both".into(),
             )),
-            (None, Some(b)) => base64::engine::general_purpose::STANDARD
+            (None, Some(b)) => BASE64
                 .decode(b)
                 .map_err(|e| CoreError::BadRequest(format!("Invalid base64: {e}"))),
             (Some(_), None) if host.remote => Err(CoreError::BadRequest(
@@ -730,6 +742,15 @@ pub fn up_to(most: i64, what: &str, value: i64) -> Result<i64> {
     }
     let why = format!("{what} between 1 and {most}");
     Err(CoreError::Validation(why))
+}
+
+/// One pass at a time: the slot's guard, or 409 `busy` while another holds it.
+pub fn single_flight(
+    slot: &'static tokio::sync::Mutex<()>,
+    busy: &str,
+) -> Result<tokio::sync::MutexGuard<'static, ()>> {
+    slot.try_lock()
+        .map_err(|_| CoreError::Conflict(busy.into()))
 }
 
 /// "Note 5 not found": no row for this param.

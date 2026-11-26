@@ -17,11 +17,11 @@
 
 use std::path::{Path, PathBuf};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::op::BASE64;
 
 // ── wire types (canonical for editorBridgeTypes.ts FsOp/FsResult) ───────────────
 // Tagged by `kind`; camelCase matches the wire ("readFile"/"writeFile"/"mkdir").

@@ -14,6 +14,7 @@ use junc_opt::{Delete, Insert, Select, Update};
 use rusqlite::Connection;
 
 use crate::error::Result;
+use crate::models::Status;
 use crate::storage::queries::tag::{DeletedTag, UntaggedPapers, UntaggedProjects};
 use crate::storage::query::DbStatement;
 use crate::storage::schema::Definition;
@@ -481,9 +482,11 @@ fn paper_to_author_unique(conn: &Connection) -> Result<()> {
 #[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "SOURCE_FK")]
 #[set("rowid", "PAPER.PAPER_ID")]
 #[set("full_text", "FULL_TEXT")]
-#[filter("PAPER_ROOTS.STATUS = 'active'")]
+#[filter("PAPER_ROOTS.STATUS = :active")]
 #[filter("COALESCE(FULL_TEXT, '') != ''")]
-struct IndexedVersions;
+struct IndexedVersions {
+    active: Status,
+}
 
 /// Rebuild + repopulate papers_fts with one row per version with text, keyed
 /// by rowid == PAPER_ID, so every stored body is searchable and every keyed
@@ -500,7 +503,10 @@ fn papers_fts_per_version(conn: &Connection) -> Result<()> {
         Some(sql) if !sql.contains("version") => {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(sql!("25_papers_fts_per_version"))?;
-            IndexedVersions.execute(&tx)?;
+            IndexedVersions {
+                active: Status::Active,
+            }
+            .execute(&tx)?;
             Ok(tx.commit()?)
         }
         _ => Ok(()),

@@ -35,8 +35,8 @@ use linxiv_server::remote_query::{
     self, load_members, relay_allow, save_members, valid_endpoint_id, Member, RingLog, Role,
     TransferEntry, TransferLog,
 };
+use linxiv_server::route::share;
 use linxiv_server::route::share::ShareState;
-use linxiv_server::route::{reply, share};
 use linxiv_server::{full_text_worker, journal, open_host, p2p_config, share_sync};
 
 /// Static admin page. Secretless, so served without auth; its calls carry the token
@@ -850,13 +850,8 @@ async fn db_import(host: Host, b: DbImportBody) -> Result<DbImportResponse> {
         file_b64: Some(b.file_b64),
     };
     // Before decoding: a doomed upload never materializes hundreds of MB.
-    if file.size()? > MAX_BODY as u64 {
-        return Err(CoreError::TooLarge(format!(
-            "snapshot exceeds the {} MB limit",
-            MAX_BODY / 1024 / 1024
-        )));
-    }
-    let bytes = file.read(&host)?;
+    let too_large = format!("snapshot exceeds the {} MB limit", MAX_BODY / 1024 / 1024);
+    let bytes = file.read_within(&host, MAX_BODY as u64, &too_large)?;
     let mode = b.mode;
     tokio::task::spawn_blocking(move || {
         let dir = tempfile::tempdir().map_err(|e| CoreError::Internal(format!("temp dir: {e}")))?;
@@ -887,11 +882,7 @@ async fn dispatch(State(ctx): State<Ctx>, mut req: Request) -> Response {
     } else if let Some(rejection) = check_auth(&ctx, &req) {
         return rejection;
     }
-    let result = match http::read_request(&ctx.state, req).await {
-        Ok((state, api_req)) => reply(state, api_req).await,
-        Err(e) => Err(e),
-    };
-    http::api_response(result)
+    http::api_response(http::answer(&ctx.state, req).await)
 }
 
 /// Most recent `synced_at` across share listings. All values come from one
@@ -1377,7 +1368,7 @@ mod tests {
 
     fn b64(bytes: &[u8]) -> String {
         use base64::Engine;
-        base64::engine::general_purpose::STANDARD.encode(bytes)
+        linxiv_core::op::BASE64.encode(bytes)
     }
 
     /// `validate_backup_source` runs before any `db.with`, so junk is a 400

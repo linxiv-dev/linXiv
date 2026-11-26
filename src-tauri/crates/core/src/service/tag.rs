@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::models::{PaperDetails, ProjectOut, TagDetails};
+use crate::models::{PaperDetails, ProjectOut, Status, TagDetails};
 use crate::op::{not_found, register_op, Op};
 use crate::service::paper::{self, GivenId};
 use crate::storage::db::list_from_sql;
@@ -94,10 +94,11 @@ pub struct TagLabel {
 #[derive(Select)]
 #[table("project_lists")]
 #[row(ProjectOut)]
-#[filter("STATUS = 'active'")]
+#[filter("STATUS = :active")]
 struct ActiveProjects {
     #[column("PROJECT_FK")]
     project_fks: Vec<i64>,
+    active: Status,
 }
 
 /// Create a tag; an existing label (any case) returns its id.
@@ -152,30 +153,42 @@ pub struct PaperTagList {
     pub source_id: GivenId,
 }
 
-/// Add tags to a paper.
-#[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add, run = tags_after(conn, &p.source_id, &p.tags, paper::add_paper_tags),
-     remote = Write, alias(mcp = add_tags_to_paper))]
-pub struct PaperTagAdd {
-    /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
-    #[serde(alias = "paper_id")]
-    pub source_id: String,
+// No doc comment: clap and schemars would show it for the four tag ops.
+#[derive(Args, Deserialize, JsonSchema, TS)]
+pub struct TagsIn {
     /// Tag labels.
     #[arg(required = true, num_args = 1..)]
     pub tags: Vec<String>,
 }
 
+/// Add tags to a paper.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add,
+     run = tags_after(conn, &p.source_id, &p.tags.tags, paper::add_paper_tags),
+     remote = Write, alias(mcp = add_tags_to_paper))]
+pub struct PaperTagAdd {
+    /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+    #[serde(alias = "paper_id")]
+    pub source_id: String,
+    #[command(flatten)]
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub tags: TagsIn,
+}
+
 /// Remove tags from a paper.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/papers/{source_id}/tags", noun = tag, verb = remove,
-     run = tags_after(conn, &p.source_id, &p.tags, paper::remove_paper_tags), remote = Write, alias(mcp = remove_tags_from_paper))]
+     run = tags_after(conn, &p.source_id, &p.tags.tags, paper::remove_paper_tags),
+     remote = Write, alias(mcp = remove_tags_from_paper))]
 pub struct PaperTagRemove {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
     #[serde(alias = "paper_id")]
     pub source_id: String,
-    /// Tag labels.
-    #[arg(required = true, num_args = 1..)]
-    pub tags: Vec<String>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub tags: TagsIn,
 }
 
 /// `change` run on the cleaned `tags` of the paper `source_id` names, and its tags after it.
@@ -207,7 +220,11 @@ pub fn detail(conn: &Connection, p: &TagGet) -> Result<TagDetail> {
 
     // Active-only: PROJECT_TO_TAG rows survive soft-delete.
     let project_fks = q::ProjectsTagged { label }.scalars(conn)?;
-    let projects = ActiveProjects { project_fks }.rows(conn)?;
+    let projects = ActiveProjects {
+        project_fks,
+        active: Status::Active,
+    }
+    .rows(conn)?;
 
     Ok(TagDetail {
         label: canonical.unwrap_or_else(|| label.to_string()),

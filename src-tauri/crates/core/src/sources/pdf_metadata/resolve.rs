@@ -1,10 +1,8 @@
 //! Network enrichment orchestration — `resolve_pdf_metadata` and the
 //! PDF-metadata-first identity/enrichment policy over the sources.
 
-use chrono::Utc;
-
 use crate::error::{CoreError, Result};
-use crate::models::{date_of, PaperMetadata};
+use crate::models::{date_of, or_today, PaperMetadata};
 use crate::sources::{doi_resolve, Env};
 
 use super::extract::Extracted;
@@ -63,14 +61,14 @@ fn partial_meta_from_raw(local_id: String, raw: &Extracted) -> PaperMetadata {
 
     // Prefer the PDF's own CreationDate/ModificationDate year; failing that, a
     // date held in a source id is still PDF-derived (no network); only then today.
-    let published = raw
-        .year
-        .and_then(|y| date_of(y.into(), None, None))
-        .or_else(|| {
-            raw.source_ids()
-                .find_map(|(s, id)| (s.ids.as_ref()?.date)(id))
-        })
-        .unwrap_or_else(|| Utc::now().date_naive());
+    let published = or_today(
+        raw.year
+            .and_then(|y| date_of(y.into(), None, None))
+            .or_else(|| {
+                raw.source_ids()
+                    .find_map(|(s, id)| (s.ids.as_ref()?.date)(id))
+            }),
+    );
 
     PaperMetadata {
         doi: raw.doi.clone(),
@@ -241,7 +239,7 @@ async fn try_title(title: &str, env: &Env) -> Option<PaperMetadata> {
 mod tests {
     use super::*;
     use crate::sources::pdf_metadata::identity::sha256;
-    use chrono::NaiveDate;
+    use chrono::{NaiveDate, Utc};
     use std::collections::BTreeMap;
 
     fn env(dir: &std::path::Path) -> Env {

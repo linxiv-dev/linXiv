@@ -43,7 +43,7 @@ async fn backfill_in_progress_returns_409() {
     let _guard = TEST_MUTEX.lock().await;
     // Holding core's guard releases the flag on drop, including on
     // assertion panic, so a failure here can't poison sibling tests.
-    let _busy = svc::try_begin_backfill().expect("slot free");
+    let _busy = svc::BACKFILL.try_lock().expect("slot free");
 
     let err = req(&state(), "POST", "/api/orcid/backfill", None)
         .await

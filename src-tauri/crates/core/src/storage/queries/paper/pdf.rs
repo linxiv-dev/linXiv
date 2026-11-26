@@ -113,7 +113,7 @@ pub fn mark_pdf_saved(
             version: Some(version),
             pdf_path: path,
         };
-        if path.execute(tx)? == 0 {
+        if !path.changed(tx)? {
             return Err(CoreError::Internal(format!(
                 "mark_pdf_saved: no PAPER or PAPER_META row for source_id={source_id:?} version={version}"
             )));

@@ -69,6 +69,14 @@ pub trait DbStatement {
         let mut stmt = conn.prepare_cached(Self::SQL)?;
         Ok(stmt.execute(params_from_iter(self.params()))?)
     }
+
+    /// [`Self::execute`]: whether it changed a row.
+    fn changed(&self, conn: &Connection) -> Result<bool>
+    where
+        Self: DbStatement<Row = Infallible>,
+    {
+        Ok(self.execute(conn)? > 0)
+    }
 }
 
 /// Every row of `S` with these parameters.

@@ -33,7 +33,7 @@ use linxiv_core::service::{files, paper_import};
 use linxiv_core::storage::query::DbStatement;
 use linxiv_share::{
     build_shared_project, check_share_id, doc_dir, doc_ids, doc_path, e2ee_dir, e2ee_received_dir,
-    has_doc, member_id_from_hex, member_id_hex, received_dir, save, share_not_found,
+    has_doc, id_file, member_id_from_hex, member_id_hex, received_dir, save, share_not_found,
     valid_share_id, AutoCommit, CustomRelay, MemberId, MemberMeta, ProjectInvite, Role, ShareError,
     ShareNode, ShareTicket, SharedProject, SharedSummary,
 };
@@ -634,9 +634,7 @@ pub(crate) fn live_member_count(share_dir: &Path, share_id: &str) -> usize {
 // paths (live_member_count) still see members invited on other devices.
 
 fn roster_cache_path(share_dir: &Path, share_id: &str) -> PathBuf {
-    share_dir
-        .join("members")
-        .join(format!("{share_id}.roster.json"))
+    id_file(&share_dir.join("members"), share_id, "roster.json")
 }
 
 /// A JSON sidecar; missing is the default.
@@ -678,7 +676,7 @@ pub(crate) async fn fetch_roster(
 }
 
 fn members_path(share_dir: &Path, share_id: &str) -> PathBuf {
-    share_dir.join("members").join(format!("{share_id}.json"))
+    id_file(&share_dir.join("members"), share_id, "json")
 }
 
 /// Missing sidecar → empty list. One that can't be read (a role this build doesn't
@@ -1073,7 +1071,7 @@ async fn leave(host: Host, p: ShareLeave) -> Result<LeftReceipt, CoreError> {
     let _ = std::fs::remove_file(share_sync::settings_path(dir, id));
     // Re-accepting the same invite in this session merges the host's doc back
     // with our stale `reading` in it; owe that rejoin a fresh boot clear.
-    share_sync::forget_presence_pass(id);
+    share_sync::presence_passes(|s| s.remove(id));
     // Deletion-propagation baselines must not outlive the mirror: a stale one
     // would seed bogus local deletions on a later rejoin.
     for mirror in &mirrors {
@@ -1131,7 +1129,11 @@ async fn unlink(host: Host, p: ShareUnlink) -> Result<UnlinkedReceipt, CoreError
         return Err(received_not_found(id));
     }
     let _lock = share.lock_writes(id).await;
-    let unlinked = host.db.with(|c| project_svc::release_share_id(c, id))? > 0;
+    let released = project_svc::ReleasedShareId {
+        share_id: id,
+        trashed: false,
+    };
+    let unlinked = host.db.with(|c| released.changed(c))?;
     Ok(UnlinkedReceipt { unlinked })
 }
 
@@ -1940,12 +1942,14 @@ async fn set_reading(host: Host, p: PresenceUpdate) -> Result<OkReceipt, CoreErr
         match e2ee_timeout(node.touch_presence(&id, Some(reading)), "presence").await {
             // Claim only on a landed write: a failed one must leave the boot
             // clear owed, or a stale reading stays pinned for the process life.
-            Ok(()) => share_sync::commit_presence_pass(&id),
+            Ok(()) => {
+                share_sync::presence_passes(|s| s.insert(id.clone()));
+            }
             // A failed write leaves the doc holding the PREVIOUS reading. Put
             // the boot clear back on the debt so the next heartbeat wipes it,
             // instead of pinning "reading X" for the life of the process.
             Err(e) => {
-                share_sync::forget_presence_pass(&id);
+                share_sync::presence_passes(|s| s.remove(&id));
                 eprintln!("share {id}: presence reading: {}", e);
             }
         }

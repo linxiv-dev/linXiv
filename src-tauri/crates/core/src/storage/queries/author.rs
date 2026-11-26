@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use junc_opt::{Delete, FromRow, Select, Update};
 use rusqlite::Connection;
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::models::{AuthorPaperPreview, BasicAuthorDetails};
 use crate::storage::db::{self, list_from_sql};
 use crate::storage::query::DbStatement;
@@ -16,6 +16,12 @@ use crate::storage::query::DbStatement;
 #[row(BasicAuthorDetails)]
 pub struct AuthorById {
     pub author_fk: i64,
+}
+
+/// The author, or "Author N not found".
+pub fn author_by_id(conn: &Connection, author_fk: i64) -> Result<BasicAuthorDetails> {
+    let found = AuthorById { author_fk }.row(conn)?;
+    found.ok_or_else(|| crate::op::not_found("author", &author_fk))
 }
 
 #[derive(Select)]
@@ -223,7 +229,7 @@ pub fn fill_orcid_if_null(conn: &Connection, author_fk: i64, orcid: &str) -> Res
         author_fk,
         author_orcid: orcid,
     };
-    Ok(found.execute(conn)? > 0)
+    found.changed(conn)
 }
 
 /// Merge `dup_ids` into `canonical_id` in one transaction: resync
@@ -241,16 +247,7 @@ pub fn merge_authors(
         .filter(|&d| d != canonical_id)
         .collect();
     db::transaction(conn, |tx| {
-        let Some(canonical) = AuthorById {
-            author_fk: canonical_id,
-        }
-        .row(tx)?
-        else {
-            return Err(CoreError::NotFound(format!(
-                "author {canonical_id} not found"
-            )));
-        };
-        let canonical_name = canonical.full_name;
+        let canonical_name = author_by_id(tx, canonical_id)?.full_name;
         if dups.is_empty() {
             return Ok(Vec::new());
         }
@@ -336,7 +333,7 @@ mod tests {
             author_id,
             paper_id,
         };
-        Ok(link.execute(conn)? > 0)
+        link.changed(conn)
     }
 
     fn delete_author(conn: &Connection, author_id: i64) -> Result<Option<DeletedAuthor>> {

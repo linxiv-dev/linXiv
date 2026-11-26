@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
+use crate::models::Seconds;
 use crate::op::{json_arg, register_op, Host, Op};
 use crate::service::note;
 use crate::service::note::NoteCreate;
@@ -118,8 +119,10 @@ fn is_editor_project(meta: &Frontmatter) -> bool {
     meta.vault.eq_ignore_ascii_case("true")
 }
 
-fn whole_seconds(v: ValueRef<'_>) -> FromSqlResult<Option<NaiveDateTime>> {
-    Ok(timestamp_from_sql(v)?.and_then(|t| t.with_nanosecond(0)))
+fn whole_seconds(v: ValueRef<'_>) -> FromSqlResult<Option<Seconds>> {
+    Ok(timestamp_from_sql(v)?
+        .and_then(|t| t.with_nanosecond(0))
+        .map(Seconds))
 }
 
 /// One editor project's listing summary (camelCase wire keys).
@@ -136,9 +139,8 @@ pub struct EditorProjectSummary {
     pub source_fk: i64,
     #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
-    #[schemars(with = "Option<String>")]
     #[from_sql(whole_seconds)]
-    pub updated_at: Option<NaiveDateTime>,
+    pub updated_at: Option<Seconds>,
 }
 
 /// A note read as an editor project: its summary columns, title and body.
@@ -152,6 +154,13 @@ pub struct EditorNote {
     #[column("NOTE")]
     #[from_sql(or_default)]
     pub content: String,
+    // Read only so a corrupt row fails as the note read does.
+    #[column("NOTE_UUID")]
+    #[from_sql(or_default)]
+    pub uuid: String,
+    pub paper_id_fk: Option<i64>,
+    #[from_sql(timestamp_from_sql)]
+    pub created_at: Option<NaiveDateTime>,
 }
 
 #[derive(Select)]

@@ -4,7 +4,7 @@
 //! newer than the max already stored via the EXISTING write path
 //! (`write_paper_version_in_tx`, what `save_paper_metadata` wraps).
 //!
-//! The `version check` op runs one pass as `try_begin_check` →
+//! The `version check` op runs one pass as single flight on `CHECK` →
 //! `stale_candidates` → one `fetch_latest` → `apply_results`.
 //! Everything but that one network hop is sync + unit-testable offline.
 
@@ -13,7 +13,7 @@ use junc_opt::{Select, Update};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::Mutex;
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
@@ -28,16 +28,8 @@ use crate::storage::queries::version_check;
 pub use crate::storage::queries::version_check::{Candidate, NewVersion, MAX_VERSION_CHECK_BATCH};
 use crate::storage::query::DbStatement;
 
-/// Busy message shared by every surface when a pass is already running.
-pub const CHECK_BUSY_MSG: &str = "version check already in progress";
-
-static CHECK: Mutex<()> = Mutex::const_new(());
-
-/// Claim the single-flight slot; `None` while another pass is running.
 // ponytail: process-wide flag, per-DB slot if one process ever serves several DBs.
-pub fn try_begin_check() -> Option<MutexGuard<'static, ()>> {
-    CHECK.try_lock().ok()
-}
+pub static CHECK: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct VersionCheckResponse {
@@ -160,9 +152,7 @@ pub struct VersionCheck {
 /// One pass: candidates, the source calls with no DB lock held, then apply.
 pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> {
     let limit = up_to(MAX_VERSION_CHECK_BATCH, "limit must be", p.limit)?;
-    let Some(_guard) = try_begin_check() else {
-        return Err(CoreError::Conflict(CHECK_BUSY_MSG.into()));
-    };
+    let _guard = crate::op::single_flight(&CHECK, "version check already in progress")?;
     let candidates = host
         .blocking(move |conn| stale_candidates(conn, limit))
         .await?;
@@ -361,10 +351,16 @@ mod tests {
         assert!(checked(MAX_VERSION_CHECK_BATCH + 1).is_err());
         assert_eq!(checked(crate::op::twenty()).unwrap(), crate::op::twenty());
 
-        let first = try_begin_check().expect("slot free");
-        assert!(try_begin_check().is_none(), "second claim while held");
+        let first = crate::op::single_flight(&CHECK, "busy").expect("slot free");
+        assert!(
+            crate::op::single_flight(&CHECK, "busy").is_err(),
+            "second claim while held"
+        );
         drop(first);
-        assert!(try_begin_check().is_some(), "slot released on drop");
+        assert!(
+            crate::op::single_flight(&CHECK, "busy").is_ok(),
+            "slot released on drop"
+        );
     }
 
     /// Real transaction, not just careful ordering: if the second write in the

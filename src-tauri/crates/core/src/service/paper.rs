@@ -330,15 +330,22 @@ impl std::fmt::Display for GivenId {
     }
 }
 
+impl GivenId {
+    /// Bound as the JSON list of its [`id_candidates`].
+    fn bound(&self) -> String {
+        list_to_sql(&id_candidates(self.0.trim()))
+    }
+}
+
 impl From<GivenId> for sea_query::Value {
     fn from(id: GivenId) -> Self {
-        list_to_sql(&id_candidates(id.0.trim())).into()
+        id.bound().into()
     }
 }
 
 impl ToSql for GivenId {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(list_to_sql(&id_candidates(self.0.trim())).into())
+        Ok(self.bound().into())
     }
 }
 

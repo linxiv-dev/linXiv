@@ -1,7 +1,5 @@
 //! Hand-rolled byte scanners and text heuristics — no `regex` dep in this crate.
 
-use chrono::{Datelike, Utc};
-
 // ---------------------------------------------------------------------------
 // Char-class helper (\w == [A-Za-z0-9_])
 // ---------------------------------------------------------------------------
@@ -141,15 +139,6 @@ pub(crate) fn title_similarity(a: &str, b: &str) -> f64 {
     wa.intersection(&wb).count() as f64 / wa.union(&wb).count() as f64
 }
 
-// ---------------------------------------------------------------------------
-// Year from a PDF date string (first 4-digit run, validated 1900..=now+1).
-// ---------------------------------------------------------------------------
-
-pub(crate) fn parse_year(date_str: &str) -> Option<i32> {
-    let first = crate::models::years(date_str).next();
-    first.filter(|y| (1900..=Utc::now().year() + 1).contains(y))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,12 +215,5 @@ mod tests {
             Some("a b c")
         );
         assert_eq!(extract_title_from_text("\n\n  \n"), None);
-    }
-
-    #[test]
-    fn year_parser() {
-        assert_eq!(parse_year("D:20210315120000"), Some(2021));
-        assert_eq!(parse_year("D:18990101"), None); // implausible
-        assert_eq!(parse_year("no digits"), None);
     }
 }

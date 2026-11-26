@@ -2505,6 +2505,13 @@ export type TagWithCount = {
   paper_count: number,
 };
 
+export type TagsIn = {
+  /**
+   * Tag labels.
+   */
+  tags: Array<string>,
+};
+
 export type TagsResponse = {
   tags: Array<TagWithCount>,
 };

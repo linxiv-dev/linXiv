@@ -674,8 +674,8 @@ mod tests {
         let err = merge_plan(&conn, w, l, |_| true).unwrap_err();
         assert!(err.to_string().contains("loser"), "{err}");
         conn.execute(
-            "UPDATE PAPER_ROOTS SET STATUS = 'active' WHERE SOURCE_FK = ?",
-            [l],
+            "UPDATE PAPER_ROOTS SET STATUS = ? WHERE SOURCE_FK = ?",
+            (Status::Active, l),
         )
         .unwrap();
         conn.execute(

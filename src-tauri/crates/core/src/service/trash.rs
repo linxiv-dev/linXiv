@@ -17,7 +17,7 @@ use crate::op::{register_op, Host, Op};
 use crate::service::paper::{self as svc_paper, DeletedPaperDetails, PaperRef};
 use crate::service::project as svc_project;
 use crate::service::project_ops::project_status;
-use crate::storage::db::{timestamp_from_sql, Now};
+use crate::storage::db::{timestamp_from_sql, ActiveStatus, Now};
 use crate::storage::query::DbStatement;
 
 /// One soft-deleted project: the canonical `ProjectOut` fields (flattened)
@@ -101,15 +101,28 @@ pub struct TrashHardDelete {
     pub force: bool,
 }
 
+/// A hard delete's guard: `force` needs the row to exist, otherwise it must be trashed.
+fn guard(
+    force: bool,
+    exists: impl FnOnce() -> Result<()>,
+    trashed: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if force {
+        exists()
+    } else {
+        trashed()
+    }
+}
+
 pub async fn hard_delete(host: Host, p: TrashHardDelete) -> Result<HardDeletedPaper> {
     let (source_id, pdf) = host
         .blocking(move |conn| {
             let source_id = svc_paper::canonical_source_id(conn, &p.source_id);
-            if p.force {
-                svc_paper::resolve_source_fk(conn, &source_id)?;
-            } else {
-                svc_paper::require_trashed(conn, &source_id)?;
-            }
+            guard(
+                p.force,
+                || svc_paper::resolve_source_fk(conn, &source_id).map(drop),
+                || svc_paper::require_trashed(conn, &source_id),
+            )?;
             // None is "no PDF on record", not a miss: the guard above found the paper.
             let pdf = svc_paper::hard_delete(conn, &PaperRef::source(source_id.clone()))?;
             Ok((source_id, pdf))
@@ -136,7 +149,7 @@ pub struct RestoredProject {
 
 project_status!(
     TrashRestoreProject,
-    "'active'",
+    ActiveStatus,
     "NULL",
     /// Restore a soft-deleted project; 400 unless it is in the trash.
     #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
@@ -173,11 +186,11 @@ pub fn hard_delete_project(
     conn: &mut Connection,
     p: &TrashHardDeleteProject,
 ) -> Result<HardDeletedProject> {
-    if p.force {
-        svc_project::require(conn, p.project_id)?;
-    } else {
-        svc_project::require_trashed(conn, p.project_id)?;
-    }
+    guard(
+        p.force,
+        || svc_project::require(conn, p.project_id),
+        || svc_project::require_trashed(conn, p.project_id),
+    )?;
     svc_project::hard_delete(conn, p.project_id)?;
     Ok(HardDeletedProject {
         ok: true,

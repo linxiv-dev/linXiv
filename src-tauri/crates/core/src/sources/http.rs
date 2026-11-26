@@ -92,6 +92,11 @@ pub(crate) fn parse_url(url: &str) -> Result<Url> {
     Url::parse(url).map_err(|e| CoreError::BadRequest(format!("invalid url {url:?}: {e}")))
 }
 
+/// An http or https URL: the only schemes fetched or recognized.
+pub(crate) fn is_web(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
 /// Allow a host iff it equals an entry or is a `.<entry>` subdomain of one.
 pub fn assert_host_allowed(url: &str, allow: &[&str]) -> Result<()> {
     let parsed = parse_url(url)?;
@@ -407,6 +412,11 @@ pub(crate) fn ok(
     }
 }
 
+/// [`ok`], its error `"{what}: HTTP {status}"`.
+pub(crate) fn ok_as(resp: reqwest::Response, what: &str) -> Result<reqwest::Response> {
+    ok(resp, |r| format!("{what}: HTTP {}", r.status()))
+}
+
 /// Deletes the file, if it is still there.
 struct Discard(PathBuf);
 
@@ -430,6 +440,18 @@ pub(crate) async fn save_body(
     copy_body(resp, &mut file, max, over, reading).await?;
     drop(file); // an open file can't be renamed on Windows
     tokio::fs::rename(&tmp.0, dest).await.map_err(failed)
+}
+
+/// [`copy_body`] into memory.
+pub(crate) async fn read_capped(
+    resp: reqwest::Response,
+    max: u64,
+    over: CoreError,
+    reading: &str,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    copy_body(resp, &mut body, max, over, reading).await?;
+    Ok(body)
 }
 
 /// Stream a body into `out`; past `max` bytes it is the error `over`. The length it

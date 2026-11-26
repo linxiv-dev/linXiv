@@ -22,6 +22,7 @@
 use crate::error::{CoreError, Result};
 use crate::service::paper::pdf_on_disk_name;
 use crate::service::paper_import::IMPORT_ROOT_LOCK;
+use crate::service::paper_ops::PaperMerge;
 use crate::storage::queries::paper as store;
 use crate::storage::queries::paper::{MergeStats, VersionAction};
 use rusqlite::Connection;
@@ -63,12 +64,8 @@ struct DoneRename {
 /// Merge the loser paper root into the winner: winner's metadata is canonical;
 /// the loser's notes, annotations, memberships, reading statuses, tags, missing
 /// versions, and PDFs move over; the loser root is deleted (row-level contract in storage).
-pub fn merge_papers(
-    conn: &mut Connection,
-    pdf_dir: &Path,
-    winner_fk: i64,
-    loser_fk: i64,
-) -> Result<MergeReceipt> {
+pub fn merge_papers(conn: &mut Connection, pdf_dir: &Path, p: &PaperMerge) -> Result<MergeReceipt> {
+    let (winner_fk, loser_fk) = (p.paper.source_fk(conn)?, p.loser.source_fk(conn)?);
     let _guard = IMPORT_ROOT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
 
     // "Winner has a PDF" is judged by a real file, not the stored string.
@@ -223,9 +220,18 @@ fn fold_undo_failures(e: CoreError, failed: Vec<String>) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::paper_ops::PaperKey;
     use crate::test_support::db;
     use rusqlite::params;
     use tempfile::tempdir;
+
+    fn keys(winner: i64, loser: i64) -> PaperMerge {
+        let key = |fk: i64| PaperKey(fk.to_string());
+        PaperMerge {
+            paper: key(winner),
+            loser: key(loser),
+        }
+    }
 
     fn root(conn: &Connection, sid: &str) -> i64 {
         conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)", [sid])
@@ -275,7 +281,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let (mut conn, w, l) = seeded(dir.path());
 
-        let r = merge_papers(&mut conn, dir.path(), w, l).unwrap();
+        let r = merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
 
         assert_eq!(r.winner_source_id, "arxiv:W");
         assert_eq!(r.merged_source_id, "local:L");
@@ -338,7 +344,7 @@ mod tests {
         let (mut conn, w, l) = seeded(dir.path());
         assert!(pdf_storage_bytes(dir.path()) > 0); // seed the cache pre-merge
 
-        merge_papers(&mut conn, dir.path(), w, l).unwrap();
+        merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
 
         let renamed = dir.path().join("arxiv_Wv2.pdf");
         assert!(delete_pdf(dir.path(), &renamed.to_string_lossy()));
@@ -362,7 +368,7 @@ mod tests {
         version(&conn, l, "local:L", 2, Some("/nonexistent/lv2.pdf")); // transplant
 
         let mut conn = conn;
-        let r = merge_papers(&mut conn, dir.path(), w, l).unwrap();
+        let r = merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_missing, 2);
         assert_eq!(r.pdfs_renamed, 0);
         assert_eq!(r.pdfs_adopted, 0);
@@ -391,7 +397,7 @@ mod tests {
         // the table makes the DB phase fail AFTER the FS phase renamed files.
         conn.execute_batch("DROP TABLE SEARCH_STATE").unwrap();
 
-        let err = merge_papers(&mut conn, dir.path(), w, l).unwrap_err();
+        let err = merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap_err();
         assert!(
             err.to_string().to_lowercase().contains("search_state"),
             "{err}"
@@ -442,7 +448,7 @@ mod tests {
         version(&conn, l, "local:L", 1, Some(&real.to_string_lossy()));
 
         let mut conn = conn;
-        let r = merge_papers(&mut conn, dir.path(), w, l).unwrap();
+        let r = merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_adopted, 1);
         assert_eq!(r.pdfs_deleted, 0, "the only real PDF must not be deleted");
 
@@ -475,7 +481,7 @@ mod tests {
         version(&conn, l, "local:L", 2, Some(&loser_file.to_string_lossy()));
 
         let mut conn = conn;
-        merge_papers(&mut conn, dir.path(), w, l).unwrap();
+        merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
 
         assert_eq!(fs::read_to_string(&orphan).unwrap(), "orphan-bytes");
         assert_eq!(fs::read_to_string(&loser_file).unwrap(), "loser-bytes");
@@ -541,7 +547,7 @@ mod tests {
         version(&conn, l, "local:L", 1, Some(&ext_dup.to_string_lossy()));
 
         let mut conn = conn;
-        let r = merge_papers(&mut conn, pdf_dir.path(), w, l).unwrap();
+        let r = merge_papers(&mut conn, pdf_dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_deleted, 0);
         assert_eq!(r.pdfs_kept_external, 1);
         assert!(ext_dup.is_file());
@@ -561,7 +567,7 @@ mod tests {
         version(&conn, l, "local:L", 1, Some(&shared.to_string_lossy()));
 
         let mut conn = conn;
-        let r = merge_papers(&mut conn, dir.path(), w, l).unwrap();
+        let r = merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_deleted, 0, "the shared file is not a duplicate");
         assert_eq!(fs::read_to_string(&shared).unwrap(), "one-copy");
     }
@@ -582,7 +588,7 @@ mod tests {
         version(&conn, l, "local:L", 1, Some(&external.to_string_lossy()));
 
         let mut conn = conn;
-        let r = merge_papers(&mut conn, pdf_dir.path(), w, l).unwrap();
+        let r = merge_papers(&mut conn, pdf_dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_adopted, 1);
         assert_eq!(r.pdfs_renamed, 0, "external files must not be moved");
         assert!(external.is_file(), "external file must stay where it was");
@@ -606,7 +612,7 @@ mod tests {
         let mut conn = db();
         let w = root(&conn, "arxiv:W");
         version(&conn, w, "arxiv:W", 1, None);
-        let err = merge_papers(&mut conn, dir.path(), w, w).unwrap_err();
+        let err = merge_papers(&mut conn, dir.path(), &keys(w, w)).unwrap_err();
         assert!(matches!(err, CoreError::Conflict(_)), "{err}");
     }
 
@@ -616,7 +622,7 @@ mod tests {
         let mut conn = db();
         let w = root(&conn, "arxiv:W");
         version(&conn, w, "arxiv:W", 1, None);
-        let err = merge_papers(&mut conn, dir.path(), w, w + 1).unwrap_err();
+        let err = merge_papers(&mut conn, dir.path(), &keys(w, w + 1)).unwrap_err();
         assert!(matches!(err, CoreError::PaperNotFound(_)), "{err}");
     }
 }

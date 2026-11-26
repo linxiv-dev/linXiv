@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use junc_opt::{Delete, Insert, Select, Update};
 use rusqlite::Connection;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::models::{ProjectDetails, Status};
 use crate::storage::db::{transaction, Now};
 use crate::storage::query::{DbCommand, DbStatement};
@@ -162,18 +162,15 @@ struct DeletedProject {
 }
 
 /// Set SHARE_ID to `candidate` only if the row has none, then return the stored
-/// value (existing wins over the candidate). `None` if the project is absent.
-pub fn ensure_share_id(
-    conn: &Connection,
-    project_fk: i64,
-    candidate: &str,
-) -> Result<Option<String>> {
+/// value (existing wins over the candidate). ProjectNotFound if it is absent.
+pub fn ensure_share_id(conn: &Connection, project_fk: i64, candidate: &str) -> Result<String> {
     NewShareId {
         project_fk,
         share_id: candidate,
     }
     .execute(conn)?;
-    ShareIdOf { project_fk }.scalar(conn)
+    let stored = ShareIdOf { project_fk }.scalar(conn)?;
+    stored.ok_or(CoreError::ProjectNotFound(project_fk))
 }
 
 /// Check if another non-trashed project (not project_fk) has claimed this SHARE_ID
@@ -187,16 +184,12 @@ pub fn share_id_claimed_by_other(
     Ok(holders.into_iter().any(|fk| fk != project_fk))
 }
 
-/// Clear SHARE_ID from any live (non-trashed) holder of this share_id.
-pub fn release_share_id(conn: &Connection, share_id: &str) -> Result<usize> {
-    let trashed = false;
-    ReleasedShareId { share_id, trashed }.execute(conn)
-}
-
-/// How many active papers a project has, `None` when it is absent.
-pub fn active_paper_count(conn: &Connection, project_fk: i64) -> Result<Option<usize>> {
+/// How many active papers a project has; ProjectNotFound when it is absent.
+pub fn active_paper_count(conn: &Connection, project_fk: i64) -> Result<usize> {
     let count = ActivePapers { project_fk }.scalar::<i64>(conn)?;
-    Ok(count.map(|n| n as usize))
+    count
+        .map(|n| n as usize)
+        .ok_or(CoreError::ProjectNotFound(project_fk))
 }
 
 // ── Writes ────────────────────────────────────────────────────────────────────
@@ -575,11 +568,11 @@ mod tests {
 
         // First call with "first_id" sets SHARE_ID.
         let result1 = ensure_share_id(&conn, id, "first_id").unwrap();
-        assert_eq!(result1, Some("first_id".to_string()));
+        assert_eq!(result1, "first_id");
 
         // Second call with "second_id" sees existing SHARE_ID and returns it unchanged.
         let result2 = ensure_share_id(&conn, id, "second_id").unwrap();
-        assert_eq!(result2, Some("first_id".to_string()));
+        assert_eq!(result2, "first_id");
 
         // Verify the project has the first candidate.
         let p = ProjectById { project_fk: id }.row(&conn).unwrap().unwrap();
