@@ -72,7 +72,11 @@ fn trashed_project(st: &Host) -> i64 {
 
 fn get_status(st: &Host, id: i64) -> Option<Status> {
     st.db
-        .with(|conn| svc_project::get(conn, id).unwrap())
+        .with(|conn| {
+            svc_project::ProjectById { project_fk: id }
+                .row(conn)
+                .unwrap()
+        })
         .map(|d| d.status)
 }
 

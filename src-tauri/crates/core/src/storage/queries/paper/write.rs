@@ -16,7 +16,7 @@ use crate::storage::queries::tag::{tag_fk_for_label, NewTags};
 use crate::storage::query::DbStatement;
 
 use super::fts::refresh_fts;
-use super::roots::{ensure_paper_root_row, get_source_id};
+use super::roots::{ensure_paper_root_row, RootByFk};
 
 #[derive(Select)]
 #[table("AUTHOR")]
@@ -170,11 +170,6 @@ struct RepairedMeta<'a> {
     url: Option<&'a str>,
     summary: &'a str,
     tags: Option<&'a [String]>,
-}
-
-/// The tags of the latest version, `None` without an active one.
-fn latest_tags(tx: &Transaction, source_id: &str) -> Result<Option<Vec<String>>> {
-    Ok(TagsOfLatest { source_id }.row(tx)?.map(|row| row.tags))
 }
 
 /// Find (case-insensitive) or create an AUTHOR row.
@@ -364,7 +359,7 @@ pub fn add_paper_tags(
     tags: &[String],
 ) -> Result<Vec<String>> {
     transaction(conn, |tx| {
-        let Some(mut merged) = latest_tags(tx, source_id)? else {
+        let Some(Tags { tags: mut merged }) = TagsOfLatest { source_id }.row(tx)? else {
             return Err(CoreError::PaperNotFound(source_id.to_string()));
         };
         merge_tags(&mut merged, tags, str::eq);
@@ -384,7 +379,7 @@ pub fn remove_paper_tags(
 ) -> Result<Vec<String>> {
     let remove: std::collections::HashSet<&str> = tags.iter().map(String::as_str).collect();
     transaction(conn, |tx| {
-        let Some(mut updated) = latest_tags(tx, source_id)? else {
+        let Some(Tags { tags: mut updated }) = TagsOfLatest { source_id }.row(tx)? else {
             return Err(CoreError::PaperNotFound(source_id.to_string()));
         };
         updated.retain(|t| !remove.contains(t.as_str()));
@@ -408,7 +403,7 @@ pub fn repair_paper(
         // (PAPER.SOURCE_ID) while child rows (PAPER_TO_TAG) still reference the
         // old value, no matter the statement order.
         tx.pragma_update(None, "defer_foreign_keys", true)?;
-        let Some(old_id) = get_source_id(tx, source_fk)? else {
+        let Some(old_id) = RootByFk { source_fk }.scalar::<String>(tx)? else {
             return Ok(());
         };
         let new_id = &meta.source_id;

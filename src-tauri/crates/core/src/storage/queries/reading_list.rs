@@ -9,8 +9,7 @@ use junc_opt::{Delete, FromRow, Insert, Select};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CoreError, Result};
-use crate::models::named;
+use crate::error::Result;
 use crate::storage::query::DbStatement;
 
 /// A paper's reading status within a reading list. The default `Unread` is never
@@ -24,16 +23,6 @@ pub enum ReadingStatus {
     Unread,
     Reading,
     Read,
-}
-
-impl std::str::FromStr for ReadingStatus {
-    type Err = CoreError;
-
-    /// Wire parse; unlike the row values, `"unread"` is accepted (a request to
-    /// clear the status).
-    fn from_str(s: &str) -> Result<Self> {
-        named(s, format!("reading status {s:?}"))
-    }
 }
 
 /// A paper's status, in one reading list or over all.

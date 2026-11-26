@@ -1,6 +1,7 @@
 //! The annotation ops (`linxiv_core::service::annotation`) through `route()`.
 
 use linxiv_core::service::paper as svc_paper;
+use linxiv_core::storage::query::DbStatement;
 use serde_json::json;
 
 use crate::route::testutil::{req, state};
@@ -113,7 +114,10 @@ async fn create_on_unknown_paper_is_404_and_creates_no_root() {
     assert_eq!(err.status, 404);
     assert!(st
         .db
-        .with(|conn| svc_paper::get_paper_root(conn, "arxiv:404"))
+        .with(|conn| svc_paper::RootById {
+            source_id: "arxiv:404"
+        }
+        .row(conn))
         .unwrap()
         .is_none());
 }

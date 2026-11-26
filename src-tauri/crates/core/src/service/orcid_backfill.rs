@@ -140,6 +140,8 @@ pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillRespo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::queries::author::AuthorById;
+    use crate::storage::query::DbStatement;
     use chrono::NaiveDate;
 
     fn meta(authors: &[&str], orcids: Option<Vec<Option<&str>>>) -> PaperMetadata {
@@ -240,14 +242,16 @@ mod tests {
         assert_eq!(updated[0].author_id, alice);
 
         assert_eq!(
-            crate::storage::queries::author::get_author(&conn, alice)
+            AuthorById { author_fk: alice }
+                .row(&conn)
                 .unwrap()
                 .unwrap()
                 .orcid
                 .as_deref(),
             Some("0000-1")
         );
-        assert!(crate::storage::queries::author::get_author(&conn, bob)
+        assert!(AuthorById { author_fk: bob }
+            .row(&conn)
             .unwrap()
             .unwrap()
             .orcid

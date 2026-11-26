@@ -40,25 +40,15 @@ struct NewPath<'a> {
     pdf_path: &'a str,
 }
 
+/// Flip HAS_PDF for one paper version.
 #[derive(Update)]
 #[table("PAPER")]
-struct HasPdf<'a> {
+pub struct HasPdf<'a> {
     #[key]
-    source_id: &'a str,
+    pub source_id: &'a str,
     #[key]
-    version: i64,
-    has_pdf: bool,
-}
-
-/// Flip HAS_PDF for one paper version.
-pub fn set_has_pdf(conn: &Connection, source_id: &str, version: i64, has: bool) -> Result<()> {
-    HasPdf {
-        source_id,
-        version,
-        has_pdf: has,
-    }
-    .execute(conn)?;
-    Ok(())
+    pub version: i64,
+    pub has_pdf: bool,
 }
 
 /// Set PDF_PATH for one version, or every version when `version` is None/0
@@ -121,7 +111,13 @@ pub fn mark_pdf_saved(
                 "mark_pdf_saved: no PAPER or PAPER_META row for source_id={source_id:?} version={version}"
             )));
         }
-        set_has_pdf(tx, source_id, version, true)
+        HasPdf {
+            source_id,
+            version,
+            has_pdf: true,
+        }
+        .execute(tx)
+        .map(drop)
     })
 }
 
@@ -129,6 +125,7 @@ pub fn mark_pdf_saved(
 mod tests {
     use super::super::testutil::meta;
     use super::super::*;
+    use crate::storage::query::DbStatement;
     use crate::storage::{db::open_in_memory, init_db};
 
     #[test]
@@ -137,7 +134,13 @@ mod tests {
         init_db(&conn).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:p", 1), None).unwrap();
 
-        set_has_pdf(&conn, "arxiv:p", 1, true).unwrap();
+        HasPdf {
+            source_id: "arxiv:p",
+            version: 1,
+            has_pdf: true,
+        }
+        .execute(&conn)
+        .unwrap();
         assert!(
             get_paper(&conn, "arxiv:p", Some(1))
                 .unwrap()
@@ -156,7 +159,13 @@ mod tests {
         );
 
         // mark_pdf_saved sets both path and has_pdf atomically.
-        set_has_pdf(&conn, "arxiv:p", 1, false).unwrap();
+        HasPdf {
+            source_id: "arxiv:p",
+            version: 1,
+            has_pdf: false,
+        }
+        .execute(&conn)
+        .unwrap();
         mark_pdf_saved(&mut conn, "arxiv:p", "/tmp/b.pdf", 1).unwrap();
         let p = get_paper(&conn, "arxiv:p", Some(1)).unwrap().unwrap();
         assert!(p.has_pdf);

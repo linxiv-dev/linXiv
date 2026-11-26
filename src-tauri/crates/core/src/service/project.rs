@@ -12,7 +12,7 @@ use crate::error::{CoreError, Result};
 use crate::models::{ProjectDetails, ProjectIn, Status};
 pub use crate::storage::queries::project::{
     find_by_share_id, get_project as get, hard_delete_project as hard_delete, release_share_id,
-    remove_paper_from_all_projects, ChangedProject, Projects,
+    remove_paper_from_all_projects, ChangedProject, ProjectById, Projects,
 };
 use crate::storage::queries::{paper as paperq, project as pq, tag as tq};
 pub use crate::storage::query::DbCommand;
@@ -51,7 +51,9 @@ fn sync_tags(conn: &mut Connection, project_id: i64, new_tags: &[String]) -> Res
 /// `get` by bare project_fk where absence is `CoreError::ProjectNotFound` —
 /// route 404, CLI exit 1, MCP tool error all word it identically.
 pub fn get_required(conn: &Connection, project_fk: i64) -> Result<ProjectDetails> {
-    get(conn, project_fk)?.ok_or(CoreError::ProjectNotFound(project_fk))
+    ProjectById { project_fk }
+        .row(conn)?
+        .ok_or(CoreError::ProjectNotFound(project_fk))
 }
 
 /// Existence-only [`get_required`] (same any-status semantics and
@@ -309,7 +311,7 @@ pub struct RemovedFromProjects {
 /// Guard for trash-only operations: the project must exist and be soft-deleted.
 /// `restore`/`hard_delete` stay unguarded — `restore` also serves un-archive.
 pub fn require_trashed(conn: &Connection, project_fk: i64) -> Result<()> {
-    let Some(d) = get(conn, project_fk)? else {
+    let Some(d) = ProjectById { project_fk }.row(conn)? else {
         return Err(CoreError::ProjectNotFound(project_fk));
     };
     if d.status != Status::Deleted {
@@ -370,7 +372,7 @@ mod tests {
         let mut conn = setup();
         let id = made(&mut conn, "Proj", vec![10, 11], vec!["RL", "Vision"]).unwrap();
 
-        let got = get(&conn, id).unwrap().unwrap();
+        let got = get_required(&conn, id).unwrap();
         assert_eq!(got.name, "Proj");
         assert_eq!(got.color, Some(255));
         assert_eq!(got.source_fks, vec![10, 11]);
@@ -483,7 +485,7 @@ mod tests {
         let many = Projects::default().rows(&conn).unwrap();
         assert_eq!(many.len(), 2);
         for p in &many {
-            let single = get(&conn, p.id).unwrap().unwrap();
+            let single = get_required(&conn, p.id).unwrap();
             assert_eq!(p.source_fks, single.source_fks);
             assert_eq!(p.project_tags, single.project_tags);
         }
@@ -527,7 +529,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let got = get(&conn, id).unwrap().unwrap();
+        let got = get_required(&conn, id).unwrap();
         assert_eq!(got.name, "P2");
         assert_eq!(got.color, Some(255), "absent color left unchanged");
 
@@ -542,7 +544,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(get(&conn, id).unwrap().unwrap().color, None);
+        assert_eq!(get_required(&conn, id).unwrap().color, None);
 
         // Some(Some(7)) → set
         update(
@@ -556,7 +558,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(get(&conn, id).unwrap().unwrap().color, Some(7));
+        assert_eq!(get_required(&conn, id).unwrap().color, Some(7));
     }
 
     #[test]
@@ -571,12 +573,12 @@ mod tests {
         };
 
         update(&mut conn, &with_status(Status::Archived), None).unwrap();
-        let got = get(&conn, id).unwrap().unwrap();
+        let got = get_required(&conn, id).unwrap();
         assert_eq!(got.status, Status::Archived);
         assert!(got.archived_at.is_some());
 
         update(&mut conn, &with_status(Status::Active), None).unwrap();
-        let got = get(&conn, id).unwrap().unwrap();
+        let got = get_required(&conn, id).unwrap();
         assert_eq!(got.status, Status::Active);
         assert!(got.archived_at.is_none(), "restore clears archived_at");
         assert_eq!(
@@ -586,7 +588,7 @@ mod tests {
         );
 
         update(&mut conn, &with_status(Status::Deleted), None).unwrap();
-        assert_eq!(get(&conn, id).unwrap().unwrap().status, Status::Deleted);
+        assert_eq!(get_required(&conn, id).unwrap().status, Status::Deleted);
 
         // deleted project: a non-restore update is rejected …
         assert!(matches!(
@@ -604,7 +606,7 @@ mod tests {
         ));
         // … but a restore (status=Active) is allowed.
         update(&mut conn, &with_status(Status::Active), None).unwrap();
-        assert_eq!(get(&conn, id).unwrap().unwrap().status, Status::Active);
+        assert_eq!(get_required(&conn, id).unwrap().status, Status::Active);
 
         // missing project → not found
         assert!(matches!(
@@ -636,7 +638,7 @@ mod tests {
             Some(&vec!["keep".into(), "new".into()]),
         )
         .unwrap();
-        let got = get(&conn, id).unwrap().unwrap();
+        let got = get_required(&conn, id).unwrap();
         assert_eq!(got.name, "Renamed");
         assert_eq!(got.project_tags, vec!["keep", "new"]); // drop removed, new added
     }
@@ -654,18 +656,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(failed, vec!["nope"]);
-        assert_eq!(get(&conn, id).unwrap().unwrap().source_fks, vec![10]);
+        assert_eq!(get_required(&conn, id).unwrap().source_fks, vec![10]);
 
         // trashed paper (arxiv:3) resolves and the row is written, but project reads
         // hide it (active-only membership), so source_fks stays [10].
         assert!(add_papers(&conn, id, &["arxiv:3".into()])
             .unwrap()
             .is_empty());
-        assert_eq!(get(&conn, id).unwrap().unwrap().source_fks, vec![10]);
+        assert_eq!(get_required(&conn, id).unwrap().source_fks, vec![10]);
 
         let failed = remove_papers(&conn, id, &["arxiv:1".into(), "ghost".into()]).unwrap();
         assert_eq!(failed, vec!["ghost"]);
-        assert!(get(&conn, id).unwrap().unwrap().source_fks.is_empty());
+        assert!(get_required(&conn, id).unwrap().source_fks.is_empty());
     }
 
     #[test]
@@ -689,7 +691,7 @@ mod tests {
         let id = made(&mut conn, "P", vec![], vec![]).unwrap();
         // unresolved id does not error (logged, not returned).
         link_imported(&conn, id, &["arxiv:1".into(), "missing".into()]).unwrap();
-        assert_eq!(get(&conn, id).unwrap().unwrap().source_fks, vec![10]);
+        assert_eq!(get_required(&conn, id).unwrap().source_fks, vec![10]);
     }
 
     #[test]
@@ -750,7 +752,10 @@ mod tests {
     #[test]
     fn absent_project_is_none_and_color_helpers() {
         let conn = setup();
-        assert!(get(&conn, 999).unwrap().is_none());
+        assert!(ProjectById { project_fk: 999 }
+            .row(&conn)
+            .unwrap()
+            .is_none());
         assert_eq!(crate::models::color_to_hex(0x00ff00), "#00ff00");
         assert_eq!(color_from_hex("#00ff00").unwrap(), 0x00ff00);
     }

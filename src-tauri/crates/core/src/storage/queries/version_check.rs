@@ -53,6 +53,8 @@ struct StaleRoots<'a> {
     limit: i64,
 }
 
+/// One check: bump LAST_CHECKED_AT; set NEW_VERSION on a discovery, else keep
+/// any still-unacknowledged flag from an earlier pass.
 #[derive(Insert)]
 #[table("VERSION_CHECK")]
 #[set("LAST_CHECKED_AT", "datetime('now')")]
@@ -61,9 +63,9 @@ struct StaleRoots<'a> {
     "LAST_CHECKED_AT = excluded.LAST_CHECKED_AT",
     "NEW_VERSION = COALESCE(excluded.NEW_VERSION, NEW_VERSION)"
 )]
-struct Check {
-    source_fk: i64,
-    new_version: Option<i64>,
+pub struct Check {
+    pub source_fk: i64,
+    pub new_version: Option<i64>,
 }
 
 /// The stalest `limit` active roots in the `prefixes` namespaces: never-checked
@@ -79,17 +81,6 @@ pub fn stale_candidates(
         limit: limit.clamp(1, MAX_VERSION_CHECK_BATCH),
     }
     .rows(conn)
-}
-
-/// Record one check: bump LAST_CHECKED_AT; set NEW_VERSION when a discovery was
-/// made, otherwise keep any still-unacknowledged flag from an earlier pass.
-pub fn record_check(conn: &Connection, source_fk: i64, new_version: Option<i64>) -> Result<()> {
-    Check {
-        source_fk,
-        new_version,
-    }
-    .execute(conn)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -216,12 +207,17 @@ mod tests {
         seed_root(&conn, "arxiv:fresh-b", &[1]);
 
         // datetime('now') has second resolution, so pin the timestamps explicitly
-        // rather than relying on two record_check calls landing apart.
+        // rather than relying on two Check inserts landing apart.
         for (fk, at) in [
             (recent, "2026-01-02 00:00:00"),
             (old, "2026-01-01 00:00:00"),
         ] {
-            record_check(&conn, fk, None).unwrap();
+            Check {
+                source_fk: fk,
+                new_version: None,
+            }
+            .execute(&conn)
+            .unwrap();
             conn.execute(
                 "UPDATE VERSION_CHECK SET LAST_CHECKED_AT = ?2 WHERE SOURCE_FK = ?1",
                 params![fk, at],
@@ -272,13 +268,23 @@ mod tests {
         storage::init_db(&conn).unwrap();
         let fk = seed_root(&conn, "arxiv:2401.00001", &[1, 2]);
 
-        record_check(&conn, fk, None).unwrap();
+        Check {
+            source_fk: fk,
+            new_version: None,
+        }
+        .execute(&conn)
+        .unwrap();
         let flag: Option<i64> = conn
             .query_row("SELECT NEW_VERSION FROM VERSION_CHECK", [], |r| r.get(0))
             .unwrap();
         assert_eq!(flag, None);
 
-        record_check(&conn, fk, Some(2)).unwrap();
+        Check {
+            source_fk: fk,
+            new_version: Some(2),
+        }
+        .execute(&conn)
+        .unwrap();
         conn.execute(
             "UPDATE VERSION_CHECK SET LAST_CHECKED_AT = '2026-01-01 00:00:00'",
             [],
@@ -286,7 +292,12 @@ mod tests {
         .unwrap();
 
         // A later no-discovery pass keeps the un-acked 2 and still bumps the clock.
-        record_check(&conn, fk, None).unwrap();
+        Check {
+            source_fk: fk,
+            new_version: None,
+        }
+        .execute(&conn)
+        .unwrap();
         let (flag, checked): (Option<i64>, String) = conn
             .query_row(
                 "SELECT NEW_VERSION, LAST_CHECKED_AT FROM VERSION_CHECK",
@@ -324,7 +335,12 @@ mod tests {
             (deleted, 2, "2026-01-04 00:00:00"),
             (uncaptured, 2, "2026-01-05 00:00:00"), // flagged, no PAPER row at v2
         ] {
-            record_check(&conn, fk, Some(v)).unwrap();
+            Check {
+                source_fk: fk,
+                new_version: Some(v),
+            }
+            .execute(&conn)
+            .unwrap();
             conn.execute(
                 "UPDATE VERSION_CHECK SET LAST_CHECKED_AT = ?2 WHERE SOURCE_FK = ?1",
                 params![fk, at],
@@ -359,10 +375,20 @@ mod tests {
         let fk = seed_root(&conn, "arxiv:2401.00001", &[1, 2]);
 
         assert!(!ack(&conn, fk).unwrap(), "no VERSION_CHECK row yet");
-        record_check(&conn, fk, None).unwrap();
+        Check {
+            source_fk: fk,
+            new_version: None,
+        }
+        .execute(&conn)
+        .unwrap();
         assert!(!ack(&conn, fk).unwrap(), "row exists but nothing flagged");
 
-        record_check(&conn, fk, Some(2)).unwrap();
+        Check {
+            source_fk: fk,
+            new_version: Some(2),
+        }
+        .execute(&conn)
+        .unwrap();
         assert!(ack(&conn, fk).unwrap());
         assert!(!ack(&conn, fk).unwrap(), "second ack is a no-op");
         assert!(VersionNew {}.rows(&conn).unwrap().is_empty());
@@ -377,7 +403,12 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         let fk = seed_root(&conn, "arxiv:2401.00001", &[1, 2]);
-        record_check(&conn, fk, Some(2)).unwrap();
+        Check {
+            source_fk: fk,
+            new_version: Some(2),
+        }
+        .execute(&conn)
+        .unwrap();
 
         conn.execute("DELETE FROM PAPER_ROOTS WHERE SOURCE_FK = ?1", [fk])
             .unwrap();

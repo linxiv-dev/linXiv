@@ -109,7 +109,13 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // The `PaperSort` orderings. Live here (not TABLE_DDL, which runs before the
     // column-adding migrations); guarded on PUBLISHED existing: skipping
     // speed-only indexes on a stripped legacy DB is the harmless branch.
-    if has_column(conn, "PAPER_META", "PUBLISHED")? {
+    if (Column {
+        table: "PAPER_META",
+        col: "PUBLISHED",
+    })
+    .scalar::<String>(conn)?
+    .is_some()
+    {
         conn.execute_batch(sql!("18_paper_sort_indexes"))?;
     }
     conn.execute_batch(sql!("19_link_table_indexes"))?;
@@ -143,24 +149,12 @@ struct Column<'a> {
     col: &'a str,
 }
 
-fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
-    Ok(Column { table, col }.scalar::<String>(conn)?.is_some())
-}
-
 /// Run `sql`, which adds `table.col`, unless the column is there.
 fn add_column(conn: &Connection, table: &str, col: &str, sql: &str) -> Result<()> {
-    if !has_column(conn, table, col)? {
+    if (Column { table, col }).scalar::<String>(conn)?.is_none() {
         conn.execute_batch(sql)?;
     }
     Ok(())
-}
-
-fn index_exists(conn: &Connection, name: &str) -> Result<bool> {
-    let index = Definition {
-        kind: "index",
-        name,
-    };
-    Ok(index.row(conn)?.is_some())
 }
 
 /// A foreign key of `table` from `col` to `to`, in any case.
@@ -240,7 +234,13 @@ struct DoublePaperTags;
 /// remap the bridge tables, then enforce `UNIQUE (TAG COLLATE NOCASE)`.
 /// Deleted loser TAG rows are quarantined in INTEGRITY_QUARANTINE first.
 fn tag_label_unique_index(conn: &Connection) -> Result<()> {
-    if index_exists(conn, "idx_tag_label_unique")? {
+    if (Definition {
+        kind: "index",
+        name: "idx_tag_label_unique",
+    })
+    .row(conn)?
+    .is_some()
+    {
         return Ok(());
     }
     // fetchall first; the remap loop issues writes that would invalidate a live cursor.
@@ -291,7 +291,13 @@ fn tag_label_unique_index(conn: &Connection) -> Result<()> {
 struct DoubleProjectTags;
 
 fn project_to_tag_unique_index(conn: &Connection) -> Result<()> {
-    if index_exists(conn, "idx_project_to_tag_unique")? {
+    if (Definition {
+        kind: "index",
+        name: "idx_project_to_tag_unique",
+    })
+    .row(conn)?
+    .is_some()
+    {
         return Ok(());
     }
     DoubleProjectTags.execute(conn)?;
@@ -319,7 +325,14 @@ pub fn dedup_project_to_paper(conn: &Connection) -> Result<()> {
         kind: "table",
         name: "PROJECT_TO_PAPER",
     };
-    if table.row(conn)?.is_none() || index_exists(conn, "idx_project_to_paper_unique")? {
+    if table.row(conn)?.is_none()
+        || (Definition {
+            kind: "index",
+            name: "idx_project_to_paper_unique",
+        })
+        .row(conn)?
+        .is_some()
+    {
         return Ok(());
     }
     DoubleMembers.execute(conn)?;
@@ -444,7 +457,13 @@ struct DoubleAuthors;
 /// the index: once it exists no duplicate can form, so the DELETE sweep only
 /// ever runs once per install.
 fn paper_to_author_unique(conn: &Connection) -> Result<()> {
-    if !index_exists(conn, "idx_paper_to_author_unique")? {
+    if (Definition {
+        kind: "index",
+        name: "idx_paper_to_author_unique",
+    })
+    .row(conn)?
+    .is_none()
+    {
         DoubleAuthors.execute(conn)?;
         conn.execute_batch(sql!("21_paper_to_author_unique"))?;
     }
@@ -536,19 +555,45 @@ mod tests {
         // VERSION_CHECK); the second must see every guard trip and be a silent no-op.
         run_migrations(&conn).unwrap();
         run_migrations(&conn).unwrap();
-        assert!(has_column(&conn, "PROJECT", "IS_READING_LIST").unwrap());
-        assert!(has_column(&conn, "PROJECT", "SHARE_ID").unwrap());
-        assert!(has_column(&conn, "NOTE", "NOTE_UUID").unwrap());
-        assert!(has_column(&conn, "ANNOTATION", "ANNOTATION_UUID").unwrap());
-        assert!(index_exists(&conn, "idx_note_uuid_unique").unwrap());
-        assert!(index_exists(&conn, "idx_annotation_uuid_unique").unwrap());
-        assert!(index_exists(&conn, "idx_project_share_id_unique").unwrap());
+        for (table, col) in [
+            ("PROJECT", "IS_READING_LIST"),
+            ("PROJECT", "SHARE_ID"),
+            ("NOTE", "NOTE_UUID"),
+            ("ANNOTATION", "ANNOTATION_UUID"),
+        ] {
+            assert!(
+                Column { table, col }
+                    .scalar::<String>(&conn)
+                    .unwrap()
+                    .is_some(),
+                "{table}.{col}"
+            );
+        }
+        for name in [
+            "idx_note_uuid_unique",
+            "idx_annotation_uuid_unique",
+            "idx_project_share_id_unique",
+        ] {
+            let index = Definition {
+                kind: "index",
+                name,
+            };
+            assert!(index.row(&conn).unwrap().is_some(), "{name}");
+        }
         assert!(
             has_foreign_key(&conn, "PAPER_TO_READING", "PROJECT_FK", "PROJECT_TO_PAPER").unwrap()
         );
-        assert!(index_exists(&conn, "idx_tag_label_unique").unwrap());
-        assert!(index_exists(&conn, "idx_project_to_paper_unique").unwrap());
-        assert!(index_exists(&conn, "idx_author_full_name").unwrap());
+        for name in [
+            "idx_tag_label_unique",
+            "idx_project_to_paper_unique",
+            "idx_author_full_name",
+        ] {
+            let index = Definition {
+                kind: "index",
+                name,
+            };
+            assert!(index.row(&conn).unwrap().is_some(), "{name}");
+        }
         // The ANNOTATION table is created by the migration, not TABLE_DDL.
         let annotation_tables: i64 = conn
             .query_row(
@@ -558,8 +603,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(annotation_tables, 1);
-        assert!(index_exists(&conn, "idx_annotation_source_fk").unwrap());
-        assert!(index_exists(&conn, "idx_annotation_project_fk").unwrap());
+        for name in ["idx_annotation_source_fk", "idx_annotation_project_fk"] {
+            let index = Definition {
+                kind: "index",
+                name,
+            };
+            assert!(index.row(&conn).unwrap().is_some(), "{name}");
+        }
         let version_check_tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='VERSION_CHECK'",
@@ -586,7 +636,13 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 1, "{table} must exist after run_migrations");
         }
-        assert!(index_exists(&conn, "IDX_RSS_PAPER_SOURCE_FK").unwrap());
+        assert!(Definition {
+            kind: "index",
+            name: "IDX_RSS_PAPER_SOURCE_FK"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_some());
         for idx in [
             "idx_paper_to_author_paper_id",
             "idx_paper_to_author_author_fk",
@@ -598,11 +654,27 @@ mod tests {
             "idx_note_project_fk",
             "idx_note_paper_id_fk",
         ] {
-            assert!(index_exists(&conn, idx).unwrap(), "{idx} must exist");
+            let index = Definition {
+                kind: "index",
+                name: idx,
+            };
+            assert!(index.row(&conn).unwrap().is_some(), "{idx} must exist");
         }
-        assert!(index_exists(&conn, "idx_paper_source_fk_version").unwrap());
+        assert!(Definition {
+            kind: "index",
+            name: "idx_paper_source_fk_version"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_some());
         // The composite replaced 18's single-column index; it must be gone.
-        assert!(!index_exists(&conn, "idx_paper_source_fk").unwrap());
+        assert!(Definition {
+            kind: "index",
+            name: "idx_paper_source_fk"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_none());
         schema::apply_views(&conn).unwrap();
     }
 
@@ -747,7 +819,13 @@ mod tests {
             .unwrap();
         crate::storage::init_db(&legacy).unwrap();
 
-        assert!(has_column(&legacy, "PROJECT", "IS_READING_LIST").unwrap());
+        assert!(Column {
+            table: "PROJECT",
+            col: "IS_READING_LIST"
+        }
+        .scalar::<String>(&legacy)
+        .unwrap()
+        .is_some());
         assert!(has_foreign_key(
             &legacy,
             "PAPER_TO_READING",
@@ -845,12 +923,30 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(has_column(&conn, "PROJECT", "SHARE_ID").unwrap());
-        assert!(has_column(&conn, "NOTE", "NOTE_UUID").unwrap());
-        assert!(has_column(&conn, "ANNOTATION", "ANNOTATION_UUID").unwrap());
-        assert!(index_exists(&conn, "idx_project_share_id_unique").unwrap());
-        assert!(index_exists(&conn, "idx_note_uuid_unique").unwrap());
-        assert!(index_exists(&conn, "idx_annotation_uuid_unique").unwrap());
+        for (table, col) in [
+            ("PROJECT", "SHARE_ID"),
+            ("NOTE", "NOTE_UUID"),
+            ("ANNOTATION", "ANNOTATION_UUID"),
+        ] {
+            assert!(
+                Column { table, col }
+                    .scalar::<String>(&conn)
+                    .unwrap()
+                    .is_some(),
+                "{table}.{col}"
+            );
+        }
+        for name in [
+            "idx_project_share_id_unique",
+            "idx_note_uuid_unique",
+            "idx_annotation_uuid_unique",
+        ] {
+            let index = Definition {
+                kind: "index",
+                name,
+            };
+            assert!(index.row(&conn).unwrap().is_some(), "{name}");
+        }
 
         for (table, col) in [("NOTE", "NOTE_UUID"), ("ANNOTATION", "ANNOTATION_UUID")] {
             let uuids: Vec<Option<String>> = conn
@@ -896,7 +992,13 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(index_exists(&conn, "idx_project_to_paper_unique").unwrap());
+        assert!(Definition {
+            kind: "index",
+            name: "idx_project_to_paper_unique"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_some());
         // The duplicate collapsed onto the lowest FK; the distinct row survived.
         let rows: Vec<i64> = conn
             .prepare("SELECT PROJECT_TO_PAPER_FK FROM PROJECT_TO_PAPER ORDER BY 1")
@@ -1148,8 +1250,15 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(has_column(&conn, "PAPER_ROOTS", "STATUS").unwrap());
-        assert!(has_column(&conn, "PAPER_ROOTS", "DELETED_AT").unwrap());
+        for (table, col) in [("PAPER_ROOTS", "STATUS"), ("PAPER_ROOTS", "DELETED_AT")] {
+            assert!(
+                Column { table, col }
+                    .scalar::<String>(&conn)
+                    .unwrap()
+                    .is_some(),
+                "{table}.{col}"
+            );
+        }
         let (status, deleted_at): (String, Option<String>) = conn
             .query_row(
                 "SELECT STATUS, DELETED_AT FROM PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:1'",
@@ -1181,7 +1290,13 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(has_column(&conn, "PAPER_META", "PROVIDER").unwrap());
+        assert!(Column {
+            table: "PAPER_META",
+            col: "PROVIDER"
+        }
+        .scalar::<String>(&conn)
+        .unwrap()
+        .is_some());
         let provider: String = conn
             .query_row(
                 "SELECT PROVIDER FROM PAPER_META WHERE PAPER_ID = 1",
@@ -1218,7 +1333,13 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(has_column(&conn, "PROJECT", "IS_READING_LIST").unwrap());
+        assert!(Column {
+            table: "PROJECT",
+            col: "IS_READING_LIST"
+        }
+        .scalar::<String>(&conn)
+        .unwrap()
+        .is_some());
         let is_reading_list: i64 = conn
             .query_row(
                 "SELECT IS_READING_LIST FROM PROJECT WHERE PROJECT_FK = 1",
@@ -1252,7 +1373,13 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(has_column(&conn, "SEARCH_STATE", "SORT_JSON").unwrap());
+        assert!(Column {
+            table: "SEARCH_STATE",
+            col: "SORT_JSON"
+        }
+        .scalar::<String>(&conn)
+        .unwrap()
+        .is_some());
         let (source, sort_json): (String, Option<String>) = conn
             .query_row(
                 "SELECT SOURCE, SORT_JSON FROM SEARCH_STATE WHERE ID = 1",
@@ -1305,7 +1432,13 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(index_exists(&conn, "idx_tag_label_unique").unwrap());
+        assert!(Definition {
+            kind: "index",
+            name: "idx_tag_label_unique"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_some());
 
         let tags: Vec<(i64, String)> = conn
             .prepare("SELECT TAG_FK, TAG FROM TAG ORDER BY TAG_FK")
@@ -1378,7 +1511,13 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(index_exists(&conn, "idx_project_to_tag_unique").unwrap());
+        assert!(Definition {
+            kind: "index",
+            name: "idx_project_to_tag_unique"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_some());
         let rows: Vec<i64> = conn
             .prepare("SELECT PROJECT_TO_TAG_FK FROM PROJECT_TO_TAG ORDER BY 1")
             .unwrap()
@@ -1411,7 +1550,13 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        assert!(index_exists(&conn, "idx_author_full_name").unwrap());
+        assert!(Definition {
+            kind: "index",
+            name: "idx_author_full_name"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_some());
         // `COLLATE NOCASE` in the plan query below makes the comparison
         // case-insensitive regardless of the index's collation (or with no index
         // at all), so it proves nothing about this index. Assert the stored DDL
@@ -1487,7 +1632,13 @@ mod tests {
         assert!(
             has_foreign_key(&conn, "PAPER_TO_READING", "PROJECT_FK", "PROJECT_TO_PAPER").unwrap()
         );
-        assert!(index_exists(&conn, "idx_paper_to_reading_source_fk").unwrap());
+        assert!(Definition {
+            kind: "index",
+            name: "idx_paper_to_reading_source_fk"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_some());
 
         let rows: Vec<(i64, i64, String, String)> = conn
             .prepare(
@@ -1869,9 +2020,19 @@ mod tests {
         }
 
         // New columns the Rust port added via ALTER TABLE.
-        assert!(has_column(&conn, "PROJECT", "IS_READING_LIST").unwrap());
-        assert!(has_column(&conn, "PROJECT", "SHARE_ID").unwrap());
-        assert!(has_column(&conn, "NOTE", "NOTE_UUID").unwrap());
+        for (table, col) in [
+            ("PROJECT", "IS_READING_LIST"),
+            ("PROJECT", "SHARE_ID"),
+            ("NOTE", "NOTE_UUID"),
+        ] {
+            assert!(
+                Column { table, col }
+                    .scalar::<String>(&conn)
+                    .unwrap()
+                    .is_some(),
+                "{table}.{col}"
+            );
+        }
 
         // Same invariant as `fresh_install_matches_upgraded_via_migration`, now
         // against the real historical shape instead of a hand-built one: PROJECT

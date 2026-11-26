@@ -23,11 +23,10 @@ use std::collections::HashSet;
 use std::path::Path;
 
 pub use store::{
-    add_paper_tags, ensure_paper_root, get_paper_root,
-    get_papers_by_source_fks as get_by_source_fks, get_source_id, mark_pdf_saved,
-    remove_paper_tags, repair_paper as repair_paper_unvalidated, save_paper_metadata, set_has_pdf,
-    set_pdf_path, DeletedIds, DeletedPaperDetails, DoiVersionCandidate, FksOfIds, PaperSort,
-    PaperVersionMeta, PapersTagged, StoredText,
+    add_paper_tags, ensure_paper_root, mark_pdf_saved, remove_paper_tags,
+    repair_paper as repair_paper_unvalidated, save_paper_metadata, set_pdf_path, DeletedIds,
+    DeletedPaperDetails, DoiVersionCandidate, FksOfIds, HasPdf, PaperSort, PaperVersionMeta,
+    PapersOfRoots, PapersTagged, RootByFk, RootById, StoredText,
 };
 
 // ── lookup query objects ─────────────────────────────────────────────────────
@@ -84,7 +83,11 @@ pub fn pdf_on_disk_name(source_id: &str, version: i64) -> String {
 pub fn get(conn: &Connection, paper: &PaperRef) -> Result<Option<PaperDetails>> {
     match paper {
         PaperRef::Id(pid) => store::PaperById { paper_id: *pid }.row(conn),
-        PaperRef::SourceFk(sfk) => Ok(store::get_papers_by_source_fks(conn, &[*sfk])?.pop()),
+        PaperRef::SourceFk(sfk) => Ok(store::PapersOfRoots {
+            source_fks: &[*sfk],
+        }
+        .rows(conn)?
+        .pop()),
         PaperRef::Source { source_id, version } => {
             store::get_paper(conn, &canonical_source_id(conn, source_id), *version)
         }
@@ -222,7 +225,7 @@ fn dedup_nonblank(items: &[String]) -> Vec<String> {
 pub(crate) fn resolve_source_id(conn: &Connection, paper: &PaperRef) -> Result<Option<String>> {
     match paper {
         PaperRef::Source { source_id, .. } => Ok(Some(canonical_source_id(conn, source_id))),
-        PaperRef::SourceFk(sfk) => store::get_source_id(conn, *sfk),
+        PaperRef::SourceFk(sfk) => store::RootByFk { source_fk: *sfk }.scalar::<String>(conn),
         PaperRef::Id(pid) => {
             Ok((store::PaperById { paper_id: *pid }.row(conn)?).map(|p| p.source_id))
         }
@@ -243,7 +246,10 @@ pub fn restore(conn: &mut Connection, paper: &PaperRef) -> Result<(Option<String
     let Some(source_id) = resolve_source_id(conn, paper)? else {
         return Ok((None, Vec::new()));
     };
-    let root = store::get_paper_root(conn, &source_id)?;
+    let root = store::RootById {
+        source_id: &source_id,
+    }
+    .row(conn)?;
     let pdf_path = store::restore_paper(conn, &source_id)?;
     let project_fks = match root {
         Some(r) => proj_store::get_paper_project_fks(conn, r.source_fk)?,
@@ -358,7 +364,8 @@ pub fn canonical_source_id(conn: &Connection, raw: &str) -> String {
 /// [`ensure_paper_root`]. `PaperNotFound` (404) when absent, worded identically.
 pub fn resolve_source_fk(conn: &Connection, source_id: &str) -> Result<i64> {
     let sid = canonical_source_id(conn, source_id);
-    store::get_paper_root(conn, &sid)?
+    store::RootById { source_id: &sid }
+        .row(conn)?
         .map(|root| root.source_fk)
         .ok_or(CoreError::PaperNotFound(sid))
 }
@@ -403,7 +410,12 @@ pub fn delete_saved_pdfs(conn: &Connection, pdf_dir: &Path, source_id: &str) -> 
             }
         }
         // Clear the flag/path before the next iteration may refuse.
-        set_has_pdf(conn, source_id, ver.version, false)?;
+        HasPdf {
+            source_id,
+            version: ver.version,
+            has_pdf: false,
+        }
+        .execute(conn)?;
         if path.is_some() {
             set_pdf_path(conn, source_id, "", Some(ver.version))?;
         }
@@ -604,11 +616,6 @@ pub struct FullTextPending {
     pub candidates: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
-pub struct SavedSourceIds {
-    pub saved_source_ids: Vec<String>,
-}
-
 /// Delete-paper receipt — `DELETE /api/papers/{id}` and MCP `delete_paper`.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedPaperReceipt {
@@ -668,7 +675,12 @@ mod tests {
         let mut conn = db();
         let err = resolve_source_fk(&conn, "arxiv:404").unwrap_err();
         assert_eq!(err.http_status(), 404);
-        assert!(store::get_paper_root(&conn, "arxiv:404").unwrap().is_none());
+        assert!(store::RootById {
+            source_id: "arxiv:404"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_none());
 
         let fk = ensure_paper_root(&mut conn, "arxiv:1").unwrap();
         // The id is trimmed before lookup, like the route's ensure call site.
@@ -705,7 +717,11 @@ mod tests {
         assert_eq!(canonical_source_id(&conn, "nope"), "nope");
         // and the lookup seam sees the same resolution
         assert_eq!(resolve_source_fk(&conn, "10.1000/beta").unwrap(), {
-            let root = store::get_paper_root(&conn, "doi:10.1000/beta").unwrap();
+            let root = store::RootById {
+                source_id: "doi:10.1000/beta",
+            }
+            .row(&conn)
+            .unwrap();
             root.unwrap().source_fk
         });
     }
@@ -861,13 +877,24 @@ mod tests {
         let fk_b = ensure_paper_root(&mut conn, "arxiv:B").unwrap();
 
         // Empty input -> empty output (an empty project exports no papers).
-        assert!(get_by_source_fks(&conn, &[]).unwrap().is_empty());
+        assert!(PapersOfRoots { source_fks: &[] }
+            .rows(&conn)
+            .unwrap()
+            .is_empty());
         // One fk -> that root's latest version only.
-        let r = get_by_source_fks(&conn, &[fk_a]).unwrap();
+        let r = PapersOfRoots {
+            source_fks: &[fk_a],
+        }
+        .rows(&conn)
+        .unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].source_id.as_str(), r[0].version), ("arxiv:A", 2));
         // Unknown fks are dropped; result matches the list_papers default order.
-        let r = get_by_source_fks(&conn, &[fk_b, fk_a, 999_999]).unwrap();
+        let r = PapersOfRoots {
+            source_fks: &[fk_b, fk_a, 999_999],
+        }
+        .rows(&conn)
+        .unwrap();
         let expected: Vec<i64> = PaperList::default()
             .rows(&conn)
             .unwrap()
@@ -1088,7 +1115,13 @@ mod tests {
         let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:p", 1, "cs.LG", &[]), None).unwrap();
 
-        set_has_pdf(&conn, "arxiv:p", 1, true).unwrap();
+        HasPdf {
+            source_id: "arxiv:p",
+            version: 1,
+            has_pdf: true,
+        }
+        .execute(&conn)
+        .unwrap();
         assert!(
             get(
                 &conn,
@@ -1352,10 +1385,16 @@ mod tests {
         save_paper_metadata(&mut conn, &meta("arxiv:v", 1, "cs.LG", &[]), None).unwrap();
         let fk = ensure_paper_root(&mut conn, "arxiv:v").unwrap();
         assert_eq!(
-            get_source_id(&conn, fk).unwrap().as_deref(),
+            RootByFk { source_fk: fk }
+                .scalar::<String>(&conn)
+                .unwrap()
+                .as_deref(),
             Some("arxiv:v")
         );
-        assert!(get_source_id(&conn, 9_999).unwrap().is_none());
+        assert!(RootByFk { source_fk: 9_999 }
+            .scalar::<String>(&conn)
+            .unwrap()
+            .is_none());
     }
 
     // A note-only hit that FTS tokenization misses (substring) must still come back.

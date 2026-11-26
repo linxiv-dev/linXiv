@@ -22,8 +22,8 @@ pub struct Projects {
 #[derive(Select)]
 #[table("project_lists")]
 #[row(ProjectDetails)]
-struct ProjectById {
-    project_fk: i64,
+pub struct ProjectById {
+    pub project_fk: i64,
 }
 
 #[derive(Select)]
@@ -325,7 +325,10 @@ mod tests {
         storage::init_db(&conn).unwrap();
         seed(&conn);
 
-        let p = get_project(&conn, 1).unwrap().expect("project exists");
+        let p = ProjectById { project_fk: 1 }
+            .row(&conn)
+            .unwrap()
+            .expect("project exists");
         assert_eq!(p.id, 1);
         assert_eq!(p.name, "My Proj");
         assert_eq!(p.description, "desc");
@@ -336,7 +339,10 @@ mod tests {
         // sfk 11 dropped (deleted root); ordered by PROJECT_TO_PAPER_FK: 100->12, 102->10
         assert_eq!(p.source_fks, vec![12, 10]);
 
-        assert!(get_project(&conn, 999).unwrap().is_none());
+        assert!(ProjectById { project_fk: 999 }
+            .row(&conn)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -372,7 +378,7 @@ mod tests {
 
         // insert → re-read confirms the row landed.
         let id = insert_project(&conn, "P", Some(0x00ff00));
-        let p = get_project(&conn, id).unwrap().unwrap();
+        let p = ProjectById { project_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(p.name, "P");
         assert_eq!(p.color, Some(0x00ff00));
         assert_eq!(p.status, Status::Active);
@@ -383,7 +389,11 @@ mod tests {
 
         add_papers(&conn, id, &[10, 11]).unwrap();
         assert_eq!(
-            get_project(&conn, id).unwrap().unwrap().source_fks,
+            ProjectById { project_fk: id }
+                .row(&conn)
+                .unwrap()
+                .unwrap()
+                .source_fks,
             vec![10, 11]
         );
         RemovedMembers {
@@ -393,13 +403,17 @@ mod tests {
         .execute(&conn)
         .unwrap();
         assert_eq!(
-            get_project(&conn, id).unwrap().unwrap().source_fks,
+            ProjectById { project_fk: id }
+                .row(&conn)
+                .unwrap()
+                .unwrap()
+                .source_fks,
             vec![10]
         );
 
         // fields-only update must NOT touch membership.
         assert!(update_project(&conn, id, "P2", Status::Archived));
-        let p = get_project(&conn, id).unwrap().unwrap();
+        let p = ProjectById { project_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(p.name, "P2");
         assert_eq!(p.status, Status::Archived);
         assert_eq!(
@@ -430,7 +444,7 @@ mod tests {
         assert_eq!(get_paper_project_fks(&conn, 10).unwrap(), vec![id]);
 
         hard_delete_project(&mut conn, id).unwrap();
-        assert!(get_project(&conn, id).unwrap().is_none());
+        assert!(ProjectById { project_fk: id }.row(&conn).unwrap().is_none());
         assert!(get_paper_project_fks(&conn, 10).unwrap().is_empty());
         let note_proj: Option<i64> = conn
             .query_row(
@@ -578,7 +592,7 @@ mod tests {
         assert_eq!(result2, Some("first_id".to_string()));
 
         // Verify the project has the first candidate.
-        let p = get_project(&conn, id).unwrap().unwrap();
+        let p = ProjectById { project_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(p.share_id, Some("first_id".to_string()));
     }
 }

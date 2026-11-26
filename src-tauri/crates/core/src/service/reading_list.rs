@@ -12,6 +12,7 @@ use serde::Deserialize;
 use ts_rs::TS;
 
 use crate::error::Result;
+use crate::models::named;
 use crate::op::{register_op, Op};
 use crate::storage::queries::reading_list as q;
 pub use crate::storage::queries::reading_list::ReadingStatus;
@@ -67,7 +68,7 @@ pub struct ReadingStatusList {}
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(PUT "/api/reading-status/{source_id}", noun = reading_status, verb = set, run = Ok(ReadingStatusReceipt {
          ok: true,
-         applied: set_for_paper(conn, &p.source_id, p.status.parse()?)?,
+         applied: set_for_paper(conn, &p.source_id, named(&p.status, format!("reading status {:?}", p.status))?)?,
      }),
      remote = Write)]
 pub struct ReadingStatusSet {

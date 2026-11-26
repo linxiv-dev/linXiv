@@ -11,14 +11,12 @@ mod write;
 
 pub use fts::{set_full_text, HasFullText, StoredText};
 pub use merge::{merge_paper_roots, merge_plan, MergeStats, VersionAction};
-pub use pdf::{
-    mark_pdf_saved, pdf_path_for_source, pdf_path_for_version, set_has_pdf, set_pdf_path,
-};
+pub use pdf::{mark_pdf_saved, pdf_path_for_source, pdf_path_for_version, set_pdf_path, HasPdf};
 pub use read::{
-    get_paper, get_papers_by_source_fks, DoiVersionCandidate, PaperById, PaperSort,
-    PaperVersionMeta, PapersTagged,
+    get_paper, DoiVersionCandidate, PaperById, PaperSort, PaperVersionMeta, PapersOfRoots,
+    PapersTagged,
 };
-pub use roots::{ensure_paper_root, get_paper_root, get_source_id, FksOfIds};
+pub use roots::{ensure_paper_root, FksOfIds, RootByFk, RootById};
 pub use trash::{
     hard_delete_paper, is_paper_deleted, restore_paper, soft_delete_paper, DeletedIds,
     DeletedPaperDetails, DeletedPapers,

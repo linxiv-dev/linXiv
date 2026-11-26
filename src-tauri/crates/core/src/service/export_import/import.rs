@@ -109,7 +109,11 @@ fn commit_body(
     let mut resolved: HashMap<String, i64> = HashMap::new();
     for pe in &manifest.papers {
         let source_id = pe.source_id.clone();
-        let source_fk = match paper::get_paper_root(conn, &source_id)? {
+        let source_fk = match (paper::RootById {
+            source_id: &source_id,
+        })
+        .row(conn)?
+        {
             Some(root) => {
                 if root.status == Status::Deleted {
                     paper::restore(conn, &paper::PaperRef::source(source_id.clone()))?;

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::Args;
-use junc_opt::Select;
+use junc_opt::{FromRow, Select};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -19,7 +19,7 @@ use crate::service::db_admin::Db;
 use crate::service::paper::{
     self, DeletedPaperReceipt, DoiCandidates, DoiVersionCandidate, FullTextPending,
     FullTextReceipt, GivenId, PaperRef, PaperSort, PaperVersionMeta, PaperVersionsResponse,
-    RepairFields, SavedSourceIds,
+    RepairFields,
 };
 use crate::service::paper_merge::{self};
 use crate::service::pdf_ops::check_version;
@@ -65,7 +65,13 @@ impl PaperKey {
         }
         let fk = raw.parse::<i64>().ok();
         match fk {
-            Some(fk) if paper::get_source_id(conn, fk)?.is_some() => Ok(fk),
+            Some(fk)
+                if paper::RootByFk { source_fk: fk }
+                    .scalar::<String>(conn)?
+                    .is_some() =>
+            {
+                Ok(fk)
+            }
             _ => Err(CoreError::PaperNotFound(raw.to_string())),
         }
     }
@@ -159,13 +165,21 @@ pub struct Category {
     pub category: String,
 }
 
+#[derive(FromRow, Serialize, JsonSchema, TS)]
+#[table("papers")]
+#[serde(transparent)]
+#[schemars(inline, description = "")]
+#[ts(type = "string", rename = "string")]
+pub struct SavedId {
+    pub source_id: String,
+}
+
 /// Which of the given stored ids the library holds active, echoed verbatim.
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/papers/saved", verb = saved, run = Ok(SavedSourceIds {
-         saved_source_ids: p.scalars(conn)?,
-     }), remote = Read)]
+#[op(GET "/api/papers/saved", verb = saved, remote = Read,
+     reply = SavedSourceIds { saved_source_ids })]
 #[table("papers")]
-#[columns("source_id")]
+#[row(SavedId)]
 #[group_by("source_id")]
 pub struct PaperSaved {
     /// Stored ids, e.g. "arxiv:2204.12985"; comma-separated in a query string.
@@ -266,7 +280,9 @@ pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetail
     check_version(p.version)?;
     let missing = || CoreError::PaperNotFound(p.paper.0.clone());
     let source_fk = p.paper.source_fk(conn)?;
-    let source_id = paper::get_source_id(conn, source_fk)?.ok_or_else(missing)?;
+    let source_id = paper::RootByFk { source_fk }
+        .scalar::<String>(conn)?
+        .ok_or_else(missing)?;
     let found = PaperGetVersion {
         source_id,
         ..p.clone()
