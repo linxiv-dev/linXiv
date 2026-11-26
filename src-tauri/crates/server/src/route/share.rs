@@ -145,7 +145,7 @@ impl ShareState {
         if let Some(old) = guard.take() {
             old.shutdown().await?;
         }
-        let fresh = ShareNode::bind_with_dek(&self.share_dir, p2p_dir, dek, relay).await?;
+        let fresh = ShareNode::bind(&self.share_dir, p2p_dir, false, relay, dek).await?;
         if let Some(install) = self.api_installer.lock().unwrap().clone() {
             install(&fresh);
         }
@@ -178,21 +178,23 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
     let Ok(relay) = relay.inspect_err(|e| eprintln!("warning: {e}, sharing disabled")) else {
         return Ok((ShareState::new(share_dir), false));
     };
-    Ok(match ShareNode::bind_with_dek(share_dir.clone(), &p2p_dir, dek, relay).await {
-        Ok(node) => {
-            let state = ShareState::with_node(share_dir, node);
-            if let Some(node) = state.node().await {
-                super::live::spawn_tasks(&node);
+    Ok(
+        match ShareNode::bind(share_dir.clone(), &p2p_dir, false, relay, dek).await {
+            Ok(node) => {
+                let state = ShareState::with_node(share_dir, node);
+                if let Some(node) = state.node().await {
+                    super::live::spawn_tasks(&node);
+                }
+                (state, true)
             }
-            (state, true)
-        }
-        Err(e) => {
-            eprintln!(
-                "warning: share node bind failed, sharing (plain and e2ee) and background sync disabled: {e}"
-            );
-            (ShareState::new(share_dir), false)
-        }
-    })
+            Err(e) => {
+                eprintln!(
+                    "warning: share node bind failed, sharing (plain and e2ee) and background sync disabled: {e}"
+                );
+                (ShareState::new(share_dir), false)
+            }
+        },
+    )
 }
 
 // ── typed envelopes ──────────────────────────────────────────────────────────
