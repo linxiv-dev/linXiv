@@ -529,6 +529,14 @@ pub fn load(share_dir: &Path, share_id: &str) -> Result<SharedProject> {
     autosurgeon::hydrate(&load_doc(share_dir, share_id)?).map_err(crdt)
 }
 
+/// [`load`], with no doc there yet as `None`.
+pub fn load_opt(share_dir: &Path, share_id: &str) -> Result<Option<SharedProject>> {
+    match load(share_dir, share_id) {
+        Err(ShareError::NotFound(_)) => Ok(None),
+        found => found.map(Some),
+    }
+}
+
 // ── history (the per-change "heavyweight" summary) ──────────────────────────
 
 /// One change's metadata: who (actor), when (unix seconds), and its place in
