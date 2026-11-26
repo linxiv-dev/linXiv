@@ -1525,21 +1525,20 @@ pub enum MemberRole {
 impl MemberRole {
     /// The wire role of a keyhive one; a relay has none.
     fn of(role: Role, the_admin: bool) -> Option<Self> {
-        Some(match role {
-            Role::Read => Self::Viewer,
-            Role::Edit => Self::Editor,
-            Role::Admin if the_admin => Self::Admin,
-            Role::Admin => Self::CoAdmin,
-            Role::Relay => return None,
+        let wire: Self = serde_json::to_value(role)
+            .and_then(serde_json::from_value)
+            .ok()?;
+        Some(if the_admin && wire == Self::CoAdmin {
+            Self::Admin
+        } else {
+            wire
         })
     }
 
     fn keyhive(self) -> Role {
-        match self {
-            Self::Viewer => Role::Read,
-            Self::Editor => Role::Edit,
-            Self::Admin | Self::CoAdmin => Role::Admin,
-        }
+        serde_json::to_value(self)
+            .and_then(serde_json::from_value)
+            .expect("every member role is a keyhive role")
     }
 }
 
