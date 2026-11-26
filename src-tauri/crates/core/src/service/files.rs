@@ -11,6 +11,9 @@ use junc_opt::FromRow;
 
 use crate::error::{CoreError, Result};
 
+/// What a PDF's first bytes are.
+pub const PDF_MAGIC: &[u8; 4] = b"%PDF";
+
 /// Writes `path` whole (with its directory): a temp sibling is renamed over it. The
 /// pid and a count keep two writers apart.
 pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -304,7 +307,7 @@ pub fn keep_fetched_pdf(
     let is_pdf = std::fs::File::open(&path)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
         .is_ok()
-        && &magic == b"%PDF";
+        && &magic == PDF_MAGIC;
     let saved = is_pdf
         && crate::service::paper::mark_pdf_saved(conn, source_id, &path.to_string_lossy(), version)
             .is_ok();

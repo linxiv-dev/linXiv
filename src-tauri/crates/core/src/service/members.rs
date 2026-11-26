@@ -34,13 +34,14 @@ impl Role {
 /// One Member List entry: an admitted device (p2p endpoint id) + its role,
 /// plus attribution — an optional display name and the journal actor ids the
 /// operator paired with it in the admin panel.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, TS)]
 pub struct Member {
     pub id: String,
     #[serde(default)]
     #[schemars(!default)]
     pub role: Role,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actors: Vec<String>,

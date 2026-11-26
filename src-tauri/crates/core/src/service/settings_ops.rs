@@ -17,10 +17,6 @@ fn allowed_env_key(key: &str) -> bool {
     sources::mailto_keys().any(|k| k == key) || ENV_SECRET_KEYS.contains(&key)
 }
 
-fn yes() -> bool {
-    true
-}
-
 /// Show all current settings, with the mailto env keys overlaid
 // Differs by design: route and MCP redact secrets to `<KEY>_SET` flags; the CLI
 // (a local operator tool weblx reads keys through) prints them unredacted.
@@ -28,7 +24,7 @@ fn yes() -> bool {
 #[op(GET "/api/settings", noun = settings, verb = get, run = get)]
 pub struct SettingsGet {
     #[arg(skip = false)]
-    #[serde(skip, default = "yes")]
+    #[serde(skip, default = "crate::op::yes")]
     pub redact: bool,
 }
 

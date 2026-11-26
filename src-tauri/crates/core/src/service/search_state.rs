@@ -26,7 +26,8 @@ use crate::storage::query::DbStatement;
 // Noun `search_state`: bare `search` is the source-search alias.
 #[op(GET "/api/search/history", noun = search_state, verb = history, run = {
          up_to(50, "limit must be an integer", p.limit)?;
-         Ok(SearchHistoryResponse { suggestions: suggestions(conn, &p.prefix, p.limit)? })
+         let (prefix, limit) = (p.prefix.trim().to_owned(), p.limit);
+         Ok(SearchHistoryResponse { suggestions: SearchHistory { prefix, limit }.scalars(conn)? })
      }, remote = Read)]
 #[table("SEARCH_HISTORY")]
 #[columns("TERM")]
@@ -159,12 +160,6 @@ pub struct SearchStateResponse {
     pub state: Option<SearchState>,
 }
 
-/// Up to `limit` terms starting with `prefix` (any case), most used first; none for a blank one.
-pub fn suggestions(conn: &Connection, prefix: &str, limit: i64) -> Result<Vec<String>> {
-    let prefix = prefix.trim().to_owned();
-    SearchHistory { prefix, limit }.scalars(conn)
-}
-
 /// What the history reads of a clause.
 #[derive(Deserialize)]
 struct Clause {
@@ -229,8 +224,12 @@ mod tests {
         assert_eq!(st["source"], json!("arxiv"));
         assert_eq!(st["max_results"], json!(25));
         // the blank clause is not a search term
-        assert_eq!(suggestions(&conn, "man", 10).unwrap(), vec!["manifold"]);
-        assert!(suggestions(&conn, "zz", 10).unwrap().is_empty());
+        let terms = |prefix: &str| -> Vec<String> {
+            let (prefix, limit) = (prefix.into(), 10);
+            SearchHistory { prefix, limit }.scalars(&conn).unwrap()
+        };
+        assert_eq!(terms("man"), vec!["manifold"]);
+        assert!(terms("zz").is_empty());
     }
 
     #[test]

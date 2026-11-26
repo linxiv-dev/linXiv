@@ -15,7 +15,6 @@
 
 use chrono::NaiveDate;
 use clap::{ArgAction, Args};
-use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -32,12 +31,9 @@ use crate::{config, sources};
 
 /// Every paper source and what it can do.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/sources", run = list, remote = Read)]
+#[op(GET "/api/sources", remote = Read,
+     run = Ok(sources::all().iter().map(|s| &**s).collect::<Vec<&sources::Source>>()))]
 pub struct SourceList {}
-
-pub fn list(_: &Connection) -> Result<Vec<&'static sources::Source>> {
-    Ok(sources::all().iter().map(|s| &**s).collect())
-}
 
 /// [`SourceFetch`] reply.
 #[derive(Debug, Clone, Serialize, JsonSchema, TS)]
@@ -128,10 +124,6 @@ fn default_sort() -> String {
     "relevance".into()
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Search a source by keyword; read-only (`paper saved` reports library hits).
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/sources/{source}/search", verb = search, run = search, remote = Provider,
@@ -186,7 +178,7 @@ pub struct SourceFetch {
     pub source_id: String,
     /// Save to the library (`--no-save` skips it).
     #[arg(long = "no-save", action = ArgAction::SetFalse)]
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::op::yes")]
     #[ts(optional, as = "Option<bool>")]
     pub save: bool,
 }

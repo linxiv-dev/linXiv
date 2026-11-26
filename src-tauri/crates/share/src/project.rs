@@ -7,6 +7,7 @@ use linxiv_core::share_doc::{
     apply_content, build_project_snapshot, canonical_uuid, key_of, truncate_text, Result,
     ShareError, SharedProject, MAX_SHARED_ITEMS,
 };
+use linxiv_core::storage::query::DbStatement;
 use rusqlite::Connection;
 
 /// Gather a canonical project's subgraph onto the CRDT model; missing project →
@@ -45,7 +46,10 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
         tags: tags.map(|t| truncate_text(t)).collect(),
         now: Default::default(),
     };
-    let project_fk = match project_svc::find_by_share_id(conn, &sp.share_id)? {
+    let sharing = project_svc::LiveSharing {
+        share_id: &sp.share_id,
+    };
+    let project_fk = match sharing.scalar(conn)? {
         Some(fk) => {
             let existing = project_svc::get_required(conn, fk)?;
             // Union so remote tag removals stay local-only (additive rule).
@@ -88,6 +92,15 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
     Ok(project_fk)
 }
 
+/// `union`s each list; each named field a replaced member left blank keeps the old value.
+macro_rules! union_keeping {
+    ($base:ident, $local:ident: $($list:ident($($f:ident),*)),*) => {$(
+        union(&mut $base.$list, &$local.$list, |_new, _old| {
+            $(if blank(&_new.$f) { _new.$f.clone_from(&_old.$f); })*
+        });
+    )*};
+}
+
 /// Union `local` (a SQLite projection) into `base` (a received doc's state) by
 /// CRDT identity key with `local` winning on collisions. `base` members absent from
 /// `local` are kept: reconciling `local` alone would delete them, which for a
@@ -98,20 +111,17 @@ pub fn merge_shared_project(base: &mut SharedProject, local: &SharedProject) {
     base.name = local.name.clone();
     base.description = local.description.clone();
     base.color = local.color;
-    union(&mut base.tags, &local.tags, |_, _| {});
-    union(&mut base.papers, &local.papers, |new, old| {
-        if new.author_orcids.is_empty() {
-            new.author_orcids = old.author_orcids.clone();
-        }
-        new.pdf_blob = new.pdf_blob.take().or(old.pdf_blob.clone());
-    });
-    union(&mut base.notes, &local.notes, |new, old| {
-        new.paper_source_id = new.paper_source_id.take().or(old.paper_source_id.clone());
-        new.created_at = new.created_at.take().or(old.created_at.clone());
-    });
-    union(&mut base.annotations, &local.annotations, |new, old| {
-        new.created_at = new.created_at.take().or(old.created_at.clone());
-    });
+    union_keeping!(base, local: tags(), papers(author_orcids, pdf_blob),
+        notes(paper_source_id, created_at), annotations(created_at));
+}
+
+/// What a projection can leave blank: an empty Option or Vec, nothing else.
+trait Blank: Default + PartialEq {}
+impl<T: PartialEq> Blank for Option<T> {}
+impl<T: PartialEq> Blank for Vec<T> {}
+
+fn blank<T: Blank>(field: &T) -> bool {
+    *field == T::default()
 }
 
 /// `keep` carries over what a replaced member still needs of the old one.
@@ -720,5 +730,78 @@ mod tests {
         .rows(&conn2)
         .unwrap();
         assert!(anns.is_empty());
+    }
+
+    /// Each list: base order kept, a new local member appended or a base-only one
+    /// kept, local wins on a key, and a host field local left blank survives.
+    #[test]
+    fn merge_shared_project_is_exact() {
+        use linxiv_core::share_doc::SharedAnnotation;
+        let paper = |id: &str, pdf: Option<&str>, orcids: &[&str]| SharedPaper {
+            source_id: id.into(),
+            version: 1,
+            published: None,
+            title: String::new(),
+            summary: String::new(),
+            authors: Vec::new(),
+            tags: Vec::new(),
+            pdf_blob: pdf.map(Into::into),
+            author_orcids: orcids.iter().map(|o| Some(o.to_string())).collect(),
+        };
+        let note = |id: &str, src: Option<&str>, at: Option<&str>| SharedNote {
+            uuid: id.into(),
+            paper_source_id: src.map(Into::into),
+            title: String::new(),
+            body: String::new(),
+            created_at: at.map(Into::into),
+            updated_at: None,
+        };
+        let ann = |id: &str, comment: &str, at: Option<&str>| SharedAnnotation {
+            uuid: id.into(),
+            paper_source_id: "p1".into(),
+            anchor: "{}".into(),
+            comment: comment.into(),
+            created_at: at.map(Into::into),
+            updated_at: None,
+        };
+        let mut base = SharedProject {
+            share_id: "s".into(),
+            name: "Host".into(),
+            description: "host d".into(),
+            color: Some(1),
+            tags: vec!["a".into()],
+            papers: vec![paper("p1", Some("t"), &["o1"]), paper("p2", None, &["o2"])],
+            notes: vec![
+                note("n2", None, Some("c2")),
+                note("n1", Some("p1"), Some("c1")),
+            ],
+            annotations: vec![ann("a2", "host", None), ann("a1", "host", Some("c1"))],
+        };
+        let local = SharedProject {
+            share_id: String::new(),
+            name: "Local".into(),
+            description: "local d".into(),
+            color: None,
+            tags: vec!["b".into(), "a".into()],
+            papers: vec![paper("p2", Some("u"), &[]), paper("p1", None, &["o9"])],
+            notes: vec![note("n1", None, Some("c9")), note("n2", Some("p1"), None)],
+            annotations: vec![ann("a1", "local", None)],
+        };
+        merge_shared_project(&mut base, &local);
+        let want = SharedProject {
+            share_id: "s".into(),
+            tags: vec!["a".into(), "b".into()],
+            papers: vec![
+                paper("p1", Some("t"), &["o9"]),
+                paper("p2", Some("u"), &["o2"]),
+            ],
+            notes: vec![
+                note("n2", Some("p1"), Some("c2")),
+                note("n1", Some("p1"), Some("c9")),
+            ],
+            annotations: vec![ann("a2", "host", None), ann("a1", "local", Some("c1"))],
+            ..local
+        };
+        assert_eq!(base, want);
     }
 }

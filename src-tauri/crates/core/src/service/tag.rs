@@ -154,11 +154,7 @@ pub struct PaperTagList {
 
 /// Add tags to a paper.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add, run = {
-         let source_id = paper::canonical_source_id(conn, &p.source_id);
-         let tags = paper::add_paper_tags(conn, &source_id, &clean_tags(&p.tags)?)?;
-         Ok(PaperTags::new(source_id, tags))
-     },
+#[op(POST "/api/papers/{source_id}/tags", noun = tag, verb = add, run = tags_after(conn, &p.source_id, &p.tags, paper::add_paper_tags),
      remote = Write, alias(mcp = add_tags_to_paper))]
 pub struct PaperTagAdd {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
@@ -172,11 +168,7 @@ pub struct PaperTagAdd {
 /// Remove tags from a paper.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/papers/{source_id}/tags", noun = tag, verb = remove,
-     run = {
-         let source_id = paper::canonical_source_id(conn, &p.source_id);
-         let tags = paper::remove_paper_tags(conn, &source_id, &clean_tags(&p.tags)?)?;
-         Ok(PaperTags::new(source_id, tags))
-     }, remote = Write, alias(mcp = remove_tags_from_paper))]
+     run = tags_after(conn, &p.source_id, &p.tags, paper::remove_paper_tags), remote = Write, alias(mcp = remove_tags_from_paper))]
 pub struct PaperTagRemove {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
     #[serde(alias = "paper_id")]
@@ -184,6 +176,18 @@ pub struct PaperTagRemove {
     /// Tag labels.
     #[arg(required = true, num_args = 1..)]
     pub tags: Vec<String>,
+}
+
+/// `change` run on the cleaned `tags` of the paper `source_id` names, and its tags after it.
+fn tags_after(
+    conn: &mut Connection,
+    source_id: &str,
+    tags: &[String],
+    change: fn(&mut Connection, &str, &[String]) -> Result<Vec<String>>,
+) -> Result<PaperTags> {
+    let source_id = paper::canonical_source_id(conn, source_id);
+    let tags = change(conn, &source_id, &clean_tags(tags)?)?;
+    Ok(PaperTags::new(source_id, tags))
 }
 
 /// Trimmed, blanks dropped, case-deduped; nothing left is a validation error.

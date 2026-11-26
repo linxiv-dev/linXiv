@@ -7,9 +7,8 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::models::PaperDetails;
-use crate::service::paper_ops::PaperGetVersion;
 use crate::storage::db::date_from_sql;
-use crate::storage::query::{DbCommand, DbStatement};
+use crate::storage::query::DbStatement;
 
 /// One exact PAPER version by PK. No FULL_TEXT, so the lookup never hauls a
 /// TeX corpus row into memory.
@@ -42,20 +41,32 @@ pub struct PapersTagged<'a> {
     pub label: &'a str,
 }
 
+#[derive(Select)]
+#[table("papers")]
+#[row(PaperDetails)]
+struct PaperAt<'a> {
+    source_id: &'a str,
+    version: i64,
+}
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(PaperDetails)]
+struct LatestPaper<'a> {
+    source_id: &'a str,
+}
+
 /// A specific version, or the latest if `None`. No FULL_TEXT.
 pub fn get_paper(
     conn: &Connection,
     source_id: &str,
     version: Option<i64>,
 ) -> Result<Option<PaperDetails>> {
-    // A version of 0 is treated as unset -> fall through to latest.
-    let version = version.filter(|v| *v != 0);
-    let get = PaperGetVersion {
-        source_id: source_id.into(),
-        version,
-        ..Default::default()
+    let found = match super::given(version) {
+        Some(version) => PaperAt { source_id, version }.row(conn)?,
+        None => LatestPaper { source_id }.row(conn)?,
     };
-    Ok(get.rows(conn)?.into_iter().next())
+    Ok(found)
 }
 
 /// [`PaperList`] sort metric.
@@ -121,6 +132,7 @@ mod tests {
     use super::super::*;
     use super::*;
     use crate::service::paper_ops::{PaperDoiCandidates, PaperList, PaperSaved, SortDir};
+    use crate::storage::query::DbCommand;
     use crate::test_support::get_all_versions;
 
     fn list(

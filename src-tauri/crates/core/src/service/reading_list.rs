@@ -48,7 +48,7 @@ pub struct ReadingStatusReceipt {
 // Trashed lists don't count. A bare column comes from the MAX row (SQLite's
 // documented MIN/MAX behavior), so the latest status wins.
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/reading-status", noun = reading_status, run = Ok(ReadingStatusesResponse {
+#[op(GET "/api/reading-status", run = Ok(ReadingStatusesResponse {
          statuses: p
              .rows(conn)?
              .into_iter()
@@ -66,7 +66,7 @@ pub struct ReadingStatusList {}
 
 /// Set a paper's status in every reading list it is on; "unread" clears.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(PUT "/api/reading-status/{source_id}", noun = reading_status, verb = set, run = Ok(ReadingStatusReceipt {
+#[op(PUT "/api/reading-status/{source_id}", verb = set, run = Ok(ReadingStatusReceipt {
          ok: true,
          applied: set_for_paper(conn, &p.source_id, named(&p.status, format!("reading status {:?}", p.status))?)?,
      }),

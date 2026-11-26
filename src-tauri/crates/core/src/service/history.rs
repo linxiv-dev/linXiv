@@ -270,7 +270,10 @@ fn link_targets(conn: &Connection, d: &mut HistoryDiff) {
         p.source_fk = fks.get(&p.source_id).copied();
     }
     let uuids: Vec<String> = d.notes().map(|n| n.uuid.clone()).collect();
-    let note_ids = note_svc::ids_by_uuid(conn, &uuids).unwrap_or_default();
+    let note_ids = note_svc::IdsOfUuids { uuids: &uuids }
+        .rows(conn)
+        .unwrap_or_default();
+    let note_ids: HashMap<_, _> = note_ids.into_iter().collect();
     for n in d.notes() {
         n.note_id = note_ids.get(&n.uuid).copied();
     }

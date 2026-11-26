@@ -15,7 +15,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::config;
-use crate::error::{CoreError, Result};
+use crate::error::{at_path, CoreError, Result};
 use crate::service::db_admin::Db;
 
 pub use crate::{op_state, register_op};
@@ -612,6 +612,21 @@ pub mod input {
     }
 }
 
+/// serde's default for a field that defaults to 1.
+pub fn one() -> i64 {
+    1
+}
+
+/// The default for a field that defaults to 20.
+pub fn twenty() -> i64 {
+    20
+}
+
+/// serde's default for a field that defaults to true.
+pub fn yes() -> bool {
+    true
+}
+
 /// A list field read from a JSON array or one comma-separated string (a query value).
 pub fn comma_list<'de, D, T>(de: D) -> std::result::Result<Vec<T>, D::Error>
 where
@@ -650,6 +665,8 @@ pub struct FileIn {
     pub file_b64: Option<String>,
 }
 
+const NEITHER: &str = "give path or file_b64";
+
 impl FileIn {
     /// Size in bytes, read before the content (base64 gives an upper bound).
     pub fn size(&self) -> Result<u64> {
@@ -657,8 +674,8 @@ impl FileIn {
             (_, Some(b)) => Ok((b.len() / 4 * 3) as u64),
             (Some(p), None) => std::fs::metadata(p)
                 .map(|m| m.len())
-                .map_err(|e| CoreError::BadRequest(format!("{}: {e}", p.display()))),
-            (None, None) => Err(CoreError::Validation("give path or file_b64".into())),
+                .map_err(at_path(p, CoreError::BadRequest)),
+            (None, None) => Err(CoreError::Validation(NEITHER.into())),
         }
     }
 
@@ -675,10 +692,8 @@ impl FileIn {
             (Some(_), None) if host.remote => Err(CoreError::BadRequest(
                 "a remote caller must send file_b64, not a path".into(),
             )),
-            (Some(p), None) => {
-                std::fs::read(p).map_err(|e| CoreError::BadRequest(format!("{}: {e}", p.display())))
-            }
-            (None, None) => Err(CoreError::Validation("give path or file_b64".into())),
+            (Some(p), None) => std::fs::read(p).map_err(at_path(p, CoreError::BadRequest)),
+            (None, None) => Err(CoreError::Validation(NEITHER.into())),
         }
     }
 }

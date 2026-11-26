@@ -35,18 +35,9 @@ fn pdf_metadata_is_sufficient(raw: &Extracted) -> bool {
 /// one "Last, First" author; true name-parsing needed to fully fix.
 fn split_authors(raw: &str) -> Vec<String> {
     if raw.contains(';') {
-        return raw
-            .split(';')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(String::from)
-            .collect();
+        return crate::models::parts(raw, ';').map(String::from).collect();
     }
-    let parts: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
+    let parts: Vec<&str> = crate::models::parts(raw, ',').collect();
     let mut authors = Vec::with_capacity(parts.len());
     let mut i = 0;
     while i < parts.len() {

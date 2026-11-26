@@ -421,7 +421,7 @@ fn singular(word: &str) -> String {
     if let Some(stem) = word.strip_suffix("ies") {
         return format!("{stem}y");
     }
-    if word.ends_with("ss") {
+    if word.ends_with("ss") || word.ends_with("us") {
         return word.to_string();
     }
     word.strip_suffix('s').unwrap_or(word).to_string()
@@ -455,6 +455,10 @@ mod op_tests {
         assert_eq!(
             derived_noun("/api/tag-labels").as_deref(),
             Some("tag-label")
+        );
+        assert_eq!(
+            derived_noun("/api/reading-status").as_deref(),
+            Some("reading-status")
         );
         assert_eq!(derived_noun("/api/{id}"), None);
         assert_eq!(

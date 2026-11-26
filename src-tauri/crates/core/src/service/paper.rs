@@ -479,6 +479,7 @@ pub(crate) fn full_text_served() -> Vec<(&'static str, &'static str)> {
 
 /// Receipt for one full-text ingest attempt — the wire shape route, CLI and MCP
 /// all emit (`{source_id, version, indexed}` + `chars` or `reason`).
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 // Mirrors skip_serializing_if: the key is absent, not null.
 #[ts(optional_fields)]
@@ -486,9 +487,7 @@ pub struct FullTextReceipt {
     pub source_id: String,
     pub version: i64,
     pub indexed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub chars: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
 }
 

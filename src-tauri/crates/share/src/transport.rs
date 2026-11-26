@@ -105,11 +105,6 @@ pub struct ShareNode {
 }
 
 impl ShareNode {
-    /// Offline/hermetic test node: no relays or discovery, direct addrs only.
-    pub async fn bind_offline(share_dir: impl Into<PathBuf>, p2p_dir: &Path) -> Result<Self> {
-        Self::bind(share_dir, p2p_dir, true, None, None).await
-    }
-
     /// Node serving only `share_dir`; `p2p_dir` holds key files + keyhive state.
     /// `offline` skips relays; `relay` picks a custom one; `Some(dek)` encrypts keys at rest.
     // `_dek` is only read with the beelay stack; the underscore keeps the
@@ -896,7 +891,7 @@ mod tests {
     }
 
     async fn node(dir: &Path) -> ShareNode {
-        ShareNode::bind_offline(dir, &dir.join("p2p"))
+        ShareNode::bind(dir, &dir.join("p2p"), true, None, None)
             .await
             .unwrap()
     }

@@ -54,8 +54,8 @@ struct ShareIdOf {
 #[table("PROJECT")]
 #[columns("PROJECT_FK")]
 #[filter("STATUS != 'deleted'")]
-struct LiveSharing<'a> {
-    share_id: &'a str,
+pub struct LiveSharing<'a> {
+    pub share_id: &'a str,
 }
 
 /// A row for an existing project only.
@@ -176,11 +176,6 @@ pub fn ensure_share_id(
     ShareIdOf { project_fk }.scalar(conn)
 }
 
-/// PROJECT_FK of the live (non-trashed) project claiming this SHARE_ID.
-pub fn find_by_share_id(conn: &Connection, share_id: &str) -> Result<Option<i64>> {
-    LiveSharing { share_id }.scalar(conn)
-}
-
 /// Check if another non-trashed project (not project_fk) has claimed this SHARE_ID
 /// (mirrors idx_project_share_id_unique's WHERE STATUS != 'deleted' predicate).
 pub fn share_id_claimed_by_other(
@@ -202,11 +197,6 @@ pub fn release_share_id(conn: &Connection, share_id: &str) -> Result<usize> {
 pub fn active_paper_count(conn: &Connection, project_fk: i64) -> Result<Option<usize>> {
     let count = ActivePapers { project_fk }.scalar::<i64>(conn)?;
     Ok(count.map(|n| n as usize))
-}
-
-/// Full project row, any status.
-pub fn get_project(conn: &Connection, project_fk: i64) -> Result<Option<ProjectDetails>> {
-    ProjectById { project_fk }.row(conn)
 }
 
 // ── Writes ────────────────────────────────────────────────────────────────────

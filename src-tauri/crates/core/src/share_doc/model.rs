@@ -211,13 +211,13 @@ pub struct PresenceMeta {
 }
 
 /// Lightweight listing view — counts only, never a hydrated subgraph.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Clone, PartialEq, Serialize, JsonSchema, TS)]
+#[ts(optional_fields)]
 pub struct SharedSummary {
     pub share_id: String,
     pub name: String,
     // Omitted (not "") when the project has no description.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub description: Option<String>,
     pub paper_count: usize,
     pub note_count: usize,

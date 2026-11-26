@@ -145,18 +145,14 @@ pub fn apply_results(
     Ok(found)
 }
 
-fn default_limit() -> i64 {
-    20
-}
-
 /// Poll sources for new versions of the stalest saved papers
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/versions/check", verb = check, run = check, remote = Provider,
      alias(versions, check), alias(mcp = check_versions))]
 pub struct VersionCheck {
     /// Papers to poll in this pass (1 to 100)
-    #[arg(long, default_value_t = default_limit())]
-    #[serde(default = "default_limit")]
+    #[arg(long, default_value_t = crate::op::twenty())]
+    #[serde(default = "crate::op::twenty")]
     #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
 }
@@ -363,7 +359,7 @@ mod tests {
         let checked = |limit| up_to(MAX_VERSION_CHECK_BATCH, "", limit);
         assert!(checked(0).is_err());
         assert!(checked(MAX_VERSION_CHECK_BATCH + 1).is_err());
-        assert_eq!(checked(default_limit()).unwrap(), default_limit());
+        assert_eq!(checked(crate::op::twenty()).unwrap(), crate::op::twenty());
 
         let first = try_begin_check().expect("slot free");
         assert!(try_begin_check().is_none(), "second claim while held");

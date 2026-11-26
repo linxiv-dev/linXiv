@@ -47,6 +47,7 @@ clap = { version = "4.6", features = ["derive"] }
 schemars = "1.2"
 # preserve_order: response envelopes are pinned key-for-key (see route/mod.rs).
 serde_json = { version = "1", features = ["preserve_order"] }
+serde_with = "3"
 tokio = { version = "1", features = ["full"] }
 # HTTP front doors: the dev-server shim and the headless bin.
 axum = "0.8"

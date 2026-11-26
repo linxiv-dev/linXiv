@@ -257,23 +257,15 @@ pub struct PaperGet {
 }
 
 /// A paper by key, at `version` or its latest.
-#[derive(Op, Select, Args, Clone, Default, Deserialize, JsonSchema, TS)]
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(GET "/api/papers/sfk/{paper}", verb = get_version, run = get_version, remote = Read)]
-#[dynamic]
-#[row(PaperDetails)]
 pub struct PaperGetVersion {
     /// Source id or numeric source_fk.
-    #[skip]
     pub paper: PaperKey,
     /// Stored version number (>= 1).
     #[arg(long = "version")]
-    #[column("version")]
-    #[table(Some(_) => "papers", None => "latest_papers")]
     pub version: Option<i64>,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub source_id: String,
 }
 
 pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetails> {
@@ -283,11 +275,7 @@ pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetail
     let source_id = paper::RootByFk { source_fk }
         .scalar::<String>(conn)?
         .ok_or_else(missing)?;
-    let found = PaperGetVersion {
-        source_id,
-        ..p.clone()
-    };
-    let found = found.rows(conn)?.into_iter().next();
+    let found = crate::storage::queries::paper::get_paper(conn, &source_id, p.version)?;
     found.ok_or_else(|| match p.version {
         Some(version) => CoreError::NotFound(format!("Version {version} not stored")),
         None => missing(),
@@ -526,7 +514,7 @@ pub fn set_text(conn: &mut Connection, p: &PaperSetText) -> Result<FullTextRecei
     } else {
         std::fs::read_to_string(&p.file)
     }
-    .map_err(|e| CoreError::Validation(format!("{}: {e}", p.file.display())))?;
+    .map_err(crate::error::at_path(&p.file, CoreError::Validation))?;
     paper::set_supplied_full_text(conn, &found, text)
 }
 

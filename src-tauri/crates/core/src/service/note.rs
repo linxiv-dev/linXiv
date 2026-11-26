@@ -17,7 +17,7 @@ use crate::storage::db::Now;
 use crate::storage::queries::note as q;
 use crate::storage::query::{DbCommand, DbStatement};
 
-pub use q::{delete_note as delete, ids_by_uuid};
+pub use q::{delete_note as delete, IdsOfUuids};
 
 /// The declaration notes and annotations share: a list by paper and/or project.
 // A bare array (weblx reads it); an unknown paper is `[]`.

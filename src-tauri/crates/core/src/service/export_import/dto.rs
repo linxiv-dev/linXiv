@@ -35,7 +35,7 @@ pub enum OnConflict {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
-    #[serde(default = "one")]
+    #[serde(default = "crate::op::one")]
     pub format_version: i64,
     #[serde(default)]
     pub exported_at: Option<String>,
@@ -50,10 +50,6 @@ pub struct Manifest {
     /// annotations existed still import (empty list).
     #[serde(default)]
     pub annotations: Vec<AnnotationEntry>,
-}
-
-fn one() -> i64 {
-    1
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -100,7 +96,7 @@ pub struct PaperEntry {
     #[serde(skip)]
     pub pdf_path: Option<String>,
     pub source_id: String,
-    #[serde(default = "one")]
+    #[serde(default = "crate::op::one")]
     pub version: i64,
     pub title: String,
     #[serde(default)]
