@@ -1,9 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use linxiv_app::p2p_config;
-use linxiv_app::route::share::ShareState;
-use linxiv_app::{commands, integrations, protocol, remote_backend, route, share_sync};
-use linxiv_server::{full_text_worker, journal, open_host};
+use linxiv_app::{commands, integrations, protocol, remote_backend};
+use linxiv_server::route::share::ShareState;
+use linxiv_server::{full_text_worker, journal, open_host, p2p_config, route, share_sync};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -146,25 +145,23 @@ fn main() {
             // Point the pdfium loader at the libpdfium bundled under the app
             // resources (tauri.conf.json `bundle.resources` maps it into pdfium/).
             if std::env::var_os("LINXIV_PDFIUM_LIB").is_none() {
-                let lib_name = if cfg!(target_os = "windows") {
-                    "pdfium.dll"
-                } else if cfg!(target_os = "macos") {
-                    "libpdfium.dylib"
-                } else {
-                    "libpdfium.so"
-                };
+                let lib_name = format!(
+                    "{}pdfium{}",
+                    std::env::consts::DLL_PREFIX,
+                    std::env::consts::DLL_SUFFIX
+                );
                 if let Ok(dir) = app.path().resource_dir() {
-                    let lib = dir.join("pdfium").join(lib_name);
-                    let lib_bin = dir.join("pdfium").join("bin").join(lib_name);
-                    if lib.is_file() {
+                    let libs = [
+                        dir.join("pdfium").join(&lib_name),
+                        dir.join("pdfium").join("bin").join(&lib_name),
+                    ];
+                    if let Some(lib) = libs.iter().find(|p| p.is_file()) {
                         std::env::set_var("LINXIV_PDFIUM_LIB", lib);
-                    } else if lib_bin.is_file() {
-                        std::env::set_var("LINXIV_PDFIUM_LIB", lib_bin);
                     } else if !cfg!(debug_assertions) {
                         eprintln!(
                             "linxiv: bundled pdfium lib not found at {} or {}; PDF metadata extraction will be degraded",
-                            lib.display(),
-                            lib_bin.display()
+                            libs[0].display(),
+                            libs[1].display()
                         );
                     }
                 }

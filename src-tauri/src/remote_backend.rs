@@ -17,9 +17,9 @@ use linxiv_core::service::paper::pdf_on_disk_name;
 use linxiv_core::service::pdf_ops::{ApiCommand, GetPdf};
 use linxiv_p2p::{api, ApiClientError, Connection, Endpoint, EndpointAddr, NodeAddress};
 
-use crate::remote_query::{ApiEnvelope, RemoteError};
-use crate::route::share::ShareState;
-use crate::route::ApiRequest;
+use linxiv_server::remote_query::{ApiEnvelope, RemoteError};
+use linxiv_server::route::share::ShareState;
+use linxiv_server::route::ApiRequest;
 
 /// UserSettings key holding the backend registry — no new storage system.
 const SETTINGS_KEY: &str = "remote_backends";
@@ -32,13 +32,6 @@ pub struct Backend {
     pub id: String,
     pub label: String,
     pub node_address: String,
-}
-
-fn client_err(e: ApiClientError) -> RemoteError {
-    match e {
-        ApiClientError::Refused => RemoteError::unreachable(),
-        ApiClientError::Other(e) => RemoteError::transport(e.to_string()),
-    }
 }
 
 // ── backend registry (persisted in user settings) ───────────────────────────
@@ -92,11 +85,10 @@ pub async fn remote_backend_remove(
     id: String,
 ) -> Result<(), RemoteError> {
     let mut list = remote_backends_list()?;
-    let before = list.len();
-    list.retain(|b| b.id != id);
-    if list.len() == before {
+    let Some(pos) = list.iter().position(|b| b.id == id) else {
         return Err(RemoteError::invalid(format!("unknown backend {id:?}")));
-    }
+    };
+    list.remove(pos);
     purge_pdf_cache(&config::data_dir().join("remote_pdf_cache"), &id)
         .map_err(|e| RemoteError::transport(format!("clearing pdf cache: {e}")))?;
     save_backends(&list)?;
@@ -185,11 +177,14 @@ where
         return Ok(reply);
     }
     let conn = conn_for(ep, remote, backend_id, addr, true).await?;
-    ask(conn).await.map_err(client_err)
+    ask(conn).await.map_err(|e| match e {
+        ApiClientError::Refused => RemoteError::unreachable(),
+        ApiClientError::Other(e) => RemoteError::transport(e.to_string()),
+    })
 }
 
 /// One JSON round trip against a backend.
-pub async fn request_remote(
+async fn request_remote(
     ep: &Endpoint,
     remote: &RemoteState,
     backend_id: &str,
@@ -270,7 +265,7 @@ fn read_deadline(header: &Value) -> std::time::Duration {
 /// Byte-lane PDF fetch cached under `cache_root/{backend_id}/{name}`, where
 /// `name` reuses core's `pdf_on_disk_name` sanitizer (path-traversal safety)
 /// and `backend_id` is our own slug. Serves from cache when the file exists.
-pub async fn fetch_remote_pdf(
+async fn fetch_remote_pdf(
     ep: &Endpoint,
     remote: &RemoteState,
     backend_id: &str,
@@ -452,7 +447,7 @@ mod tests {
         for id in ["arxiv:2204.12985", "a b/c:d"] {
             let path = url(id, None);
             assert_eq!(
-                crate::route::split_segments(&path),
+                linxiv_server::route::split_segments(&path),
                 ["api", "papers", id, "pdf"]
             );
         }
@@ -464,12 +459,12 @@ mod tests {
 #[cfg(test)]
 mod proto_tests {
     use super::*;
-    use crate::remote_query::{build_api_proto, Member, Role};
     use iroh::{endpoint::presets, protocol::Router};
     use linxiv_core::models::PaperMetadata;
     use linxiv_core::op::Host;
     use linxiv_core::service::db_admin::Db;
     use linxiv_core::service::paper as svc_paper;
+    use linxiv_server::remote_query::{build_api_proto, Member, Role};
     use serde_json::json;
 
     fn state(pdf_dir: &Path) -> Host {

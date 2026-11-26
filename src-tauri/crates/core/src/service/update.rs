@@ -1,6 +1,6 @@
 //! update: the native-package updater's two GETs, to the pinned GitHub repo.
 
-use serde::de::DeserializeOwned;
+use crate::sources::http::ApiCommand;
 
 use crate::error::{CoreError, Result};
 use crate::sources::http;
@@ -10,14 +10,39 @@ pub use crate::sources::pdf_metadata::sha256;
 const MAX_UPDATE_PACKAGE_BYTES: u64 = 300 * 1024 * 1024;
 
 /// The pinned repo's latest release.
-pub async fn latest_release<T: DeserializeOwned>(client: &reqwest::Client) -> Result<T> {
-    let resp = client
-        .get("https://api.github.com/repos/linxiv-dev/linXiv/releases/latest")
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "linXiv-updater")
-        .send()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("Could not reach GitHub: {e}")))?;
+#[derive(junc_opt::GET)]
+#[endpoint(GET "/repos/linxiv-dev/linXiv/releases/latest", host = "https://api.github.com", reply = GhRelease)]
+struct LatestRelease {
+    #[header("Accept")]
+    accept: &'static str,
+    #[header("User-Agent")]
+    agent: &'static str,
+}
+
+#[derive(serde::Deserialize)]
+pub struct GhRelease {
+    pub assets: Vec<GhReleaseAsset>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct GhReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    pub digest: Option<String>,
+}
+
+pub async fn latest_release(client: &reqwest::Client) -> Result<GhRelease> {
+    let cmd = LatestRelease {
+        accept: "application/vnd.github+json",
+        agent: "linXiv-updater",
+    };
+    let req = client.get(cmd.url());
+    let req = cmd
+        .headers()
+        .into_iter()
+        .fold(req, |req, (k, v)| req.header(k, v));
+    let resp = req.send().await;
+    let resp = resp.map_err(|e| CoreError::Upstream(format!("Could not reach GitHub: {e}")))?;
     http::reply(resp, "GitHub release lookup").await
 }
 

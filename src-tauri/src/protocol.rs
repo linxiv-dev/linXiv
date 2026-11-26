@@ -14,15 +14,15 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use tauri::http::{header, Request, Response, StatusCode};
-use tauri::{AppHandle, Manager, Runtime, UriSchemeContext, UriSchemeResponder};
+use tauri::{AppHandle, Manager, UriSchemeContext, UriSchemeResponder, Wry};
 
 use linxiv_core::error::CoreError;
 use linxiv_core::service::{pdf_ops, source};
 
 use serde::Deserialize;
 
-use crate::route::split_segments;
 use linxiv_core::op::{input, Host};
+use linxiv_server::route::split_segments;
 
 /// The scheme name registered on the Tauri builder.
 pub const SCHEME: &str = "linxiv";
@@ -33,8 +33,8 @@ const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Async protocol handler: hand the work to the runtime so the proxy route can
 /// `.await` the network without blocking the webview thread.
-pub fn handler<R: Runtime>(
-    ctx: UriSchemeContext<'_, R>,
+pub fn handler(
+    ctx: UriSchemeContext<'_, Wry>,
     req: Request<Vec<u8>>,
     responder: UriSchemeResponder,
 ) {
@@ -44,10 +44,7 @@ pub fn handler<R: Runtime>(
     });
 }
 
-async fn serve<R: Runtime>(
-    app: &AppHandle<R>,
-    req: Request<Vec<u8>>,
-) -> Response<Cow<'static, [u8]>> {
+async fn serve(app: &AppHandle, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let segs = split_segments(req.uri().path());
     let query = req.uri().query().unwrap_or("");
     match segs.join("/").as_str() {
@@ -59,7 +56,7 @@ async fn serve<R: Runtime>(
 
 /// `/pdf?id=<source_id>&version=N` — the saved PDF on disk. No remote fallback,
 /// so a paper saved without a downloaded PDF 404s here.
-fn serve_local_pdf<R: Runtime>(app: &AppHandle<R>, query: &str) -> Response<Cow<'static, [u8]>> {
+fn serve_local_pdf(app: &AppHandle, query: &str) -> Response<Cow<'static, [u8]>> {
     // A present-but-invalid version (non-numeric or < 1) is a client error,
     // not a silent fall-through to the latest version.
     let Ok(pdf) = input::query::<LocalPdf>(query, None) else {
