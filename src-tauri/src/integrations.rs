@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use linxiv_core::service::update::{self, sha256};
+use linxiv_core::service::update::{self, sha256, GhReleaseAsset};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
@@ -23,10 +23,7 @@ fn resolve_install_sidecar(app: &AppHandle, name: &str) -> Result<PathBuf, Strin
     let path = {
         // Dev binaries keep the triple suffix (scripts/stage_rust_bins.sh).
         let triple = tauri::utils::platform::target_triple().map_err(|e| e.to_string())?;
-        #[cfg(not(target_os = "windows"))]
-        let filename = format!("{}-{}", name, triple);
-        #[cfg(target_os = "windows")]
-        let filename = format!("{}-{}.exe", name, triple);
+        let filename = format!("{name}-{triple}{}", std::env::consts::EXE_SUFFIX);
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("binaries")
             .join(filename)
@@ -35,10 +32,7 @@ fn resolve_install_sidecar(app: &AppHandle, name: &str) -> Result<PathBuf, Strin
     #[cfg(not(debug_assertions))]
     let path = {
         // Release sidecars sit beside the main exe, triple stripped at bundle time.
-        #[cfg(not(target_os = "windows"))]
-        let filename = name.to_string();
-        #[cfg(target_os = "windows")]
-        let filename = format!("{}.exe", name);
+        let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe_dir = exe
             .parent()
@@ -102,10 +96,14 @@ fn appimage_stable_copy(app: &AppHandle, name: &str, in_mount: &Path) -> Result<
     let dest = bin_dir.join(name);
     let tmp = bin_dir.join(format!("{}.tmp", name));
 
-    if let Err(e) = std::fs::copy(in_mount, &tmp).map_err(|e| e.to_string()) {
+    let cleanup = |e: String| {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+        e
+    };
+
+    std::fs::copy(in_mount, &tmp)
+        .map_err(|e| e.to_string())
+        .map_err(&cleanup)?;
 
     #[cfg(unix)]
     {
@@ -118,16 +116,12 @@ fn appimage_stable_copy(app: &AppHandle, name: &str, in_mount: &Path) -> Result<
             perms.set_mode(perms.mode() | 0o111);
             std::fs::set_permissions(&tmp, perms).map_err(|e| e.to_string())
         };
-        if let Err(e) = chmod() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        chmod().map_err(&cleanup)?;
     }
 
-    if let Err(e) = std::fs::rename(&tmp, &dest).map_err(|e| e.to_string()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    std::fs::rename(&tmp, &dest)
+        .map_err(|e| e.to_string())
+        .map_err(&cleanup)?;
 
     Ok(dest)
 }
@@ -151,12 +145,10 @@ fn cli_shim_path() -> Result<PathBuf, String> {
 /// native packages ship `/usr/bin/linxiv`, which made PATH report "installed".
 #[tauri::command]
 pub fn is_cli_installed() -> bool {
-    let shim = match cli_shim_path() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("[linxiv] is_cli_installed: cannot resolve shim path: {e}");
-            return false;
-        }
+    let shim = cli_shim_path()
+        .inspect_err(|e| eprintln!("[linxiv] is_cli_installed: cannot resolve shim path: {e}"));
+    let Ok(shim) = shim else {
+        return false;
     };
 
     // symlink_metadata also catches dangling symlinks on unix.
@@ -282,7 +274,7 @@ struct Packager {
     kind: &'static str,
     /// The query that succeeds for a file it owns.
     owns: [&'static str; 2],
-    install: &'static [&'static str],
+    install: (&'static str, &'static [&'static str]),
     /// A release asset's name starts and ends with these.
     asset: (&'static str, &'static str),
     /// Its names for Rust's arches, where they differ.
@@ -293,21 +285,21 @@ static PACKAGERS: [Packager; 3] = [
     Packager {
         kind: "deb",
         owns: ["dpkg", "-S"],
-        install: &["dpkg", "-i"],
+        install: ("dpkg", &["-i"]),
         asset: ("", ".deb"),
         arches: &[("x86_64", "amd64"), ("aarch64", "arm64")],
     },
     Packager {
         kind: "rpm",
         owns: ["rpm", "-qf"],
-        install: &["rpm", "-U"],
+        install: ("rpm", &["-U"]),
         asset: ("", ".rpm"),
         arches: &[],
     },
     Packager {
         kind: "pacman",
         owns: ["pacman", "-Qo"],
-        install: &["pacman", "-U", "--noconfirm"],
+        install: ("pacman", &["-U", "--noconfirm"]),
         asset: ("linxiv-", ".pkg.tar.zst"),
         arches: &[],
     },
@@ -338,11 +330,18 @@ impl Packager {
     }
 }
 
+/// The native packager owning this executable, if any.
+async fn current_packager() -> Result<&'static Packager, String> {
+    tokio::task::spawn_blocking(Packager::current)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Not a supported native package install".to_string())
+}
+
 /// How this Linux install was packaged (`deb`, `rpm`, `pacman`); null for anything else.
 #[tauri::command]
 pub async fn get_linux_package_kind() -> Option<&'static str> {
-    let packager = tokio::task::spawn_blocking(Packager::current).await;
-    packager.ok().flatten().map(|p| p.kind)
+    current_packager().await.ok().map(|p| p.kind)
 }
 
 /// Asset download hosts trusted for `apply_linux_package_update` — defense in
@@ -369,18 +368,6 @@ fn is_allowed_asset_url(url: &str) -> bool {
             .is_some_and(|h| ALLOWED_ASSET_HOSTS.contains(&h))
 }
 
-#[derive(Deserialize)]
-struct GhReleaseAsset {
-    name: String,
-    browser_download_url: String,
-    digest: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GhRelease {
-    assets: Vec<GhReleaseAsset>,
-}
-
 /// Resolve the native-package asset from the pinned repo's latest release —
 /// fetched here, never taken from the webview. `apply_linux_package_update`
 /// installs as root, so a caller-supplied URL + digest would let webview JS
@@ -390,7 +377,7 @@ async fn resolve_release_asset(
     client: &reqwest::Client,
     packager: &Packager,
 ) -> Result<GhReleaseAsset, String> {
-    let release: GhRelease = update::latest_release(client)
+    let release = update::latest_release(client)
         .await
         .map_err(|e| e.to_string())?;
     let arch = packager.arch(std::env::consts::ARCH);
@@ -426,10 +413,7 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<(), String> {
 /// app via `pkexec`. Caller relaunches on success (`api/updates.ts`).
 #[tauri::command]
 pub async fn apply_linux_package_update() -> Result<(), String> {
-    let packager = tokio::task::spawn_blocking(Packager::current)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("Not a supported native package install")?;
+    let packager = current_packager().await?;
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
@@ -470,7 +454,7 @@ pub async fn apply_linux_package_update() -> Result<(), String> {
             .and_then(|_| tmp.flush())
             .map_err(|e| format!("Could not write update package: {e}"))?;
 
-        let (installer, install_args) = packager.install.split_first().expect("a command");
+        let (installer, install_args) = packager.install;
         let path_str = tmp.path().to_string_lossy().to_string();
         eprintln!(
             "[linxiv] apply_linux_package_update: pkexec {installer} {} {path_str}",
@@ -673,7 +657,7 @@ const MCP_CLIENTS: &[McpClient] = &[
     },
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Os {
     Linux,
     Mac,
@@ -812,20 +796,13 @@ fn write_mcp_config(path: &Path, value: &serde_json::Value) -> Result<(), String
 /// distinct from "never installed" so it gets repaired.
 fn registration_state(path: &Path, key: &str) -> Registration {
     let mut state = Registration::default();
-    if !path.exists() {
+    let config = read_mcp_config(path).inspect_err(|e| {
+        let path = path.display();
+        eprintln!("[linxiv] registration_state: failed to read config at {path}: {e}")
+    });
+    let Ok(config) = config else {
+        state.config_error = true;
         return state;
-    }
-    let config = match read_mcp_config(path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!(
-                "[linxiv] registration_state: failed to read config at {}: {}",
-                path.display(),
-                e
-            );
-            state.config_error = true;
-            return state;
-        }
     };
     let Some(entry) = config.get(key).and_then(|s| s.get(MCP_SERVER)) else {
         return state;
@@ -876,13 +853,11 @@ pub fn install_mcp(app: AppHandle, client_id: String) -> Result<(), String> {
     let mut config = read_mcp_config(&config_path)?;
 
     let key = client.servers;
-    let servers = config
+    let servers_obj = config
         .as_object_mut()
         .ok_or("Config root is not a JSON object")?
         .entry(key)
-        .or_insert_with(|| serde_json::json!({}));
-
-    let servers_obj = servers
+        .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .ok_or_else(|| format!("{key} is not a JSON object"))?;
 
@@ -954,6 +929,17 @@ fn decode_utf16le(bytes: &[u8]) -> String {
 
 #[cfg(target_os = "windows")]
 fn windows_path_add(dir: &str) -> Result<(), String> {
+    windows_path_edit(dir, false)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_path_remove(dir: &str) -> Result<(), String> {
+    windows_path_edit(dir, true)
+}
+
+/// Append `dir` to the user Path, or drop it, keeping the registry value type.
+#[cfg(target_os = "windows")]
+fn windows_path_edit(dir: &str, remove: bool) -> Result<(), String> {
     use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
     use winreg::types::ToRegValue;
     use winreg::{RegKey, RegValue};
@@ -966,19 +952,22 @@ fn windows_path_add(dir: &str) -> Result<(), String> {
     // Preserve existing registry type, defaulting to REG_EXPAND_SZ for new keys.
     let (current_path, vtype) = match env.get_raw_value("Path") {
         Ok(raw) => (decode_utf16le(&raw.bytes), raw.vtype),
+        Err(_) if remove => return Ok(()),
         Err(_) => (String::new(), RegType::REG_EXPAND_SZ),
     };
 
-    // Only append if the directory is not already on PATH.
-    let entries: Vec<&str> = current_path.split(';').collect();
-    if entries.iter().any(|e| e.eq_ignore_ascii_case(dir)) {
+    let new_path = if remove {
+        current_path
+            .split(';')
+            .filter(|e| !e.eq_ignore_ascii_case(dir))
+            .collect::<Vec<_>>()
+            .join(";")
+    } else if current_path.split(';').any(|e| e.eq_ignore_ascii_case(dir)) {
         return Ok(());
-    }
-
-    let new_path = if current_path.is_empty() {
+    } else if current_path.is_empty() {
         dir.to_string()
     } else {
-        format!("{};{}", current_path, dir)
+        format!("{current_path};{dir}")
     };
 
     // Running apps won't see this until restart; notifying them would need a
@@ -988,38 +977,6 @@ fn windows_path_add(dir: &str) -> Result<(), String> {
         &RegValue {
             vtype,
             bytes: new_path.to_reg_value().bytes,
-        },
-    )
-    .map_err(|e| e.to_string())
-}
-
-#[cfg(target_os = "windows")]
-fn windows_path_remove(dir: &str) -> Result<(), String> {
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
-    use winreg::types::ToRegValue;
-    use winreg::{RegKey, RegValue};
-
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let env = hkcu
-        .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
-        .map_err(|e| e.to_string())?;
-
-    // Preserve existing registry type.
-    let (current_path, vtype) = match env.get_raw_value("Path") {
-        Ok(raw) => (decode_utf16le(&raw.bytes), raw.vtype),
-        Err(_) => return Ok(()),
-    };
-
-    let new_path: Vec<&str> = current_path
-        .split(';')
-        .filter(|e| !e.eq_ignore_ascii_case(dir))
-        .collect();
-
-    env.set_raw_value(
-        "Path",
-        &RegValue {
-            vtype,
-            bytes: new_path.join(";").to_reg_value().bytes,
         },
     )
     .map_err(|e| e.to_string())
@@ -1040,79 +997,49 @@ mod tests {
 
     #[test]
     fn config_paths_per_platform() {
-        let cases: &[(&str, Os, &str)] = &[
+        let every_os = |path| [path; 3];
+        let cases = [
             (
                 "claude",
-                Os::Linux,
-                "/home/u/.config/Claude/claude_desktop_config.json",
+                [
+                    "/home/u/.config/Claude/claude_desktop_config.json",
+                    "/home/u/Library/Application Support/Claude/claude_desktop_config.json",
+                    "/appdata/Claude/claude_desktop_config.json",
+                ],
             ),
-            (
-                "claude",
-                Os::Mac,
-                "/home/u/Library/Application Support/Claude/claude_desktop_config.json",
-            ),
-            (
-                "claude",
-                Os::Windows,
-                "/appdata/Claude/claude_desktop_config.json",
-            ),
-            ("claude-code", Os::Linux, "/home/u/.claude.json"),
-            ("claude-code", Os::Mac, "/home/u/.claude.json"),
-            ("claude-code", Os::Windows, "/home/u/.claude.json"),
-            ("cursor", Os::Linux, "/home/u/.cursor/mcp.json"),
-            ("cursor", Os::Mac, "/home/u/.cursor/mcp.json"),
-            ("cursor", Os::Windows, "/home/u/.cursor/mcp.json"),
+            ("claude-code", every_os("/home/u/.claude.json")),
+            ("cursor", every_os("/home/u/.cursor/mcp.json")),
             (
                 "antigravity",
-                Os::Linux,
-                "/home/u/.gemini/config/mcp_config.json",
-            ),
-            (
-                "antigravity",
-                Os::Mac,
-                "/home/u/.gemini/config/mcp_config.json",
-            ),
-            (
-                "antigravity",
-                Os::Windows,
-                "/home/u/.gemini/config/mcp_config.json",
+                every_os("/home/u/.gemini/config/mcp_config.json"),
             ),
             (
                 "windsurf",
-                Os::Linux,
-                "/home/u/.codeium/windsurf/mcp_config.json",
+                every_os("/home/u/.codeium/windsurf/mcp_config.json"),
             ),
-            (
-                "windsurf",
-                Os::Mac,
-                "/home/u/.codeium/windsurf/mcp_config.json",
-            ),
-            (
-                "windsurf",
-                Os::Windows,
-                "/home/u/.codeium/windsurf/mcp_config.json",
-            ),
-            ("vscode", Os::Linux, "/home/u/.config/Code/User/mcp.json"),
             (
                 "vscode",
-                Os::Mac,
-                "/home/u/Library/Application Support/Code/User/mcp.json",
+                [
+                    "/home/u/.config/Code/User/mcp.json",
+                    "/home/u/Library/Application Support/Code/User/mcp.json",
+                    "/appdata/Code/User/mcp.json",
+                ],
             ),
-            ("vscode", Os::Windows, "/appdata/Code/User/mcp.json"),
         ];
-        for (id, os, want) in cases {
-            let got = McpClient::find(id).unwrap().config(&roots(*os)).unwrap();
-            assert_eq!(got, PathBuf::from(want), "client={id} os={os:?}");
+        for (id, wants) in cases {
+            for (os, want) in [Os::Linux, Os::Mac, Os::Windows].into_iter().zip(wants) {
+                let got = McpClient::find(id).unwrap().config(&roots(os)).unwrap();
+                assert_eq!(got, PathBuf::from(want), "client={id} os={os:?}");
+            }
         }
     }
 
     #[test]
     fn windows_appdata_required_only_where_used() {
         let bare = Roots {
-            os: Os::Windows,
-            home: PathBuf::from("/home/u"),
             appdata: None,
             local_appdata: None,
+            ..roots(Os::Windows)
         };
         assert!(McpClient::find("claude").unwrap().config(&bare).is_err());
         assert!(McpClient::find("vscode").unwrap().config(&bare).is_err());
@@ -1149,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_state_detects_missing_and_stale() {
+    fn registration_state_detects_live_stale_missing_and_broken() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("mcp.json");
 
@@ -1206,6 +1133,15 @@ mod tests {
             registration_state(&cfg, "mcpServers"),
             Registration::default()
         );
+
+        // A hand-edited-to-invalid config must not read identically to "never
+        // installed" — that hides a problem the user needs to go fix.
+        std::fs::write(&cfg, "{ not valid json").unwrap();
+        let broken = Registration {
+            config_error: true,
+            ..Default::default()
+        };
+        assert_eq!(registration_state(&cfg, "mcpServers"), broken);
     }
 
     #[test]
@@ -1226,56 +1162,24 @@ mod tests {
 
         // Both dirs exist, only legacy registered: keep targeting the entry.
         std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            legacy_path,
-            serde_json::json!({ "mcpServers": { "linxiv": { "command": "linxiv-mcp" } } })
-                .to_string(),
-        )
-        .unwrap();
+        let register = |path| {
+            let entry =
+                serde_json::json!({ "mcpServers": { "linxiv": { "command": "linxiv-mcp" } } });
+            std::fs::write(path, entry.to_string()).unwrap();
+        };
+        register(legacy_path);
         assert_eq!(antigravity.config(&roots).unwrap(), *legacy_path);
 
         // Both registered: new path wins (checked first, matches list_mcp_clients).
-        std::fs::write(
-            new_path,
-            serde_json::json!({ "mcpServers": { "linxiv": { "command": "linxiv-mcp" } } })
-                .to_string(),
-        )
-        .unwrap();
+        register(new_path);
         assert_eq!(antigravity.config(&roots).unwrap(), *new_path);
     }
 
     #[test]
-    fn registration_state_reports_config_error_not_plain_missing() {
-        // A hand-edited-to-invalid config must not read identically to "never
-        // installed" — that hides a problem the user needs to go fix.
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join("mcp.json");
-        std::fs::write(&cfg, "{ not valid json").unwrap();
-        let broken = Registration {
-            config_error: true,
-            ..Default::default()
-        };
-        assert_eq!(registration_state(&cfg, "mcpServers"), broken);
-    }
-
-    #[test]
-    fn dev_install_guard_rejects_unset_override() {
-        #[cfg(debug_assertions)]
-        {
-            assert!(dev_install_guard(None).is_err());
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            // Release builds pass through.
-            assert!(dev_install_guard(None).is_ok());
-        }
-    }
-
-    #[test]
-    fn dev_install_guard_rejects_falsy_value() {
-        #[cfg(debug_assertions)]
-        {
-            assert!(dev_install_guard(Some("0")).is_err());
+    fn dev_install_guard_rejects_unset_or_falsy_override() {
+        // Release builds pass through.
+        for value in [None, Some("0")] {
+            assert_eq!(dev_install_guard(value).is_err(), cfg!(debug_assertions));
         }
     }
 
