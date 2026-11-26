@@ -139,7 +139,7 @@ impl ShareState {
         if let Some(old) = guard.take() {
             old.shutdown().await?;
         }
-        let fresh = ShareNode::bind_with_dek(&self.share_dir, p2p_dir, dek, relay).await?;
+        let fresh = ShareNode::bind(&self.share_dir, p2p_dir, false, relay, dek).await?;
         if let Some(install) = self.api_installer.lock().unwrap().clone() {
             install(&fresh);
         }
@@ -171,7 +171,7 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
         return Ok((ShareState::new(share_dir), false));
     };
     Ok(
-        match ShareNode::bind_with_dek(share_dir.clone(), &p2p_dir, dek, relay).await {
+        match ShareNode::bind(share_dir.clone(), &p2p_dir, false, relay, dek).await {
             Ok(node) => (ShareState::with_node(share_dir, node), true),
             Err(e) => {
                 eprintln!(

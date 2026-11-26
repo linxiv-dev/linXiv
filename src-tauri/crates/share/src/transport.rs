@@ -105,29 +105,17 @@ pub struct ShareNode {
 }
 
 impl ShareNode {
-    /// Production node. Serves only `share_dir`; `p2p_dir` holds the key files +
-    /// keyhive/beelay state. `Some(dek)` AEAD-wraps the at-rest key files under the
-    /// 32-byte DEK (legacy plaintext migrates once), `None` keeps plaintext.
-    /// `relay` swaps in a self-hosted relay; `None` keeps n0 defaults (relay + discovery).
-    #[cfg(feature = "sync-beelay")]
-    pub async fn bind_with_dek(
-        share_dir: impl Into<PathBuf>,
-        p2p_dir: &Path,
-        dek: Option<[u8; 32]>,
-        relay: Option<linxiv_p2p::CustomRelay>,
-    ) -> Result<Self> {
-        Self::bind_inner(share_dir.into(), p2p_dir, false, relay, dek).await
-    }
-
     /// Offline/hermetic test node: no relays or discovery, direct addrs only.
     pub async fn bind_offline(share_dir: impl Into<PathBuf>, p2p_dir: &Path) -> Result<Self> {
-        Self::bind_inner(share_dir.into(), p2p_dir, true, None, None).await
+        Self::bind(share_dir, p2p_dir, true, None, None).await
     }
 
+    /// Node serving only `share_dir`; `p2p_dir` holds key files + keyhive state.
+    /// `offline` skips relays; `relay` picks a custom one; `Some(dek)` encrypts keys at rest.
     // `_dek` is only read with the beelay stack; the underscore keeps the
     // plain-sync build warning-free.
-    async fn bind_inner(
-        share_dir: PathBuf,
+    pub async fn bind(
+        share_dir: impl Into<PathBuf>,
         p2p_dir: &Path,
         offline: bool,
         relay: Option<linxiv_p2p::CustomRelay>,
@@ -148,7 +136,7 @@ impl ShareNode {
         let inner = Self::bind_plain(&identity, offline, relay).await?;
         let node = Self {
             inner,
-            share_dir,
+            share_dir: share_dir.into(),
             #[cfg(feature = "sync-beelay")]
             beelay,
         };
