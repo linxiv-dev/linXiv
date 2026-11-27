@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use linxiv_core::models::PaperMetadata;
 use linxiv_core::service::paper as svc_paper;
 
-use super::testutil::{req as send, state};
+use super::testutil::{self, req as send, state};
 use super::ApiError;
 use linxiv_core::op::Host;
 
@@ -89,19 +89,6 @@ async fn create_upserts_and_shows_up_in_list() {
 }
 
 #[tokio::test]
-async fn create_rejects_blank_label() {
-    let err = send(
-        &state(),
-        "POST",
-        "/api/tags",
-        Some(json!({ "label": "  " })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 422);
-}
-
-#[tokio::test]
 async fn delete_removes_the_tag_and_404s_when_unknown() {
     let st = state();
     let id = send(&st, "POST", "/api/tags", Some(json!({ "label": "Gone" })))
@@ -120,14 +107,6 @@ async fn delete_removes_the_tag_and_404s_when_unknown() {
         .await
         .unwrap_err();
     assert_eq!(err.status, 404);
-}
-
-#[tokio::test]
-async fn delete_non_numeric_id_is_422() {
-    let err = send(&state(), "DELETE", "/api/tags/nope", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
 }
 
 #[tokio::test]
@@ -158,60 +137,15 @@ async fn add_then_remove_paper_tags_round_trips() {
 }
 
 #[tokio::test]
-async fn paper_tags_on_unknown_paper_is_404() {
-    let err = send(
-        &state(),
-        "POST",
-        "/api/papers/missing/tags",
-        Some(json!({ "tags": ["a"] })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 404);
-}
-
-#[tokio::test]
-async fn paper_tags_reject_an_empty_tag_list() {
-    let st = state();
-    seed_paper(&st);
-    for method in ["POST", "DELETE"] {
-        let err = send(
-            &st,
-            method,
-            "/api/papers/p1/tags",
-            Some(json!({ "tags": [] })),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status, 422, "method={method}");
-    }
-}
-
-#[tokio::test]
 async fn detail_lists_only_active_projects_with_the_label_nocase() {
-    use linxiv_core::models::ProjectIn;
-    use linxiv_core::service::project as svc_project;
     use linxiv_core::service::project_ops::ProjectDelete;
     use linxiv_core::storage::query::DbStatement;
 
     let st = state();
-    fn mk(conn: &mut rusqlite::Connection, name: &str, tags: Vec<String>) -> i64 {
-        svc_project::create(
-            conn,
-            &ProjectIn {
-                name: name.into(),
-                description: String::new(),
-                color: None,
-                tags,
-                now: Default::default(),
-            },
-        )
-        .unwrap()
-    }
     let (tagged, trashed) = st.db.with(|conn| {
-        let tagged = mk(conn, "kept", vec!["Neural".into()]);
-        let trashed = mk(conn, "trashed", vec!["Neural".into()]);
-        mk(conn, "untagged", vec![]);
+        let tagged = testutil::project(conn, "kept", vec!["Neural".into()]);
+        let trashed = testutil::project(conn, "trashed", vec!["Neural".into()]);
+        testutil::project(conn, "untagged", vec![]);
         ProjectDelete {
             project_id: trashed,
         }
@@ -264,18 +198,27 @@ async fn paper_tag_list_and_labels_read_back_a_write() {
     );
 }
 
-/// The history ops answer through `route()`: bad share ids 404, a diff needs `at`.
+/// Bad input answers with the core status: blank labels, non-numeric ids and
+/// empty tag lists 422, unknown papers and share ids 404, a diff needs `at`.
 #[tokio::test]
-async fn history_ops_answer_with_core_statuses() {
+async fn bad_requests_answer_with_core_statuses() {
     let st = state();
-    let err = send(&st, "GET", "/api/history/share/not%20an%20id", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-    let err = send(&st, "GET", "/api/history/library/diff", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
+    seed_paper(&st);
+    let empty = || Some(json!({ "tags": [] }));
+    #[rustfmt::skip]
+    let cases = [
+        ("POST", "/api/tags", Some(json!({ "label": "  " })), 422),
+        ("DELETE", "/api/tags/nope", None, 422),
+        ("POST", "/api/papers/missing/tags", Some(json!({ "tags": ["a"] })), 404),
+        ("POST", "/api/papers/p1/tags", empty(), 422),
+        ("DELETE", "/api/papers/p1/tags", empty(), 422),
+        ("GET", "/api/history/share/not%20an%20id", None, 404),
+        ("GET", "/api/history/library/diff", None, 422),
+    ];
+    for (method, path, body, status) in cases {
+        let err = send(&st, method, path, body).await.unwrap_err();
+        assert_eq!(err.status, status, "{method} {path}");
+    }
     let actor = send(&st, "GET", "/api/history/actor", None).await.unwrap();
     assert!(actor.as_object().unwrap().contains_key("actor"));
 }

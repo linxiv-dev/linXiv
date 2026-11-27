@@ -10,7 +10,7 @@ use linxiv_core::storage::query::DbStatement;
 use crate::route::ApiError;
 use linxiv_core::op::Host;
 
-use crate::route::testutil::state;
+use crate::route::testutil::{self, state};
 use serde_json::json;
 
 async fn req(st: &Host, method: &str, path: &str) -> Result<Value, ApiError> {
@@ -23,46 +23,39 @@ async fn force(st: &Host, path: &str) -> Result<Value, ApiError> {
 }
 
 #[tokio::test]
-async fn list_on_empty_db_wraps_empty_arrays() {
-    let v = req(&state(), "GET", "/api/trash").await.unwrap();
-    assert_eq!(v, json!({ "papers": [], "projects": [] }));
+async fn trash_target_errors_match_the_route() {
+    let st = state();
+    let empty = req(&st, "GET", "/api/trash").await.unwrap();
+    assert_eq!(empty, json!({ "papers": [], "projects": [] }));
     assert_eq!(
-        serde_json::to_string(&v).unwrap(),
+        serde_json::to_string(&empty).unwrap(),
         r#"{"papers":[],"projects":[]}"#
     );
-}
-
-#[tokio::test]
-async fn hard_delete_unknown_source_is_404() {
-    for method in ["DELETE", "POST"] {
-        let path = match method {
-            "POST" => "/api/trash/2204.00001/restore",
-            _ => "/api/trash/2204.00001",
-        };
-        let err = req(&state(), method, path).await.unwrap_err();
-        assert_eq!(err.status, 404);
+    for (method, path, status) in [
+        ("DELETE", "/api/trash/2204.00001", 404),
+        ("POST", "/api/trash/2204.00001/restore", 404),
+        ("DELETE", "/api/trash/projects/999", 404),
+        ("DELETE", "/api/trash/projects/abc", 422),
+        ("POST", "/api/trash/projects/abc/restore", 422),
+    ] {
+        let err = req(&st, method, path).await.unwrap_err();
+        assert_eq!(err.status, status, "{method} {path}");
     }
 }
 
-use linxiv_core::models::{ProjectIn, Status};
+use linxiv_core::models::Status;
+
+/// An active project named `name`, created directly.
+fn project(st: &Host, name: &str) -> i64 {
+    st.db.with(|conn| testutil::project(conn, name, vec![]))
+}
 
 /// Create a project then soft-delete it (trash), returning its id.
 fn trashed_project(st: &Host) -> i64 {
-    st.db.with(|conn| {
-        let id = svc_project::create(
-            conn,
-            &ProjectIn {
-                name: "Trashed".into(),
-                description: String::new(),
-                color: None,
-                tags: vec![],
-                now: Default::default(),
-            },
-        )
-        .unwrap();
-        ProjectDelete { project_id: id }.row(conn).unwrap();
-        id
-    })
+    let id = project(st, "Trashed");
+    st.db
+        .with(|conn| ProjectDelete { project_id: id }.row(conn).unwrap());
+    id
 }
 
 fn get_status(st: &Host, id: i64) -> Option<Status> {
@@ -76,27 +69,27 @@ fn get_status(st: &Host, id: i64) -> Option<Status> {
 }
 
 #[tokio::test]
-async fn project_hard_delete_removes_it() {
+async fn project_restore_and_hard_delete_move_the_status() {
     let st = state();
-    let id = trashed_project(&st);
-    let v = req(&st, "DELETE", &format!("/api/trash/projects/{id}"))
-        .await
-        .unwrap();
-    assert_eq!(v, json!({ "ok": true, "hard_deleted_project_id": id }));
-    // Gone from the DB entirely.
-    assert_eq!(get_status(&st, id), None);
-}
+    let restore = trashed_project(&st);
+    let delete = trashed_project(&st);
+    assert_eq!(get_status(&st, restore), Some(Status::Deleted));
 
-#[tokio::test]
-async fn project_restore_reactivates_it() {
-    let st = state();
-    let id = trashed_project(&st);
-    assert_eq!(get_status(&st, id), Some(Status::Deleted));
-    let v = req(&st, "POST", &format!("/api/trash/projects/{id}/restore"))
+    let v = req(
+        &st,
+        "POST",
+        &format!("/api/trash/projects/{restore}/restore"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v, json!({ "ok": true, "restored_project_id": restore }));
+    assert_eq!(get_status(&st, restore), Some(Status::Active));
+
+    let v = req(&st, "DELETE", &format!("/api/trash/projects/{delete}"))
         .await
         .unwrap();
-    assert_eq!(v, json!({ "ok": true, "restored_project_id": id }));
-    assert_eq!(get_status(&st, id), Some(Status::Active));
+    assert_eq!(v, json!({ "ok": true, "hard_deleted_project_id": delete }));
+    assert_eq!(get_status(&st, delete), None);
 }
 
 /// The permanent-loss guard: an active (never-trashed) project must survive
@@ -104,19 +97,7 @@ async fn project_restore_reactivates_it() {
 #[tokio::test]
 async fn active_project_is_rejected_by_both_trash_endpoints() {
     let st = state();
-    let id = st.db.with(|conn| {
-        svc_project::create(
-            conn,
-            &ProjectIn {
-                name: "Active".into(),
-                description: String::new(),
-                color: None,
-                tags: vec![],
-                now: Default::default(),
-            },
-        )
-        .unwrap()
-    });
+    let id = project(&st, "Active");
 
     for (method, path) in [
         ("DELETE", format!("/api/trash/projects/{id}")),
@@ -132,32 +113,9 @@ async fn active_project_is_rejected_by_both_trash_endpoints() {
 /// an active paper 404 (core's `require_trashed` wording), and both untouched.
 #[tokio::test]
 async fn force_skips_the_trash_guard() {
-    use linxiv_core::models::PaperMetadata;
     let st = state();
-    let id = st.db.with(|conn| {
-        svc_project::create(
-            conn,
-            &ProjectIn {
-                name: "Active".into(),
-                description: String::new(),
-                color: None,
-                tags: vec![],
-                now: Default::default(),
-            },
-        )
-        .unwrap()
-    });
-    let meta: PaperMetadata = serde_json::from_value(json!({
-        "source_id": "arxiv:1",
-        "version": 1,
-        "title": "T",
-        "authors": ["A"],
-        "published": "2024-01-01",
-        "summary": "S",
-    }))
-    .unwrap();
-    st.db
-        .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None).unwrap());
+    let id = project(&st, "Active");
+    testutil::save_paper(&st, "arxiv:1");
 
     let proj = format!("/api/trash/projects/{id}");
     assert_eq!(req(&st, "DELETE", &proj).await.unwrap_err().status, 400);
@@ -183,41 +141,11 @@ async fn force_skips_the_trash_guard() {
     assert_eq!(err.status, 404);
 }
 
-#[tokio::test]
-async fn missing_project_is_404() {
-    let err = req(&state(), "DELETE", "/api/trash/projects/999")
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-}
-
-#[tokio::test]
-async fn project_non_integer_id_is_422() {
-    for (method, path) in [
-        ("DELETE", "/api/trash/projects/abc"),
-        ("POST", "/api/trash/projects/abc/restore"),
-    ] {
-        let err = req(&state(), method, path).await.unwrap_err();
-        assert_eq!(err.status, 422);
-    }
-}
-
 /// A trashed `doi:` paper with no PDF hard-deletes cleanly (was "not found").
 #[tokio::test]
 async fn hard_delete_trashed_paper_without_pdf() {
-    use linxiv_core::models::PaperMetadata;
     let st = state();
-    let meta: PaperMetadata = serde_json::from_value(json!({
-        "source_id": "doi:10.1/x",
-        "version": 1,
-        "title": "T",
-        "authors": ["A"],
-        "published": "2024-01-01",
-        "summary": "S",
-    }))
-    .unwrap();
-    st.db
-        .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None).unwrap());
+    testutil::save_paper(&st, "doi:10.1/x");
     req(&st, "DELETE", "/api/papers/doi:10.1%2Fx")
         .await
         .unwrap();

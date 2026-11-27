@@ -164,6 +164,28 @@ pub(crate) mod testutil {
         Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir())
     }
 
+    /// A synthetic paper row with the fields most route tests need.
+    pub(crate) fn paper_meta(source_id: &str) -> linxiv_core::models::PaperMetadata {
+        serde_json::from_value(serde_json::json!({
+            "source_id": source_id,
+            "version": 1,
+            "title": "T",
+            "authors": ["A"],
+            "published": "2024-01-01",
+            "summary": "S",
+        }))
+        .unwrap()
+    }
+
+    /// Save `source_id` through the real writer; returns its stored id.
+    pub(crate) fn save_paper(st: &Host, source_id: &str) -> String {
+        let meta = paper_meta(source_id);
+        st.db
+            .with(|c| linxiv_core::service::paper::save_paper_metadata(c, &meta, None))
+            .unwrap()
+            .0
+    }
+
     pub(crate) async fn req(
         st: &Host,
         method: &str,
@@ -180,6 +202,63 @@ pub(crate) mod testutil {
         )
         .await
     }
+
+    /// An active project `name` with `tags`, created directly.
+    pub(crate) fn project(conn: &mut rusqlite::Connection, name: &str, tags: Vec<String>) -> i64 {
+        linxiv_core::service::project::create(
+            conn,
+            &linxiv_core::models::ProjectIn {
+                name: name.into(),
+                description: String::new(),
+                color: None,
+                tags,
+                now: Default::default(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// A create op on an unknown paper answers 404 and conjures no root row.
+    pub(crate) async fn create_404_leaves_no_root(st: &Host, path: &str, body: Value) {
+        use linxiv_core::storage::query::DbStatement;
+        let err = req(st, "POST", path, Some(body)).await.unwrap_err();
+        assert_eq!(err.status, 404);
+        let no_root = st
+            .db
+            .with(|conn| {
+                linxiv_core::service::paper::RootById {
+                    source_id: "arxiv:404",
+                }
+                .row(conn)
+            })
+            .unwrap()
+            .is_none();
+        assert!(no_root, "a 404 create must not create a root");
+    }
+
+    /// Serializes the single-flight op tests: tokio's Mutex, not std's, because
+    /// the guard is held across `.await` and std's poisons on panic (one failure
+    /// would then panic every sibling in `lock()`).
+    static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The gate every single-flight op owes: empty library, bad limit, busy slot.
+    pub(crate) async fn single_flight_checks(
+        path: &str,
+        slot: &tokio::sync::Mutex<()>,
+        empty: Value,
+    ) {
+        let _guard = GATE.lock().await;
+        assert_eq!(req(&state(), "POST", path, None).await.unwrap(), empty);
+        for limit in [0, 101, -3] {
+            let body = Some(serde_json::json!({ "limit": limit }));
+            let err = req(&state(), "POST", path, body).await.unwrap_err();
+            assert_eq!(err.status, 422, "limit={limit}");
+        }
+        // Holding core's guard sets the flag and resets it on drop.
+        let _busy = slot.try_lock().expect("no other pass running");
+        let err = req(&state(), "POST", path, None).await.unwrap_err();
+        assert_eq!(err.status, 409);
+    }
 }
 
 #[cfg(test)]
@@ -187,35 +266,17 @@ mod op_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::testutil::state;
+    use super::testutil::{req, state};
     use super::*;
     use serde_json::json;
 
     async fn get(st: &Host, path: &str) -> Result<Value, ApiError> {
-        route(
-            st,
-            ApiRequest {
-                method: "GET".into(),
-                path: path.into(),
-                body: None,
-            },
-        )
-        .await
+        req(st, "GET", path, None).await
     }
 
     #[tokio::test]
     async fn stats_on_empty_db_matches_app_py_envelope() {
         let v = get(&state(), "/api/stats").await.unwrap();
-        assert_eq!(
-            v,
-            json!({
-                "paper_count": 0,
-                "tag_count": 0,
-                "category_count": 0,
-                "pdf_count": 0,
-                "recent_papers": [],
-            })
-        );
         // key order is part of the contract (preserve_order); pin it explicitly.
         assert_eq!(
             serde_json::to_string(&v).unwrap(),

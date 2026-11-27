@@ -49,11 +49,12 @@ static PASS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// ponytail: PASS_LOCK covers journal passes only — a share-sync import or
 /// feed poll committing mid-request is attributed to the member; lock those
 /// writers too if that precision ever matters.
-pub async fn attribute_remote_write<F, Fut, T>(state: &Host, dir: &Path, actor_hex: &str, f: F) -> T
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
+pub async fn attribute_remote_write<T>(
+    state: &Host,
+    dir: &Path,
+    actor_hex: &str,
+    request: impl std::future::Future<Output = T>,
+) -> T {
     let _g = PASS_LOCK.lock().await;
     write_all(state, dir);
     // Drop guard, not a tail call: if the request future is cancelled at an
@@ -65,10 +66,8 @@ where
             write_all_as(self.0, self.1, Some(self.2));
         }
     }
-    let guard = Attribute(state, dir, actor_hex);
-    let out = f().await;
-    drop(guard);
-    out
+    let _attribute = Attribute(state, dir, actor_hex);
+    request.await
 }
 
 /// One journal pass: evolve every non-deleted project's doc + the library doc.
@@ -132,6 +131,15 @@ mod tests {
     use linxiv_core::storage::{self, query::DbStatement};
     use linxiv_share::doc_history;
     use tempfile::TempDir;
+
+    /// An arxiv paper with no authors or summary, published 2024-`month`-01.
+    fn bare_paper(sid: &str, title: &str, month: u32) -> PaperMetadata {
+        let published = NaiveDate::from_ymd_opt(2024, month, 1).unwrap();
+        PaperMetadata {
+            source: Some("arxiv".into()),
+            ..PaperMetadata::new(sid, title, vec![], published, "")
+        }
+    }
 
     /// Seeded state: two papers, a project holding both, one project note.
     fn seeded() -> (Host, i64) {
@@ -297,23 +305,10 @@ mod tests {
         let baseline = doc_history(dir.path(), LIBRARY_DOC).unwrap().len();
 
         let member = "ab".repeat(32);
-        attribute_remote_write(&state, dir.path(), &member, || async {
+        attribute_remote_write(&state, dir.path(), &member, async {
+            let remote = bare_paper("arxiv:9", "Remote", 3);
             state.db.with(|c| {
-                paper_svc::save_paper_metadata(
-                    c,
-                    &PaperMetadata {
-                        source: Some("arxiv".into()),
-                        ..PaperMetadata::new(
-                            "arxiv:9",
-                            "Remote",
-                            vec![],
-                            NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
-                            "",
-                        )
-                    },
-                    None,
-                )
-                .unwrap();
+                paper_svc::save_paper_metadata(c, &remote, None).unwrap();
             });
         })
         .await;
@@ -341,21 +336,8 @@ mod tests {
         // Trash one paper, add a new one.
         state.db.with(|c| {
             paper_svc::delete(c, &paper_svc::PaperRef::source("arxiv:1".to_string())).unwrap();
-            paper_svc::save_paper_metadata(
-                c,
-                &PaperMetadata {
-                    source: Some("arxiv".into()),
-                    ..PaperMetadata::new(
-                        "arxiv:3",
-                        "Third",
-                        vec![],
-                        NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
-                        "",
-                    )
-                },
-                None,
-            )
-            .unwrap();
+            let third = bare_paper("arxiv:3", "Third", 2);
+            paper_svc::save_paper_metadata(c, &third, None).unwrap();
         });
         write_all(&state, dir.path());
 

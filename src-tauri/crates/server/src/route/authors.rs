@@ -1,9 +1,10 @@
 //! The author ops (`linxiv_core::service::author`) through `route()`.
 
 use rusqlite::{params, Connection};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::testutil::{req, state};
+use linxiv_core::op::Host;
 
 fn create_author(conn: &Connection, name: &str, orcid: Option<&str>) -> i64 {
     let sql = "INSERT INTO AUTHOR (AUTHOR_FULL_NAME, AUTHOR_ORCID) VALUES (?, ?)";
@@ -11,38 +12,65 @@ fn create_author(conn: &Connection, name: &str, orcid: Option<&str>) -> i64 {
     conn.last_insert_rowid()
 }
 
+// One PAPER version (with its PAPER_META row) under root `fk`; returns its id.
+fn insert_paper(conn: &Connection, source: &str, version: i64, fk: i64, published: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES (?, ?, 'T', ?)",
+        params![source, version, fk],
+    )
+    .unwrap();
+    let pid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED) VALUES (?, ?)",
+        params![pid, published],
+    )
+    .unwrap();
+    pid
+}
+
+fn author_ids(list: &Value) -> Vec<i64> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["author_id"].as_i64().unwrap())
+        .collect()
+}
+
+/// An author's merge candidates, ORCID bucket plus name buckets.
+async fn candidates(st: &Host, id: i64) -> Value {
+    let path = format!("/api/authors/{id}/merge-candidates");
+    req(st, "GET", &path, None).await.unwrap()
+}
+
+/// An author's detail row.
+async fn detail(st: &Host, id: i64) -> Value {
+    let path = format!("/api/authors/{id}");
+    req(st, "GET", &path, None).await.unwrap()
+}
+
+/// Merge `duplicate_ids` into `canonical`, returning the receipt.
+async fn merge(st: &Host, canonical: i64, duplicate_ids: Value) -> Value {
+    let path = format!("/api/authors/{canonical}/merge");
+    let body = Some(json!({ "duplicate_ids": duplicate_ids }));
+    req(st, "POST", &path, body).await.unwrap()
+}
+
+/// Move or drop one author-paper link.
+async fn link(st: &Host, method: &str, author: i64, paper: i64) -> Value {
+    let path = format!("/api/authors/{author}/papers/{paper}");
+    req(st, method, &path, None).await.unwrap()
+}
+
 // Two paper roots, each with one distinct author linked. Returns
 // (canonical_author, dup_author, canonical_paper_id, dup_paper_id).
 fn seed_two_authors_with_papers(conn: &mut Connection) -> (i64, i64, i64, i64) {
-    conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:1')", [])
-        .unwrap();
-    let fk1 = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES ('arxiv:1', 1, 'T1', ?)",
-        params![fk1],
-    )
-    .unwrap();
-    let pid1 = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED) VALUES (?, '2024-01-01')",
-        params![pid1],
-    )
-    .unwrap();
-
-    conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:2')", [])
-        .unwrap();
-    let fk2 = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES ('arxiv:2', 1, 'T2', ?)",
-        params![fk2],
-    )
-    .unwrap();
-    let pid2 = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED) VALUES (?, '2024-01-02')",
-        params![pid2],
-    )
-    .unwrap();
+    let [pid1, pid2] =
+        [("arxiv:1", "2024-01-01"), ("arxiv:2", "2024-01-02")].map(|(src, published)| {
+            conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)", [src])
+                .unwrap();
+            let fk = conn.last_insert_rowid();
+            insert_paper(conn, src, 1, fk, published)
+        });
 
     let canonical = create_author(conn, "Bob Stone", None);
     let dup = create_author(conn, "Bob Stone", None);
@@ -62,14 +90,7 @@ async fn merge_folds_duplicate_and_returns_merged_ids() {
     let st = state();
     let (canonical, dup, pid1, pid2) = st.db.with(seed_two_authors_with_papers);
 
-    let resp = req(
-        &st,
-        "POST",
-        &format!("/api/authors/{canonical}/merge"),
-        Some(json!({ "duplicate_ids": [dup] })),
-    )
-    .await
-    .unwrap();
+    let resp = merge(&st, canonical, json!([dup])).await;
 
     assert_eq!(resp["merged_ids"], json!([dup]));
     assert_eq!(resp["canonical_id"], json!(canonical));
@@ -91,11 +112,19 @@ async fn merge_folds_duplicate_and_returns_merged_ids() {
         .collect();
     assert!(paper_ids.contains(&pid1));
     assert!(paper_ids.contains(&pid2));
+
+    // A bogus duplicate id is absent but still OK.
+    let resp = merge(&st, canonical, json!([999_999])).await;
+    assert_eq!(resp["merged_ids"], json!([]));
 }
 
 #[tokio::test]
 async fn list_hides_authors_with_no_active_papers() {
     let st = state();
+    assert_eq!(
+        req(&st, "GET", "/api/authors", None).await.unwrap(),
+        json!([])
+    );
     // canonical: one active paper; dup: only paper about to be trashed.
     let (active, ..) = st.db.with(seed_two_authors_with_papers);
     st.db.with(|conn| {
@@ -109,14 +138,8 @@ async fn list_hides_authors_with_no_active_papers() {
     });
 
     let resp = req(&st, "GET", "/api/authors", None).await.unwrap();
-    let ids: Vec<i64> = resp
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["author_id"].as_i64().unwrap())
-        .collect();
     assert_eq!(
-        ids,
+        author_ids(&resp),
         vec![active],
         "trash-linked and orphan authors must not list"
     );
@@ -131,36 +154,6 @@ async fn list_hides_authors_with_no_active_papers() {
 }
 
 #[tokio::test]
-async fn merge_missing_canonical_is_404() {
-    let err = req(
-        &state(),
-        "POST",
-        "/api/authors/999/merge",
-        Some(json!({ "duplicate_ids": [] })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 404);
-}
-
-#[tokio::test]
-async fn merge_bogus_duplicate_id_is_absent_but_still_ok() {
-    let st = state();
-    let canonical = st.db.with(|conn| create_author(conn, "Solo Author", None));
-
-    let resp = req(
-        &st,
-        "POST",
-        &format!("/api/authors/{canonical}/merge"),
-        Some(json!({ "duplicate_ids": [999_999] })),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(resp["merged_ids"], json!([]));
-}
-
-#[tokio::test]
 async fn merge_candidates_matches_same_orcid_only() {
     let st = state();
     let (a, b, c) = st.db.with(|conn| {
@@ -170,32 +163,21 @@ async fn merge_candidates_matches_same_orcid_only() {
         (a, b, c)
     });
 
-    let resp = req(
-        &st,
-        "GET",
-        &format!("/api/authors/{a}/merge-candidates"),
-        None,
-    )
-    .await
-    .unwrap();
-    let ids: Vec<i64> = resp["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v["author_id"].as_i64().unwrap())
-        .collect();
-    assert_eq!(ids, vec![b]);
+    let resp = candidates(&st, a).await;
+    assert_eq!(author_ids(&resp["candidates"]), vec![b]);
 
     // No ORCID -> no candidates, not an error.
-    let resp = req(
-        &st,
-        "GET",
-        &format!("/api/authors/{c}/merge-candidates"),
-        None,
-    )
-    .await
-    .unwrap();
+    let resp = candidates(&st, c).await;
     assert_eq!(resp["candidates"], json!([]));
+
+    // An author with an ORCID but no name has no name bucket.
+    let nameless = st.db.with(|conn| {
+        conn.execute("INSERT INTO AUTHOR (AUTHOR_ORCID) VALUES ('0000-9')", [])
+            .unwrap();
+        conn.last_insert_rowid()
+    });
+    let resp = candidates(&st, nameless).await;
+    assert_eq!(resp["name_candidates"], json!([]));
 }
 
 #[tokio::test]
@@ -211,114 +193,33 @@ async fn merge_candidates_splits_orcid_from_name_matches() {
         (target, orcid_twin, name_twin_a, name_twin_b)
     });
 
-    let resp = req(
-        &st,
-        "GET",
-        &format!("/api/authors/{target}/merge-candidates"),
-        None,
-    )
-    .await
-    .unwrap();
-    let ids = |key: &str| -> Vec<i64> {
-        resp[key]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["author_id"].as_i64().unwrap())
-            .collect()
-    };
-    assert_eq!(ids("candidates"), vec![orcid_twin]);
+    let resp = candidates(&st, target).await;
+    assert_eq!(author_ids(&resp["candidates"]), vec![orcid_twin]);
     // Name bucket excludes self and the ORCID match; ordered by author_id.
     assert_eq!(
-        ids("name_candidates"),
+        author_ids(&resp["name_candidates"]),
         vec![name_twin_b.min(name_twin_a), name_twin_b.max(name_twin_a)]
     );
 }
 
 #[tokio::test]
-async fn merge_candidates_nameless_author_has_no_name_bucket() {
+async fn link_moves_a_paper_and_is_idempotent_on_existing_pairs() {
     let st = state();
-    let target = st.db.with(|conn| {
-        conn.execute("INSERT INTO AUTHOR (AUTHOR_ORCID) VALUES ('0000-9')", [])
-            .unwrap();
-        conn.last_insert_rowid()
-    });
-    let resp = req(
-        &st,
-        "GET",
-        &format!("/api/authors/{target}/merge-candidates"),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp["name_candidates"], json!([]));
-}
-
-#[tokio::test]
-async fn link_and_unlink_move_a_single_paper() {
-    let st = state();
-    let (canonical, dup, _pid1, pid2) = st.db.with(seed_two_authors_with_papers);
+    let (canonical, dup, pid1, pid2) = st.db.with(seed_two_authors_with_papers);
 
     // Reassign pid2 from dup to canonical: link, then unlink.
-    req(
-        &st,
-        "POST",
-        &format!("/api/authors/{canonical}/papers/{pid2}"),
-        None,
-    )
-    .await
-    .unwrap();
-    req(
-        &st,
-        "DELETE",
-        &format!("/api/authors/{dup}/papers/{pid2}"),
-        None,
-    )
-    .await
-    .unwrap();
+    link(&st, "POST", canonical, pid2).await;
+    link(&st, "DELETE", dup, pid2).await;
 
-    let canonical_detail = req(&st, "GET", &format!("/api/authors/{canonical}"), None)
-        .await
-        .unwrap();
+    let canonical_detail = detail(&st, canonical).await;
     assert_eq!(canonical_detail["paper_count"], json!(2));
-    let dup_detail = req(&st, "GET", &format!("/api/authors/{dup}"), None)
-        .await
-        .unwrap();
+    let dup_detail = detail(&st, dup).await;
     // Unlike merge, the duplicate author survives — only the link moved.
     assert_eq!(dup_detail["paper_count"], json!(0));
-}
 
-#[tokio::test]
-async fn link_is_idempotent_on_existing_pair() {
-    let st = state();
-    let (canonical, _dup, pid1, _pid2) = st.db.with(seed_two_authors_with_papers);
-    req(
-        &st,
-        "POST",
-        &format!("/api/authors/{canonical}/papers/{pid1}"),
-        None,
-    )
-    .await
-    .unwrap();
-    let detail = req(&st, "GET", &format!("/api/authors/{canonical}"), None)
-        .await
-        .unwrap();
-    assert_eq!(detail["paper_count"], json!(1));
-}
-
-#[tokio::test]
-async fn link_and_unlink_missing_author_or_paper_is_404() {
-    let st = state();
-    let (canonical, _dup, pid1, _pid2) = st.db.with(seed_two_authors_with_papers);
-    for (method, path) in [
-        ("POST", format!("/api/authors/999/papers/{pid1}")),
-        ("POST", format!("/api/authors/{canonical}/papers/999")),
-        ("DELETE", format!("/api/authors/999/papers/{pid1}")),
-        ("DELETE", format!("/api/authors/{canonical}/papers/999")),
-    ] {
-        let err = req(&st, method, &path, None).await.unwrap_err();
-        assert_eq!(err.status, 404, "{method} {path}");
-    }
+    // Re-linking pid1, already canonical's, changes nothing.
+    link(&st, "POST", canonical, pid1).await;
+    assert_eq!(detail(&st, canonical).await["paper_count"], json!(2));
 }
 
 #[tokio::test]
@@ -335,98 +236,41 @@ async fn unlink_covers_every_version_of_the_root() {
                 |r| r.get(0),
             )
             .unwrap();
-        conn.execute(
-            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES ('arxiv:1', 2, 'T1v2', ?)",
-            params![fk],
-        )
-        .unwrap();
-        let pid = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED) VALUES (?, '2024-02-01')",
-            params![pid],
-        )
-        .unwrap();
-        pid
+        insert_paper(conn, "arxiv:1", 2, fk, "2024-02-01")
     });
 
-    req(
-        &st,
-        "DELETE",
-        &format!("/api/authors/{canonical}/papers/{pid1_v2}"),
-        None,
-    )
-    .await
-    .unwrap();
-    let detail = req(&st, "GET", &format!("/api/authors/{canonical}"), None)
-        .await
-        .unwrap();
+    link(&st, "DELETE", canonical, pid1_v2).await;
+    let detail = detail(&st, canonical).await;
     assert_eq!(detail["paper_count"], json!(0));
 }
 
 #[tokio::test]
-async fn merge_candidates_missing_author_is_404() {
-    let err = req(&state(), "GET", "/api/authors/999/merge-candidates", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-}
-
-#[tokio::test]
-async fn list_on_empty_db_is_an_empty_array() {
+async fn bad_requests_answer_with_core_statuses() {
+    let st = state();
+    let (canonical, _dup, pid1, _pid2) = st.db.with(seed_two_authors_with_papers);
+    let author = format!("/api/authors/{canonical}");
+    let missing = "/api/authors/999";
+    let no_dups = Some(json!({ "duplicate_ids": [] }));
+    for (method, path, body, status) in [
+        ("POST", format!("{missing}/merge"), no_dups, 404),
+        ("POST", format!("{missing}/papers/{pid1}"), None, 404),
+        ("POST", format!("{author}/papers/999"), None, 404),
+        ("DELETE", format!("{missing}/papers/{pid1}"), None, 404),
+        ("DELETE", format!("{author}/papers/999"), None, 404),
+        ("GET", format!("{missing}/merge-candidates"), None, 404),
+        ("GET", "/api/authors/abc".into(), None, 422),
+        ("DELETE", missing.into(), None, 404),
+        ("DELETE", author.clone(), None, 409),
+        ("PATCH", author, Some(json!({})), 422),
+    ] {
+        let err = req(&st, method, &path, body).await.unwrap_err();
+        assert_eq!(err.status, status, "{method} {path}");
+    }
+    let err = req(&st, "GET", missing, None).await.unwrap_err();
     assert_eq!(
-        req(&state(), "GET", "/api/authors", None).await.unwrap(),
-        json!([])
+        (err.status, err.detail.as_str()),
+        (404, "Author 999 not found")
     );
-}
-
-#[tokio::test]
-async fn get_missing_author_is_404() {
-    let err = req(&state(), "GET", "/api/authors/999", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Author 999 not found");
-}
-
-#[tokio::test]
-async fn non_integer_id_is_422() {
-    let err = req(&state(), "GET", "/api/authors/abc", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
-}
-
-#[tokio::test]
-async fn delete_missing_author_is_404() {
-    let err = req(&state(), "DELETE", "/api/authors/999", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-}
-
-#[tokio::test]
-async fn delete_linked_author_is_409() {
-    let st = state();
-    let (canonical, ..) = st.db.with(seed_two_authors_with_papers);
-    let err = req(&st, "DELETE", &format!("/api/authors/{canonical}"), None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 409);
-}
-
-#[tokio::test]
-async fn update_with_no_fields_is_422() {
-    let st = state();
-    let (canonical, ..) = st.db.with(seed_two_authors_with_papers);
-    let err = req(
-        &st,
-        "PATCH",
-        &format!("/api/authors/{canonical}"),
-        Some(json!({})),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 422);
 }
 
 #[tokio::test]
@@ -444,8 +288,7 @@ async fn update_and_delete_reply_with_the_author_id() {
     assert_eq!(resp["orcid"], json!("0000-7"));
     assert_eq!(resp["updated_author_id"], json!(canonical));
 
-    let path = format!("/api/authors/{dup}/papers/{pid2}");
-    req(&st, "DELETE", &path, None).await.unwrap();
+    link(&st, "DELETE", dup, pid2).await;
     let resp = req(&st, "DELETE", &format!("/api/authors/{dup}"), None)
         .await
         .unwrap();

@@ -1,10 +1,9 @@
 //! The annotation ops (`linxiv_core::service::annotation`) through `route()`.
 
 use linxiv_core::service::paper as svc_paper;
-use linxiv_core::storage::query::DbStatement;
 use serde_json::json;
 
-use crate::route::testutil::{req, state};
+use crate::route::testutil::{self, req, state};
 use linxiv_core::op::Host;
 
 const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
@@ -33,28 +32,6 @@ async fn list(st: &Host) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn list_unknown_paper_returns_empty_not_404() {
-    let v = req(
-        &state(),
-        "GET",
-        "/api/annotations?source_id=arxiv:404",
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(v, json!([]));
-}
-
-#[tokio::test]
-async fn list_without_filters_lists_every_annotation() {
-    let st = state();
-    seed(&st);
-    create(&st).await;
-    let v = req(&st, "GET", "/api/annotations", None).await.unwrap();
-    assert_eq!(v.as_array().unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn create_get_update_delete_roundtrip() {
     let st = state();
     seed(&st);
@@ -66,6 +43,12 @@ async fn create_get_update_delete_roundtrip() {
     let listed = list(&st).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["comment"], "");
+    let all = req(&st, "GET", "/api/annotations", None).await.unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    let unknown = req(&st, "GET", "/api/annotations?source_id=arxiv:404", None)
+        .await
+        .unwrap();
+    assert_eq!(unknown, json!([]), "an unknown paper lists empty, not 404");
 
     let updated = req(
         &st,
@@ -102,52 +85,34 @@ async fn create_get_update_delete_roundtrip() {
 /// An unknown paper is rejected, never conjured into a metadata-less PAPER_ROOTS row.
 #[tokio::test]
 async fn create_on_unknown_paper_is_404_and_creates_no_root() {
-    let st = state();
-    let err = req(
-        &st,
-        "POST",
-        "/api/annotations",
-        Some(json!({ "source_id": "arxiv:404", "anchor": ANCHOR })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert!(st
-        .db
-        .with(|conn| svc_paper::RootById {
-            source_id: "arxiv:404"
-        }
-        .row(conn))
-        .unwrap()
-        .is_none());
+    let body = json!({ "source_id": "arxiv:404", "anchor": ANCHOR });
+    testutil::create_404_leaves_no_root(&state(), "/api/annotations", body).await;
 }
 
 #[tokio::test]
-async fn create_missing_anchor_or_empty_source_id_is_422() {
-    let st = state();
-    let err = req(
-        &st,
-        "POST",
-        "/api/annotations",
-        Some(json!({ "source_id": "arxiv:1" })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 422);
-    let err = req(
-        &st,
-        "POST",
-        "/api/annotations",
-        Some(json!({ "source_id": "", "anchor": ANCHOR })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 422);
+async fn create_refuses_missing_anchor_or_empty_source_id_with_422() {
+    for body in [
+        json!({ "source_id": "arxiv:1" }),
+        json!({ "source_id": "", "anchor": ANCHOR }),
+    ] {
+        let err = req(&state(), "POST", "/api/annotations", Some(body.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 422, "{body}");
+    }
 }
 
 #[tokio::test]
-async fn get_update_and_delete_missing_is_404() {
+async fn annotation_errors_match_the_route() {
     let st = state();
+    seed(&st);
+    create(&st).await;
+    for body in [json!({ "comment": "x", "anchor": " " }), json!({})] {
+        let err = req(&st, "PATCH", "/api/annotations/1", Some(body.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 422, "{body}");
+    }
     let err = req(
         &st,
         "PATCH",
@@ -156,36 +121,14 @@ async fn get_update_and_delete_missing_is_404() {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Annotation 999 not found");
+    assert_eq!(
+        (err.status, err.detail.as_str()),
+        (404, "Annotation 999 not found")
+    );
     for method in ["GET", "DELETE"] {
         let err = req(&st, method, "/api/annotations/999", None)
             .await
             .unwrap_err();
         assert_eq!(err.status, 404);
     }
-}
-
-#[tokio::test]
-async fn update_empty_anchor_is_422() {
-    let st = state();
-    seed(&st);
-    create(&st).await;
-    let err = req(
-        &st,
-        "PATCH",
-        "/api/annotations/1",
-        Some(json!({ "comment": "x", "anchor": " " })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 422);
-}
-
-#[tokio::test]
-async fn update_missing_comment_is_422() {
-    let err = req(&state(), "PATCH", "/api/annotations/1", Some(json!({})))
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
 }
