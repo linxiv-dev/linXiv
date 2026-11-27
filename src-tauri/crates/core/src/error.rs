@@ -95,7 +95,10 @@ macro_rules! internal_from {
         }
     )*};
 }
-internal_from! { rusqlite::Error, std::io::Error, serde_json::Error, zip::result::ZipError }
+internal_from! {
+    rusqlite::Error, std::io::Error, serde_json::Error, zip::result::ZipError,
+    Box<dyn std::error::Error + Send + Sync>
+}
 
 /// An IO error as `kind`, after the path it happened at.
 pub fn at_path(

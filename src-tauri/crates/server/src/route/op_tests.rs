@@ -192,10 +192,7 @@ async fn detail_lists_only_active_projects_with_the_label_nocase() {
     use linxiv_core::models::ProjectIn;
     use linxiv_core::service::project as svc_project;
     use linxiv_core::service::project_ops::ProjectDelete;
-    use linxiv_core::storage::{
-        db::{DeletedStatus, Now},
-        query::DbStatement,
-    };
+    use linxiv_core::storage::query::DbStatement;
 
     let st = state();
     fn mk(conn: &mut rusqlite::Connection, name: &str, tags: Vec<String>) -> i64 {
@@ -217,8 +214,6 @@ async fn detail_lists_only_active_projects_with_the_label_nocase() {
         mk(conn, "untagged", vec![]);
         ProjectDelete {
             project_id: trashed,
-            now: Now,
-            status: DeletedStatus,
         }
         .row(conn)
         .unwrap();

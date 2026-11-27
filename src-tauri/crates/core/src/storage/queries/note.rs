@@ -67,7 +67,7 @@ pub fn delete_note(conn: &Connection, note_sk: i64) -> Result<bool> {
 mod tests {
     use crate::service::note::{NoteCreate, NoteGet, NoteList, NoteUpdate};
     use crate::service::paper_ops::PaperSearch;
-    use crate::storage::db::Now;
+
     use crate::storage::queries::search::{like_pattern, match_expr};
     use crate::storage::query::DbCommand;
 
@@ -107,7 +107,6 @@ mod tests {
             note_id,
             title,
             content,
-            now: Now,
         };
         patch.row(conn)
     }
@@ -302,7 +301,6 @@ mod tests {
                 limit: 50,
                 fts: match_expr(""),
                 pattern: like_pattern(query),
-                active: Default::default(),
             };
             let papers = search.rows(&conn).unwrap();
             papers.into_iter().map(|p| p.source_fk).collect::<Vec<_>>()

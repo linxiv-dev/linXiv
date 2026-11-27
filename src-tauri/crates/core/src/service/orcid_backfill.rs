@@ -14,7 +14,7 @@ use ts_rs::TS;
 
 use crate::error::Result;
 use crate::models::PaperMetadata;
-use crate::op::{register_op, single_flight, up_to, Host, Op};
+use crate::op::{pass, register_op, up_to, Host, Op};
 use crate::service::source::orcid_records_for_doi;
 use crate::storage::queries::author::fill_orcid_if_null;
 pub use crate::storage::queries::author::{orcid_backfill_candidates, OrcidCandidate};
@@ -109,15 +109,14 @@ pub struct OrcidBackfill {
 /// One paced pass; the network calls run with no DB lock held.
 pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillResponse> {
     let limit = up_to(100, "limit must be", p.limit)?;
-    let _guard = single_flight(&BACKFILL, "an ORCID backfill is already in progress")?;
-    let candidates = host
-        .blocking(move |conn| orcid_backfill_candidates(conn, limit))
-        .await?;
-    let (fetched, errored) = fetch_orcid_records(&candidates).await;
-    let checked = candidates.len();
-    let updated = host
-        .blocking(move |conn| apply_results(conn, &candidates, &fetched))
-        .await?;
+    let (checked, updated, errored) = pass(
+        &host,
+        (&BACKFILL, "an ORCID backfill is already in progress"),
+        move |conn| orcid_backfill_candidates(conn, limit),
+        async |candidates| Ok(fetch_orcid_records(candidates).await),
+        apply_results,
+    )
+    .await?;
     Ok(OrcidBackfillResponse {
         checked,
         updated,
@@ -129,6 +128,7 @@ pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillRespo
 mod tests {
     use super::*;
     use crate::error::CoreError;
+    use crate::op::single_flight;
     use crate::storage::queries::author::AuthorById;
     use crate::storage::query::DbStatement;
     use chrono::NaiveDate;

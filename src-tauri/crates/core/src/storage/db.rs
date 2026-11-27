@@ -6,9 +6,9 @@ use std::path::Path;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Transaction};
-use serde::de::value::Error as NameError;
+use serde::de::value::{Error as NameError, StrDeserializer};
 use serde::de::{DeserializeOwned, IntoDeserializer};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::models::{parse_date, Status};
@@ -128,12 +128,6 @@ pub fn count_from_sql(v: ValueRef<'_>) -> FromSqlResult<usize> {
     u32::column_result(v).map(|n| n as usize)
 }
 
-/// An enum column: the variant with that serde name.
-pub fn enum_from_sql<T: DeserializeOwned>(v: ValueRef<'_>) -> FromSqlResult<T> {
-    let name: serde::de::value::StrDeserializer<NameError> = v.as_str()?.into_deserializer();
-    T::deserialize(name).map_err(FromSqlError::other)
-}
-
 /// An enum's serde name.
 pub fn name_of<T: Serialize>(v: &T) -> rusqlite::Result<String> {
     serde_json::to_value(v)
@@ -146,7 +140,8 @@ macro_rules! by_name {
     ($($enum:ty),*) => {$(
         impl FromSql for $enum {
             fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
-                enum_from_sql(v)
+                let name: StrDeserializer<NameError> = v.as_str()?.into_deserializer();
+                Self::deserialize(name).map_err(FromSqlError::other)
             }
         }
         impl ToSql for $enum {

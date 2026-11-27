@@ -2,7 +2,7 @@ use quote::quote;
 use syn::{DeriveInput, Type, parse::Result};
 
 use crate::attrs::{
-    column_name, find_attr, has_attr, is_optional_vec, is_vec, named_fields, refuse_attr,
+    bound, column_name, find_attr, has_attr, is_optional_vec, is_vec, refuse_attr, sql_fields,
     string_list_attr, table_name,
 };
 use crate::op::fields_are_row;
@@ -35,6 +35,8 @@ use crate::sql::{
 // written, and unlike them doesn't make the rows DISTINCT.
 // `#[with("name", "SELECT ...")]`, any number of times, is a table of that name
 // for this statement and the later ones (a materialized CTE).
+// `#[bind(name = expr)]`, on any compiled statement, binds `:name` to `expr` each
+// time it runs: a value no field holds and no caller gives.
 
 pub(crate) fn select_compiled(
     input: &DeriveInput,
@@ -50,7 +52,7 @@ pub(crate) fn select_compiled(
     let fields = match is_row {
         true => Vec::new(),
         false => {
-            let fields = named_fields(input)?.into_iter();
+            let fields = sql_fields(input)?.into_iter();
             fields.filter(|f| !has_attr(&f.attrs, "skip")).collect()
         }
     };
@@ -211,6 +213,8 @@ pub(crate) fn select_compiled(
     }
     refuse_attr(&input.attrs, "columns", "repeats the columns of #[row]")?;
     let text = spliced(&row, &[table], &available, &sql[..head], &sql[tail..]);
+    let why = "a #[row] binds no #[expr] values";
+    let text = quote! {{ const _: () = assert!(<#row>::BOUND.is_empty(), #why); #text }};
     compiled(input, schema, &sql, text, Some(row), &idents)
 }
 
@@ -321,12 +325,14 @@ pub(crate) fn compiled(
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let params = match fields {
         [] => Vec::new(),
-        _ => named_fields(input)?
+        _ => sql_fields(input)?
             .into_iter()
             .filter(|f| fields.contains(&f.ident.as_ref().unwrap()))
             .map(|f| {
                 let ident = &f.ident;
-                if is_vec(&f.ty) {
+                if let Some(value) = bound(f) {
+                    quote! { #value }
+                } else if is_vec(&f.ty) {
                     quote! { Self::list(&self.#ident) }
                 } else if is_optional_vec(&f.ty) {
                     quote! { self.#ident.as_ref().map(|list| Self::list(list)) }

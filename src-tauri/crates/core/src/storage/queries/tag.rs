@@ -214,7 +214,7 @@ mod tests {
     }
 
     fn counted(conn: &Connection) -> Vec<TagWithCount> {
-        query::fetch::<TagWithCount>(conn, []).unwrap()
+        query::fetch::<TagWithCount>(conn, TagWithCount::BOUND).unwrap()
     }
 
     #[test]

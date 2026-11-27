@@ -46,6 +46,7 @@ pub struct AnnotationGet {
 }
 
 /// Create a PDF highlight on a paper in the library; returns the stored row.
+#[junc_opt::internal]
 #[derive(Op, Insert, Args, Clone, Default, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(POST "/api/annotations", run = create_on_paper, remote = Write, alias(mcp = create_annotation))]
@@ -53,6 +54,7 @@ pub struct AnnotationGet {
 #[row(AnnotationDetails)]
 #[set("CREATED_AT", ":now")]
 #[set("UPDATED_AT", ":now")]
+#[bind(now = Now)]
 pub struct AnnotationCreate {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
@@ -70,17 +72,12 @@ pub struct AnnotationCreate {
     #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
     /// The paper, when its `source_id` is already resolved.
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     pub source_fk: i64,
     /// An imported annotation's; [`create`] makes one up without it.
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     #[column("ANNOTATION_UUID")]
     pub uuid: Option<String>,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub now: Now,
 }
 
 /// [`AnnotationUpdate`] reply: the updated row plus `updated: true`.
@@ -103,6 +100,7 @@ pub struct UpdatedAnnotation {
 #[row(UpdatedAnnotation)]
 #[set("ANCHOR", "COALESCE(:anchor, ANCHOR)")]
 #[set("UPDATED_AT", ":now")]
+#[bind(now = Now)]
 pub struct AnnotationUpdate {
     /// Numeric annotation id.
     #[key]
@@ -114,9 +112,6 @@ pub struct AnnotationUpdate {
     /// New anchor JSON; omitted keeps the stored one.
     #[arg(long)]
     pub anchor: Option<String>,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub now: Now,
 }
 
 /// [`AnnotationDelete`] reply.
@@ -145,7 +140,7 @@ pub struct AnnotationDelete {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::db::Now;
+
     use crate::test_support::db;
 
     fn get(conn: &Connection, annotation_id: i64) -> Result<Option<AnnotationDetails>> {
@@ -190,7 +185,6 @@ mod tests {
         assert_eq!(got.project_id, Some(10));
 
         let changed = AnnotationUpdate {
-            now: Now,
             annotation_id: id,
             comment: "hello".into(),
             anchor: None,

@@ -271,39 +271,25 @@ fn is_orcid_shaped(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Search-result wire shape. D16: distinct from `PaperDetails`; do not unify.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS, junc_opt::From)]
+#[from(m: PaperMetadata)]
 pub struct SearchResultOut {
+    #[from(strip_namespace(&m.source_id))]
     pub source_id: String,
     pub version: i64,
     pub title: String,
     pub summary: String,
     pub authors: Vec<String>,
     /// "" when published is the `0001-01-01` sentinel; else ISO date.
+    #[from((m.published != date_min()).then(|| m.published.to_string()).unwrap_or_default())]
     pub published: String,
+    #[from(m.url.unwrap_or_default())]
     pub paper_url: String,
+    #[from(m.category.unwrap_or_default())]
     pub primary_category: String,
     /// The `source_id` verbatim; `source_id` above is namespace-stripped.
+    #[from(m.source_id)]
     pub entry_id: String,
-}
-
-impl From<PaperMetadata> for SearchResultOut {
-    fn from(m: PaperMetadata) -> Self {
-        SearchResultOut {
-            source_id: strip_namespace(&m.source_id),
-            version: m.version,
-            title: m.title,
-            summary: m.summary,
-            authors: m.authors,
-            published: if m.published == date_min() {
-                String::new()
-            } else {
-                m.published.to_string() // ISO "YYYY-MM-DD"
-            },
-            paper_url: m.url.unwrap_or_default(),
-            primary_category: m.category.unwrap_or_default(),
-            entry_id: m.source_id,
-        }
-    }
 }
 
 /// `doi save` reply.

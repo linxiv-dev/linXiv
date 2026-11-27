@@ -2,6 +2,7 @@
 //! [`OPS`]. The router, CLI and MCP server build their surfaces from it.
 
 use std::any::{Any, TypeId};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
@@ -58,7 +59,7 @@ pub trait Op {
     /// The declared path or alias that matched, the request's segments, raw query and JSON body.
     fn from_route(
         path: &str,
-        segs: &[&str],
+        segs: &[impl Borrow<str>],
         query: &str,
         body: Option<&Value>,
     ) -> Result<Self::Params>;
@@ -753,6 +754,30 @@ pub fn single_flight(
         .map_err(|_| CoreError::Conflict(busy.into()))
 }
 
+/// One paced pass, `slot` held: the candidates, `fetch` with no DB lock held, then `apply`.
+/// With the candidate count and what `fetch` hands back beside its results.
+pub async fn pass<C, F, K, A>(
+    host: &Host,
+    (slot, busy): (&'static tokio::sync::Mutex<()>, &str),
+    candidates: impl FnOnce(&mut Connection) -> Result<Vec<C>> + Send + 'static,
+    fetch: impl AsyncFnOnce(&[C]) -> Result<(F, K)>,
+    apply: impl FnOnce(&mut Connection, &[C], &F) -> Result<A> + Send + 'static,
+) -> Result<(usize, A, K)>
+where
+    C: Send + 'static,
+    F: Send + 'static,
+    A: Send + 'static,
+{
+    let _guard = single_flight(slot, busy)?;
+    let candidates = host.blocking(candidates).await?;
+    let (fetched, kept) = fetch(&candidates).await?;
+    let checked = candidates.len();
+    let applied = host
+        .blocking(move |conn| apply(conn, &candidates, &fetched))
+        .await?;
+    Ok((checked, applied, kept))
+}
+
 /// "Note 5 not found": no row for this param.
 #[doc(hidden)]
 pub fn not_found(noun: &str, param: &dyn std::fmt::Display) -> CoreError {
@@ -763,7 +788,11 @@ pub fn not_found(noun: &str, param: &dyn std::fmt::Display) -> CoreError {
 
 /// Path param `name` of `path`, read from `segs` (a `{name..}` param joins its segments).
 #[doc(hidden)]
-pub fn path_param<T: std::str::FromStr>(path: &str, segs: &[&str], name: &str) -> Result<T> {
+pub fn path_param<T: std::str::FromStr>(
+    path: &str,
+    segs: &[impl Borrow<str>],
+    name: &str,
+) -> Result<T> {
     let want: Vec<&str> = pattern(path).collect();
     let raw = spans(&want, segs.len())
         .and_then(|spans| {
@@ -804,7 +833,7 @@ macro_rules! op_run {
     };
     ($ty:ident, $p:path, [$($w:ident { $key:ident })?], every) => {
         |conn: &$crate::op::Connection| {
-            $crate::storage::query::fetch::<$ty>(conn, [])$(.map(|$key| $w { $key }))?
+            $crate::storage::query::fetch::<$ty>(conn, <$ty>::BOUND)$(.map(|$key| $w { $key }))?
         }
     };
     ($ty:ident, $p:path, [$($w:ident { $key:ident })?], rows) => {
@@ -845,6 +874,18 @@ macro_rules! op_run {
 /// Declare a type ops reach with [`Host::state`](crate::op::Host::state).
 #[macro_export]
 macro_rules! op_state {
+    // A foreign type: the orphan rule wants a local one, so `$name` wraps and derefs to it.
+    ($(#[$m:meta])* $name:ident = $ty:ty) => {
+        $(#[$m])*
+        struct $name($ty);
+        impl ::std::ops::Deref for $name {
+            type Target = $ty;
+            fn deref(&self) -> &$ty {
+                &self.0
+            }
+        }
+        $crate::op_state!($name);
+    };
     ($ty:ty) => {
         impl $crate::op::State for $ty {}
         const _: () = {
@@ -888,7 +929,7 @@ macro_rules! register_op {
             const ROUTE: (&'static str, &'static str) = (stringify!($method), $path);
             fn from_route(
                 _path: &str,
-                _segs: &[&str],
+                _segs: &[impl ::std::borrow::Borrow<str>],
                 query: &str,
                 body: Option<&$crate::op::Value>,
             ) -> $crate::error::Result<Params> {

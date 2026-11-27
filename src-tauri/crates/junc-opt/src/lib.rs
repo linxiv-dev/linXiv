@@ -4,7 +4,9 @@
 //! - `Op`: the server side: what runs it, and the names it is served under.
 //! - `Select` / `Insert`: the database statement it runs, checked against the
 //!   schema (and its public/private columns) while compiling.
+//! - `From`: one struct from another, field by field.
 //! - `DbFile`: `ATTACH` (and `DETACH`) or `VACUUM INTO` of a database the schema has.
+//! - `#[internal]`: fields the code sets, that no caller gives.
 
 extern crate proc_macro;
 
@@ -17,9 +19,9 @@ mod schema;
 mod sql;
 
 use proc_macro::TokenStream;
-use syn::{DeriveInput, parse::Result, parse_macro_input};
+use syn::{Data, DeriveInput, parse::Result, parse_macro_input, parse_quote};
 
-use attrs::fields_impl;
+use attrs::{fields_impl, from_impl};
 use endpoint::derive_api;
 use op::op_impl;
 use row::from_row_impl;
@@ -60,11 +62,16 @@ pub fn derive_fields(input: TokenStream) -> TokenStream {
     expand(input, fields_impl)
 }
 
+#[proc_macro_derive(From, attributes(from))]
+pub fn derive_from(input: TokenStream) -> TokenStream {
+    expand(input, from_impl)
+}
+
 #[proc_macro_derive(
     Select,
     attributes(
         schema, table, dynamic, public, join, columns, row, column, like, nocase, not, order_by,
-        group_by, filter, limit, offset, expr, from_sql, skip, with, first_of
+        group_by, filter, limit, offset, expr, from_sql, skip, with, first_of, bind
     )
 )]
 pub fn derive_select(input: TokenStream) -> TokenStream {
@@ -85,7 +92,8 @@ pub fn derive_select(input: TokenStream) -> TokenStream {
         join,
         filter,
         or_ignore,
-        on_conflict
+        on_conflict,
+        bind
     )
 )]
 pub fn derive_insert(input: TokenStream) -> TokenStream {
@@ -94,7 +102,7 @@ pub fn derive_insert(input: TokenStream) -> TokenStream {
 
 #[proc_macro_derive(
     FromRow,
-    attributes(schema, table, column, expr, from_sql, skip, serde)
+    attributes(schema, table, column, expr, from_sql, skip, serde, bind)
 )]
 pub fn derive_from_row(input: TokenStream) -> TokenStream {
     expand(input, from_row_impl)
@@ -103,14 +111,14 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(
     Update,
     attributes(
-        schema, table, dynamic, row, column, key, set, filter, or_ignore, first_of
+        schema, table, dynamic, row, column, key, set, filter, or_ignore, first_of, bind
     )
 )]
 pub fn derive_update(input: TokenStream) -> TokenStream {
     expand(input, |input| change_impl(input, true))
 }
 
-#[proc_macro_derive(Delete, attributes(column, row, schema, table, filter))]
+#[proc_macro_derive(Delete, attributes(column, row, schema, table, filter, bind))]
 pub fn derive_delete(input: TokenStream) -> TokenStream {
     expand(input, |input| change_impl(input, false))
 }
@@ -118,4 +126,25 @@ pub fn derive_delete(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(DbFile, attributes(schema, attach, vacuum_into))]
 pub fn derive_db_file(input: TokenStream) -> TokenStream {
     expand(input, db_file_impl)
+}
+
+// Above the derives: each field marked `#[internal]` is set by the code, not by a
+// caller, so clap and serde skip it (`#[arg(skip)] #[serde(skip)]`).
+#[proc_macro_attribute]
+pub fn internal(_: TokenStream, item: TokenStream) -> TokenStream {
+    let mut input = parse_macro_input!(item as DeriveInput);
+    if let Data::Struct(s) = &mut input.data {
+        for field in s.fields.iter_mut() {
+            let marked = field
+                .attrs
+                .iter()
+                .position(|a| a.path().is_ident("internal"));
+            if let Some(at) = marked {
+                field.attrs.remove(at);
+                field.attrs.push(parse_quote!(#[arg(skip)]));
+                field.attrs.push(parse_quote!(#[serde(skip)]));
+            }
+        }
+    }
+    quote::quote!(#input).into()
 }

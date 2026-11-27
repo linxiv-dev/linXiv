@@ -15,10 +15,7 @@ use crate::error::{CoreError, Result};
 use crate::models::{validate_anchor, ProjectIn, Status};
 use crate::service::project_ops::ProjectDelete;
 use crate::service::{annotation, note, paper, project};
-use crate::storage::{
-    db::{DeletedStatus, Now},
-    query::DbStatement,
-};
+use crate::storage::{db::Now, query::DbStatement};
 
 /// `preview_import` over an already-decoded manifest (no DB, no zip).
 pub fn preview_from_manifest(manifest: &Manifest) -> ImportPreview {
@@ -90,8 +87,6 @@ pub fn commit_from_manifest(
             tracing::warn!("import failed, trashing project {project_fk}: {e}");
             let _ = ProjectDelete {
                 project_id: project_fk,
-                now: Now,
-                status: DeletedStatus,
             }
             .row(conn);
             Err(CoreError::ProjectImport(e.to_string()))

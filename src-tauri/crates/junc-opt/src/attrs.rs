@@ -5,8 +5,13 @@ use syn::{
 
 // What every `#[serde(...)]` among `attrs` lists.
 pub(crate) fn serde_metas(attrs: &[syn::Attribute]) -> Result<Vec<syn::Meta>> {
+    metas(attrs, "serde")
+}
+
+// the metas of every `#[name(...)]`
+fn metas(attrs: &[syn::Attribute], name: &str) -> Result<Vec<syn::Meta>> {
     let mut metas = Vec::new();
-    for attr in attrs_named(attrs, "serde") {
+    for attr in attrs_named(attrs, name) {
         metas.extend(attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)?);
     }
     Ok(metas)
@@ -23,8 +28,9 @@ pub(crate) fn meta_text(meta: &syn::Meta) -> Option<String> {
     }
 }
 
-pub(crate) fn serde_flatten(field: &Field) -> bool {
-    serde_metas(&field.attrs).is_ok_and(|all| all.iter().any(|m| m.path().is_ident("flatten")))
+// `#[name(flatten)]` on the field, for `name` serde or ts
+pub(crate) fn flattened(field: &Field, name: &str) -> bool {
+    metas(&field.attrs, name).is_ok_and(|all| all.iter().any(|m| m.path().is_ident("flatten")))
 }
 
 // The name serde gives a field, by `rename` or `rename_all = "camelCase"`.
@@ -78,6 +84,35 @@ pub(crate) fn fields_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     })
 }
 
+// `From<T>` from the struct's `#[from(m: T)]`: each field is `m`'s field of its name,
+// or what the field's `#[from(expr)]` makes of `m`.
+pub(crate) fn from_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    let attr = find_attr(&input.attrs, "from")
+        .ok_or_else(|| syn::Error::new_spanned(name, "needs #[from(name: Type)]"))?;
+    let (source, ty) = attr.parse_args_with(|input: syn::parse::ParseStream| {
+        let source: syn::Ident = input.parse()?;
+        input.parse::<Token![:]>()?;
+        Ok((source, input.parse::<Type>()?))
+    })?;
+    let mut fields = Vec::new();
+    for field in named_fields(input)? {
+        let ident = &field.ident;
+        let value: syn::Expr = match find_attr(&field.attrs, "from") {
+            Some(attr) => attr.parse_args()?,
+            None => syn::parse_quote!(#source.#ident),
+        };
+        fields.push(quote! { #ident: #value });
+    }
+    Ok(quote! {
+        impl ::core::convert::From<#ty> for #name {
+            fn from(#source: #ty) -> Self {
+                Self { #(#fields),* }
+            }
+        }
+    })
+}
+
 // the type in a type's angle brackets
 pub(crate) fn inner(ty: &Type) -> Option<&Type> {
     let Type::Path(path) = ty else { return None };
@@ -113,6 +148,31 @@ pub(crate) fn attrs_named<'a>(
     name: &'a str,
 ) -> impl Iterator<Item = &'a syn::Attribute> {
     attrs.iter().filter(move |a| a.path().is_ident(name))
+}
+
+// The named fields, then one per `#[bind(name = expr)]`: a value the statement
+// binds as `:name`, `expr` evaluated each time it runs, that no caller gives.
+pub(crate) fn sql_fields(input: &DeriveInput) -> Result<Vec<&Field>> {
+    let mut fields = named_fields(input)?;
+    for attr in attrs_named(&input.attrs, "bind") {
+        if has_attr(&input.attrs, "dynamic") {
+            return Err(syn::Error::new_spanned(attr, "is for compiled statements"));
+        }
+        let (name, expr) = attr.parse_args_with(|p: syn::parse::ParseStream| {
+            let name: syn::Ident = p.parse()?;
+            p.parse::<Token![=]>()?;
+            Ok((name, p.parse::<syn::Expr>()?))
+        })?;
+        let tokens = quote! { #[bound(#expr)] #name: _ };
+        let field = syn::parse::Parser::parse2(Field::parse_named, tokens)?;
+        fields.push(Box::leak(Box::new(field)));
+    }
+    Ok(fields)
+}
+
+// What a `#[bind]` field binds.
+pub(crate) fn bound(field: &Field) -> Option<syn::Expr> {
+    find_attr(&field.attrs, "bound").and_then(|a| a.parse_args().ok())
 }
 
 pub(crate) fn find_attr<'a>(

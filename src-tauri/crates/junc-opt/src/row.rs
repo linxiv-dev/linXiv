@@ -2,11 +2,11 @@ use quote::quote;
 use syn::{DeriveInput, parse::Result};
 
 use crate::attrs::{
-    column_name, find_attr, has_attr, named_fields, serde_flatten, string_list_attr,
+    bound, column_name, find_attr, flattened, has_attr, named_fields, sql_fields, string_list_attr,
 };
 use crate::compiled::{joined, name_list};
 use crate::schema::{Schema, quote_ident};
-use crate::sql::Written;
+use crate::sql::{Written, mark};
 
 // ---- rows ------------------------------------------------------------------
 //
@@ -14,10 +14,12 @@ use crate::sql::Written;
 // does for tuples. A field's column has the field's name, or `#[column("X")]`.
 // On a field:
 //   #[from_sql(path)]   read it with `fn(ValueRef) -> FromSqlResult<Field>`
-//   #[expr("SQL")]      not a column: the value of the expression
+//   #[expr("SQL")]      not a column: the value of the expression; its `:name` is
+//                       the struct's `#[bind(name = value)]`, a const `value`
 //   #[skip]             not in the row: `Default::default()`
 //   #[serde(flatten)]   another FromRow struct, read from the same row
-// `COLUMNS` is the select list. With `#[table]` each column is checked against
+// `COLUMNS` is the select list and `BOUND` those values, its `?1`.. (so a row with
+// them is read by its own statement, with no other params). With `#[table]` each column is checked against
 // the schema as Select's are; without it nothing is, the row may be of any query.
 // A row that several tables or views have names them all: `#[table("a", "b")]`.
 // Another table's column, `#[column("b.name")]`, is there for Selects joining it.
@@ -42,14 +44,19 @@ pub(crate) fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStr
     // other tables the columns are from, and what says so for flattened rows
     let mut others: Vec<String> = Vec::new();
     let mut nested = Vec::new();
-    for field in named_fields(input)? {
+    let fields = named_fields(input)?;
+    let binds = sql_fields(input)?.split_off(fields.len());
+    let (mut used, mut alone) = (Vec::new(), Vec::new());
+    for field in fields {
         let (ident, ty) = (&field.ident, &field.ty);
         if has_attr(&field.attrs, "skip") {
             reads.push(quote! { #ident: ::core::default::Default::default() });
             continue;
         }
-        if serde_flatten(field) {
+        if flattened(field, "serde") {
             parts.push(quote! { <#ty>::COLUMNS });
+            let why = "a flattened row binds no #[expr] values";
+            alone.push(quote! { const _: () = assert!(<#ty>::BOUND.is_empty(), #why); });
             nested.extend([quote! { <#ty>::TABLES }, quote! { <#ty>::JOINED }]);
             reads.push(quote! { #ident: row.try_into()? });
             continue;
@@ -58,7 +65,9 @@ pub(crate) fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStr
         let mut column = column_name(field)?.value();
         let mut item = column.clone();
         if let Some(attr) = find_attr(&field.attrs, "expr") {
-            let expr = Written::parse(&attr.parse_args()?, &[])?.parts.concat();
+            let written = Written::parse(&attr.parse_args()?, &binds)?;
+            used.extend(written.fields.iter().copied());
+            let expr = written.sql(mark);
             item = format!("{expr} AS {}", quote_ident(&column));
         } else if let Some((schema, tables)) = &own {
             for table in tables {
@@ -124,6 +133,15 @@ pub(crate) fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStr
         }
         None => quote! {},
     };
+    // the binds are the row's if its #[expr]s use any, and then each must be
+    let bound = match used.is_empty() {
+        true => Vec::new(),
+        false => binds.iter().filter_map(|f| bound(f)).collect(),
+    };
+    if let Some(unused) = (0..bound.len()).find(|i| !used.contains(i)) {
+        let why = "no #[expr] of this row uses this #[bind]";
+        return Err(syn::Error::new_spanned(&binds[unused].ident, why));
+    }
     let columns = parts.iter().flat_map(|p| [quote! { ", " }, quote! { #p }]);
     let columns = joined(&columns.skip(1).collect::<Vec<_>>());
 
@@ -131,7 +149,11 @@ pub(crate) fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStr
         #checked
 
         #[allow(dead_code)]
-        impl #name { #vis const COLUMNS: &'static str = #columns; }
+        impl #name {
+            #vis const COLUMNS: &'static str = #columns;
+            #vis const BOUND: &'static [&'static dyn ::rusqlite::ToSql] = &[ #( &#bound ),* ];
+        }
+        #( #alone )*
 
         impl ::core::convert::TryFrom<&::rusqlite::Row<'_>> for #name {
             type Error = ::rusqlite::Error;

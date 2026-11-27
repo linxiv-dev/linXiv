@@ -500,34 +500,33 @@ async fn relay_access(host: Host, _: RelayAccess) -> Result<FileOut> {
 
 /// The node's admin page.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/admin", verb = page, run = admin_page)]
+#[op(GET "/admin", named, run = admin_page)]
 struct AdminPage {}
 
 async fn admin_page(_: Host, _: AdminPage) -> Result<FileOut> {
     Ok(FileOut::new("text/html; charset=utf-8", ADMIN_HTML))
 }
 
-/// The service behind [`McpCall`].
-struct Mcp(linxiv_mcp::http::Service);
-
-op_state!(Mcp);
+op_state!(
+    /// The service behind [`McpCall`].
+    Mcp = linxiv_mcp::http::Service
+);
 
 /// The op tools over MCP.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(ANY "/mcp", verb = call, run = mcp)]
+#[op(ANY "/mcp", run = mcp)]
 struct McpCall {}
 
 // rmcp's own statuses and headers. The service is stateless and replies in JSON, so its body ends.
 async fn mcp(host: Host, _: McpCall) -> Result<FileOut> {
     let (service, req) = (host.state::<Mcp>()?, host.state::<op::Request>()?);
     let (parts, body) = service
-        .0
         .handle(op::Request::clone(&req).map(Body::from))
         .await
         .into_parts();
     let bytes = axum::body::to_bytes(Body::new(body), MAX_BODY)
         .await
-        .map_err(|e| CoreError::Internal(e.to_string()))?;
+        .map_err(axum::Error::into_inner)?;
     Ok(FileOut(Response::from_parts(parts, bytes.into())))
 }
 
@@ -545,7 +544,7 @@ struct EntriesResponse<T> {
 
 /// Every member this node's relay and Remote Query admit.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/admin/relay/members", noun = member, run = members)]
+#[op(GET "/api/admin/relay/members", named, run = members)]
 struct MemberList {}
 
 async fn members(_: Host, _: MemberList) -> Result<MembersResponse> {
@@ -566,7 +565,7 @@ fn edit_members(host: &Host, edit: impl FnOnce(&mut Vec<Member>)) -> Result<Memb
 
 /// Add a member, or change one. What isn't given stays.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/admin/relay/members", noun = member, verb = set, run = set_member)]
+#[op(POST "/api/admin/relay/members", named, verb = set, run = set_member)]
 struct MemberUpsertBody {
     endpoint_id: String,
     #[arg(skip)]
@@ -620,7 +619,7 @@ async fn set_member(host: Host, p: MemberUpsertBody) -> Result<MembersResponse> 
 
 /// Remove a member.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/admin/relay/members/{id}", noun = member, verb = remove, run = remove_member)]
+#[op(DELETE "/api/admin/relay/members/{id}", named, run = remove_member)]
 struct MemberRemove {
     id: String,
 }
@@ -950,6 +949,21 @@ mod tests {
     use super::latest_synced_at;
     use linxiv_core::service::db_admin::Db;
     use serde_json::json;
+
+    #[test]
+    fn admin_page_and_member_ops_keep_their_names() {
+        let names = |method: &str, path: &str| {
+            let mut ops = linxiv_core::op::OPS.iter();
+            let op = ops.find(|o| o.method == method && o.path == path).unwrap();
+            (op.noun, op.verb, op.mcp)
+        };
+        let members = "/api/admin/relay/members";
+        assert_eq!(names("GET", "/admin"), ("admin", "page", "admin_page"));
+        assert_eq!(names("GET", members), ("member", "list", "member_list"));
+        assert_eq!(names("POST", members), ("member", "set", "member_set"));
+        let one = names("DELETE", "/api/admin/relay/members/{id}");
+        assert_eq!(one, ("member", "remove", "member_remove"));
+    }
 
     /// The ops behind the admin page.
     fn admin_ops() -> impl Iterator<Item = &'static linxiv_core::op::OpEntry> {

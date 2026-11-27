@@ -342,10 +342,7 @@ mod tests {
         ProjectArchive, ProjectDelete, ProjectGet, ProjectList, ProjectRestore,
     };
     use crate::service::trash::TrashedProjects;
-    use crate::storage::{
-        db::{ActiveStatus, ArchivedStatus, DeletedStatus, Now},
-        query::DbStatement,
-    };
+    use crate::storage::query::DbStatement;
     use crate::test_support::db;
 
     fn setup() -> Connection {
@@ -459,32 +456,17 @@ mod tests {
     }
 
     fn archive(conn: &Connection, project_id: i64) -> Result<()> {
-        ProjectArchive {
-            project_id,
-            now: Now,
-            status: ArchivedStatus,
-        }
-        .row(conn)?;
+        ProjectArchive { project_id }.row(conn)?;
         Ok(())
     }
 
     fn delete(conn: &Connection, project_id: i64) -> Result<()> {
-        ProjectDelete {
-            project_id,
-            now: Now,
-            status: DeletedStatus,
-        }
-        .row(conn)?;
+        ProjectDelete { project_id }.row(conn)?;
         Ok(())
     }
 
     fn restore(conn: &Connection, project_id: i64) -> Result<()> {
-        ProjectRestore {
-            project_id,
-            now: Now,
-            status: ActiveStatus,
-        }
-        .row(conn)?;
+        ProjectRestore { project_id }.row(conn)?;
         Ok(())
     }
 

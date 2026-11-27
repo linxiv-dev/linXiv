@@ -591,11 +591,7 @@ pub fn set_supplied_full_text(
 /// Backfill work list: SOURCE_IDs of papers whose source's full text isn't indexed,
 /// oldest-published first. Same rules `source_fetch_url` uses.
 pub fn full_text_backfill_candidates(conn: &Connection) -> Result<Vec<String>> {
-    PaperFullTextPending {
-        limit: None,
-        served: full_text_served(),
-    }
-    .scalars(conn)
+    PaperFullTextPending { limit: None }.scalars(conn)
 }
 
 // ── route envelopes ──────────────────────────────────────────────────────────

@@ -207,6 +207,7 @@ fn require_both(conn: &Connection, author_id: i64, paper_id: i64) -> Result<()> 
 }
 
 /// Attach one paper to an author without merging authors; relinking is a no-op.
+#[junc_opt::internal]
 #[derive(Op, Insert, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/authors/{author_id}/papers/{paper_id}", verb = link_paper,
      check = require_both(conn, p.author_id, p.paper_id), reply = OkReceipt { ok: true },
@@ -220,8 +221,7 @@ pub struct AuthorLinkPaper {
     /// Any stored version's paper id.
     pub paper_id: i64,
     /// Its place among the paper's authors.
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     pub author_index: Option<i64>,
 }
 

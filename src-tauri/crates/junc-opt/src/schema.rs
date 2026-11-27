@@ -1,7 +1,7 @@
 use quote::quote;
 use syn::{DeriveInput, Field, LitStr, Type, parse::Result};
 
-use crate::attrs::{has_attr, inner, named_fields, string_list_attr};
+use crate::attrs::{has_attr, inner, sql_fields, string_list_attr};
 use crate::compiled::Term;
 use crate::sql::{Written, named_sql};
 
@@ -257,7 +257,7 @@ impl Schema {
 
         // a view has no parameters, and what #[with] returns doesn't depend on them
         if has_attr(&input.attrs, "with") {
-            for (name, with) in named_sql(input, "with", &named_fields(input)?)? {
+            for (name, with) in named_sql(input, "with", &sql_fields(input)?)? {
                 let (name, with) = (quote_ident(&name), with.sql(|_| "NULL".to_string()));
                 db.execute_batch(&format!("CREATE VIEW {name} AS {with}"))
                     .map_err(bad)?;
