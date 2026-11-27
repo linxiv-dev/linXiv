@@ -10,9 +10,9 @@ use automerge::Automerge;
 use linxiv_p2p::sync::JoinError;
 use linxiv_p2p::DeviceIdentity;
 
+pub use linxiv_p2p::ShareTicket;
 #[cfg(feature = "sync-beelay")]
 pub use linxiv_p2p::{MemberId, ProjectInvite, Role};
-pub use linxiv_p2p::{ShareTicket, ALPN};
 
 use crate::{check_id, doc_path, has_doc, received_dir, valid_share_id, ShareError, SharedProject};
 #[cfg(feature = "sync-beelay")]
@@ -50,7 +50,7 @@ fn same_id(found: &str, expected: &str, via: &str) -> Result<()> {
 
 /// What one [`ShareNode::accept_invite`] achieved.
 #[cfg(feature = "sync-beelay")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct AcceptedInvite {
     pub share_id: String,
     /// Host unreachable, so the join is half done: parked invite, empty
@@ -60,7 +60,7 @@ pub struct AcceptedInvite {
 
 /// What one [`ShareNode::sync_e2ee`] changed locally.
 #[cfg(feature = "sync-beelay")]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct E2eeSyncOutcome {
     /// Decrypted changes newly applied to the local doc.
     pub applied: usize,
@@ -229,66 +229,45 @@ impl ShareNode {
         offline: bool,
         relay: Option<linxiv_p2p::CustomRelay>,
         dek: Option<&[u8; 32]>,
-    ) -> Result<(
-        linxiv_p2p::ShareNode,
-        Option<linxiv_p2p::BeelayNode>,
-        Option<linxiv_p2p::AuthIdentity>,
-    )> {
-        let auth_identity = match linxiv_p2p::AuthIdentity::load_or_generate_with_dek(
-            p2p_dir.join("auth.key"),
-            dek,
-        ) {
-            Ok(identity) => identity,
-            Err(e) => {
-                tracing::warn!("keyhive auth key failed to load, e2ee sharing disabled: {e}");
-                return Ok((
-                    Self::bind_plain(identity, offline, relay).await?,
-                    None,
-                    None,
-                ));
-            }
-        };
-        let auth = match linxiv_p2p::ProjectAuth::load_or_new_with_dek(
-            &auth_identity,
-            &p2p_dir.join("keyhive"),
-            dek,
-        )
-        .await
-        {
-            Ok(auth) => auth,
-            Err(e) => {
-                tracing::warn!("keyhive auth state failed to load, e2ee sharing disabled: {e}");
-                return Ok((
-                    Self::bind_plain(identity, offline, relay).await?,
-                    None,
-                    None,
-                ));
-            }
-        };
-        let beelay_dir = p2p_dir.join("beelay");
-        let stack = if offline {
-            linxiv_p2p::bind_stack_local(identity, &auth_identity, auth, Some(&beelay_dir)).await
-        } else if let Some(relay) = relay.clone() {
-            linxiv_p2p::bind_stack_custom_relay(
-                identity,
+    ) -> Result<(linxiv_p2p::ShareNode, Option<linxiv_p2p::BeelayNode>)> {
+        let stack = async {
+            let auth_identity =
+                linxiv_p2p::AuthIdentity::load_or_generate_with_dek(p2p_dir.join("auth.key"), dek)
+                    .map_err(|e| {
+                        format!("keyhive auth key failed to load, e2ee sharing disabled: {e}")
+                    })?;
+            let auth = linxiv_p2p::ProjectAuth::load_or_new_with_dek(
                 &auth_identity,
-                auth,
-                Some(&beelay_dir),
-                relay,
+                &p2p_dir.join("keyhive"),
+                dek,
             )
             .await
-        } else {
-            linxiv_p2p::bind_stack(identity, &auth_identity, auth, Some(&beelay_dir)).await
+            .map_err(|e| {
+                format!("keyhive auth state failed to load, e2ee sharing disabled: {e}")
+            })?;
+            let beelay_dir = p2p_dir.join("beelay");
+            if offline {
+                linxiv_p2p::bind_stack_local(identity, &auth_identity, auth, Some(&beelay_dir))
+                    .await
+            } else if let Some(relay) = relay.clone() {
+                linxiv_p2p::bind_stack_custom_relay(
+                    identity,
+                    &auth_identity,
+                    auth,
+                    Some(&beelay_dir),
+                    relay,
+                )
+                .await
+            } else {
+                linxiv_p2p::bind_stack(identity, &auth_identity, auth, Some(&beelay_dir)).await
+            }
+            .map_err(|e| format!("beelay/blob stack failed to bind, e2ee sharing disabled: {e}"))
         };
-        match stack {
-            Ok((inner, beelay)) => Ok((inner, Some(beelay), Some(auth_identity))),
-            Err(e) => {
-                tracing::warn!("beelay/blob stack failed to bind, e2ee sharing disabled: {e}");
-                Ok((
-                    Self::bind_plain(identity, offline, relay).await?,
-                    None,
-                    None,
-                ))
+        match stack.await {
+            Ok((inner, beelay)) => Ok((inner, Some(beelay))),
+            Err(warning) => {
+                tracing::warn!("{warning}");
+                Ok((Self::bind_plain(identity, offline, relay).await?, None))
             }
         }
     }
@@ -367,7 +346,7 @@ impl ShareNode {
     /// Remote Query Mode: installs the `linxiv-api/1` handler on this endpoint.
     /// Headless-only; until installed, api-ALPN connections are refused.
     pub fn set_api_protocol(&self, handler: Box<dyn linxiv_p2p::DynProtocolHandler>) {
-        self.inner.set_api_protocol(handler);
+        self.inner.set_api_protocol(handler)
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -1098,11 +1077,9 @@ impl ShareNode {
         let beelay = self.beelay()?;
         check_id(&sp.share_id)?;
         let dir = e2ee_dir(&self.share_dir);
-        let sp_owned = sp.clone();
-        let mut doc = tokio::task::spawn_blocking(move || -> Result<Automerge> {
-            save(&dir, &sp_owned)?;
-            let bytes = std::fs::read(doc_path(&dir, &sp_owned.share_id))?;
-            Automerge::load(&bytes).map_err(crate::crdt)
+        let saved = sp.clone();
+        let mut doc = tokio::task::spawn_blocking(move || {
+            save(&dir, &saved).map(|mut doc| doc.document().clone())
         })
         .await
         .map_err(net)??;
@@ -1670,10 +1647,22 @@ mod tests {
         }
     }
 
-    async fn node(dir: &Path) -> ShareNode {
-        ShareNode::bind(dir, &dir.join("p2p"), true, None, None)
-            .await
-            .unwrap()
+    /// `N` offline nodes, each serving its own temp dir.
+    async fn nodes<const N: usize>() -> [(tempfile::TempDir, ShareNode); N] {
+        let mut out = Vec::new();
+        for _ in 0..N {
+            let dir = tempfile::tempdir().unwrap();
+            let p2p = dir.path().join("p2p");
+            let node = ShareNode::bind(dir.path(), &p2p, true, None, None).await;
+            out.push((dir, node.unwrap()));
+        }
+        out.try_into().unwrap_or_else(|_| unreachable!())
+    }
+
+    async fn shutdown(nodes: &[&ShareNode]) {
+        for n in nodes {
+            n.shutdown().await.unwrap();
+        }
     }
 
     async fn with_timeout<T>(fut: impl std::future::Future<Output = T>) -> T {
@@ -1686,10 +1675,7 @@ mod tests {
     // fetches into received/ and the mirror hydrates + lists.
     #[tokio::test(flavor = "multi_thread")]
     async fn loopback_fetch_matches_sender() {
-        let a_dir = tempfile::tempdir().unwrap();
-        let b_dir = tempfile::tempdir().unwrap();
-        let a = node(a_dir.path()).await;
-        let b = node(b_dir.path()).await;
+        let [(a_dir, a), (b_dir, b)] = nodes().await;
 
         let sp = sample("7", "My Project");
         save(a_dir.path(), &sp).unwrap();
@@ -1705,18 +1691,14 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].share_id, "7");
 
-        a.shutdown().await.unwrap();
-        b.shutdown().await.unwrap();
+        shutdown(&[&a, &b]).await;
     }
 
     // The sync tick's save + register_doc path (no refresh re-read) must serve
     // the updated doc: B's second fetch with the original ticket sees the edit.
     #[tokio::test(flavor = "multi_thread")]
     async fn register_doc_serves_the_updated_doc() {
-        let a_dir = tempfile::tempdir().unwrap();
-        let b_dir = tempfile::tempdir().unwrap();
-        let a = node(a_dir.path()).await;
-        let b = node(b_dir.path()).await;
+        let [(a_dir, a), (b_dir, b)] = nodes().await;
 
         save(a_dir.path(), &sample("7", "Before")).unwrap();
         let ticket = with_timeout(a.ticket("7")).await.unwrap();
@@ -1729,18 +1711,14 @@ mod tests {
         let got = with_timeout(b.fetch(&ticket, b_dir.path())).await.unwrap();
         assert_eq!(got, after);
 
-        a.shutdown().await.unwrap();
-        b.shutdown().await.unwrap();
+        shutdown(&[&a, &b]).await;
     }
 
     // A ticket for a share the host no longer publishes must surface as NotFound
     // on the joining side, and never clobber a same-id local publish.
     #[tokio::test(flavor = "multi_thread")]
     async fn revoked_share_join_is_not_found() {
-        let a_dir = tempfile::tempdir().unwrap();
-        let b_dir = tempfile::tempdir().unwrap();
-        let a = node(a_dir.path()).await;
-        let b = node(b_dir.path()).await;
+        let [(a_dir, a), (b_dir, b)] = nodes().await;
 
         save(a_dir.path(), &sample("7", "Sender Project")).unwrap();
         let local = sample("7", "My Local Project");
@@ -1757,20 +1735,14 @@ mod tests {
         );
         assert_eq!(crate::load(b_dir.path(), "7").unwrap(), local);
 
-        a.shutdown().await.unwrap();
-        b.shutdown().await.unwrap();
+        shutdown(&[&a, &b]).await;
     }
 
     // Quarantine: B's received mirror of A's share must not be re-servable — a
     // third node fetching from B with A's share id gets refused.
     #[tokio::test(flavor = "multi_thread")]
     async fn received_mirror_is_not_reserved() {
-        let a_dir = tempfile::tempdir().unwrap();
-        let b_dir = tempfile::tempdir().unwrap();
-        let c_dir = tempfile::tempdir().unwrap();
-        let a = node(a_dir.path()).await;
-        let b = node(b_dir.path()).await;
-        let c = node(c_dir.path()).await;
+        let [(a_dir, a), (b_dir, b), (c_dir, c)] = nodes().await;
 
         save(a_dir.path(), &sample("7", "A's Project")).unwrap();
         let ticket = with_timeout(a.ticket("7")).await.unwrap();
@@ -1789,31 +1761,25 @@ mod tests {
         );
         assert!(!c_dir.path().join("received").join("7.automerge").exists());
 
-        a.shutdown().await.unwrap();
-        b.shutdown().await.unwrap();
-        c.shutdown().await.unwrap();
+        shutdown(&[&a, &b, &c]).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ticket_for_unpublished_id_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let n = node(dir.path()).await;
+        let [(_dir, n)] = nodes().await;
         let result = with_timeout(n.ticket("nope")).await;
         assert!(
             matches!(result, Err(ShareError::NotFound(_))),
             "unpublished id must not mint a ticket, got {result:?}"
         );
-        n.shutdown().await.unwrap();
+        shutdown(&[&n]).await;
     }
 
     // A malicious host serves a doc whose INTERNAL share_id is a traversal path.
     // fetch() must reject it before the mirror write, leaving no `evil` file.
     #[tokio::test(flavor = "multi_thread")]
     async fn malicious_share_id_is_rejected_no_write() {
-        let a_dir = tempfile::tempdir().unwrap();
-        let b_dir = tempfile::tempdir().unwrap();
-        let a = node(a_dir.path()).await;
-        let b = node(b_dir.path()).await;
+        let [(a_dir, a), (b_dir, b)] = nodes().await;
 
         // Doc filename is the safe "7"; the share_id FIELD inside is a traversal.
         let mut evil = sample("7", "Evil");
@@ -1835,8 +1801,7 @@ mod tests {
             .join("evil.automerge")
             .exists());
 
-        a.shutdown().await.unwrap();
-        b.shutdown().await.unwrap();
+        shutdown(&[&a, &b]).await;
     }
 
     #[cfg(feature = "sync-beelay")]
@@ -2424,10 +2389,7 @@ mod tests {
         // (list_shared skips a mirror whose hydrated id != its filename).
         #[tokio::test(flavor = "multi_thread")]
         async fn offline_invite_accept_is_pending_not_an_error() {
-            let a_dir = tempfile::tempdir().unwrap();
-            let b_dir = tempfile::tempdir().unwrap();
-            let a = node(a_dir.path()).await;
-            let b = node(b_dir.path()).await;
+            let [(_a_dir, a), (b_dir, b)] = nodes().await;
 
             let sp = sample("7", "Asleep Host");
             a.publish_secure(&sp).await.unwrap();
@@ -2454,10 +2416,7 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn publish_invite_accept_materializes_reader_mirror() {
-            let a_dir = tempfile::tempdir().unwrap();
-            let b_dir = tempfile::tempdir().unwrap();
-            let a = node(a_dir.path()).await;
-            let b = node(b_dir.path()).await;
+            let [(a_dir, a), (b_dir, b)] = nodes().await;
 
             let sp = sample("7", "Secret Project");
             let member = share_to(&a, &b, &sp).await;
@@ -2482,16 +2441,12 @@ mod tests {
             assert!(!b_dir.path().join("7.automerge").exists());
             assert!(!b_dir.path().join("received").exists());
 
-            a.shutdown().await.unwrap();
-            b.shutdown().await.unwrap();
+            shutdown(&[&a, &b]).await;
         }
 
         #[tokio::test(flavor = "multi_thread")]
         async fn revoked_reader_sync_errors_and_mirror_is_intact() {
-            let a_dir = tempfile::tempdir().unwrap();
-            let b_dir = tempfile::tempdir().unwrap();
-            let a = node(a_dir.path()).await;
-            let b = node(b_dir.path()).await;
+            let [(_a_dir, a), (b_dir, b)] = nodes().await;
 
             let sp = sample("7", "Secret Project");
             let member = share_to(&a, &b, &sp).await;
@@ -2514,17 +2469,13 @@ mod tests {
                 sp
             );
 
-            a.shutdown().await.unwrap();
-            b.shutdown().await.unwrap();
+            shutdown(&[&a, &b]).await;
         }
 
         // §3.4: set_role transitions Read→Edit→Read; query_role is the truth.
         #[tokio::test(flavor = "multi_thread")]
         async fn set_role_upgrades_and_downgrades() {
-            let a_dir = tempfile::tempdir().unwrap();
-            let b_dir = tempfile::tempdir().unwrap();
-            let a = node(a_dir.path()).await;
-            let b = node(b_dir.path()).await;
+            let [(_a_dir, a), (_b_dir, b)] = nodes().await;
 
             let sp = sample("7", "Secret Project");
             let member = share_to(&a, &b, &sp).await;
@@ -2536,8 +2487,7 @@ mod tests {
             slow(a.set_role("7", member, Role::Read)).await.unwrap();
             assert_eq!(a.query_role("7", member).await.unwrap(), Some(Role::Read));
 
-            a.shutdown().await.unwrap();
-            b.shutdown().await.unwrap();
+            shutdown(&[&a, &b]).await;
         }
 
         // §6 validate-before-persist: a doc whose INTERNAL share_id mismatches
@@ -2545,10 +2495,7 @@ mod tests {
         // sync (sync_e2ee validates) nor on a re-accept of the poisoned doc.
         #[tokio::test(flavor = "multi_thread")]
         async fn hostile_share_id_never_persisted_on_accept() {
-            let a_dir = tempfile::tempdir().unwrap();
-            let b_dir = tempfile::tempdir().unwrap();
-            let a = node(a_dir.path()).await;
-            let b = node(b_dir.path()).await;
+            let [(_a_dir, a), (b_dir, b)] = nodes().await;
 
             let sp = sample("7", "Evil Host");
             a.publish_secure(&sp).await.unwrap();
@@ -2588,18 +2535,14 @@ mod tests {
                 Ok(mirror) => assert_ne!(mirror.share_id, "8", "hostile doc landed in the mirror"),
             }
 
-            a.shutdown().await.unwrap();
-            b.shutdown().await.unwrap();
+            shutdown(&[&a, &b]).await;
         }
 
         // Quarantine: an e2ee doc is invisible to the plain sync path — a
         // plain ticket forged for its id gets refused and writes nothing.
         #[tokio::test(flavor = "multi_thread")]
         async fn e2ee_doc_is_never_served_by_plain_path() {
-            let a_dir = tempfile::tempdir().unwrap();
-            let b_dir = tempfile::tempdir().unwrap();
-            let a = node(a_dir.path()).await;
-            let b = node(b_dir.path()).await;
+            let [(a_dir, a), (b_dir, b)] = nodes().await;
 
             a.publish_secure(&sample("7", "Secret")).await.unwrap();
             // publish a plain "8" only to learn a's dialable address
@@ -2614,8 +2557,7 @@ mod tests {
             );
             assert!(!b_dir.path().join("received").join("7.automerge").exists());
 
-            a.shutdown().await.unwrap();
-            b.shutdown().await.unwrap();
+            shutdown(&[&a, &b]).await;
         }
     }
 }

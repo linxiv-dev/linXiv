@@ -32,4 +32,3 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] 
 
 [dev-dependencies]
 tempfile = "3"
-chrono = "0.4"

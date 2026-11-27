@@ -27,7 +27,6 @@ use crate::route::share::{
 #[derive(
     Debug,
     Clone,
-    Copy,
     PartialEq,
     Serialize,
     Deserialize,

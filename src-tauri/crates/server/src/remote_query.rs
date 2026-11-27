@@ -519,6 +519,38 @@ mod proto_tests {
         json!({ "method": method, "path": path, "body": body })
     }
 
+    /// Share's node, as headless installs it: the api ALPN is refused until set, then served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_node_serves_the_api_once_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = client().await;
+        let id = ep.id().to_string();
+        let member = Member {
+            id,
+            role: Role::Read,
+            ..Default::default()
+        };
+        let check: MemberCheckFn<Member> =
+            Arc::new(move |peer| member.id.eq_ignore_ascii_case(peer).then(|| member.clone()));
+        let (knock, transfer) = (Arc::new(|_: &str| {}), Arc::new(|_: &str, _| {}));
+        let proto = build_api_proto(state(dir.path()), check, knock, transfer, RATE);
+        let (share, p2p) = (dir.path().join("share"), dir.path().join("p2p"));
+        let node = linxiv_share::ShareNode::bind(share, &p2p, true, None, None)
+            .await
+            .unwrap();
+        let addr = node.endpoint().addr();
+        let papers = req("GET", "/api/papers", Value::Null);
+        let conn = api::connect(&ep, addr.clone()).await.unwrap();
+        let refused = api::request(&conn, &papers)
+            .await
+            .expect_err("no api set yet");
+        assert!(matches!(refused, linxiv_p2p::ApiClientError::Refused));
+        node.set_api_protocol(Box::new(proto));
+        let conn = api::connect(&ep, addr).await.unwrap();
+        assert_eq!(api::request(&conn, &papers).await.unwrap()["status"], 200);
+        node.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn unknown_id_refused_at_transport_and_knock_logged() {
         let dir = tempfile::tempdir().unwrap();
