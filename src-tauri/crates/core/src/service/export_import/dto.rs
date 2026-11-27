@@ -32,7 +32,7 @@ pub enum OnConflict {
     Overwrite,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Manifest {
     #[serde(default = "crate::op::one")]
     pub format_version: i64,
@@ -51,7 +51,7 @@ pub struct Manifest {
     pub annotations: Vec<AnnotationEntry>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Summary {
     #[serde(default)]
     pub paper_count: usize,
@@ -63,7 +63,7 @@ pub struct Summary {
     pub has_pdfs: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectEntry {
     pub name: String,
     #[serde(default)]
@@ -159,7 +159,7 @@ impl PaperEntry {
 
 of_project!(NoteEntries in PAPER_ROOTS, #[table("NOTE")] #[row(NoteEntry)]);
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Serialize, Deserialize, FromRow)]
 #[table("NOTE")]
 pub struct NoteEntry {
     #[serde(default)]
@@ -185,7 +185,7 @@ of_project!(AnnotationEntries in PAPER_ROOTS, #[table("ANNOTATION")] #[row(Annot
 
 /// Archive PDF-annotation record — keyed by source_id like notes. The version the
 /// coords were measured against lives inside the opaque `anchor` JSON.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Serialize, Deserialize, FromRow)]
 #[table("ANNOTATION")]
 pub struct AnnotationEntry {
     #[column("PAPER_ROOTS.SOURCE_ID")]
@@ -204,7 +204,7 @@ pub struct AnnotationEntry {
 /// the on-disk managed name `{safe}v{version}.pdf`
 /// (`service::paper::pdf_on_disk_name`) — the two types keep the formats
 /// unmixable; do NOT unify them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ArchivePdfName {
     pub source_id: String,
     pub version: i64,
@@ -233,14 +233,14 @@ impl std::fmt::Display for ArchivePdfName {
 
 /// A decoded archive PDF entry. `archive_name` is the in-zip path, e.g.
 /// `pdfs/2204.12985_v1.pdf`; the zip layer fills `bytes` from the archive.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ArchivePdf {
     pub archive_name: String,
     pub bytes: Vec<u8>,
 }
 
 /// What `commit_import` would do, read without touching the DB.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportPreview {
     pub project_name: String,
     pub description: String,
@@ -252,7 +252,7 @@ pub struct ImportPreview {
 }
 
 /// `project import` reply: the created or merged project.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportedProject {
     pub project_id: i64,
     /// Bundled PDF basenames that could not be attached; the import still succeeds.

@@ -167,13 +167,12 @@ pub fn or_default<T: FromSql + Default>(v: ValueRef<'_>) -> FromSqlResult<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::value;
 
     #[test]
     fn fk_pragma_on_and_converters_roundtrip() {
         let conn = open_in_memory().unwrap();
-        let fk: i64 = conn
-            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
-            .unwrap();
+        let fk: i64 = value(&conn, "PRAGMA foreign_keys");
         assert_eq!(fk, 1, "foreign_keys must be ON on every connection");
 
         assert_eq!(

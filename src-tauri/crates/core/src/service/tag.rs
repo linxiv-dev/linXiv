@@ -16,7 +16,7 @@ use crate::storage::queries::tag as q;
 use crate::storage::query::DbStatement;
 
 /// [`TagGet`] reply; `label` is the stored casing, or the queried one when unknown.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct TagDetail {
     pub label: String,
     pub papers: Vec<PaperDetails>,
@@ -24,14 +24,14 @@ pub struct TagDetail {
 }
 
 /// [`TagCreate`] reply.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct CreatedTag {
     pub tag_id: i64,
     pub label: String,
 }
 
 /// [`TagDelete`] reply.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct DeletedTag {
     pub deleted_tag_id: i64,
     /// Old name of `deleted_tag_id`, kept for one release.
@@ -40,7 +40,7 @@ pub struct DeletedTag {
 }
 
 /// A paper's tags, after any change.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("PAPER_ROOTS")]
 pub struct PaperTags {
     pub source_id: String,
@@ -295,25 +295,23 @@ mod tests {
     fn ops_apply_one_rule_on_every_surface() {
         let mut conn = seeded();
         paper::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
-        let db = |job| match job {
-            crate::op::Job::Db(run) => run,
-            _ => unreachable!(),
-        };
         let mut create = |label: &str| {
             let label = label.into();
-            db(TagCreate::run(TagCreate { label }))(&mut conn)
+            TagCreate::run(TagCreate { label }).on(&mut conn)
         };
         assert_eq!(create("  Graphs ").unwrap()["label"], "Graphs");
         assert!(matches!(create(" "), Err(CoreError::Validation(_))));
 
         let gone = TagDelete { tag_id: 999 };
-        let err = db(TagDelete::run(gone))(&mut conn).unwrap_err();
+        let err = TagDelete::run(gone).on(&mut conn).unwrap_err();
         assert_eq!(err.to_string(), "Tag 999 not found");
 
         // a bare id resolves; an unknown paper lists no tags
         let mut listed = |id: &str| {
             let source_id = GivenId(id.into());
-            db(PaperTagList::run(PaperTagList { source_id }))(&mut conn).unwrap()
+            PaperTagList::run(PaperTagList { source_id })
+                .on(&mut conn)
+                .unwrap()
         };
         assert_eq!(listed("1")["source_id"], "arxiv:1");
         assert_eq!(listed("1")["tags"], serde_json::json!([]));

@@ -196,7 +196,7 @@ pub fn paper_author_orcids(
 }
 
 /// An ORCID-less author linked to a DOI-bearing paper, for `service::orcid_backfill`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 #[table("AUTHOR")]
 pub struct OrcidCandidate {
     #[column("AUTHOR_FK")]

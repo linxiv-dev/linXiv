@@ -207,6 +207,7 @@ mod tests {
     use super::*;
     use crate::service::tag::{TagLabel, TagWithCount};
     use crate::storage::{self, db};
+    use crate::test_support::value;
 
     fn labels(conn: &Connection) -> Vec<String> {
         let rows = TagLabel::every(conn).unwrap();
@@ -343,9 +344,7 @@ mod tests {
         );
         // dup (different case) returns the same id, no second row
         assert_eq!(tag_fk_for_label(&conn, "neural").unwrap(), id);
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM TAG", [], |r| r.get(0))
-            .unwrap();
+        let n: i64 = value(&conn, "SELECT COUNT(*) FROM TAG");
         assert_eq!(n, 1);
     }
 
@@ -502,9 +501,7 @@ mod tests {
         // TAG row is "ML"; the paper stores "ml" and reuses that row (NOCASE unique).
         let upper = tag_fk_for_label(&conn, "ML").unwrap();
         super::super::paper::add_paper_tags(&mut conn, "arxiv:1", &["ml".to_string()]).unwrap();
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM TAG", [], |r| r.get(0))
-            .unwrap();
+        let n: i64 = value(&conn, "SELECT COUNT(*) FROM TAG");
         assert_eq!(n, 1, "NOCASE index means one row, not two");
 
         delete_tag(&mut conn, upper).unwrap();
@@ -536,32 +533,24 @@ mod tests {
         assert_eq!(out, vec!["ML".to_string(), "RL".to_string()]); // ORDER BY label
 
         // tags exist relationally
-        let links: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM PROJECT_TO_TAG WHERE PROJECT_FK = 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let links: i64 = value(
+            &conn,
+            "SELECT COUNT(*) FROM PROJECT_TO_TAG WHERE PROJECT_FK = 1",
+        );
         assert_eq!(links, 2);
 
         // idempotent add does not duplicate links
         add_project_tags(&mut conn, 1, &["ML".into()]).unwrap();
-        let links2: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM PROJECT_TO_TAG WHERE PROJECT_FK = 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let links2: i64 = value(
+            &conn,
+            "SELECT COUNT(*) FROM PROJECT_TO_TAG WHERE PROJECT_FK = 1",
+        );
         assert_eq!(links2, 2);
 
         // remove one (NOCASE) — link gone, TAG row stays
         let remaining = remove_project_tags(&mut conn, 1, &["ml".into()]).unwrap();
         assert_eq!(remaining, vec!["RL".to_string()]);
-        let tag_rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM TAG", [], |r| r.get(0))
-            .unwrap();
+        let tag_rows: i64 = value(&conn, "SELECT COUNT(*) FROM TAG");
         assert_eq!(tag_rows, 2, "remove unlinks, never deletes the TAG row");
     }
 

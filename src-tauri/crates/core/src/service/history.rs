@@ -1,8 +1,5 @@
-//! The change journal's documents (their ids, the library snapshot, restore) and the
-//! history ops (`/api/history/...`): git-style change log, per-change diff and restore
-//! over them (projects + library) and share docs (log/diff only; restoring a shared
-//! project goes through its journal doc, and the next hoster sync pushes the restored
-//! state outward).
+//! The change journal's docs and the history ops: change log, per-change diff and restore
+//! for projects and the library; log and diff only for share docs.
 // The app and the headless node write them (linxiv-server's journal loop).
 
 use std::collections::HashMap;
@@ -142,10 +139,10 @@ fn name_map(members: Vec<Member>) -> HashMap<String, String> {
     let mut names = HashMap::new();
     for m in members {
         if let Some(name) = m.name.filter(|n| !n.is_empty()) {
-            names.insert(m.id.to_ascii_lowercase(), name.clone());
             for a in m.actors {
                 names.insert(a.to_ascii_lowercase(), name.clone());
             }
+            names.insert(m.id.to_ascii_lowercase(), name);
         }
     }
     names
@@ -167,7 +164,7 @@ fn timeline_with(dir: &Path, doc_id: &str, names: &HashMap<String, String>) -> R
         Err(ShareError::NotFound(_)) => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    let changes: Vec<ChangeRow> = log
+    let changes = log
         .into_iter()
         .map(|c| ChangeRow {
             mine: Some(c.actor.as_str()) == device.as_deref(),
@@ -211,7 +208,7 @@ pub struct FieldChange {
 
 /// `GET /api/history/{scope}/diff?at=<hash>` — what that one change did,
 /// git-show style: state at its deps vs state at the change.
-#[derive(Serialize, Default, JsonSchema, ts_rs::TS)]
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
 pub struct HistoryDiff {
     pub papers_added: Vec<PaperChange>,
     pub papers_removed: Vec<PaperChange>,
@@ -266,7 +263,7 @@ fn link_targets(conn: &Connection, d: &mut HistoryDiff) {
         trashed: false,
     };
     let fks: HashMap<_, _> = fks.rows(conn).unwrap_or_default().into_iter().collect();
-    for p in d.papers_added.iter_mut().chain(d.papers_removed.iter_mut()) {
+    for p in d.papers_added.iter_mut().chain(&mut d.papers_removed) {
         p.source_fk = fks.get(&p.source_id).copied();
     }
     let uuids: Vec<String> = d.notes().map(|n| n.uuid.clone()).collect();
@@ -284,14 +281,13 @@ fn link_targets(conn: &Connection, d: &mut HistoryDiff) {
     }
 }
 
-/// Annotations have no title of their own: after link resolution, swap the
-/// paper_source_id in `title` for the paper's title from the snapshots
-/// (prefer `to`). Papers absent from both snapshots keep the raw source id.
+/// After link resolution, swap an annotation's paper_source_id `title` for that paper's
+/// title from the snapshots (`to` wins); papers in neither keep the raw source id.
 fn annotation_titles(from: &SharedProject, to: &SharedProject, d: &mut HistoryDiff) {
     let titles: HashMap<&str, &str> = from
         .papers
         .iter()
-        .chain(to.papers.iter())
+        .chain(&to.papers)
         .map(|p| (p.source_id.as_str(), p.title.as_str()))
         .collect();
     for a in d.annotations() {
@@ -428,9 +424,8 @@ pub fn build_library_snapshot(conn: &Connection) -> std::result::Result<SharedPr
     snapshot(conn, head, None)
 }
 
-/// Restore a project to its state as of change `to` — destructive both ways:
-/// snapshot content comes back (additive apply), later additions are removed
-/// (removal apply), and name/description/color/tags are overwritten.
+/// Restore a project to its state as of change `to`, both ways: snapshot content comes
+/// back, later additions go, and name/description/color/tags are overwritten.
 pub fn restore_project(
     c: &mut Connection,
     dir: &Path,
@@ -440,7 +435,7 @@ pub fn restore_project(
     let doc_id = project_doc_id(project_fk);
     change(dir, &doc_id, to)?;
     let old = snapshot_at(dir, &doc_id, &[to.to_string()])?;
-    let cur = build_project_snapshot(c, project_fk, doc_id.clone())?;
+    let cur = build_project_snapshot(c, project_fk, doc_id)?;
     project_svc::update(
         c,
         &project_svc::ChangedProject {
@@ -474,20 +469,17 @@ mod tests {
     use crate::service::annotation as ann_svc;
     use crate::service::members::Role;
     use crate::share_doc::{save, SharedNote};
-    use crate::storage;
     use chrono::NaiveDate;
     use tempfile::TempDir;
 
-    /// Timeline rows resolve display_name via the member name map; diff rows
-    /// carry local link targets (paper source_fk, note note_id). Exercised
-    /// through the env-free cores — tests must not redirect the data dir.
+    /// Timeline rows resolve display_name via the member names; diff rows carry local
+    /// link targets. Uses the env-free cores: tests must not redirect the data dir.
     #[test]
     fn timeline_names_and_diff_link_targets() {
         let tmpdir = TempDir::new().unwrap();
         let dir = tmpdir.path();
 
-        let mut conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let mut conn = crate::test_support::db();
         paper_svc::save_paper_metadata(
             &mut conn,
             &PaperMetadata {

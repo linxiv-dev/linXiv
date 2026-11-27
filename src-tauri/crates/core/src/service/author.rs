@@ -244,7 +244,7 @@ pub struct AuthorUnlinkPaper {
 }
 
 /// Likely duplicates of an author, split by evidence strength.
-#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct MergeCandidates {
     /// Shares this author's ORCID — near-certain duplicate.
     pub candidates: Vec<BasicAuthorDetails>,
@@ -258,7 +258,6 @@ pub struct MergeCandidates {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::op::Job;
     use crate::test_support::{create_author, db};
     use rusqlite::params;
     use store::AuthorById;
@@ -273,10 +272,7 @@ mod tests {
     }
 
     fn delete(conn: &mut Connection, author_id: i64) -> Result<serde_json::Value> {
-        match AuthorDelete::run(AuthorDelete { author_id }) {
-            Job::Db(run) => run(conn),
-            _ => unreachable!(),
-        }
+        AuthorDelete::run(AuthorDelete { author_id }).on(conn)
     }
 
     fn unlink(conn: &Connection, author_id: i64, paper_id: i64) {
@@ -306,22 +302,29 @@ mod tests {
         conn.query_row(sql, [paper_id], |r| r.get(0)).unwrap()
     }
 
-    // One active paper root, two linked authors. Returns (paper_id, bob, alice).
-    fn seed(conn: &Connection) -> (i64, i64, i64) {
-        conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:1')", [])
+    /// An active paper `n` (arxiv:n, title Tn) published 2024-01-0n; returns its id.
+    fn insert_paper(conn: &Connection, n: i64) -> i64 {
+        let sid = format!("arxiv:{n}");
+        conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)", [&sid])
             .unwrap();
         let fk = conn.last_insert_rowid();
         conn.execute(
-            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES ('arxiv:1', 1, 'T1', ?)",
-            params![fk],
+            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES (?, 1, ?, ?)",
+            params![sid, format!("T{n}"), fk],
         )
         .unwrap();
         let pid = conn.last_insert_rowid();
         conn.execute(
-            "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED) VALUES (?, '2024-01-01')",
-            params![pid],
+            "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED) VALUES (?, ?)",
+            params![pid, format!("2024-01-0{n}")],
         )
         .unwrap();
+        pid
+    }
+
+    // One active paper root, two linked authors. Returns (paper_id, bob, alice).
+    fn seed(conn: &Connection) -> (i64, i64, i64) {
+        let pid = insert_paper(conn, 1);
         let bob = create_author(conn, "Bob Stone", Some("Bob"), Some("Stone"), None).unwrap();
         let alice = create_author(
             conn,
@@ -379,20 +382,7 @@ mod tests {
         let mut conn = db();
         // Shared paper (both authors) + one paper each, to exercise dedupe.
         let (shared, bob, alice) = seed(&conn);
-        conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:2')", [])
-            .unwrap();
-        let fk = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES ('arxiv:2', 1, 'T2', ?)",
-            params![fk],
-        )
-        .unwrap();
-        let solo = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED) VALUES (?, '2024-01-02')",
-            params![solo],
-        )
-        .unwrap();
+        let solo = insert_paper(&conn, 2);
         link_author_to_paper(&conn, alice, solo, Some(0)).unwrap();
 
         merge(&mut conn, bob, &[alice]).unwrap();
@@ -431,7 +421,7 @@ mod tests {
             Some(1)
         );
 
-        let prev = (PapersOfAuthor { author_fk: bob }).rows(&conn).unwrap();
+        let prev = PapersOfAuthor { author_fk: bob }.rows(&conn).unwrap();
         assert_eq!(prev.len(), 1);
         assert_eq!(prev[0].source_id, "arxiv:1");
         assert_eq!(prev[0].title.as_deref(), Some("T1"));

@@ -63,7 +63,7 @@ pub enum FsOp {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DirEntry {
     pub name: String,
     /// The guest re-joins each basename to the parent.
@@ -71,7 +71,7 @@ pub struct DirEntry {
     pub kind: EntryKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
     File,
@@ -79,7 +79,7 @@ pub enum EntryKind {
 }
 
 /// `POST /api/editor/vault/{note_id}/fs` response; the write ops all answer `ok`.
-#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, PartialEq, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum FsResult {
     List { entries: Vec<DirEntry> },

@@ -52,7 +52,7 @@ pub async fn fetch_orcid_records(
     (fetched, errored)
 }
 
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct OrcidBackfillResponse {
     pub checked: usize,
     pub updated: Vec<OrcidCandidate>,

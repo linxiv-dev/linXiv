@@ -25,7 +25,7 @@ use crate::storage::backup::{list_pre_migration_backups, BackupInfo};
 pub use crate::storage::import_merge::{import_merge, ImportReport};
 
 /// [`StorageRestore`] reply: the database file that was replaced.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct Restored {
     pub ok: bool,
     pub restored: PathBuf,
@@ -266,6 +266,7 @@ mod tests {
     /// LINXIV_DATA_DIR is process-global, so the whole round trip is one test.
     #[test]
     fn restore_in_place_swaps_the_file_and_always_leaves_a_live_handle() {
+        let _env = crate::test_support::DATA_DIR.blocking_lock();
         let dir = std::env::temp_dir().join(format!("linxiv-db-admin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

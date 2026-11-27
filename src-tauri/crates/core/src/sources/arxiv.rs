@@ -33,89 +33,64 @@ fn is_arxiv_id(sid: &str) -> bool {
 }
 
 fn new_style(sid: &str) -> bool {
-    let head = match sid.split_once('v') {
-        Some((h, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => h,
-        Some(_) => return false,
-        None => sid,
-    };
-    let Some((a, b)) = head.split_once('.') else {
+    let Some((a, b)) = unversioned(sid).and_then(|head| head.split_once('.')) else {
         return false;
     };
-    a.len() == 4
-        && a.chars().all(|c| c.is_ascii_digit())
-        && (4..=5).contains(&b.len())
-        && b.chars().all(|c| c.is_ascii_digit())
-}
-
-/// Strips an optional `.XX` archive-class suffix (e.g. "math.NT") from a
-/// category part: stripped only when it's exactly 2 uppercase letters.
-fn compute_cat(cat_part: &str) -> &str {
-    match cat_part.rfind('.') {
-        Some(i)
-            if cat_part[i + 1..].len() == 2
-                && cat_part[i + 1..].chars().all(|c| c.is_ascii_uppercase()) =>
-        {
-            &cat_part[..i]
-        }
-        _ => cat_part,
-    }
+    a.len() == 4 && digits(a) && (4..=5).contains(&b.len()) && digits(b)
 }
 
 fn old_style(sid: &str) -> bool {
     let Some((cat_part, rest)) = sid.split_once('/') else {
         return false;
     };
-    let cat = compute_cat(cat_part);
+    // An optional `.XX` archive class ("math.NT"): exactly 2 uppercase letters.
+    let class = |s: &&str| s.len() == 2 && s.chars().all(|c| c.is_ascii_uppercase());
+    let split = cat_part.rsplit_once('.').filter(|(_, s)| class(s));
+    let cat = split.map_or(cat_part, |(cat, _)| cat);
     if cat.is_empty() || !cat.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
         return false;
     }
-    // Optional `vN` version suffix, matching the regex's trailing `(v\d+)?`.
-    let num = match rest.split_once('v') {
-        Some((n, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => n,
-        Some(_) => return false,
-        None => rest,
-    };
-    num.len() == 7 && num.chars().all(|c| c.is_ascii_digit())
+    unversioned(rest).is_some_and(|num| num.len() == 7 && digits(num))
+}
+
+/// `sid` without the regex's trailing `(v\d+)?`; `None` if a `v` has no digits after it.
+fn unversioned(sid: &str) -> Option<&str> {
+    match sid.split_once('v') {
+        Some((head, v)) => (!v.is_empty() && digits(v)).then_some(head),
+        None => Some(sid),
+    }
+}
+
+fn digits(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn leading_digits(b: &[u8]) -> usize {
+    b.iter().take_while(|c| c.is_ascii_digit()).count()
+}
+
+/// Length of a `\d{4}\.\d{4,5}` at the start of `b`.
+fn new_style_len(b: &[u8]) -> Option<usize> {
+    let tail = leading_digits(b.get(5..)?).min(5);
+    (leading_digits(b) >= 4 && b[4] == b'.' && tail >= 4).then_some(5 + tail)
 }
 
 /// Length (bytes) of an arXiv id at the start of `b`, or None.
 fn match_scanned(b: &[u8]) -> Option<usize> {
-    if b.len() < 5 || !b[..4].iter().all(u8::is_ascii_digit) || b[4] != b'.' {
-        return None;
-    }
-    let ds = 5;
-    let mut j = ds;
-    while j < b.len() && b[j].is_ascii_digit() && j - ds < 5 {
-        j += 1;
-    }
-    if j - ds < 4 {
-        return None; // \d{4,5}
-    }
-    if j < b.len() && b[j] == b'v' {
-        let mut m = j + 1;
-        while m < b.len() && b[m].is_ascii_digit() {
-            m += 1;
-        }
-        if m > j + 1 {
-            j = m; // only consume `v` if followed by \d+
-        }
-    }
-    Some(j)
+    let end = new_style_len(b)?;
+    // Only consume `v` if followed by \d+.
+    let version = b[end..].strip_prefix(b"v").map_or(0, leading_digits);
+    Some(end + if version > 0 { version + 1 } else { 0 })
 }
 
 /// Split `".../abs/2204.12985v4"` -> `("arxiv:2204.12985", 4)`; old-style
 /// `hep-th/9901001v1` too. A trailing `v<digits>` is the version (default 1).
-pub fn parse_arxiv_id(entry_id: &str) -> (String, i64) {
-    // Strip URL prefix by finding the last /abs/ or /pdf/ and taking everything after.
-    // If neither is present, fall back to the current rsplit behavior for bare ids.
-    let raw = if let Some((_, after_abs)) = entry_id.rsplit_once("/abs/") {
-        after_abs
-    } else if let Some((_, after_pdf)) = entry_id.rsplit_once("/pdf/") {
-        after_pdf
-    } else {
-        entry_id.rsplit('/').next().unwrap_or(entry_id)
-    };
-
+fn parse_arxiv_id(entry_id: &str) -> (String, i64) {
+    let raw = entry_id
+        .rsplit_once("/abs/")
+        .or_else(|| entry_id.rsplit_once("/pdf/"))
+        .or_else(|| entry_id.rsplit_once('/'))
+        .map_or(entry_id, |(_, id)| id);
     let (bare, version) = split_version(raw);
     (format!("{ARXIV_ID_PREFIX}{bare}"), version)
 }
@@ -182,10 +157,9 @@ fn finalize(b: Entry) -> Result<PaperMetadata> {
     };
     Ok(PaperMetadata {
         version,
-        updated: match b.updated.as_str() {
-            "" => None,
-            time => Some(day(time)?),
-        },
+        updated: (!b.updated.is_empty())
+            .then(|| day(&b.updated))
+            .transpose()?,
         category: b.primary_category.and_then(|c| c.term),
         categories: Some(b.category.into_iter().filter_map(|c| c.term).collect()),
         doi: b.doi.or(doi),
@@ -203,7 +177,7 @@ fn finalize(b: Entry) -> Result<PaperMetadata> {
 }
 
 /// Parse an arXiv Atom feed into one `PaperMetadata` per `<entry>`.
-pub fn parse_atom(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
+fn parse_atom(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
     let mut out = Vec::new();
     let mut last_err: Option<CoreError> = None;
     let bad = |e: String| CoreError::Upstream(format!("arXiv XML parse: {e}"));
@@ -320,12 +294,10 @@ const POLICY: HostPolicy = HostPolicy {
 
 fn canonical_id(id: &str) -> Result<String> {
     let bare = strip_provider_prefix(id, ARXIV_ID_PREFIX);
-    if !is_arxiv_id(bare) {
-        return Err(CoreError::Validation(format!(
-            "Invalid arXiv ID format: '{id}'"
-        )));
-    }
-    Ok(bare.to_string())
+    let invalid = || CoreError::Validation(format!("Invalid arXiv ID format: '{id}'"));
+    is_arxiv_id(bare)
+        .then(|| bare.to_string())
+        .ok_or_else(invalid)
 }
 
 /// Drops `arXiv:...v1 Announce Type: new\nAbstract: `.
@@ -352,7 +324,6 @@ fn id_of_bib_key(key: &str) -> Option<String> {
 
 /// `"2204.12985v3"` -> `("2204.12985", 3)`; no suffix -> v1.
 fn split_version(id: &str) -> (String, i64) {
-    let digits = |v: &str| v.bytes().all(|b| b.is_ascii_digit());
     let split = id.rsplit_once('v');
     let split = split.filter(|(bare, v)| !bare.is_empty() && digits(v));
     match split.and_then(|(bare, v)| Some((bare, v.parse().ok()?))) {
@@ -392,18 +363,7 @@ fn in_text(text: &str) -> Option<String> {
 /// New-style `\d{4}\.\d{4,5}` first, else old-style `category/number`.
 fn doi_id(rest: &str) -> Option<String> {
     let b = rest.as_bytes();
-
-    // new-style: NNNN.NNNN or NNNN.NNNNN (\d{4}\.\d{4,5})
-    if b.len() >= 9
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'.'
-        && b[5..9].iter().all(u8::is_ascii_digit)
-    {
-        let end = if b.len() >= 10 && b[9].is_ascii_digit() {
-            10
-        } else {
-            9
-        };
+    if let Some(end) = new_style_len(b) {
         return Some(rest[..end].to_string());
     }
 
@@ -415,10 +375,7 @@ fn doi_id(rest: &str) -> Option<String> {
     if cat == 0 || b.get(cat) != Some(&b'/') {
         return None;
     }
-    let digits = b[cat + 1..]
-        .iter()
-        .take_while(|c| c.is_ascii_digit())
-        .count();
+    let digits = leading_digits(&b[cat + 1..]);
     if digits == 0 {
         return None;
     }
@@ -438,30 +395,15 @@ fn rate_limited(source: &Source, body: &str) -> String {
 }
 
 const SORTS: &[Sort] = &[
-    Sort {
-        value: "relevance",
-        label: "Relevance",
-        by: "relevance",
-        order: "descending",
-    },
-    Sort {
-        value: "newest",
-        label: "Newest",
-        by: "submittedDate",
-        order: "descending",
-    },
-    Sort {
-        value: "oldest",
-        label: "Oldest",
-        by: "submittedDate",
-        order: "ascending",
-    },
-    Sort {
-        value: "lastUpdated",
-        label: "Last updated",
-        by: "lastUpdatedDate",
-        order: "descending",
-    },
+    Sort::new(["relevance", "Relevance", "relevance", "descending"]),
+    Sort::new(["newest", "Newest", "submittedDate", "descending"]),
+    Sort::new(["oldest", "Oldest", "submittedDate", "ascending"]),
+    Sort::new([
+        "lastUpdated",
+        "Last updated",
+        "lastUpdatedDate",
+        "descending",
+    ]),
 ];
 
 const fn word(value: &'static str, label: &'static str, text: &'static str) -> QueryWord {
@@ -494,7 +436,7 @@ async fn query(request: Query, cx: Ctx) -> Result<Vec<PaperMetadata>> {
 }
 
 /// Search arXiv.
-pub async fn search(
+async fn search(
     cx: Ctx,
     search_query: String,
     max_results: u32,
@@ -538,7 +480,7 @@ fn prepare_id_list(source_ids: &[String]) -> Option<(String, usize)> {
 
 /// Fetch metadata for many ids in ONE rate-limited request. Ids arXiv doesn't
 /// recognize are simply absent — the caller matches results back by `source_id`.
-pub async fn fetch_by_ids(cx: Ctx, source_ids: Vec<String>) -> Result<Vec<PaperMetadata>> {
+async fn fetch_by_ids(cx: Ctx, source_ids: Vec<String>) -> Result<Vec<PaperMetadata>> {
     let Some((id_list, count)) = prepare_id_list(&source_ids) else {
         return Ok(Vec::new());
     };
@@ -599,35 +541,21 @@ mod tests {
 
     #[test]
     fn parse_arxiv_id_matches_python_cases() {
-        assert_eq!(
-            parse_arxiv_id("http://arxiv.org/abs/2204.12985v4"),
-            ("arxiv:2204.12985".into(), 4)
-        );
-        assert_eq!(
-            parse_arxiv_id("https://arxiv.org/abs/2204.12985v2"),
-            ("arxiv:2204.12985".into(), 2)
-        );
-        assert_eq!(
-            parse_arxiv_id("2204.12985v3"),
-            ("arxiv:2204.12985".into(), 3)
-        );
-        // no version -> default 1
-        assert_eq!(parse_arxiv_id("2204.12985"), ("arxiv:2204.12985".into(), 1));
-        // five+ digit id
-        assert_eq!(
-            parse_arxiv_id("http://arxiv.org/abs/2204.123456v1"),
-            ("arxiv:2204.123456".into(), 1)
-        );
-        // old-style id with archive prefix
-        assert_eq!(
-            parse_arxiv_id("http://arxiv.org/abs/hep-th/9901001v1"),
-            ("arxiv:hep-th/9901001".into(), 1)
-        );
-        // /pdf/ URL fallback
-        assert_eq!(
-            parse_arxiv_id("http://arxiv.org/pdf/2204.12985v4"),
-            ("arxiv:2204.12985".into(), 4)
-        );
+        for (entry, id, version) in [
+            ("http://arxiv.org/abs/2204.12985v4", "2204.12985", 4),
+            ("https://arxiv.org/abs/2204.12985v2", "2204.12985", 2),
+            ("2204.12985v3", "2204.12985", 3),
+            // no version -> default 1
+            ("2204.12985", "2204.12985", 1),
+            // five+ digit id
+            ("http://arxiv.org/abs/2204.123456v1", "2204.123456", 1),
+            // old-style id with archive prefix
+            ("http://arxiv.org/abs/hep-th/9901001v1", "hep-th/9901001", 1),
+            // /pdf/ URL fallback
+            ("http://arxiv.org/pdf/2204.12985v4", "2204.12985", 4),
+        ] {
+            assert_eq!(parse_arxiv_id(entry), (format!("arxiv:{id}"), version));
+        }
     }
 
     #[test]
@@ -689,12 +617,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_atom_empty_feed_yields_no_entries() {
-        // drives fetch_by_id's NotFound branch.
-        assert!(parse_atom(ATOM_EMPTY).unwrap().is_empty());
-    }
-
-    #[test]
     fn parse_atom_multi_entry_no_cross_contamination() {
         let papers = parse_atom(ATOM_TWO).unwrap();
         assert_eq!(papers.len(), 2);
@@ -719,52 +641,33 @@ mod tests {
     }
 
     #[test]
-    fn prepare_id_list_strips_namespace() {
-        let input = vec!["arxiv:2204.12985".to_string()];
-        let (ids, count) = prepare_id_list(&input).unwrap();
-        assert_eq!(ids, "2204.12985");
-        assert_eq!(count, 1);
+    fn prepare_id_list_strips_drops_empties_and_joins() {
+        let list = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            prepare_id_list(&ids)
+        };
+        let one = Some(("2204.12985".to_string(), 1));
+        assert_eq!(list(&["arxiv:2204.12985"]), one);
+        assert_eq!(list(&["arxiv:2204.12985", ""]), one);
+        assert_eq!(
+            list(&["arxiv:2204.12985", "arxiv:2301.00123"]),
+            Some(("2204.12985,2301.00123".to_string(), 2))
+        );
+        assert_eq!(list(&[]), None);
+        assert_eq!(list(&["", ""]), None);
     }
 
     #[test]
-    fn prepare_id_list_filters_empty() {
-        let input = vec!["arxiv:2204.12985".to_string(), "".to_string()];
-        let (ids, count) = prepare_id_list(&input).unwrap();
-        assert_eq!(ids, "2204.12985");
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn prepare_id_list_joins_with_comma() {
-        let input = vec![
-            "arxiv:2204.12985".to_string(),
-            "arxiv:2301.00123".to_string(),
-        ];
-        let (ids, count) = prepare_id_list(&input).unwrap();
-        assert_eq!(ids, "2204.12985,2301.00123");
-        assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn prepare_id_list_empty_input_returns_none() {
-        let input: Vec<String> = vec![];
-        assert!(prepare_id_list(&input).is_none());
-    }
-
-    #[test]
-    fn prepare_id_list_all_empty_returns_none() {
-        let input = vec!["".to_string(), "".to_string()];
-        assert!(prepare_id_list(&input).is_none());
-    }
-
-    #[test]
-    fn parse_atom_skips_malformed_entries_returns_good_ones() {
+    fn parse_atom_skips_malformed_entries_and_errs_when_none_is_good() {
         let papers = parse_atom(ATOM_MIXED_GOOD_BAD).unwrap();
         assert_eq!(papers.len(), 1);
         let p = &papers[0];
         assert_eq!(p.source_id, "arxiv:2204.12985");
         assert_eq!(p.title, "Good Paper");
         assert_eq!(p.authors, vec!["Alice Smith"]);
+        // No entries is none found (fetch_by_id's NotFound); only bad ones is an error.
+        assert!(parse_atom(ATOM_EMPTY).unwrap().is_empty());
+        assert!(parse_atom(ATOM_ALL_BAD).is_err());
     }
 
     #[test]
@@ -800,12 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_atom_all_entries_fail_returns_error() {
-        let result = parse_atom(ATOM_ALL_BAD);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn arxiv_id_matcher() {
         assert!(is_arxiv_id("2204.12985"));
         assert!(is_arxiv_id("2204.12985v3"));
@@ -819,24 +716,19 @@ mod tests {
 
     #[test]
     fn arxiv_scanner() {
-        assert_eq!(
-            in_text("arXiv:2411.10406v2").as_deref(),
-            Some("2411.10406v2")
-        );
-        assert_eq!(in_text("arXiv:2204.12985").as_deref(), Some("2204.12985"));
-        assert_eq!(
-            in_text("arxiv:2204.12985v1").as_deref(),
-            Some("2204.12985v1")
-        );
-        assert_eq!(
-            in_text("Submitted to arXiv:2411.10406v2 for review").as_deref(),
-            Some("2411.10406v2")
-        );
-        assert_eq!(in_text("No arXiv ID here."), None);
-        assert_eq!(
-            in_text("arXiv:2204.12345v1").as_deref(),
-            Some("2204.12345v1")
-        );
+        for (text, want) in [
+            ("arXiv:2411.10406v2", Some("2411.10406v2")),
+            ("arXiv:2204.12985", Some("2204.12985")),
+            ("arxiv:2204.12985v1", Some("2204.12985v1")),
+            (
+                "Submitted to arXiv:2411.10406v2 for review",
+                Some("2411.10406v2"),
+            ),
+            ("No arXiv ID here.", None),
+            ("arXiv:2204.12345v1", Some("2204.12345v1")),
+        ] {
+            assert_eq!(in_text(text).as_deref(), want, "{text}");
+        }
     }
 
     /// The scan's id goes to `canonical_id`, which takes a lowercase `v` only.

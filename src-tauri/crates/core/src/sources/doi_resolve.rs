@@ -53,16 +53,14 @@ struct S2Author {
 /// Strip a leading `http(s)://(dx.)doi.org/` and surrounding whitespace.
 pub fn strip_doi_url(doi: &str) -> String {
     let t = doi.trim();
-    [
-        "https://doi.org/",
-        "http://doi.org/",
-        "https://dx.doi.org/",
-        "http://dx.doi.org/",
-    ]
-    .iter()
-    .find_map(|p| t.strip_prefix(p))
-    .unwrap_or(t)
-    .to_string()
+    let Some(rest) = ["https://", "http://"]
+        .into_iter()
+        .find_map(|p| t.strip_prefix(p))
+    else {
+        return t.to_string();
+    };
+    let rest = rest.strip_prefix("dx.").unwrap_or(rest);
+    rest.strip_prefix("doi.org/").unwrap_or(rest).to_string()
 }
 
 impl S2Paper {
@@ -297,34 +295,27 @@ mod tests {
     }
 
     #[test]
-    fn s2_year_fallback_when_no_publication_date() {
-        let data: Value = serde_json::json!({
-            "title": "Old Paper", "authors": [], "publicationDate": null,
-            "year": 2019, "abstract": null, "externalIds": {},
-        });
-        let m = parse_s2(&data, "10.1000/xyz").unwrap();
-        assert_eq!(m.published, NaiveDate::from_ymd_opt(2019, 1, 1).unwrap());
+    fn s2_dates_fall_back_from_exact_to_year_to_today() {
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        for (data, want) in [
+            (
+                serde_json::json!({"title": "Old Paper", "year": 2019, "publicationDate": null}),
+                day(2019, 1, 1),
+            ),
+            (
+                serde_json::json!({"title": "t", "year": 2018, "publicationDate": "not-a-date"}),
+                day(2018, 1, 1),
+            ),
+            (
+                serde_json::json!({"title": "Undated Paper", "publicationDate": null}),
+                Utc::now().date_naive(),
+            ),
+        ] {
+            assert_eq!(parse_s2(&data, "d").unwrap().published, want, "{data}");
+        }
+        let m = parse_s2(&serde_json::json!({"title": "Old Paper"}), "d").unwrap();
         assert_eq!(m.summary, ""); // null abstract -> ""
-    }
-
-    #[test]
-    fn s2_invalid_publication_date_falls_back_to_year() {
-        let data: Value = serde_json::json!({
-            "title": "t", "year": 2018, "publicationDate": "not-a-date",
-        });
-        let m = parse_s2(&data, "d").unwrap();
-        assert_eq!(m.published, NaiveDate::from_ymd_opt(2018, 1, 1).unwrap());
-    }
-
-    #[test]
-    fn s2_today_when_no_date_or_year() {
-        let data: Value = serde_json::json!({
-            "title": "Undated Paper", "authors": [], "publicationDate": null,
-            "year": null, "abstract": null, "externalIds": {},
-        });
-        let m = parse_s2(&data, "10.1000/xyz").unwrap();
-        assert_eq!(m.published, Utc::now().date_naive());
-        // No url/paperId -> the semanticscholar.org/paper/ fallback (empty id).
+                                   // No url/paperId -> the semanticscholar.org/paper/ fallback (empty id).
         assert_eq!(m.url, Some("https://www.semanticscholar.org/paper/".into()));
     }
 
@@ -355,21 +346,17 @@ mod tests {
 
     // ---- resolve_doi network-free guards ----
     #[tokio::test]
-    async fn resolve_rejects_empty_doi() {
+    async fn resolve_rejects_a_doi_that_strips_to_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let err = resolve_doi("", &env(dir.path()))
-            .await
-            .expect_err("empty DOI must error");
-        assert_eq!(err.http_status(), 400);
-        assert!(err.to_string().contains("Please enter a DOI"), "got {err}");
-    }
-
-    #[tokio::test]
-    async fn resolve_rejects_doi_url_that_strips_to_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = resolve_doi("https://doi.org/", &env(dir.path()))
-            .await
-            .expect_err("a bare doi.org URL strips to empty");
-        assert!(err.to_string().contains("Please enter a DOI"), "got {err}");
+        for doi in ["", "https://doi.org/"] {
+            let err = resolve_doi(doi, &env(dir.path()))
+                .await
+                .expect_err("a DOI with nothing left must error");
+            assert_eq!(err.http_status(), 400, "{doi:?}");
+            assert!(
+                err.to_string().contains("Please enter a DOI"),
+                "{doi:?}: {err}"
+            );
+        }
     }
 }

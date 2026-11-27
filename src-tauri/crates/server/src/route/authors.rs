@@ -1,28 +1,14 @@
 //! The author ops (`linxiv_core::service::author`) through `route()`.
 
 use rusqlite::{params, Connection};
-use serde_json::{json, Value};
+use serde_json::json;
 
-use super::testutil::state;
-use crate::route::{route, ApiError, ApiRequest};
-use linxiv_core::op::Host;
+use super::testutil::{req, state};
 
 fn create_author(conn: &Connection, name: &str, orcid: Option<&str>) -> i64 {
     let sql = "INSERT INTO AUTHOR (AUTHOR_FULL_NAME, AUTHOR_ORCID) VALUES (?, ?)";
     conn.execute(sql, params![name, orcid]).unwrap();
     conn.last_insert_rowid()
-}
-
-async fn req(st: &Host, method: &str, path: &str, body: Option<Value>) -> Result<Value, ApiError> {
-    route(
-        st,
-        ApiRequest {
-            method: method.into(),
-            path: path.into(),
-            body,
-        },
-    )
-    .await
 }
 
 // Two paper roots, each with one distinct author linked. Returns
@@ -58,9 +44,8 @@ fn seed_two_authors_with_papers(conn: &mut Connection) -> (i64, i64, i64, i64) {
     )
     .unwrap();
 
-    let author = |c: &mut Connection| create_author(c, "Bob Stone", None);
-    let canonical = author(conn);
-    let dup = author(conn);
+    let canonical = create_author(conn, "Bob Stone", None);
+    let dup = create_author(conn, "Bob Stone", None);
     for (author_id, paper_id) in [(canonical, pid1), (dup, pid2)] {
         let link = linxiv_core::service::author::AuthorLinkPaper {
             author_id,
@@ -112,7 +97,7 @@ async fn merge_folds_duplicate_and_returns_merged_ids() {
 async fn list_hides_authors_with_no_active_papers() {
     let st = state();
     // canonical: one active paper; dup: only paper about to be trashed.
-    let (active, trashed, _pid1, _pid2) = st.db.with(seed_two_authors_with_papers);
+    let (active, ..) = st.db.with(seed_two_authors_with_papers);
     st.db.with(|conn| {
         conn.execute(
             "UPDATE PAPER_ROOTS SET STATUS = 'deleted' WHERE SOURCE_ID = 'arxiv:2'",
@@ -143,7 +128,6 @@ async fn list_hides_authors_with_no_active_papers() {
         3,
         "min_papers=0 lists them all"
     );
-    let _ = trashed;
 }
 
 #[tokio::test]
@@ -180,11 +164,9 @@ async fn merge_bogus_duplicate_id_is_absent_but_still_ok() {
 async fn merge_candidates_matches_same_orcid_only() {
     let st = state();
     let (a, b, c) = st.db.with(|conn| {
-        let mk =
-            |c: &mut Connection, name: &str, orcid: Option<&str>| create_author(c, name, orcid);
-        let a = mk(conn, "Alice Cole", Some("0000-1"));
-        let b = mk(conn, "A. Cole", Some("0000-1"));
-        let c = mk(conn, "Carl No-Orcid", None);
+        let a = create_author(conn, "Alice Cole", Some("0000-1"));
+        let b = create_author(conn, "A. Cole", Some("0000-1"));
+        let c = create_author(conn, "Carl No-Orcid", None);
         (a, b, c)
     });
 
@@ -220,14 +202,12 @@ async fn merge_candidates_matches_same_orcid_only() {
 async fn merge_candidates_splits_orcid_from_name_matches() {
     let st = state();
     let (target, orcid_twin, name_twin_a, name_twin_b) = st.db.with(|conn| {
-        let mk =
-            |c: &mut Connection, name: &str, orcid: Option<&str>| create_author(c, name, orcid);
-        let target = mk(conn, "Bob Stone", Some("0000-1"));
+        let target = create_author(conn, "Bob Stone", Some("0000-1"));
         // Same ORCID *and* same name -> must surface as ORCID only, not twice.
-        let orcid_twin = mk(conn, "Bob Stone", Some("0000-1"));
-        let name_twin_b = mk(conn, "bob stone", None); // NOCASE match
-        let name_twin_a = mk(conn, "Bob Stone", Some("0000-2"));
-        mk(conn, "Someone Else", None);
+        let orcid_twin = create_author(conn, "Bob Stone", Some("0000-1"));
+        let name_twin_b = create_author(conn, "bob stone", None); // NOCASE match
+        let name_twin_a = create_author(conn, "Bob Stone", Some("0000-2"));
+        create_author(conn, "Someone Else", None);
         (target, orcid_twin, name_twin_a, name_twin_b)
     });
 

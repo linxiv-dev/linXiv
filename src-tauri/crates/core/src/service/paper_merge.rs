@@ -31,7 +31,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// What a completed merge did — the receipt all three surfaces emit.
-#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Default, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct MergeReceipt {
     pub winner_source_fk: i64,
     pub winner_source_id: String,

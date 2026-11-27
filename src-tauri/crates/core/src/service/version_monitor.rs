@@ -31,7 +31,7 @@ use crate::storage::query::DbStatement;
 // ponytail: process-wide flag, per-DB slot if one process ever serves several DBs.
 pub static CHECK: Mutex<()> = Mutex::const_new(());
 
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct VersionCheckResponse {
     pub checked: usize,
     pub new_versions: Vec<NewVersion>,

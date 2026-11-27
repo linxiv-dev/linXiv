@@ -16,7 +16,7 @@ use crate::op::{param_name, register_op, shape, FileOut, Op, OpEntry, Remote, AN
 /// This API as an OpenAPI 3.1 document.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/openapi.json", noun = openapi, verb = get, run = {
-         static DOC: LazyLock<OpenApi> = LazyLock::new(|| document(OPS.iter()));
+         static DOC: LazyLock<OpenApi> = LazyLock::new(document);
          Ok(&*DOC)
      })]
 pub struct OpenApiGet {}
@@ -120,8 +120,8 @@ fn content(schema: Value) -> BTreeMap<&'static str, MediaType> {
     BTreeMap::from([(kind, MediaType { schema })])
 }
 
-/// The document for `ops`: params in serde's deserialize contract, outputs in its serialize one.
-fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
+/// The document for [`OPS`]: params in serde's deserialize contract, outputs in its serialize one.
+fn document() -> OpenApi {
     let settings = SchemaSettings::draft2020_12().with(|s| {
         s.definitions_path = DEFS.trim_end_matches('/').into();
         s.meta_schema = None;
@@ -131,7 +131,8 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
     let error = inputs.subschema_for::<Detail>().to_value();
 
     // sorted: link order varies, and schema names are handed out in visit order
-    let mut ops: Vec<(&str, &str, &OpEntry)> = ops
+    let mut ops: Vec<_> = OPS
+        .iter()
         .flat_map(|o| o.routes().map(move |(method, path)| (path, method, o)))
         .collect();
     ops.sort_by_key(|(path, method, _)| (*path, *method));
@@ -146,13 +147,11 @@ fn document<'a>(ops: impl Iterator<Item = &'a OpEntry>) -> OpenApi {
             .filter(|p| p.location == "path")
             .map(|p| p.name.clone())
             .collect();
-        let (template, names) = shapes
-            .entry(shape(&template))
-            .or_insert((template.clone(), names));
+        let (template, names) = shapes.entry(shape(&template)).or_insert((template, names));
         for (p, name) in parameters
             .iter_mut()
             .filter(|p| p.location == "path")
-            .zip(names.iter())
+            .zip(names)
         {
             p.name.clone_from(name);
         }
@@ -341,7 +340,7 @@ mod tests {
 
     #[test]
     fn every_op_is_described_and_every_ref_resolves() {
-        let doc = serde_json::to_value(document(OPS.iter())).unwrap();
+        let doc = serde_json::to_value(document()).unwrap();
         let paths = doc["paths"].as_object().unwrap();
         for op in OPS.iter() {
             let (_, item) = paths

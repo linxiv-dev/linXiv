@@ -8,7 +8,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::config;
 use crate::error::{CoreError, Result};
 use crate::op::{register_op, Host, Op};
 use crate::service::files::{self, DeletedPdf, PdfLocation, SavedPdf, SavedPdfListing};
@@ -18,7 +17,7 @@ pub use crate::sources::reply::Lenient;
 use crate::storage::query::DbStatement;
 
 /// [`PdfStorage`] reply.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct PdfStorageInfo {
     /// Total managed PDF size, 3 decimals.
     pub storage_mb: f64,
@@ -150,8 +149,7 @@ pub async fn download(host: Host, p: PdfDownload) -> Result<PdfLocation> {
         })?;
         Ok((sid, ver))
     })?;
-    let max_bytes = config::UserSettings::load()?.pdf_save_limit_bytes();
-    let path = files::download_pdf(&host.pdf_dir, &source_id, version, &p.url, max_bytes).await?;
+    let path = files::download_pdf(&host.pdf_dir, &source_id, version, &p.url).await?;
     host.db
         .with(|c| paper::mark_pdf_saved(c, &source_id, &path.to_string_lossy(), version))?;
     Ok(PdfLocation {

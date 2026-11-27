@@ -76,8 +76,6 @@ pub fn get_paper(
     Copy,
     Debug,
     Default,
-    PartialEq,
-    Eq,
     clap::ValueEnum,
     serde::Deserialize,
     schemars::JsonSchema,
@@ -133,7 +131,7 @@ mod tests {
     use super::*;
     use crate::service::paper_ops::{PaperDoiCandidates, PaperList, PaperSaved, SortDir};
     use crate::storage::query::DbCommand;
-    use crate::test_support::get_all_versions;
+    use crate::test_support::{get_all_versions, value};
 
     fn list(
         conn: &Connection,
@@ -246,13 +244,10 @@ mod tests {
         conn.execute("INSERT INTO PROJECT (NAME) VALUES ('RL')", [])
             .unwrap();
         let project_fk = conn.last_insert_rowid();
-        let member_fk: i64 = conn
-            .query_row(
-                "SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:2204.12985'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let member_fk: i64 = value(
+            &conn,
+            "SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:2204.12985'",
+        );
         conn.execute(
             "INSERT INTO PROJECT_TO_PAPER (PROJECT_FK, SOURCE_FK) VALUES (?1, ?2)",
             params![project_fk, member_fk],
@@ -350,13 +345,10 @@ mod tests {
 
         // arxiv:a gains a v2 today. Ordering by the version row's
         // timestamp would make it the "most recently added" paper.
-        let apple_fk: i64 = conn
-            .query_row(
-                "SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:a'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let apple_fk: i64 = value(
+            &conn,
+            "SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:a'",
+        );
         conn.execute(
             "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK, CREATED_AT) \
              VALUES ('arxiv:a', 2, 'apple', ?1, '2026-06-01 00:00:00')",

@@ -76,18 +76,8 @@ async fn search(
 }
 
 const SORTS: &[Sort] = &[
-    Sort {
-        value: "relevance",
-        label: "Relevance",
-        by: "relevance",
-        order: "",
-    },
-    Sort {
-        value: "newest",
-        label: "Newest",
-        by: "pub_date",
-        order: "",
-    },
+    Sort::new(["relevance", "Relevance", "relevance", ""]),
+    Sort::new(["newest", "Newest", "pub_date", ""]),
 ];
 
 #[derive(GET)]
@@ -297,25 +287,20 @@ impl PubDate {
     fn date(&self) -> NaiveDate {
         // "2014 Nov-Dec" or "2014-2015"
         let mut medline = self.medline_date.split([' ', '-']);
-        let mut part = |exact: &'_ str| match self.medline_date.as_str() {
+        let mut part = |exact: &str| match self.medline_date.as_str() {
             "" => exact.to_string(),
             _ => medline.next().unwrap_or_default().to_string(),
         };
         let (year, month) = (part(&self.year), part(&self.month));
-        let month = match month.parse::<u32>() {
-            Ok(m) => m.into(),
-            Err(_) => month.get(..3).map_or(1, month_number),
-        };
+        let month = month.parse::<u32>().map(i64::from).unwrap_or_else(|_| {
+            let name = month.get(..3).and_then(|n| n.parse::<chrono::Month>().ok());
+            name.map_or(1, |m| m.number_from_month().into())
+        });
         let date = |day| date_of(year.parse().ok()?, Some(month), day);
         date(self.day.parse().ok())
             .or_else(|| date(None))
             .unwrap_or_else(date_min)
     }
-}
-
-fn month_number(name: &str) -> i64 {
-    name.parse::<chrono::Month>()
-        .map_or(1, |m| m.number_from_month().into())
 }
 
 #[cfg(test)]

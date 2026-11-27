@@ -80,10 +80,6 @@ impl ApiError {
             detail: detail.into(),
         }
     }
-    /// No op has this route: a plain 404.
-    pub(crate) fn not_routed() -> Self {
-        Self::new(404, "route not found")
-    }
 }
 
 impl From<CoreError> for ApiError {
@@ -121,7 +117,8 @@ pub async fn reply(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
 /// Every route is a declared op (`linxiv_core::op::OPS`).
 async fn route_inner(host: Host, req: &ApiRequest) -> Result<Reply, ApiError> {
     let (segs, raw_query) = split_path(&req.path);
-    let found = linxiv_core::op::find(&req.method, &segs).ok_or_else(ApiError::not_routed)?;
+    let found = linxiv_core::op::find(&req.method, &segs);
+    let found = found.ok_or_else(|| ApiError::new(404, "route not found"))?;
     let job = found.job(&segs, raw_query, req.body.as_ref())?;
     let out = job.exec(host).await?;
     // A share change is due a sync pass even if no mirrored data changed.

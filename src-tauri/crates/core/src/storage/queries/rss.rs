@@ -243,7 +243,7 @@ pub fn load_cache_entries(
 /// the `"TITLE"|"SUMMARY"|"AUTHOR"` union in generated.ts, not `string`.
 /// `rename_all` pins the wire strings to the on-disk `TEXT` values.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema, clap::ValueEnum,
+    Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[value(rename_all = "UPPER")]
@@ -255,17 +255,7 @@ pub enum FilterField {
 
 /// `RSS_FILTER_RULE.ACTION` -- see `FilterField` for why this is an enum.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    TS,
-    JsonSchema,
-    clap::ValueEnum,
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS, JsonSchema, clap::ValueEnum,
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[value(rename_all = "UPPER")]
@@ -275,7 +265,7 @@ pub enum FilterAction {
     Allow,
 }
 
-#[derive(Debug, Clone, Serialize, TS, JsonSchema, FromRow)]
+#[derive(Serialize, TS, JsonSchema, FromRow)]
 #[table("RSS_FILTER_RULE")]
 pub struct FilterRule {
     pub rule_id: i64,
@@ -358,6 +348,7 @@ mod tests {
     use crate::op::{Job, Op};
     use crate::service::feed::{FeedDismiss, FeedRuleDelete, FeedRuleList, FeedUndismiss};
     use crate::storage;
+    use crate::test_support::value;
     use rusqlite::params;
     use std::collections::HashSet;
 
@@ -536,13 +527,10 @@ mod tests {
         assert!(blocked.contains(&"arxiv:2401.00021".to_string()));
 
         // ON DELETE CASCADE must have taken the RSS_PAPER row with it.
-        let remaining: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM RSS_PAPER WHERE SOURCE_ID = 'arxiv:2401.00020'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let remaining: i64 = value(
+            &c,
+            "SELECT COUNT(*) FROM RSS_PAPER WHERE SOURCE_ID = 'arxiv:2401.00020'",
+        );
         assert_eq!(remaining, 0);
     }
 
@@ -560,13 +548,10 @@ mod tests {
             .scalars(&c)
             .unwrap()
             .contains(&"arxiv:2401.00022".to_string()));
-        let remaining: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM RSS_PAPER WHERE SOURCE_ID = 'arxiv:2401.00022'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let remaining: i64 = value(
+            &c,
+            "SELECT COUNT(*) FROM RSS_PAPER WHERE SOURCE_ID = 'arxiv:2401.00022'",
+        );
         assert_eq!(remaining, 0, "the 'NOT' child should still be pruned");
     }
 
@@ -581,17 +566,12 @@ mod tests {
 
         prune_dismissed(&c, 30).unwrap();
 
-        let paper_count: i64 = c
-            .query_row("SELECT COUNT(*) FROM RSS_PAPER", [], |r| r.get(0))
-            .unwrap();
+        let paper_count: i64 = value(&c, "SELECT COUNT(*) FROM RSS_PAPER");
         assert_eq!(paper_count, 1, "only the fresh seen row should survive");
-        let roots_count: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM RSS_PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:2401.00030'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let roots_count: i64 = value(
+            &c,
+            "SELECT COUNT(*) FROM RSS_PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:2401.00030'",
+        );
         assert_eq!(
             roots_count, 0,
             "orphaned root with no remaining children must go too"
@@ -613,13 +593,10 @@ mod tests {
             .rows(&c)
             .unwrap()
             .contains(&("arxiv:2401.00040".to_string(), 1)));
-        let roots_count: i64 = c
-            .query_row(
-                "SELECT COUNT(*) FROM RSS_PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:2401.00040'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let roots_count: i64 = value(
+            &c,
+            "SELECT COUNT(*) FROM RSS_PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:2401.00040'",
+        );
         assert_eq!(roots_count, 1, "root must survive while its child does");
     }
 

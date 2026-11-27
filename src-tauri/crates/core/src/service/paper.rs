@@ -596,14 +596,14 @@ pub fn full_text_backfill_candidates(conn: &Connection) -> Result<Vec<String>> {
 
 // ── route envelopes ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PaperVersionsResponse {
     pub source_id: String,
     pub latest_version: i64,
     pub versions: Vec<PaperVersionMeta>,
 }
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DoiCandidates {
     pub candidates: Vec<DoiVersionCandidate>,
     /// The `paper` asked for, kept for one release.
@@ -611,7 +611,7 @@ pub struct DoiCandidates {
     pub paper_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct FullTextPending {
     pub pending: i64,
     /// Up to `limit` of the backlog's source ids.
@@ -619,7 +619,7 @@ pub struct FullTextPending {
 }
 
 /// Delete-paper receipt — `DELETE /api/papers/{id}` and MCP `delete_paper`.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedPaperReceipt {
     pub deleted: String,
 }
@@ -849,11 +849,9 @@ mod tests {
         let mut conn = db();
         seed_two_versions(&mut conn);
 
-        let mut run = |id: &str| match <PaperVersions as crate::op::Op>::run(PaperVersions {
-            source_id: GivenId(id.into()),
-        }) {
-            crate::op::Job::Db(run) => run(&mut conn),
-            _ => unreachable!(),
+        let mut run = |id: &str| {
+            let source_id = GivenId(id.into());
+            <PaperVersions as crate::op::Op>::run(PaperVersions { source_id }).on(&mut conn)
         };
         let all = run("arxiv:A").unwrap();
         assert_eq!(all["source_id"], "arxiv:A");

@@ -23,7 +23,7 @@ use crate::storage::query::DbStatement;
 pub const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 
 /// A file an export wrote.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct ExportedFile {
     pub path: PathBuf,
     pub project_id: i64,
@@ -262,10 +262,10 @@ pub struct ProjectImport {
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(POST "/api/projects/{project_id}/export", verb = export, run = {
-         let dest = required_dest(&p.dest_path)?;
+         required_dest(&p.dest_path)?;
          let (pdf_dir, project_id) = (host.pdf_dir.clone(), p.project_id);
          let export = move |c: &mut rusqlite::Connection| {
-             export_import::export_project(c, project_id, &dest, p.include_pdfs, &pdf_dir)
+             export_import::export_project(c, project_id, &p.dest_path, p.include_pdfs, &pdf_dir)
          };
          let path = host.blocking(export).await?;
          Ok(ExportedFile { path, project_id })
@@ -315,11 +315,11 @@ pub struct ProjectExportZotero {
     pub dest_path: PathBuf,
 }
 
-fn required_dest(dest: &Path) -> Result<PathBuf> {
+fn required_dest(dest: &Path) -> Result<()> {
     if dest.as_os_str().is_empty() {
         return Err(CoreError::BadRequest("dest_path is required".into()));
     }
-    Ok(PathBuf::from(dest))
+    Ok(())
 }
 
 /// Format the project's papers (library order) and write them to `dest`.

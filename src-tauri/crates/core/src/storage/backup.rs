@@ -14,7 +14,7 @@ use crate::storage::query::DbStatement;
 use crate::storage::schema::Definition;
 
 /// Result of a successful `backup`: where it landed and how big it is.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct BackupInfo {
     pub path: PathBuf,
     pub bytes: u64,
@@ -60,7 +60,7 @@ pub fn backup(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
 const PRE_MIGRATION_KEEP: usize = 5;
 
 /// One pre-migration copy in `backups/`; `modified_at` is UTC, to the second.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PreMigrationBackup {
     pub name: String,
     pub path: PathBuf,
@@ -324,6 +324,7 @@ pub fn restore(src: &Path, db_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::value;
 
     #[test]
     fn whole_second_times_are_plain_strings_in_the_schema() {
@@ -353,9 +354,7 @@ mod tests {
 
         // Reopen the snapshot as its own DB and confirm the row survived.
         let restored = Connection::open(&dest).unwrap();
-        let v: String = restored
-            .query_row("SELECT v FROM t", [], |r| r.get(0))
-            .unwrap();
+        let v: String = value(&restored, "SELECT v FROM t");
         assert_eq!(v, "hi");
 
         // restore rejects a non-DB file.
@@ -555,15 +554,13 @@ mod tests {
         let err = restore(&src, &dest).unwrap_err();
         assert!(matches!(err, CoreError::Conflict(_)), "got: {err:?}");
         // Live handle still works
-        let v: String = live.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+        let v: String = value(&live, "SELECT v FROM t");
         assert_eq!(v, "old");
 
         drop(live);
         restore(&src, &dest).unwrap();
         let restored = Connection::open(&dest).unwrap();
-        let n: i64 = restored
-            .query_row("SELECT count(*) FROM PAPER", [], |r| r.get(0))
-            .unwrap();
+        let n: i64 = value(&restored, "SELECT count(*) FROM PAPER");
         assert_eq!(n, 1);
 
         std::fs::remove_dir_all(&dir).ok();
@@ -609,9 +606,7 @@ mod tests {
 
         restore(&src, &dest).unwrap();
         let restored = Connection::open(&dest).unwrap();
-        let n: i64 = restored
-            .query_row("SELECT count(*) FROM PAPER", [], |r| r.get(0))
-            .unwrap();
+        let n: i64 = value(&restored, "SELECT count(*) FROM PAPER");
         assert_eq!(n, 1);
         // The corrupted original is preserved as the fallback snapshot.
         assert_eq!(

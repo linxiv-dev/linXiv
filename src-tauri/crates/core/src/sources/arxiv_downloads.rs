@@ -1,7 +1,7 @@
 //! arxiv_downloads — fetch a PDF (mirror first) or the TeX-source tarball's `.tex` text.
 //! Plan §5.4. Fetches lean on `arxiv::get` for pacing + the host guard;
 //! the tarball goes to a temp dir. Three size ceilings bound upstream cost:
-//! `MAX_DOWNLOAD_BYTES` (streamed body), `MAX_DECOMPRESSED_BYTES` (gzip output),
+//! `download::MAX_PDF_BYTES` (streamed body), `MAX_DECOMPRESSED_BYTES` (gzip output),
 //! `MAX_TEX_BYTES` (TeX kept). Only the first is untested: the host guard
 //! keeps a loopback wiremock off the download path.
 
@@ -13,7 +13,8 @@ use flate2::read::GzDecoder;
 use tar::Archive;
 
 use crate::error::{CoreError, Result};
-use crate::sources::{arxiv, download, http, Ctx};
+use crate::sources::download::MAX_PDF_BYTES;
+use crate::sources::{arxiv, http, Ctx};
 
 // ---------------------------------------------------------------------------
 // URL / filename helpers
@@ -155,16 +156,6 @@ fn strip_commands(s: &str) -> String {
     out
 }
 
-/// Append `text` to `out` with each line's TeX comment removed.
-fn push_stripped_lines(out: &mut String, text: &str) {
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str(strip_line_comment(line));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // TeX source extraction
 // ---------------------------------------------------------------------------
@@ -244,7 +235,13 @@ fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result
             clean.push_str("\n\n");
         }
         first = false;
-        push_stripped_lines(&mut clean, &String::from_utf8_lossy(&bytes[..take]));
+        let text = String::from_utf8_lossy(&bytes[..take]);
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                clean.push('\n');
+            }
+            clean.push_str(strip_line_comment(line));
+        }
     }
     Ok(strip_commands(&clean))
 }
@@ -252,10 +249,6 @@ fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result
 // ---------------------------------------------------------------------------
 // PDF / source download  (async, streamed)
 // ---------------------------------------------------------------------------
-
-/// Ceiling on a streamed download, counted on bytes actually written (never
-/// trusting `Content-Length`) so a hostile response can't fill the disk.
-const MAX_DOWNLOAD_BYTES: u64 = download::MAX_PDF_BYTES;
 
 /// Fetch a paper's arXiv TeX source and return the extracted, noise-stripped
 /// text; the tarball lives in a temp dir deleted before return. An empty string
@@ -269,11 +262,11 @@ pub async fn fetch_source_text(cx: Ctx, pdf_url: String) -> Result<String> {
         format!("GET {url:?} -> HTTP {}", r.status().as_u16())
     })?;
     let over = CoreError::Upstream(format!(
-        "{url:?} exceeds the {MAX_DOWNLOAD_BYTES} byte download limit"
+        "{url:?} exceeds the {MAX_PDF_BYTES} byte download limit"
     ));
     let tarball = scratch.path().join(default_filename(&pdf_url, "tar.gz"));
     let reading = format!("stream {url:?}");
-    http::save_body(resp, &tarball, MAX_DOWNLOAD_BYTES, over, &reading).await?;
+    http::save_body(resp, &tarball, MAX_PDF_BYTES, over, &reading).await?;
     // Gunzip + tar walk is CPU-bound and can inflate to MAX_DECOMPRESSED_BYTES,
     // so keep it off the async worker; `scratch` is moved in and drops here.
     tokio::task::spawn_blocking(move || {

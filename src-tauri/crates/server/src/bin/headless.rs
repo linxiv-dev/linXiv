@@ -1,14 +1,5 @@
-//! Headless linXiv node (containerized / self-hosted): the full `/api/*` router
-//! over HTTP, plus the iroh share node, the background sync, `/mcp`, and the ops
-//! only this bin has (status, the admin page and its routes, the relay's check).
-//!
-//! Auth: `LINXIV_API_TOKEN` gates every request but `GET /admin` behind
-//! `Authorization: Bearer <token>`. Fail-closed: a non-loopback
-//! `LINXIV_HTTP_ADDR` without a token refuses to start (the container image
-//! binds `0.0.0.0:8000`, so it always needs one); loopback without a token
-//! stays open for the dev loop. Relay settings are the app's own on-disk
-//! settings (`p2p_relay_url` / `p2p_relay_auth_token` / `p2p_relay_only`):
-//! set via `PATCH /api/settings`, then `POST /api/share/relay/reconnect`.
+//! Headless linXiv node: the `/api/*` router over HTTP, the share node, sync and `/mcp`.
+//! `LINXIV_API_TOKEN` bearer-gates all but `GET /admin`; non-loopback needs a token.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -89,10 +80,8 @@ impl Node {
     }
 }
 
-/// Seed `p2p_relay_url` / `p2p_relay_auth_token` from `LINXIV_P2P_RELAY_URL` /
-/// `LINXIV_P2P_RELAY_TOKEN` when blank — a fresh (or `--rm`) container has no
-/// settings file, and with no relay URL the node can't mint a Node Address.
-/// First boot only; `PATCH /api/settings` wins afterward.
+/// Seed the relay URL and token settings from `LINXIV_P2P_RELAY_URL` / `_TOKEN`
+/// when blank, so a fresh container can mint a Node Address.
 fn seed_relay_from_env() {
     let url = std::env::var("LINXIV_P2P_RELAY_URL").unwrap_or_default();
     if url.is_empty() {
@@ -202,9 +191,8 @@ fn app(ctx: Ctx) -> Router {
         .with_state(ctx)
 }
 
-/// Take a systemd-logind sleep+idle inhibitor for the process lifetime (opt out:
-/// `LINXIV_ALLOW_SLEEP=1`). The lock is a pipe fd — logind releases it however
-/// this process exits; where login1 is absent, one stderr line.
+/// Hold a logind sleep+idle inhibitor (a pipe fd) for the process lifetime;
+/// `LINXIV_ALLOW_SLEEP=1` opts out.
 #[cfg(target_os = "linux")]
 async fn inhibit_sleep() -> Option<zbus::zvariant::OwnedFd> {
     if std::env::var("LINXIV_ALLOW_SLEEP").as_deref() == Ok("1") {
@@ -290,9 +278,8 @@ fn check_auth(ctx: &Ctx, req: &Request) -> Option<Response> {
     }
 }
 
-/// Remote Query Mode: serve `linxiv-api/1` on the share node's endpoint.
-/// Registered through `install_api` so a relay-reconnect rebind re-applies
-/// the handler; refused knocks log with `source: "api"`.
+/// Serve `linxiv-api/1` on the share node, via `install_api` so a rebind
+/// re-applies it; refused knocks log with `source: "api"`.
 async fn install_remote_query(state: Host, share: &ShareState, node: Arc<Node>) {
     let log = node.clone();
     let knock: linxiv_p2p::KnockLogFn = Arc::new(move |peer: &str| {
@@ -319,9 +306,8 @@ async fn install_remote_query(state: Host, share: &ShareState, node: Arc<Node>) 
         .await;
 }
 
-/// Feed poll default. Cadence comes from `headless_feed_poll_minutes` (default
-/// 30), re-read every tick so a settings PATCH applies without a restart;
-/// no-op while `home_feed_url` is unset.
+/// Feed poll default; `headless_feed_poll_minutes` is re-read every tick, and
+/// the poll is a no-op while `home_feed_url` is unset.
 const FEED_POLL_DEFAULT: Duration = Duration::from_secs(30 * 60);
 
 /// `headless_feed_poll_minutes` → sleep duration. Missing / non-positive /
@@ -342,9 +328,9 @@ fn spawn_feed_poll(state: Host) {
                 Ok(s) => {
                     period = feed_poll_period(s.read("headless_feed_poll_minutes"));
                     let url: String = s.read("home_feed_url").unwrap_or_default();
-                    let url = Some(url.trim().to_string()).filter(|u| !u.is_empty());
-                    if let Some(url) = url {
-                        let p = feed::FeedGet { url: url.clone() };
+                    let url = url.trim();
+                    if !url.is_empty() {
+                        let p = feed::FeedGet { url: url.into() };
                         if let Err(e) = feed::get(state.clone(), p).await {
                             eprintln!("feed poll {url}: {e}");
                         }
@@ -390,9 +376,8 @@ fn open_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Recent relay decisions plus refused api knocks (`source`: "relay" vs
-/// "api"), appended as JSONL under the data dir so the trail survives
-/// restarts; the in-memory tail serves the admin route.
+/// Relay decisions and refused api knocks, appended as JSONL under the data
+/// dir; the in-memory tail serves the admin route.
 struct RelayLog {
     recent: RingLog<RelayLogEntry>,
     /// Append handle; `None` when the file can't be opened (warned once at
@@ -524,9 +509,7 @@ async fn mcp(host: Host, _: McpCall) -> Result<FileOut> {
         .handle(op::Request::clone(&req).map(Body::from))
         .await
         .into_parts();
-    let bytes = axum::body::to_bytes(Body::new(body), MAX_BODY)
-        .await
-        .map_err(axum::Error::into_inner)?;
+    let bytes = axum::body::to_bytes(Body::new(body), MAX_BODY).await?;
     Ok(FileOut(Response::from_parts(parts, bytes.into())))
 }
 
@@ -596,7 +579,7 @@ async fn set_member(host: Host, p: MemberUpsertBody) -> Result<MembersResponse> 
     let actors = match p.actors {
         None => None,
         Some(a) => {
-            let mut out: Vec<String> = Vec::new();
+            let mut out = Vec::new();
             for s in a {
                 let s = s.trim().to_ascii_lowercase();
                 if !remote_query::valid_actor_hex(&s) {
@@ -660,10 +643,8 @@ fn clean_member_name(s: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// Member-list upsert. Absent fields preserve an existing member's values, so
-/// old idempotent add scripts can't silently strip query rights or attribution.
-/// New members default to role `none`. `name`: `None` preserves, `Some(None)`
-/// clears; `actors`: `None` preserves, `Some` replaces wholesale (empty clears).
+/// Member-list upsert: `None` fields preserve, `Some(None)` clears a name,
+/// `Some` actors replace wholesale. New members default to role `none`.
 fn upsert_member(
     members: &mut Vec<Member>,
     id: String,
@@ -981,9 +962,8 @@ mod tests {
     // relay_allow / member-list parsing tests live with the code in
     // `linxiv_server::remote_query`.
 
-    /// The admin page is a blind consumer of these routes; renaming one must
-    /// break this test, not the page at runtime. sessionStorage, not
-    /// localStorage, is the token-storage contract.
+    /// The admin page calls these routes blind, so a rename must break this test;
+    /// the token lives in sessionStorage, not localStorage.
     #[test]
     fn admin_html_matches_api_surface() {
         let shared = ["/api/settings", "/api/env", "/api/share/relay/reconnect"];
@@ -1276,6 +1256,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_over_limit_mcp_reply_is_internal() {
+        let read = axum::body::to_bytes(super::Body::from(vec![0u8; 9]), 8).await;
+        let err = super::CoreError::from(read.unwrap_err());
+        assert!(matches!(err, super::CoreError::Internal(ref m) if m == "length limit exceeded"));
+    }
+
+    #[tokio::test]
     async fn mcp_serves_tools_but_never_the_local_only_ones() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(dir.path(), Some("t"));
@@ -1391,9 +1378,8 @@ mod tests {
         linxiv_core::op::BASE64.encode(bytes)
     }
 
-    /// `validate_backup_source` runs before any `db.with`, so junk is a 400
-    /// and the live library still has its paper — in either mode, so a junk
-    /// "replace" never reaches `restore_in_place`.
+    /// Junk is a 400 before any `db.with` in either mode, so the library keeps
+    /// its paper and a junk "replace" never reaches `restore_in_place`.
     #[tokio::test]
     async fn db_import_refuses_junk_without_touching_the_live_db() {
         let st = library(&["arxiv:2204.11111"]);
@@ -1473,13 +1459,16 @@ mod tests {
     /// refused before it is decoded.
     #[test]
     fn upload_size_reads_the_base64_length() {
-        // 8 base64 chars carry 6 bytes; 4 carry 3.
-        for (file_b64, size) in [("AAAAAAAA", 6), ("AAAA", 3)] {
+        let host = library(&[]);
+        // 8 base64 chars carry 6 bytes; 4 carry 3. Neither decodes.
+        for (file_b64, size) in [("!!!!!!!!", 6), ("!!!!", 3)] {
             let file = super::FileIn {
                 path: None,
                 file_b64: Some(file_b64.into()),
             };
-            assert_eq!(file.size().unwrap(), size);
+            let read = |max| file.read_within(&host, max, "big").unwrap_err().to_string();
+            assert_eq!(read(size - 1), "big");
+            assert!(read(size).starts_with("Invalid base64"));
         }
     }
 

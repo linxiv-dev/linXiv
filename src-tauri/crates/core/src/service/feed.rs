@@ -11,7 +11,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use junc_opt::{Delete, Insert, Select};
+use junc_opt::{Delete, FromRow, Insert, Select};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -173,15 +173,13 @@ static LAST_FETCH: LazyLock<Mutex<HashMap<String, (Instant, String)>>> =
 /// Throttle probe: `(fetch is due, last fetched title)` for `url`. Never-fetched
 /// URLs are due with an empty title.
 pub fn throttle_state(url: &str) -> (bool, String) {
-    let last = LAST_FETCH
+    LAST_FETCH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(url)
-        .cloned();
-    match last {
-        Some((at, title)) => (at.elapsed() >= CACHE_TTL, title),
-        None => (true, String::new()),
-    }
+        .map_or((true, String::new()), |(at, title)| {
+            (at.elapsed() >= CACHE_TTL, title.clone())
+        })
 }
 
 /// Record a successful fetch of `url`; callers skip this on failure so the
@@ -211,11 +209,11 @@ pub struct FeedPage {
 impl FeedPage {
     /// The wire envelope. A failed fetch only surfaces when there is no cached
     /// window to serve instead.
-    pub fn into_response<E>(
+    pub fn into_response(
         self,
         title: String,
-        fetch_err: Option<E>,
-    ) -> std::result::Result<FeedResponse, E> {
+        fetch_err: Option<CoreError>,
+    ) -> Result<FeedResponse> {
         match fetch_err {
             Some(e) if self.window_was_empty => Err(e),
             _ => Ok(FeedResponse {
@@ -233,7 +231,7 @@ impl FeedPage {
 }
 
 /// `GET /api/feed` envelope; `entries` are untyped cached blobs, typed by hand in api.ts.
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct FeedResponse {
     pub title: String,
     pub entries: Vec<Value>,
@@ -243,31 +241,10 @@ pub struct FeedResponse {
     pub saved_arxiv_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS, junc_opt::FromRow)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("RSS_FILTER_RULE")]
 pub struct CreatedFeedRule {
     pub rule_id: i64,
-}
-
-/// Build the DB row for a freshly-fetched entry. Dedup key is the
-/// stored `id+version` when present (so v2 doesn't overwrite v1), else link, else
-/// title. `None` if the entry has none of those to key by.
-fn to_cache_entry(url: &str, entry: &src_feed::FeedEntry) -> Option<rss::CacheEntry> {
-    let entry_json = serde_json::to_string(entry).ok()?;
-    let source_id = entry.source_id.clone();
-    let dedup_key = match (&source_id, entry.version) {
-        (Some(sid), Some(v)) => format!("{sid}v{v}"),
-        _ if !entry.link.is_empty() => entry.link.clone(),
-        _ if !entry.title.is_empty() => entry.title.clone(),
-        _ => return None,
-    };
-    Some(rss::CacheEntry {
-        feed_url: url.into(),
-        dedup_key,
-        source_id,
-        entry_json,
-        published_at: parse_feed_time(&entry.published),
-    })
 }
 
 /// Alias for one release: an entry cached before `source_id` has the old key alone.
@@ -325,7 +302,25 @@ pub async fn fetch(url: &str, data_dir: &Path) -> Result<FetchedFeed> {
     let entries = feed
         .entries
         .iter()
-        .filter_map(|e| to_cache_entry(url, e))
+        // Dedup key: the stored id+version when present (so v2 doesn't overwrite
+        // v1), else the link, else the title; an entry with none is skipped.
+        .filter_map(|entry| {
+            let entry_json = serde_json::to_string(entry).ok()?;
+            let source_id = entry.source_id.clone();
+            let dedup_key = match (&source_id, entry.version) {
+                (Some(sid), Some(v)) => format!("{sid}v{v}"),
+                _ if !entry.link.is_empty() => entry.link.clone(),
+                _ if !entry.title.is_empty() => entry.title.clone(),
+                _ => return None,
+            };
+            Some(rss::CacheEntry {
+                feed_url: url.into(),
+                dedup_key,
+                source_id,
+                entry_json,
+                published_at: parse_feed_time(&entry.published),
+            })
+        })
         .collect();
     Ok(FetchedFeed {
         title: feed.title,
@@ -431,7 +426,7 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
         .filter_map(|e| e.source_id.0)
         .collect();
     let asked = PaperSaved { source_ids };
-    let stored: std::collections::HashSet<String> = match asked.scalars(&tx) {
+    let stored: HashSet<String> = match asked.scalars(&tx) {
         Ok(ids) => ids.into_iter().collect(),
         Err(e) => {
             eprintln!("[linxiv] feed saved-check failed: {e}");
@@ -453,13 +448,17 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::op::{Job, Op};
-    use crate::storage::{init_db, open_in_memory};
+    use crate::op::Op;
 
-    fn conn() -> Connection {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        conn
+    /// A cache row for `id` v1, keyed by `key`.
+    fn cached(url: &str, id: &str, key: &str, title: &str) -> rss::CacheEntry {
+        rss::CacheEntry {
+            feed_url: url.into(),
+            dedup_key: key.into(),
+            source_id: Some(format!("arxiv:{id}")),
+            entry_json: format!(r#"{{"title":"{title}","arxiv_id":"{id}","version":1}}"#),
+            published_at: None,
+        }
     }
 
     /// Wire-shape pin: a rules-list row exactly as `GET /api/feed/rules`
@@ -483,26 +482,14 @@ mod tests {
     /// the pre-filter window.
     #[test]
     fn read_page_filters_dismissed_and_reports_raw_window() {
-        let mut c = conn();
+        let mut c = crate::test_support::db();
         let url = "https://example.com/feed";
         apply_fetch(
             &mut c,
             url,
             &[
-                rss::CacheEntry {
-                    feed_url: url.into(),
-                    dedup_key: "arxiv:1111.00001v1".into(),
-                    source_id: Some("arxiv:1111.00001".into()),
-                    entry_json: r#"{"title":"Keep","arxiv_id":"1111.00001","version":1}"#.into(),
-                    published_at: None,
-                },
-                rss::CacheEntry {
-                    feed_url: url.into(),
-                    dedup_key: "arxiv:2222.00002v1".into(),
-                    source_id: Some("arxiv:2222.00002".into()),
-                    entry_json: r#"{"title":"Drop","arxiv_id":"2222.00002","version":1}"#.into(),
-                    published_at: None,
-                },
+                cached(url, "1111.00001", "arxiv:1111.00001v1", "Keep"),
+                cached(url, "2222.00002", "arxiv:2222.00002v1", "Drop"),
             ],
             30,
         )
@@ -535,7 +522,7 @@ mod tests {
         use crate::models::PaperMetadata;
         use crate::service::paper as svc_paper;
 
-        let mut c = conn();
+        let mut c = crate::test_support::db();
         let url = "https://example.com/feed";
         for sid in ["arxiv:1111.00001", "arxiv:2222.00002"] {
             let meta = PaperMetadata {
@@ -556,21 +543,14 @@ mod tests {
         )
         .unwrap();
 
-        let entry = |id: &str, key: &str| rss::CacheEntry {
-            feed_url: url.into(),
-            dedup_key: key.into(),
-            source_id: Some(format!("arxiv:{id}")),
-            entry_json: format!(r#"{{"title":"T","arxiv_id":"{id}","version":1}}"#),
-            published_at: None,
-        };
         apply_fetch(
             &mut c,
             url,
             &[
-                entry("1111.00001", "a"),
-                entry("2222.00002", "b"), // trashed -> not saved
-                entry("3333.00003", "c"), // never stored
-                entry("1111.00001", "d"), // duplicate id, distinct dedup key
+                cached(url, "1111.00001", "a", "T"),
+                cached(url, "2222.00002", "b", "T"), // trashed -> not saved
+                cached(url, "3333.00003", "c", "T"), // never stored
+                cached(url, "1111.00001", "d", "T"), // duplicate id, distinct dedup key
             ],
             30,
         )
@@ -582,7 +562,7 @@ mod tests {
             page.saved_source_ids,
             ["arxiv:1111.00001", "arxiv:1111.00001"]
         );
-        let out = page.into_response(String::new(), None::<()>).unwrap();
+        let out = page.into_response(String::new(), None).unwrap();
         assert_eq!(out.saved_arxiv_ids, ["1111.00001", "1111.00001"]);
     }
 
@@ -603,30 +583,25 @@ mod tests {
             saved_source_ids: vec![],
             window_was_empty: empty,
         };
-        assert!(page(true).into_response("t".into(), Some("boom")).is_err());
-        let ok = page(false).into_response("t".into(), Some("boom")).unwrap();
+        let boom = || Some(CoreError::Validation("boom".into()));
+        assert!(page(true).into_response("t".into(), boom()).is_err());
+        let ok = page(false).into_response("t".into(), boom()).unwrap();
         assert_eq!(ok.title, "t");
-        assert!(page(true).into_response("t".into(), None::<()>).is_ok());
+        assert!(page(true).into_response("t".into(), None).is_ok());
     }
 
     #[test]
     fn create_rule_requires_keywords() {
-        let mut c = conn();
+        let mut c = crate::test_support::db();
         let rule = |keywords: &str| FeedRuleCreate {
             field: FilterField::Title,
             keywords: keywords.into(),
             action: FilterAction::Deny,
         };
-        let mut create = |keywords| match FeedRuleCreate::run(rule(keywords)) {
-            Job::Db(run) => run(&mut c),
-            _ => unreachable!(),
-        };
+        let mut create = |keywords| FeedRuleCreate::run(rule(keywords)).on(&mut c);
         assert!(matches!(create("  "), Err(CoreError::Validation(_))));
         let id = create("llm").unwrap()["rule_id"].as_i64().unwrap();
-        let mut delete = || match FeedRuleDelete::run(FeedRuleDelete { rule_id: id }) {
-            Job::Db(run) => run(&mut c),
-            _ => unreachable!(),
-        };
+        let mut delete = || FeedRuleDelete::run(FeedRuleDelete { rule_id: id }).on(&mut c);
         delete().unwrap();
         assert!(matches!(delete(), Err(CoreError::NotFound(_))));
     }

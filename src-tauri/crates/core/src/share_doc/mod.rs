@@ -1,8 +1,5 @@
-//! Share documents: one automerge doc per share (`<share_id>.automerge`) under an
-//! injected share dir. Plain shares carry no per-share secret; e2ee shares live in the
-//! `e2ee/` subdir with keyhive membership. `apply_content` is additive+update only; its
-//! destructive sibling is `apply_removals` (deletion propagation + restore). `save` stamps
-//! every change with the pinned device actor, so `doc_history` answers who/what/when.
+//! Share documents: one automerge doc per share (`<share_id>.automerge`) under a share
+//! dir, e2ee shares in its `e2ee/` subdir; changes are stamped with the device actor.
 // No network here: linxiv-share publishes, imports and has the p2p transport.
 
 mod entry;
@@ -56,9 +53,8 @@ fn stored_device_actor(data_dir: &Path) -> Option<automerge::ActorId> {
     automerge::ActorId::try_from(s.trim()).ok()
 }
 
-/// Load-or-mint the persistent device actor (`<data_dir>/device_actor`, hex) and
-/// pin it process-wide; [`save`] stamps every change with it. First call wins;
-/// returns the pinned hex either way.
+/// Load-or-mint the device actor (`<data_dir>/device_actor`, hex) and pin it for [`save`].
+/// First call wins; returns the pinned hex either way.
 pub fn init_device_actor(data_dir: &Path) -> std::io::Result<String> {
     let actor = match stored_device_actor(data_dir) {
         Some(a) => a,
@@ -82,21 +78,11 @@ pub fn device_actor_hex(data_dir: &Path) -> Option<String> {
 }
 
 pub fn truncate_text(s: &str) -> String {
-    if s.len() <= MAX_SHARED_TEXT {
-        s.to_string()
-    } else {
-        s.chars()
-            .scan(0, |len, c| {
-                let new_len = *len + c.len_utf8();
-                if new_len <= MAX_SHARED_TEXT {
-                    *len = new_len;
-                    Some(c)
-                } else {
-                    None
-                }
-            })
-            .collect()
+    let mut end = s.len().min(MAX_SHARED_TEXT);
+    while !s.is_char_boundary(end) {
+        end -= 1;
     }
+    s[..end].to_string()
 }
 
 /// Lowercase hyphenated uuid (8-4-4-4-12 hex) — the form core mints and stores.
@@ -207,12 +193,8 @@ fn paper_meta(p: &SharedPaper) -> PaperMetadata {
     }
 }
 
-/// Additive apply shared by import and restore: papers created/tag-merged (+
-/// linked when scoped to a project), notes/annotations upserted by uuid.
-/// `untrash` restores locally-trashed papers instead of skipping them (library
-/// restore); imports keep "a trashed paper stays trashed". `force` makes the
-/// snapshot authoritative for note/annotation text, reverting edits made after
-/// the restore point that import's local-newer guard would keep.
+/// Additive apply for import and restore: papers created or tag-merged, entries upserted by
+/// uuid. `untrash` restores trashed papers; `force` lets the snapshot beat newer local text.
 pub fn apply_content(
     conn: &mut Connection,
     sp: &SharedProject,
@@ -220,7 +202,7 @@ pub fn apply_content(
     untrash: bool,
     force: bool,
 ) -> Result<()> {
-    let mut linked: Vec<String> = Vec::new();
+    let mut linked = Vec::new();
     // Two bulk queries up front instead of two per paper. Nothing in the loop
     // trashes papers, and each save inserts into `known`, so dupes stay current.
     let papers = sp.papers.iter().take(MAX_SHARED_ITEMS);
@@ -261,10 +243,8 @@ pub fn apply_content(
         }
         linked.push(p.source_id.clone());
     }
-    if let Some(fk) = project_fk {
-        if !linked.is_empty() {
-            project_svc::link_imported(conn, fk, &linked)?;
-        }
+    if let Some(fk) = project_fk.filter(|_| !linked.is_empty()) {
+        project_svc::link_imported(conn, fk, &linked)?;
     }
     let linked: HashSet<&str> = linked.iter().map(String::as_str).collect();
 
@@ -337,10 +317,8 @@ impl RemovalOutcome {
     }
 }
 
-/// Destructive sibling of the additive import: remove what `fresh` lost relative
-/// to `prior`. Project scope unlinks papers and subtracts project tags; library
-/// scope (None) trashes them. Notes/annotations delete by uuid within the scope.
-/// Local-only additions (never in `prior`) are untouched.
+/// Remove what `fresh` lost relative to `prior`: a project unlinks its papers and tags,
+/// the library (None) trashes them; entries delete by uuid. Local-only additions stay.
 pub fn apply_removals(
     conn: &mut Connection,
     prior: &SharedProject,
@@ -417,9 +395,13 @@ pub fn e2ee_received_dir(share_dir: &Path) -> PathBuf {
 /// Where each role's docs are: hosted, received, then the same for e2ee.
 pub fn doc_dirs(share_dir: &Path) -> [PathBuf; 4] {
     let e2ee = e2ee_dir(share_dir);
-    let received = [received_dir(share_dir), received_dir(&e2ee)];
-    let [plain, sealed] = received;
-    [share_dir.to_path_buf(), plain, e2ee, sealed]
+    let sealed = received_dir(&e2ee);
+    [
+        share_dir.to_path_buf(),
+        received_dir(share_dir),
+        e2ee,
+        sealed,
+    ]
 }
 
 /// The dir holding this share's doc, in any role; 404 when none does.
@@ -436,10 +418,10 @@ pub fn share_not_found(share_id: &str) -> CoreError {
 
 /// `NotFound` for an id that can't name a share.
 pub fn check_id(share_id: &str) -> Result<()> {
-    match valid_share_id(share_id) {
-        true => Ok(()),
-        false => Err(ShareError::NotFound(share_id.to_string())),
+    if !valid_share_id(share_id) {
+        return Err(ShareError::NotFound(share_id.to_string()));
     }
+    Ok(())
 }
 
 /// [`check_id`], with a route's 404.
@@ -505,7 +487,6 @@ fn save_with(
     if doc.get_heads() == before && final_path.is_file() {
         return Ok(doc);
     }
-    // Write to a sibling temp file then rename.
     files::replace(&final_path, &doc.save())?;
     Ok(doc)
 }
@@ -513,13 +494,10 @@ fn save_with(
 /// A stored doc; `NotFound` for an invalid id, and when there is none or it holds nothing.
 pub fn load_doc(share_dir: &Path, share_id: &str) -> Result<AutoCommit> {
     check_id(share_id)?;
-    let bytes = match std::fs::read(doc_path(share_dir, share_id)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ShareError::NotFound(share_id.to_string()))
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let bytes = std::fs::read(doc_path(share_dir, share_id)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ShareError::NotFound(share_id.to_string()),
+        _ => e.into(),
+    })?;
     let mut doc = AutoCommit::load(&bytes).map_err(crdt)?;
     // Hydrating an empty doc fails with "unexpected None", but an e2ee mirror
     // is an empty placeholder until its first sync: nothing yet, not a fault.
@@ -546,7 +524,7 @@ pub fn load_opt(share_dir: &Path, share_id: &str) -> Result<Option<SharedProject
 
 /// One change's metadata: who (actor), when (unix seconds), and its place in
 /// the graph (hash + deps).
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DocChange {
     pub hash: String,
     pub actor: String,
@@ -630,9 +608,8 @@ pub fn list_shared(share_dir: &Path) -> Result<Vec<SharedSummary>> {
     Ok(out)
 }
 
-/// A doc's listing summary: only `share_id`/`name`/`description` are hydrated and
-/// subgraphs are counted by list length — never materializes bodies/anchors like a
-/// full `load`.
+/// A doc's listing summary: hydrates only the head fields and counts the lists,
+/// never materializing bodies like a full `load`.
 fn summarize(share_dir: &Path, share_id: &str) -> Result<SharedSummary> {
     let doc = load_doc(share_dir, share_id)?;
     #[derive(autosurgeon::Hydrate)]

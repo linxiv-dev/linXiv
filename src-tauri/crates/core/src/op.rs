@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use rusqlite::Connection as Conn;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -170,6 +169,17 @@ impl Job {
     }
 }
 
+#[cfg(test)]
+impl Job {
+    /// Run a `Db` job on `conn`.
+    pub(crate) fn on(self, conn: &mut Connection) -> Result<Value> {
+        let Job::Db(run) = self else {
+            panic!("not a Db job")
+        };
+        run(conn)
+    }
+}
+
 /// What an op replied.
 pub enum Reply {
     Json(Value),
@@ -187,9 +197,6 @@ impl Reply {
         }
     }
 }
-
-/// The job for a matched path, its segments, raw query and JSON body.
-pub type RouteFn = fn(&str, &[&str], &str, Option<&Value>) -> Result<Job>;
 
 /// One operation, type-erased. Built by `#[derive(Op)]`.
 pub struct OpEntry {
@@ -215,7 +222,8 @@ pub struct OpEntry {
     pub input: fn(&mut SchemaGenerator) -> Schema,
     /// Schema of what `run` returns.
     pub output: fn(&mut SchemaGenerator) -> Schema,
-    pub route: RouteFn,
+    /// The job for a matched path, its segments, raw query and JSON body.
+    pub route: fn(&str, &[&str], &str, Option<&Value>) -> Result<Job>,
     /// From the params struct as one JSON object (MCP arguments).
     pub call: fn(Value) -> Result<Job>,
     pub cli_args: fn(clap::Command) -> clap::Command,
@@ -251,7 +259,7 @@ impl OpEntry {
 }
 
 /// One MCP tool of an op: under its own name, or under an alias that may lack some fields.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct OpTool {
     pub op: &'static OpEntry,
     pub name: &'static str,
@@ -308,16 +316,11 @@ fn specificity(path: &str) -> (usize, Vec<bool>) {
 }
 
 fn matches(path: &str, segs: &[impl AsRef<str>]) -> bool {
-    let want: Vec<&str> = pattern(path).collect();
-    let Some(spans) = spans(&want, segs.len()) else {
-        return false;
-    };
-    want.iter().zip(spans).all(|(w, (a, b))| {
-        if w.starts_with('{') {
-            segs[a..b].iter().all(|g| !g.as_ref().is_empty())
-        } else {
-            segs[a..b].iter().map(AsRef::as_ref).eq([*w])
-        }
+    spans(path, segs).is_some_and(|mut spans| {
+        spans.all(|(w, got)| match w.starts_with('{') {
+            true => got.iter().all(|g| !g.as_ref().is_empty()),
+            false => got[0].as_ref() == w,
+        })
     })
 }
 
@@ -371,7 +374,7 @@ impl ts_rs::TypeVisitor for TsDecls {
 }
 
 /// An op and the one of its paths that matched a request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Matched {
     pub op: &'static OpEntry,
     path: &'static str,
@@ -433,26 +436,20 @@ fn pattern(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|s| !s.is_empty())
 }
 
-/// The `segs` range each pattern segment covers: one each, except a `{name..}`
-/// segment, which takes one or more. None when the counts can't line up.
-fn spans(want: &[&str], got: usize) -> Option<Vec<(usize, usize)>> {
-    let rest = want.iter().position(|w| w.ends_with("..}"));
-    let fixed = want.len() - usize::from(rest.is_some());
-    let wide = match rest {
-        Some(_) if got > fixed => got - fixed,
-        None if got == fixed => 1,
-        _ => return None,
-    };
+/// Each pattern segment of `path` with the `segs` it covers: one each, except a
+/// `{name..}` segment, which takes one or more. None when the counts can't line up.
+fn spans<'a, S>(path: &'a str, segs: &'a [S]) -> Option<impl Iterator<Item = (&'a str, &'a [S])>> {
+    let rest = pattern(path).position(|w| w.ends_with("..}"));
+    let extra = segs.len().checked_sub(pattern(path).count())?;
+    if rest.is_none() && extra > 0 {
+        return None;
+    }
     let mut at = 0;
-    Some(
-        (0..want.len())
-            .map(|i| {
-                let n = if Some(i) == rest { wide } else { 1 };
-                at += n;
-                (at - n, at)
-            })
-            .collect(),
-    )
+    Some(pattern(path).enumerate().map(move |(i, w)| {
+        let n = if Some(i) == rest { extra + 1 } else { 1 };
+        at += n;
+        (w, &segs[at - n..at])
+    }))
 }
 
 // ---- what the `register_op!` expansion calls ----------------------------
@@ -464,13 +461,11 @@ pub struct ByMut;
 #[doc(hidden)]
 pub struct NoArgs;
 #[doc(hidden)]
-pub struct NoArgsMut;
-#[doc(hidden)]
 pub struct Async;
 #[doc(hidden)]
 pub struct AsyncFile;
 
-/// A run fn: `(&Connection | &mut Connection [, &Params]) -> Result<Output>`,
+/// A run fn: `(&Connection [, &Params]) | (&mut Connection, &Params) -> Result<Output>`,
 /// or `async (Host, Params) -> Result<Output>`. `M` only tells the shapes apart.
 pub trait Run<P, O, M> {
     fn job(self, p: P) -> Job;
@@ -484,7 +479,7 @@ impl<P, O, F> Run<P, O, ByRef> for F
 where
     P: Send + 'static,
     O: Serialize,
-    F: Fn(&Conn, &P) -> Result<O> + Send + 'static,
+    F: Fn(&Connection, &P) -> Result<O> + Send + 'static,
 {
     fn job(self, p: P) -> Job {
         Job::Db(Box::new(move |conn| to_value(self(conn, &p))))
@@ -495,7 +490,7 @@ impl<P, O, F> Run<P, O, ByMut> for F
 where
     P: Send + 'static,
     O: Serialize,
-    F: Fn(&mut Conn, &P) -> Result<O> + Send + 'static,
+    F: Fn(&mut Connection, &P) -> Result<O> + Send + 'static,
 {
     fn job(self, p: P) -> Job {
         Job::Db(Box::new(move |conn| to_value(self(conn, &p))))
@@ -505,17 +500,7 @@ where
 impl<P, O, F> Run<P, O, NoArgs> for F
 where
     O: Serialize,
-    F: Fn(&Conn) -> Result<O> + Send + 'static,
-{
-    fn job(self, _: P) -> Job {
-        Job::Db(Box::new(move |conn| to_value(self(conn))))
-    }
-}
-
-impl<P, O, F> Run<P, O, NoArgsMut> for F
-where
-    O: Serialize,
-    F: Fn(&mut Conn) -> Result<O> + Send + 'static,
+    F: Fn(&Connection) -> Result<O> + Send + 'static,
 {
     fn job(self, _: P) -> Job {
         Job::Db(Box::new(move |conn| to_value(self(conn))))
@@ -609,11 +594,8 @@ pub mod input {
 
     /// The JSON body as `T`; no body reads as `{}`.
     pub fn body<T: DeserializeOwned>(_: &str, body: Option<&Value>) -> Result<T> {
-        match body {
-            Some(v) => T::deserialize(v),
-            None => T::deserialize(Value::Object(Default::default())),
-        }
-        .map_err(|e| CoreError::Validation(e.to_string()))
+        let empty = Value::Object(Default::default());
+        T::deserialize(body.unwrap_or(&empty)).map_err(|e| CoreError::Validation(e.to_string()))
     }
 }
 
@@ -657,7 +639,7 @@ where
 
 /// A file argument: a local path (CLI, MCP) or the bytes as base64 (the GUI, uploads).
 // One op per upload takes either, so the doors share it; remote callers may only send bytes.
-#[derive(Debug, clap::Args, serde::Deserialize, JsonSchema, TS)]
+#[derive(clap::Args, serde::Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct FileIn {
     /// Path to the file on this machine.
@@ -673,20 +655,17 @@ pub struct FileIn {
 const NEITHER: &str = "give path or file_b64";
 
 impl FileIn {
-    /// Size in bytes, read before the content (base64 gives an upper bound).
-    pub fn size(&self) -> Result<u64> {
-        match (&self.path, &self.file_b64) {
-            (_, Some(b)) => Ok((b.len() / 4 * 3) as u64),
-            (Some(p), None) => std::fs::metadata(p)
-                .map(|m| m.len())
-                .map_err(at_path(p, CoreError::BadRequest)),
-            (None, None) => Err(CoreError::Validation(NEITHER.into())),
-        }
-    }
-
-    /// The bytes, or 413 `too_large` when the size is past `max` (checked first).
+    /// The bytes, or 413 `too_large` when the size is past `max`, checked first
+    /// (base64 gives an upper bound).
     pub fn read_within(&self, host: &Host, max: u64, too_large: &str) -> Result<Vec<u8>> {
-        if self.size()? > max {
+        let size = match (&self.path, &self.file_b64) {
+            (_, Some(b)) => (b.len() / 4 * 3) as u64,
+            (Some(p), None) => std::fs::metadata(p)
+                .map_err(at_path(p, CoreError::BadRequest))?
+                .len(),
+            (None, None) => return Err(CoreError::Validation(NEITHER.into())),
+        };
+        if size > max {
             return Err(CoreError::TooLarge(too_large.into()));
         }
         self.read(host)
@@ -793,14 +772,9 @@ pub fn path_param<T: std::str::FromStr>(
     segs: &[impl Borrow<str>],
     name: &str,
 ) -> Result<T> {
-    let want: Vec<&str> = pattern(path).collect();
-    let raw = spans(&want, segs.len())
-        .and_then(|spans| {
-            let i = want.iter().position(|w| param_name(w) == Some(name))?;
-            let (a, b) = spans[i];
-            Some(segs[a..b].join("/"))
-        })
-        .unwrap_or_default();
+    let raw = spans(path, segs)
+        .and_then(|mut spans| spans.find(|(w, _)| param_name(w) == Some(name)))
+        .map_or_else(String::new, |(_, got)| got.join("/"));
     raw.parse()
         .map_err(|_| CoreError::Validation(format!("Invalid path parameter: {raw:?}")))
 }
@@ -1015,9 +989,11 @@ mod tests {
         let segs = ["api", "trash", "math-ph", "0309136", "restore"];
         let id: String = path_param(path, &segs, "source_id").unwrap();
         assert_eq!(id, "math-ph/0309136");
-        let want: Vec<&str> = pattern(path).collect();
-        assert!(spans(&want, 3).is_none());
-        assert_eq!(spans(&want, 4).unwrap()[2], (2, 3));
+        assert!(spans(path, &segs[..3]).is_none());
+        assert_eq!(
+            spans(path, &segs[..4]).unwrap().nth(2).unwrap().1,
+            ["math-ph"]
+        );
     }
 
     /// An op whose fields are its row takes no params, through either door.
@@ -1029,8 +1005,10 @@ mod tests {
         let op = find("GET", &["api", "tag-labels"]).unwrap();
         let empty = Value::Object(Default::default());
         for job in [op.job(&[""; 0], "", None), (op.op.call)(empty)] {
-            let Ok(Job::Db(run)) = job else { panic!() };
-            assert_eq!(run(&mut conn).unwrap(), serde_json::json!(["a", "b"]));
+            assert_eq!(
+                job.unwrap().on(&mut conn).unwrap(),
+                serde_json::json!(["a", "b"])
+            );
         }
     }
 
@@ -1042,10 +1020,8 @@ mod tests {
             .unwrap();
         let mut post = |id: &str, verb: &str| {
             let segs = ["api", "projects", id, verb];
-            match find("POST", &segs).unwrap().job(&segs, "", None) {
-                Ok(Job::Db(run)) => run(&mut conn).map_err(|e| e.to_string()),
-                _ => panic!(),
-            }
+            let job = find("POST", &segs).unwrap().job(&segs, "", None);
+            job.unwrap().on(&mut conn).map_err(|e| e.to_string())
         };
         let archived = serde_json::json!({"archived_project_id": 1});
         assert_eq!(post("1", "archive"), Ok(archived));

@@ -469,6 +469,7 @@ mod tests {
     use super::super::testutil::{count, meta, seed};
     use super::super::*;
     use crate::storage::{db::open_in_memory, init_db, query::DbStatement};
+    use crate::test_support::value;
     use chrono::NaiveDate;
     use rusqlite::Connection;
 
@@ -541,9 +542,7 @@ mod tests {
 
         // UPDATED_AT keeps its legacy date-only precision (now set in the
         // INSERT rather than a follow-up UPDATE).
-        let updated_at: String = conn
-            .query_row("SELECT UPDATED_AT FROM PAPER LIMIT 1", [], |r| r.get(0))
-            .unwrap();
+        let updated_at: String = value(&conn, "SELECT UPDATED_AT FROM PAPER LIMIT 1");
         assert_eq!(updated_at.len(), 10, "date-only, got {updated_at:?}");
 
         assert!(save_papers_metadata(&mut conn, &[]).unwrap().is_empty());
@@ -587,13 +586,10 @@ mod tests {
         let source_fk = ensure_paper_root(&mut conn, "arxiv:X").unwrap();
 
         // Manually set Alice's ORCID via the real manual-edit path.
-        let alice_fk: i64 = conn
-            .query_row(
-                "SELECT AUTHOR_FK FROM AUTHOR WHERE AUTHOR_FULL_NAME = 'Alice'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let alice_fk: i64 = value(
+            &conn,
+            "SELECT AUTHOR_FK FROM AUTHOR WHERE AUTHOR_FULL_NAME = 'Alice'",
+        );
         let edit = crate::service::author::AuthorUpdate {
             author_id: alice_fk,
             full_name: None,
@@ -619,13 +615,10 @@ mod tests {
         assert_eq!(kept, 1, "manual ORCID row must survive a respelling");
 
         // Bob's row held nothing beyond the auto-created name -> still GC'd.
-        let bob: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM AUTHOR WHERE AUTHOR_FULL_NAME = 'Bob'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let bob: i64 = value(
+            &conn,
+            "SELECT COUNT(*) FROM AUTHOR WHERE AUTHOR_FULL_NAME = 'Bob'",
+        );
         assert_eq!(bob, 0, "bare paperless rows are still garbage-collected");
     }
 

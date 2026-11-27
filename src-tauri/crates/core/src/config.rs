@@ -14,7 +14,7 @@ use crate::error::{CoreError, Result};
 const ENV_DATA_DIR: &str = "LINXIV_DATA_DIR";
 /// Must match `src-tauri/tauri.conf.json` "identifier".
 const APP_IDENTIFIER: &str = "com.linxiv.app";
-const USER_SETTINGS_FILE: &str = "user_settings.json";
+pub(crate) const USER_SETTINGS_FILE: &str = "user_settings.json";
 
 /// Bundled defaults, compiled in from the canonical `assets/default_settings.json`.
 const BUNDLED_DEFAULTS: &str = include_str!("../assets/default_settings.json");
@@ -250,6 +250,7 @@ mod tests {
     // sequential in a single function to avoid races with the test runner's threads.
     #[test]
     fn data_dir_settings_roundtrip() {
+        let _env = crate::test_support::DATA_DIR.blocking_lock();
         // Default (no env): byte-matches Tauri's app_data_dir leaf.
         env::remove_var(ENV_DATA_DIR);
         assert_eq!(

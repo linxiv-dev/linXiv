@@ -58,24 +58,9 @@ async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
 
 /// No `sort` is its relevance order.
 const SORTS: &[Sort] = &[
-    Sort {
-        value: "relevance",
-        label: "Relevance",
-        by: "",
-        order: "",
-    },
-    Sort {
-        value: "newest",
-        label: "Newest",
-        by: "mostrecent",
-        order: "",
-    },
-    Sort {
-        value: "citations",
-        label: "Most cited",
-        by: "mostcited",
-        order: "",
-    },
+    Sort::new(["relevance", "Relevance", "", ""]),
+    Sort::new(["newest", "Newest", "mostrecent", ""]),
+    Sort::new(["citations", "Most cited", "mostcited", ""]),
 ];
 
 #[derive(GET)]

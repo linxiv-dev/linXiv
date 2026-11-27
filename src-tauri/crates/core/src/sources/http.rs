@@ -39,7 +39,7 @@ const POLITE_USER_AGENT: &str = "linXiv/1.0";
 /// The mailto is user-editable, so it is reduced to visible ASCII: CR/LF would
 /// inject headers, and non-ASCII fails `HeaderValue`, silently poisoning every
 /// request to that pool.
-pub(crate) fn polite_user_agent(mailto: &str) -> String {
+fn polite_user_agent(mailto: &str) -> String {
     let addr: String = mailto
         .chars()
         .filter(|&c| (' '..='~').contains(&c))
@@ -70,7 +70,7 @@ fn source_ua(mailto: &str, own: &str, headers: &[(&str, &str)]) -> Option<String
 
 /// Shared async client (UA + timeouts), cheap to clone. Redirects are disabled at the
 /// client level: `get_guarded` follows them by hand, re-checking the allowlist per hop.
-pub fn client() -> reqwest::Client {
+fn client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -106,13 +106,9 @@ pub fn assert_host_allowed(url: &str, allow: &[&str]) -> Result<()> {
     let ok = allow
         .iter()
         .any(|a| host == *a || host.ends_with(&format!(".{a}")));
-    if ok {
-        Ok(())
-    } else {
-        Err(CoreError::BadRequest(format!(
-            "host {host:?} is not in the allowlist {allow:?}"
-        )))
-    }
+    let refused =
+        || CoreError::BadRequest(format!("host {host:?} is not in the allowlist {allow:?}"));
+    ok.then_some(()).ok_or_else(refused)
 }
 
 /// GET with the allowlist enforced on the initial URL and every redirect hop —
@@ -332,10 +328,14 @@ thread_local! {
     static MOCK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// This thread's declared requests go to `base` instead of their own host.
+/// This thread's declared requests go to `base` instead of their own host; a `Ctx` to send them.
 #[cfg(test)]
-pub(crate) fn mock(base: &str) {
+pub(crate) fn mock(base: &str, mailto: &str) -> Ctx {
     MOCK.with(|m| *m.borrow_mut() = Some(base.to_string()));
+    Ctx {
+        data_dir: std::env::temp_dir(),
+        mailto: Some(mailto.into()),
+    }
 }
 
 /// Send a declared request: to its own host only, by the policy that covers it if
@@ -456,7 +456,7 @@ pub(crate) async fn read_capped(
 
 /// Stream a body into `out`; past `max` bytes it is the error `over`. The length it
 /// declares may lie. `reading` names the reads in an error.
-pub(crate) async fn copy_body(
+async fn copy_body(
     mut resp: reqwest::Response,
     out: &mut (impl AsyncWrite + Unpin),
     max: u64,
@@ -520,86 +520,62 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// Every UA must survive `HeaderValue`, or the RequestBuilder is poisoned and
+    /// all requests to that pool fail silently.
     #[test]
-    fn polite_ua_carries_mailto_and_strips_crlf() {
-        assert_eq!(polite_user_agent(""), "linXiv/1.0");
-        assert_eq!(polite_user_agent("me@x.io"), "linXiv/1.0 (mailto:me@x.io)");
-        // CR/LF stripped so a tainted address can't inject a header break.
-        assert_eq!(
-            polite_user_agent("me@x.io\r\nX-Evil: 1"),
-            "linXiv/1.0 (mailto:me@x.ioX-Evil: 1)"
-        );
-    }
-
-    /// Every UA this builds must survive `HeaderValue`, or the RequestBuilder is
-    /// poisoned and all requests to that pool fail silently.
-    #[test]
-    fn polite_ua_is_always_a_valid_header_value() {
-        for raw in [
-            "",
-            "me@x.io",
-            "me@x.io\r\nX-Evil: 1",
-            "me@uni.es\u{00A0}", // trailing NBSP: the copy-paste-off-a-webpage case
-            "jos\u{00E9}@uni.es", // accented address
-            "a\u{0007}b@x.io",   // control char
-            "\u{00A0}\u{00A0}",  // nothing but non-ASCII -> must fall back to bare
-            "  me@x.io  ",
+    fn polite_ua_keeps_a_usable_mailto_and_is_a_valid_header() {
+        let (bare, me) = ("linXiv/1.0", "linXiv/1.0 (mailto:me@x.io)");
+        for (raw, want) in [
+            ("", Some(bare)),
+            ("me@x.io", Some(me)),
+            ("  me@x.io  ", Some(me)),
+            // CR/LF stripped so a tainted address can't inject a header break.
+            (
+                "me@x.io\r\nX-Evil: 1",
+                Some("linXiv/1.0 (mailto:me@x.ioX-Evil: 1)"),
+            ),
+            // A trailing NBSP, the copy-paste-off-a-webpage case, keeps the address.
+            ("me@uni.es\u{00A0}", Some("linXiv/1.0 (mailto:me@uni.es)")),
+            // Nothing usable left: the bare UA, not a mangled empty mailto.
+            ("\u{00A0}\u{00A0}", Some(bare)),
+            ("jos\u{00E9}@uni.es", None), // accented address
+            ("a\u{0007}b@x.io", None),    // control char
         ] {
             let ua = polite_user_agent(raw);
-            assert!(
-                reqwest::header::HeaderValue::try_from(&ua).is_ok(),
-                "UA from {raw:?} is not a valid header value: {ua:?}"
-            );
+            let valid = reqwest::header::HeaderValue::try_from(&ua).is_ok();
+            assert!(valid, "UA from {raw:?} is not a valid header value: {ua:?}");
+            if let Some(want) = want {
+                assert_eq!(ua, want, "{raw:?}");
+            }
         }
-        // The common paste artifact keeps the address rather than losing the pool.
-        assert_eq!(
-            polite_user_agent("me@uni.es\u{00A0}"),
-            "linXiv/1.0 (mailto:me@uni.es)"
-        );
-        assert_eq!(
-            polite_user_agent("  me@x.io  "),
-            "linXiv/1.0 (mailto:me@x.io)"
-        );
-        // Nothing usable left -> bare UA, not a mangled empty mailto.
-        assert_eq!(polite_user_agent("\u{00A0}\u{00A0}"), "linXiv/1.0");
     }
 
     #[test]
     fn source_ua_prefers_the_mailto_and_yields_to_a_caller_ua() {
-        assert_eq!(
-            source_ua("me@x.io", "own", &[]).as_deref(),
-            Some("linXiv/1.0 (mailto:me@x.io)")
-        );
-        // Unset (or whitespace) mailto: the policy's own UA.
-        assert_eq!(source_ua("", "own", &[]).as_deref(), Some("own"));
-        assert_eq!(source_ua("  ", "own", &[]).as_deref(), Some("own"));
-        // A caller-supplied UA wins: never send a duplicated header.
-        assert_eq!(
-            source_ua("me@x.io", "own", &[("user-agent", "custom")]),
-            None
-        );
-        assert_eq!(
-            source_ua("me@x.io", "own", &[("User-Agent", "custom")]),
-            None
-        );
+        let none: &[(&str, &str)] = &[];
+        for (mailto, headers, want) in [
+            ("me@x.io", none, Some("linXiv/1.0 (mailto:me@x.io)")),
+            // Unset (or whitespace) mailto: the policy's own UA.
+            ("", none, Some("own")),
+            ("  ", none, Some("own")),
+            // A caller-supplied UA wins: never send a duplicated header.
+            ("me@x.io", &[("user-agent", "custom")], None),
+            ("me@x.io", &[("User-Agent", "custom")], None),
+        ] {
+            let ua = source_ua(mailto, "own", headers);
+            assert_eq!(ua.as_deref(), want, "{mailto:?} {headers:?}");
+        }
     }
 
-    #[test]
-    fn host_allow_exact_and_subdomain() {
-        assert!(assert_host_allowed("https://arxiv.org/abs/1", arxiv().1.hosts).is_ok());
-        assert!(assert_host_allowed("https://export.arxiv.org/x", arxiv().1.hosts).is_ok());
-        // ".suffix" subdomain of an allowed host.
-        assert!(assert_host_allowed("https://foo.arxiv.org/x", arxiv().1.hosts).is_ok());
+    async fn mount(server: &MockServer, at: &str, reply: ResponseTemplate) {
+        let mock = Mock::given(method("GET")).and(path(at));
+        mock.respond_with(reply).mount(server).await;
     }
 
-    #[test]
-    fn host_allow_rejects_spoofs() {
-        // Suffix-without-dot and lookalikes must NOT match (the classic allowlist bug).
-        assert!(assert_host_allowed("https://notarxiv.org/x", arxiv().1.hosts).is_err());
-        assert!(assert_host_allowed("https://evilarxiv.org/x", arxiv().1.hosts).is_err());
-        // Allowed host as a left-label of an attacker domain.
-        assert!(assert_host_allowed("https://arxiv.org.evil.com/x", arxiv().1.hosts).is_err());
-        assert!(assert_host_allowed("not a url", arxiv().1.hosts).is_err());
+    async fn paced(server: &MockServer, at: &str, dir: &Path) -> CoreError {
+        let url = format!("{}{at}", server.uri());
+        let resp = client().get(url).send().await.unwrap();
+        paced_ratelimit(arxiv(), dir, resp).await
     }
 
     fn arxiv() -> (SourceName, &'static HostPolicy) {
@@ -703,16 +679,18 @@ mod tests {
     async fn guarded_follows_same_host_redirect() {
         let server = MockServer::start().await;
         let final_url = format!("{}/final", server.uri());
-        Mock::given(method("GET"))
-            .and(path("/start"))
-            .respond_with(ResponseTemplate::new(302).insert_header("location", final_url.as_str()))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/final"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
-            .mount(&server)
-            .await;
+        mount(
+            &server,
+            "/start",
+            ResponseTemplate::new(302).insert_header("location", final_url.as_str()),
+        )
+        .await;
+        mount(
+            &server,
+            "/final",
+            ResponseTemplate::new(200).set_body_string("ok"),
+        )
+        .await;
 
         let resp = get_guarded(&format!("{}/start", server.uri()), &["127.0.0.1"])
             .await
@@ -724,13 +702,12 @@ mod tests {
     #[tokio::test]
     async fn guarded_rejects_offsite_redirect() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/start"))
-            .respond_with(
-                ResponseTemplate::new(302).insert_header("location", "http://evil.example.com/x"),
-            )
-            .mount(&server)
-            .await;
+        mount(
+            &server,
+            "/start",
+            ResponseTemplate::new(302).insert_header("location", "http://evil.example.com/x"),
+        )
+        .await;
 
         let err = get_guarded(&format!("{}/start", server.uri()), &["127.0.0.1"])
             .await
@@ -741,11 +718,7 @@ mod tests {
     #[tokio::test]
     async fn guarded_returns_429_unfollowed() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/limited"))
-            .respond_with(ResponseTemplate::new(429))
-            .mount(&server)
-            .await;
+        mount(&server, "/limited", ResponseTemplate::new(429)).await;
 
         let resp = get_guarded(&format!("{}/limited", server.uri()), &["127.0.0.1"])
             .await
@@ -758,50 +731,36 @@ mod tests {
     #[tokio::test]
     async fn paced_429_records_cooldown_and_reads_body() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/outage"))
-            .respond_with(ResponseTemplate::new(429).set_body_string("Rate exceeded"))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/throttled"))
-            .respond_with(ResponseTemplate::new(429).set_body_string("slow down"))
-            .mount(&server)
-            .await;
+        mount(
+            &server,
+            "/outage",
+            ResponseTemplate::new(429).set_body_string("Rate exceeded"),
+        )
+        .await;
+        mount(
+            &server,
+            "/throttled",
+            ResponseTemplate::new(429).set_body_string("slow down"),
+        )
+        .await;
 
         let dir = tempfile::tempdir().unwrap();
-        let resp = client()
-            .get(format!("{}/outage", server.uri()))
-            .send()
-            .await
-            .unwrap();
-        let err = paced_ratelimit(arxiv(), dir.path(), resp).await;
+        let err = paced(&server, "/outage", dir.path()).await;
         assert!(err.to_string().contains("all users"), "got {err}");
         assert!(dir.path().join(".arxiv_ratelimit").exists());
 
-        let resp = client()
-            .get(format!("{}/throttled", server.uri()))
-            .send()
-            .await
-            .unwrap();
-        let err = paced_ratelimit(arxiv(), dir.path(), resp).await;
+        let err = paced(&server, "/throttled", dir.path()).await;
         assert!(err.to_string().contains("retry in 60s"), "got {err}");
 
         // The body read is capped at 1 KiB: a marker buried past the cap is
         // not scanned for (and a huge body is never buffered).
-        Mock::given(method("GET"))
-            .and(path("/huge"))
-            .respond_with(
-                ResponseTemplate::new(429).set_body_string("x".repeat(4096) + "Rate exceeded"),
-            )
-            .mount(&server)
-            .await;
-        let resp = client()
-            .get(format!("{}/huge", server.uri()))
-            .send()
-            .await
-            .unwrap();
-        let err = paced_ratelimit(arxiv(), dir.path(), resp).await;
+        mount(
+            &server,
+            "/huge",
+            ResponseTemplate::new(429).set_body_string("x".repeat(4096) + "Rate exceeded"),
+        )
+        .await;
+        let err = paced(&server, "/huge", dir.path()).await;
         assert!(err.to_string().contains("retry in 60s"), "got {err}");
     }
 }

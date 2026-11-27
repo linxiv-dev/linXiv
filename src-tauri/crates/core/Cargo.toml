@@ -24,6 +24,8 @@ serde_json = { version = "1.0.150", features = ["preserve_order"] }
 serde_with = "3"
 # Op query fields (`core::op::input::query`); already in the tree via reqwest.
 serde_urlencoded = "0.7"
+# A body read's error converts with `?` (internal_from!); axum's own dep.
+axum-core = { version = "0.5", default-features = false }
 # Share and journal documents (share_doc): autosurgeon 0.13 derives Reconcile/Hydrate
 # and requires automerge ^0.11.
 automerge = "0.11.0"
