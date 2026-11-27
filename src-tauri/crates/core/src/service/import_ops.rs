@@ -117,9 +117,7 @@ async fn import_pdf_url(host: Host, p: PdfImportUrl) -> Result<PaperImportResult
         return Err(CoreError::Validation("url must not be empty".into()));
     }
     // Fail fast: a bad project is refused before any fetch.
-    host.db
-        .with(|c| paper_import::precheck_project(c, p.project_id))?;
-    let max_pdf_bytes = config::UserSettings::load()?.pdf_save_limit_bytes();
+    let max_pdf_bytes = save_limit(&host, p.project_id)?;
     let remaining = max_pdf_bytes.saturating_sub(files::pdf_storage_bytes(&host.pdf_dir));
     // A fresh path: the downloader skips a file that already exists.
     let tmp = tempfile::Builder::new()
@@ -134,15 +132,20 @@ async fn import_pdf_url(host: Host, p: PdfImportUrl) -> Result<PaperImportResult
     import_pdf_bytes(host, content, p.project_id).await
 }
 
+/// The PDF size limit, once `project_id` is known writable.
+fn save_limit(host: &Host, project_id: Option<i64>) -> Result<u64> {
+    host.db
+        .with(|c| paper_import::precheck_project(c, project_id))?;
+    Ok(config::UserSettings::load()?.pdf_save_limit_bytes())
+}
+
 /// Precheck, resolve metadata outside the lock (network), commit under it.
 async fn import_pdf_bytes(
     host: Host,
     content: Vec<u8>,
     project_id: Option<i64>,
 ) -> Result<PaperImportResult> {
-    host.db
-        .with(|c| paper_import::precheck_project(c, project_id))?;
-    let max_pdf_bytes = config::UserSettings::load()?.pdf_save_limit_bytes();
+    let max_pdf_bytes = save_limit(&host, project_id)?;
     let resolved = paper_import::resolve_import_pdf(
         &host.pdf_dir,
         &content,
