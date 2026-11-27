@@ -4224,6 +4224,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "derive-where",
  "futures-util",
  "getrandom 0.3.4",
  "hex",

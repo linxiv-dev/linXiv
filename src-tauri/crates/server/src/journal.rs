@@ -215,7 +215,6 @@ mod tests {
             .find(|n| n.title == "seed note")
             .unwrap();
             note_svc::NoteUpdate {
-                now: linxiv_core::storage::db::Now,
                 note_id: seed_note.note_id,
                 title: None,
                 content: Some("edited later".into()),

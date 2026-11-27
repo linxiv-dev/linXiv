@@ -218,6 +218,7 @@ struct Newest {
 }
 
 /// A paper's stored versions as scalars, oldest first.
+#[junc_opt::internal]
 #[derive(Op, Select, Args, Clone, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/sfk/{paper}/versions", verb = version_list, run = {
          let source_fk = p.paper.source_fk(conn)?;
@@ -239,8 +240,7 @@ pub struct PaperVersionList {
     /// Source id or numeric source_fk.
     #[skip]
     pub paper: PaperKey,
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     pub source_fk: i64,
 }
 
@@ -288,6 +288,7 @@ pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetail
 // notes; then, short of `limit`, those whose note has the text anywhere, the newest note
 // first. A CTE keeps bm25() out of min(), which FTS5 refuses; papers_fts holds active
 // roots only. A CROSS JOIN reads its left side first: no scan of NOTE or the library.
+#[junc_opt::internal]
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/search", verb = search, run = search, remote = Read,
      alias(mcp = search_full_text))]
@@ -321,6 +322,7 @@ pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetail
 #[row(PaperDetails)]
 #[join("best", "best.paper", "latest_papers.source_id")]
 #[order_by("best.tier", "best.score", "best.noted DESC")]
+#[bind(active = Status::Active)]
 pub struct PaperSearch {
     /// Query, at least 3 non-whitespace characters.
     #[serde(alias = "query")]
@@ -332,17 +334,11 @@ pub struct PaperSearch {
     #[ts(as = "Option<i64>", optional)]
     pub limit: i64,
     /// `q` in FTS5's syntax.
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     pub fts: String,
     /// `q` in LIKE's.
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     pub pattern: String,
-    /// Status of a root that is searched.
-    #[arg(skip)]
-    #[serde(skip)]
-    pub active: Status,
 }
 
 fn search_limit() -> i64 {
@@ -361,7 +357,6 @@ pub fn search(conn: &Connection, p: &PaperSearch) -> Result<Vec<PaperDetails>> {
         limit: p.limit.clamp(1, 500),
         fts: match_expr(q),
         pattern: like_pattern(q),
-        active: Status::Active,
     };
     search.rows(conn)
 }
@@ -442,6 +437,7 @@ pub struct PaperRemoveFromAllProjects {
 // Empty without a DOI. Case-insensitive: sources case DOIs differently.
 // ponytail: unindexed scan; fine at desktop-library scale, add a
 // PAPER_META(DOI) index if this ever profiles hot.
+#[junc_opt::internal]
 #[derive(Op, Select, Args, Clone, Default, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/sfk/{paper}/doi-candidates", verb = doi_candidates,
      run = {
@@ -463,8 +459,7 @@ pub struct PaperDoiCandidates {
     #[serde(alias = "paper_id")]
     #[skip]
     pub paper: PaperKey,
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     pub source_fk: i64,
 }
 
@@ -617,14 +612,12 @@ pub async fn index_sources(host: Host, p: PaperIndexSources) -> Result<IndexSour
      '*' || (value ->> 1) || '*' AS urls FROM json_each(:served)) \
      SELECT 1 FROM pair WHERE source_id GLOB ids AND url GLOB urls)"
 )]
+#[bind(served = Self::list(&paper::full_text_served()))]
 pub struct PaperFullTextPending {
     /// Most candidate ids to return; all when absent. `pending` counts the whole backlog.
     #[skip]
     #[arg(long)]
     pub limit: Option<i64>,
-    #[arg(skip = paper::full_text_served())]
-    #[serde(skip, default = "paper::full_text_served")]
-    pub served: Vec<(&'static str, &'static str)>,
 }
 
 /// Splice hunks turning one stored version's TeX into another's.

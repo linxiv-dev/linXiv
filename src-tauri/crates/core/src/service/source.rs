@@ -238,13 +238,11 @@ pub async fn save(host: Host, p: DoiSave) -> Result<DoiSaveResponse> {
     let pdf_saved = match p.pdf_url.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(url) => {
-            let fetched = match config::UserSettings::load() {
-                Ok(s) => {
-                    let max = s.pdf_save_limit_bytes();
-                    files::download_pdf(&host.pdf_dir, &sid, ver, url, max).await
-                }
-                Err(e) => Err(e),
-            };
+            let fetched = async {
+                let max = config::UserSettings::load()?.pdf_save_limit_bytes();
+                files::download_pdf(&host.pdf_dir, &sid, ver, url, max).await
+            }
+            .await;
             Some(
                 host.db
                     .with(|c| files::keep_fetched_pdf(c, &sid, ver, fetched)),

@@ -51,7 +51,6 @@ pub fn search_full_text(conn: &Connection, query: &str, limit: i64) -> Result<Ve
         limit,
         fts: match_expr(query),
         pattern: "\\".into(),
-        active: Default::default(),
     };
     search.rows(conn)
 }

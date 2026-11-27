@@ -160,16 +160,10 @@ fn role_denial(role: Role, method: &str) -> Option<&'static str> {
 const RING_LOG_CAP: usize = 200;
 
 /// The newest entries of a log, and the number of the last one.
+#[derive_where::derive_where(Default)]
 pub struct RingLog<T> {
     pub seq: u64,
     pub entries: VecDeque<T>,
-}
-
-impl<T> Default for RingLog<T> {
-    fn default() -> Self {
-        let (seq, entries) = Default::default();
-        Self { seq, entries }
-    }
 }
 
 impl<T> RingLog<T> {
@@ -302,7 +296,6 @@ async fn handle(
     // `pdf path` op uses. Errors answer as a bare envelope
     // (no newline, no bytes) — the client's byte-lane reader handles both.
     let (segs, query) = route::split_path(&req.path);
-    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let version = None;
     let get = segs.get(2).map(|source_id| GetPdf { source_id, version });
     if get

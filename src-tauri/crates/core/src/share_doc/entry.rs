@@ -15,7 +15,6 @@ use crate::models::{validate_anchor, AnnotationDetails, NoteDetails};
 use crate::service::annotation::{AnnotationCreate, AnnotationDelete, AnnotationUpdate};
 use crate::service::note::{NoteCreate, NoteUpdate};
 use crate::service::{annotation as annotation_svc, note as note_svc};
-use crate::storage::db::Now;
 use crate::storage::queries::{annotation::AnnotationsOfProject, note::NotesOfProject};
 use crate::storage::query::DbStatement;
 
@@ -109,7 +108,6 @@ impl Entry for SharedNote {
             return Ok(());
         }
         let note = NoteUpdate {
-            now: Now,
             note_id: row.note_id,
             title: Some(title),
             content: Some(content),
@@ -166,7 +164,6 @@ impl Entry for SharedAnnotation {
             return Ok(());
         }
         let annotation = AnnotationUpdate {
-            now: Now,
             annotation_id: row.annotation_id,
             comment,
             anchor: None,

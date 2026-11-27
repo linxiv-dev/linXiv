@@ -136,23 +136,19 @@ pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
 
 /// What moving a project to a status shares.
 macro_rules! project_status {
-    ($name:ident, $status:ty, $archived_at:tt, $(#[$($attr:tt)*])*) => {
+    ($name:ident, $status:ident, $archived_at:tt, $(#[$($attr:tt)*])*) => {
         $(#[$($attr)*])*
         #[table("PROJECT")]
         #[set("STATUS", ":status")]
         #[set("UPDATED_AT", ":now")]
         #[set("ARCHIVED_AT", $archived_at)]
+        #[bind(now = Now)]
+        #[bind(status = $status)]
         pub struct $name {
             /// Numeric project id.
             #[key]
             #[column("PROJECT_FK")]
             pub project_id: i64,
-            #[arg(skip)]
-            #[serde(skip)]
-            pub now: Now,
-            #[arg(skip)]
-            #[serde(skip)]
-            pub status: $status,
         }
     };
 }
@@ -314,7 +310,6 @@ pub struct ProjectTagAdd {
     /// Numeric project id.
     pub project_id: i64,
     #[command(flatten)]
-    #[serde(flatten)]
     #[ts(flatten)]
     pub tags: TagsIn,
 }
@@ -328,7 +323,6 @@ pub struct ProjectTagRemove {
     /// Numeric project id.
     pub project_id: i64,
     #[command(flatten)]
-    #[serde(flatten)]
     #[ts(flatten)]
     pub tags: TagsIn,
 }

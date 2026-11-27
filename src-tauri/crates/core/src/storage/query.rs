@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 
 use rusqlite::types::{FromSql, ToSql, Value};
-use rusqlite::{params_from_iter, Connection, OptionalExtension, Params, Row};
+use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
 use sea_query::Values;
 use serde::Serialize;
 
@@ -26,7 +26,9 @@ pub trait DbStatement {
     where
         for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
     {
-        fetch::<Self>(conn, params_from_iter(self.params()))
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        let rows = stmt.query_map(params_from_iter(self.params()), |r| r.try_into())?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The first row, or `None`.
@@ -77,16 +79,6 @@ pub trait DbStatement {
     {
         Ok(self.execute(conn)? > 0)
     }
-}
-
-/// Every row of `S` with these parameters.
-pub fn fetch<S: DbStatement + ?Sized>(conn: &Connection, params: impl Params) -> Result<Vec<S::Row>>
-where
-    for<'r> S::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
-{
-    let mut stmt = conn.prepare_cached(S::SQL)?;
-    let rows = stmt.query_map(params, |r| r.try_into())?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// A statement whose text varies per call, as junc-opt's `#[dynamic]` writes it.

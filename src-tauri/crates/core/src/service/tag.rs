@@ -68,13 +68,14 @@ impl PaperTags {
 #[op(GET "/api/tags", verb = counts, remote = Read, reply = TagsResponse { tags })]
 #[table("visible_tags")]
 #[order_by("label")]
+#[bind(active = Status::Active)]
 pub struct TagWithCount {
     pub label: String,
     #[expr(
         "(SELECT COUNT(DISTINCT p.SOURCE_FK) FROM PAPER_TO_TAG ptt \
          JOIN PAPER p ON p.PAPER_ID = ptt.PAPER_ID \
          JOIN PAPER_ROOTS r ON r.SOURCE_FK = p.SOURCE_FK \
-         WHERE ptt.TAG_FK = visible_tags.tag_fk AND r.STATUS = 'active')"
+         WHERE ptt.TAG_FK = visible_tags.tag_fk AND r.STATUS = :active)"
     )]
     pub paper_count: i64,
 }
@@ -153,8 +154,11 @@ pub struct PaperTagList {
     pub source_id: GivenId,
 }
 
-// No doc comment: clap and schemars would show it for the four tag ops.
+// No doc comment: clap and schemars would show it for the four tag ops. On the
+// wire it is its list, so the ops still read a JSON array as well as an object.
 #[derive(Args, Deserialize, JsonSchema, TS)]
+#[serde(transparent)]
+#[schemars(inline)]
 pub struct TagsIn {
     /// Tag labels.
     #[arg(required = true, num_args = 1..)]
@@ -171,7 +175,6 @@ pub struct PaperTagAdd {
     #[serde(alias = "paper_id")]
     pub source_id: String,
     #[command(flatten)]
-    #[serde(flatten)]
     #[ts(flatten)]
     pub tags: TagsIn,
 }
@@ -186,7 +189,6 @@ pub struct PaperTagRemove {
     #[serde(alias = "paper_id")]
     pub source_id: String,
     #[command(flatten)]
-    #[serde(flatten)]
     #[ts(flatten)]
     pub tags: TagsIn,
 }
@@ -236,7 +238,25 @@ pub fn detail(conn: &Connection, p: &TagGet) -> Result<TagDetail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::project_ops::{ProjectTagAdd, ProjectTagRemove};
     use crate::storage::{self, db};
+
+    #[test]
+    fn tag_ops_read_a_json_array_or_object() {
+        use serde_json::{from_value, json};
+        let add: PaperTagAdd = from_value(json!(["arxiv:1", ["a"]])).unwrap();
+        let remove: PaperTagRemove =
+            from_value(json!({"paper_id": "arxiv:1", "tags": ["b"]})).unwrap();
+        assert_eq!(
+            (add.tags.tags, remove.tags.tags),
+            (vec!["a".into()], vec!["b".into()])
+        );
+        let add: ProjectTagAdd = from_value(json!([1, ["c"]])).unwrap();
+        let remove: ProjectTagRemove = from_value(json!([2, ["d"]])).unwrap();
+        assert_eq!((add.project_id, remove.tags.tags), (1, vec!["d".into()]));
+        let missing = from_value::<PaperTagAdd>(json!({"source_id": "arxiv:1"}));
+        assert_eq!(missing.err().unwrap().to_string(), "missing field `tags`");
+    }
 
     fn seeded() -> Connection {
         let conn = db::open_in_memory().unwrap();

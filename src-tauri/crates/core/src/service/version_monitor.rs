@@ -152,15 +152,14 @@ pub struct VersionCheck {
 /// One pass: candidates, the source calls with no DB lock held, then apply.
 pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> {
     let limit = up_to(MAX_VERSION_CHECK_BATCH, "limit must be", p.limit)?;
-    let _guard = crate::op::single_flight(&CHECK, "version check already in progress")?;
-    let candidates = host
-        .blocking(move |conn| stale_candidates(conn, limit))
-        .await?;
-    let fetched = fetch_latest(&candidates).await?;
-    let checked = candidates.len();
-    let new_versions = host
-        .blocking(move |conn| apply_results(conn, &candidates, &fetched))
-        .await?;
+    let (checked, new_versions, ()) = crate::op::pass(
+        &host,
+        (&CHECK, "version check already in progress"),
+        move |conn| stale_candidates(conn, limit),
+        async |candidates| Ok((fetch_latest(candidates).await?, ())),
+        |conn, candidates, fetched: &Vec<_>| apply_results(conn, candidates, fetched),
+    )
+    .await?;
     Ok(VersionCheckResponse {
         checked,
         new_versions,
@@ -176,7 +175,8 @@ pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> 
 #[row(NewVersion)]
 #[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
 #[join("PAPER", "PAPER.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
-#[filter("PAPER.VERSION = NEW_VERSION AND STATUS = 'active'")]
+#[filter("PAPER.VERSION = NEW_VERSION AND STATUS = :active")]
+#[bind(active = Status::Active)]
 #[order_by("LAST_CHECKED_AT DESC")]
 #[limit(100)]
 pub struct VersionNew {}
@@ -201,6 +201,13 @@ pub struct VersionAck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_versions_take_no_params() {
+        let decl = <VersionNew as ts_rs::TS>::decl(&ts_rs::Config::default());
+        assert_eq!(decl, "type VersionNew = Record<symbol, never>;");
+        assert!(!<VersionNew as DbStatement>::SQL.contains("'active'"));
+    }
 
     fn ack(conn: &Connection, source_id: &str) -> bool {
         let source_id = GivenId(source_id.into());

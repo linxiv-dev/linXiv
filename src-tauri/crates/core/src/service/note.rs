@@ -119,6 +119,7 @@ pub struct NoteGet {
 }
 
 /// Create a note on a paper in the library; returns the stored row.
+#[junc_opt::internal]
 #[derive(Op, Insert, Args, Clone, Default, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 #[op(POST "/api/notes", run = create_on_paper, remote = Write, alias(mcp = create_note))]
@@ -126,6 +127,7 @@ pub struct NoteGet {
 #[row(NoteDetails)]
 #[set("CREATED_AT", ":now")]
 #[set("UPDATED_AT", ":now")]
+#[bind(now = Now)]
 pub struct NoteCreate {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
@@ -147,21 +149,15 @@ pub struct NoteCreate {
     #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
     /// The paper, when its `source_id` is already resolved.
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     pub source_fk: i64,
     /// The version it is pinned to.
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     pub paper_id_fk: Option<i64>,
     /// An imported note's; [`create`] makes one up without it.
-    #[arg(skip)]
-    #[serde(skip)]
+    #[internal]
     #[column("NOTE_UUID")]
     pub uuid: Option<String>,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub now: Now,
 }
 
 /// Set a note's title and/or content; returns the updated row.
@@ -180,6 +176,7 @@ pub struct NoteCreate {
 #[set("TITLE", "COALESCE(:title, TITLE)")]
 #[set("NOTE", "COALESCE(:content, NOTE)")]
 #[set("UPDATED_AT", ":now")]
+#[bind(now = Now)]
 pub struct NoteUpdate {
     /// Numeric note id.
     #[key]
@@ -191,9 +188,6 @@ pub struct NoteUpdate {
     /// New content.
     #[arg(long)]
     pub content: Option<String>,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub now: Now,
 }
 
 /// Delete a note and its vault tree. Permanent: notes have no trash.
@@ -226,7 +220,7 @@ pub fn get_required(conn: &Connection, note_id: i64) -> Result<NoteDetails> {
 }
 
 /// Delete-note wire envelope, shared by all three surfaces.
-#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedNote {
     pub deleted_note_id: i64,
 }
@@ -235,9 +229,45 @@ pub struct DeletedNote {
 mod tests {
     use super::*;
     use crate::op::Job;
-    use crate::storage::db::Now;
+
     use crate::storage::query::DbCommand;
     use crate::test_support::db;
+
+    #[test]
+    fn note_create_takes_no_resolved_ids_from_callers() {
+        use clap::Args;
+        let note: NoteCreate =
+            serde_json::from_value(serde_json::json!({"source_id": "a"})).unwrap();
+        assert_eq!(
+            (note.source_fk, note.paper_id_fk, note.uuid),
+            (0, None, None)
+        );
+        let cli = NoteCreate::augment_args(clap::Command::new("create"));
+        let ids: Vec<_> = cli
+            .get_arguments()
+            .map(|a| a.get_id().to_string())
+            .collect();
+        assert_eq!(ids, ["source_id", "content", "title", "project_id"]);
+    }
+
+    #[test]
+    fn note_update_binds_the_time_as_chrono_text() {
+        use rusqlite::types::{ToSqlOutput, Value};
+        assert!(!<NoteUpdate as DbStatement>::SQL.contains("strftime"));
+        let (note_id, title, content) = (1, None, None);
+        let update = NoteUpdate {
+            note_id,
+            title,
+            content,
+        };
+        let text = |v: &Box<dyn rusqlite::ToSql + '_>| match v.to_sql().ok()? {
+            ToSqlOutput::Owned(Value::Text(t)) => Some(t),
+            _ => None,
+        };
+        let params = update.params();
+        let time = params.iter().find_map(text).unwrap();
+        assert!(chrono::NaiveDateTime::parse_from_str(&time, "%Y-%m-%dT%H:%M:%S%.f").is_ok());
+    }
 
     fn setup() -> Connection {
         let conn = db();
@@ -252,6 +282,20 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    /// A note on paper `source_fk` with body "c".
+    fn add(conn: &Connection, source_fk: i64, title: &str, project_id: Option<i64>) -> NoteDetails {
+        let content = "c".into();
+        let title = title.into();
+        let note = NoteCreate {
+            source_fk,
+            title,
+            content,
+            project_id,
+            ..Default::default()
+        };
+        create(conn, &note).unwrap()
     }
 
     #[test]
@@ -278,7 +322,6 @@ mod tests {
         // partial update: None leaves title; Some replaces content; the
         // returned row is the post-update state.
         let updated = NoteUpdate {
-            now: Now,
             note_id: id,
             title: None,
             content: Some("body2".into()),
@@ -299,17 +342,7 @@ mod tests {
     #[test]
     fn get_required_returns_note_or_typed_not_found() {
         let conn = setup();
-        let created = create(
-            &conn,
-            &NoteCreate {
-                source_fk: 1,
-                title: "t".into(),
-                content: "c".into(),
-                project_id: None,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let created = add(&conn, 1, "t", None);
         assert_eq!(get_required(&conn, created.note_id).unwrap().title, "t");
         let err = get_required(&conn, 999).unwrap_err();
         assert_eq!(err.http_status(), 404);
@@ -341,13 +374,11 @@ mod tests {
         };
         let id = create(&conn, &note).unwrap().note_id;
         let mut update = |note_id| {
-            let now = Now;
             let (title, content) = (None, None);
             match NoteUpdate::run(NoteUpdate {
                 note_id,
                 title,
                 content,
-                now,
             }) {
                 Job::Db(run) => run(&mut conn).unwrap_err(),
                 _ => unreachable!(),
@@ -360,39 +391,9 @@ mod tests {
     #[test]
     fn counts_and_list_all() {
         let conn = setup();
-        create(
-            &conn,
-            &NoteCreate {
-                source_fk: 1,
-                title: "a".into(),
-                content: "x".into(),
-                project_id: Some(10),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        create(
-            &conn,
-            &NoteCreate {
-                source_fk: 1,
-                title: "b".into(),
-                content: "y".into(),
-                project_id: None,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        create(
-            &conn,
-            &NoteCreate {
-                source_fk: 2,
-                title: "c".into(),
-                content: "z".into(),
-                project_id: Some(10),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        add(&conn, 1, "a", Some(10));
+        add(&conn, 1, "b", None);
+        add(&conn, 2, "c", Some(10));
 
         let all = NoteList {
             source_id: None,
@@ -501,22 +502,11 @@ mod tests {
     fn list_filtered_scopes_notes_and_annotations_alike() {
         use crate::service::annotation as ann;
         use crate::service::annotation::AnnotationList;
-        use crate::storage::query::DbCommand;
 
         const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
         let conn = setup();
         for project_fk in [None, Some(10)] {
-            create(
-                &conn,
-                &NoteCreate {
-                    source_fk: 1,
-                    title: "n".into(),
-                    content: "c".into(),
-                    project_id: project_fk,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            add(&conn, 1, "n", project_fk);
             ann::create(
                 &conn,
                 &ann::AnnotationCreate {

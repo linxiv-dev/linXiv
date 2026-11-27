@@ -5,10 +5,7 @@ use serde_json::Value;
 use linxiv_core::service::paper as svc_paper;
 use linxiv_core::service::project as svc_project;
 use linxiv_core::service::project_ops::ProjectDelete;
-use linxiv_core::storage::{
-    db::{DeletedStatus, Now},
-    query::DbStatement,
-};
+use linxiv_core::storage::query::DbStatement;
 
 use crate::route::ApiError;
 use linxiv_core::op::Host;
@@ -63,13 +60,7 @@ fn trashed_project(st: &Host) -> i64 {
             },
         )
         .unwrap();
-        ProjectDelete {
-            project_id: id,
-            now: Now,
-            status: DeletedStatus,
-        }
-        .row(conn)
-        .unwrap();
+        ProjectDelete { project_id: id }.row(conn).unwrap();
         id
     })
 }

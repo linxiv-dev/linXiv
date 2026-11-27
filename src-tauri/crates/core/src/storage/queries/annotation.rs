@@ -17,7 +17,7 @@ mod tests {
     use crate::service::annotation::{
         AnnotationCreate, AnnotationDelete, AnnotationGet, AnnotationList, AnnotationUpdate,
     };
-    use crate::storage::db::Now;
+
     use crate::storage::query::DbCommand;
 
     fn create_annotation(
@@ -56,7 +56,6 @@ mod tests {
             annotation_id,
             comment,
             anchor,
-            now: Now,
         };
         Ok(patch.row(conn)?.is_some())
     }

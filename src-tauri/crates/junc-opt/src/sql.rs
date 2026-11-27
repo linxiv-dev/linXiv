@@ -3,7 +3,7 @@ use syn::{DeriveInput, Field, LitStr, Token, Type, parse::Result, punctuated::Pu
 
 use crate::attrs::{
     attrs_named, column_name, find_attr, has_attr, is_type, is_vec, named_fields, refuse_attr,
-    string_list_attr, table_name,
+    sql_fields, string_list_attr, table_name,
 };
 use crate::compiled::{compiled, select_compiled, spliced};
 use crate::schema::{Affinity, ColumnRef, JoinPlan, Schema, Step, quote_ident, quote_table};
@@ -608,7 +608,7 @@ pub(crate) struct Written {
     /// the text between the placeholders
     pub(crate) parts: Vec<String>,
     /// the position of the field at each placeholder
-    fields: Vec<usize>,
+    pub(crate) fields: Vec<usize>,
 }
 
 impl Written {
@@ -817,7 +817,7 @@ pub(crate) fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     let table_lit = table_name(input)?;
     let info = schema.table(&table_lit.value(), &table_lit)?;
     let table = info.name.clone();
-    let fields = named_fields(input)?.into_iter();
+    let fields = sql_fields(input)?.into_iter();
     let fields: Vec<_> = fields.filter(|f| !has_attr(&f.attrs, "skip")).collect();
     let dynamic = has_attr(&input.attrs, "dynamic");
     if dynamic {
@@ -981,7 +981,7 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
     let schema = Schema::load(input)?;
     let table_lit = table_name(input)?;
     let table = schema.table(&table_lit.value(), &table_lit)?.name.clone();
-    let fields = named_fields(input)?;
+    let fields = sql_fields(input)?;
     let dynamic = update && has_attr(&input.attrs, "dynamic");
     if dynamic {
         for word in ["row", "set", "filter", "or_ignore"] {

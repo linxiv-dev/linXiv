@@ -2,7 +2,7 @@ use quote::quote;
 use syn::{DeriveInput, Field, LitStr, Token, parse::Result, punctuated::Punctuated};
 
 use crate::attrs::{
-    attrs_named, has_attr, meta_text, named_fields, serde_flatten, serde_metas, wire_name,
+    attrs_named, flattened, has_attr, meta_text, named_fields, serde_metas, wire_name,
 };
 use crate::endpoint::Endpoint;
 
@@ -15,14 +15,15 @@ use crate::endpoint::Endpoint;
 //
 // Keys: `run`, `remote = Ident` (default `Closed`), `mutates = expr` (an opt-out
 // from what the macro derives from the method), `noun = ident`, `verb = ident`,
-// `reply = Name { key }`, and three repeatable back-compat aliases:
+// `reply = Name { key }`, the flag `named` (noun and verb from the struct's name, see
+// below), and three repeatable back-compat aliases:
 // `alias(word, ...)`, a CLI path of one or more words, `alias("/path")` or
 // `alias(METHOD "/path")`, a route with the op's own path params, and
 // `alias(mcp = name)`, an MCP tool name. `alias(mcp = name, without(field, ...))` is one that lacks
 // those fields; their JSON keys are handed on with it.
 // Fields: `{name}` / `{name..}` (one or more segments) bind path params;
 // the rest come from the query string on GET, the body otherwise; ANY (any method)
-// has no rest. The types of `#[serde(flatten)]` fields are handed on too, as `flattened`.
+// has no rest. The types of `#[serde(flatten)]` or `#[ts(flatten)]` fields are handed on too, as `flattened`.
 //
 // `run` is a path to a function, or any other expression over the params `p` and
 // `conn`, or `host` (if it names that, or no `conn`). It is handed on as a closure,
@@ -40,6 +41,7 @@ use crate::endpoint::Endpoint;
 
 pub(crate) enum OpArg {
     Key(syn::Ident, syn::Expr),
+    Flag(syn::Ident),
     Alias(Vec<syn::Ident>),
     RouteAlias(Endpoint),
     McpAlias {
@@ -87,6 +89,9 @@ impl syn::parse::Parse for OpArg {
             }
             return Ok(OpArg::Alias(words.into_iter().collect()));
         }
+        if input.is_empty() || input.peek(Token![,]) {
+            return Ok(OpArg::Flag(key));
+        }
         input.parse::<Token![=]>()?;
         Ok(OpArg::Key(key, input.parse()?))
     }
@@ -125,8 +130,11 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let mut aliases = Vec::new();
     let mut route_aliases = Vec::new();
     let mut mcp_aliases = Vec::new();
+    let mut named = false;
     for arg in &endpoint.args {
         match arg {
+            OpArg::Flag(flag) if flag == "named" && !named => named = true,
+            OpArg::Flag(flag) => return Err(syn::Error::new_spanned(flag, "unknown #[op] flag")),
             OpArg::Alias(words) => aliases.push(words.iter().map(cli_word).collect::<Vec<_>>()),
             OpArg::RouteAlias(alias) => {
                 if !alias.args.is_empty()
@@ -180,14 +188,17 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             _ => Err(syn::Error::new_spanned(e, "expected a bare identifier")),
         }
     };
+    let (name_noun, name_verb) = name_words(name);
     let noun = match noun {
         Some(n) => cli_word(&ident_of(n)?),
+        None if named => name_noun,
         None => derived_noun(&path).ok_or_else(|| {
             syn::Error::new_spanned(&endpoint.path, "can't derive a noun; add `noun =`")
         })?,
     };
     let verb = match verb {
         Some(v) => cli_word(&ident_of(v)?),
+        None if named && !name_verb.is_empty() => name_verb,
         None => derived_verb(&method.to_string(), &path).ok_or_else(|| {
             syn::Error::new_spanned(&method, "no verb derives from this method; add `verb =`")
         })?,
@@ -277,7 +288,8 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         quote! { #(#serde)* #ident: #ty }
     });
 
-    let flattened = fields.iter().filter(|f| serde_flatten(f)).map(|f| &f.ty);
+    let flat = |f: &&&Field| flattened(f, "serde") || flattened(f, "ts");
+    let flattened = fields.iter().filter(flat).map(|f| &f.ty);
 
     let params = match is_row {
         true => quote! { none },
@@ -394,7 +406,8 @@ fn doc_text(input: &DeriveInput) -> String {
 // The naming rule, written once:
 //   noun = the first literal path segment (after a leading `api`), singular;
 //   verb = GET on `{param}` -> get, other GET -> list, POST -> create,
-//          PATCH -> update, DELETE -> delete; other methods declare it;
+//          PATCH -> update, DELETE -> delete, ANY -> call; other methods declare it;
+//   `named` takes them from the struct's name instead: its first word, the rest;
 //   CLI = `<noun> <verb>`, MCP = `<noun>_<verb>`, `-` and `_` swapped to fit.
 fn derived_noun(path: &str) -> Option<String> {
     let mut segs = path.split('/').filter(|s| !s.is_empty()).peekable();
@@ -412,9 +425,23 @@ fn derived_verb(method: &str, path: &str) -> Option<String> {
         "POST" => "create",
         "PATCH" => "update",
         "DELETE" => "delete",
+        "ANY" => "call",
         _ => return None,
     };
     Some(verb.to_string())
+}
+
+// `MemberUpsertBody` -> ("member", "upsert-body")
+fn name_words(ident: &syn::Ident) -> (String, String) {
+    let mut words = Vec::<String>::new();
+    for c in ident.to_string().chars() {
+        match words.last_mut() {
+            Some(word) if !c.is_uppercase() => word.push(c),
+            _ => words.push(c.to_lowercase().collect()),
+        }
+    }
+    let first = words.remove(0);
+    (first, words.join("-"))
 }
 
 fn singular(word: &str) -> String {
@@ -467,8 +494,11 @@ mod op_tests {
         );
         assert_eq!(derived_verb("GET", "/api/tags").as_deref(), Some("list"));
         assert_eq!(derived_verb("POST", "/api/tags").as_deref(), Some("create"));
+        assert_eq!(derived_verb("ANY", "/mcp").as_deref(), Some("call"));
         assert_eq!(derived_verb("PUT", "/api/tags"), None);
         assert_eq!(mcp_name("tag-label", "list-all"), "tag_label_list_all");
+        let ident = syn::Ident::new("MemberUpsertBody", proc_macro2::Span::call_site());
+        assert_eq!(name_words(&ident), ("member".into(), "upsert-body".into()));
 
         let out = op(parse_quote! {
             /// Add tags.
