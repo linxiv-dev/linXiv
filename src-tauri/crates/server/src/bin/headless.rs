@@ -643,7 +643,7 @@ async fn relay_log(host: Host, _: RelayLogGet) -> Result<EntriesResponse<RelayLo
 
 /// Recent PDF transfers to members.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/admin/transfers", noun = transfer, run = transfers)]
+#[op(GET "/api/admin/transfers", named, run = transfers)]
 struct TransferList {}
 
 async fn transfers(host: Host, _: TransferList) -> Result<EntriesResponse<TransferEntry>> {
@@ -707,7 +707,7 @@ struct ActorsList {
 
 /// Every journal actor seen in this node's docs, to pair with members.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
-#[op(GET "/api/admin/actors", noun = actor, run = actors)]
+#[op(GET "/api/admin/actors", named, run = actors)]
 struct ActorList {}
 
 // ponytail: full doc scan per request; cache per-dir mtimes if doc counts ever make
@@ -963,6 +963,12 @@ mod tests {
         assert_eq!(names("POST", members), ("member", "set", "member_set"));
         let one = names("DELETE", "/api/admin/relay/members/{id}");
         assert_eq!(one, ("member", "remove", "member_remove"));
+        let transfers = names("GET", "/api/admin/transfers");
+        assert_eq!(transfers, ("transfer", "list", "transfer_list"));
+        assert_eq!(
+            names("GET", "/api/admin/actors"),
+            ("actor", "list", "actor_list")
+        );
     }
 
     /// The ops behind the admin page.
