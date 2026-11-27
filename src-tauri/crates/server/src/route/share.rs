@@ -1342,12 +1342,12 @@ impl From<Dial> for CoreError {
 
 // ── W4: e2ee arms ────────────────────────────────────────────────────────────
 
-/// [`timed`] over [`E2EE_NET_TIMEOUT`], with a live dial's errors.
 /// Publish `sp` as e2ee, within the e2ee timeout.
 async fn publish_e2ee(node: &ShareNode, sp: &SharedProject) -> Result<(), CoreError> {
     e2ee_timeout(node.publish_secure(sp), "secure publish").await
 }
 
+/// [`timed`] over [`E2EE_NET_TIMEOUT`], with a live dial's errors.
 async fn e2ee_timeout<T>(
     fut: impl Future<Output = Result<T, ShareError>>,
     what: &str,

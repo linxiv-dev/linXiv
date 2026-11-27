@@ -328,6 +328,39 @@ pub enum SyncReason {
     RevokedOrAwaitingKey,
 }
 
+/// `B` on the wire, the receipt's kind: a JSON bool, typed as its value.
+#[derive(Debug, Default)]
+pub struct Is<const B: bool>;
+
+impl<const B: bool> Serialize for Is<B> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(B)
+    }
+}
+
+impl<const B: bool> schemars::JsonSchema for Is<B> {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        bool::schema_name()
+    }
+    fn json_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        bool::json_schema(g)
+    }
+}
+
+impl<const B: bool> ts_rs::TS for Is<B> {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+    fn name(_: &ts_rs::Config) -> String {
+        B.to_string()
+    }
+    fn inline(cfg: &ts_rs::Config) -> String {
+        Self::name(cfg)
+    }
+}
+
 /// What a sync pass did.
 #[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(untagged)]
@@ -341,8 +374,7 @@ pub enum SyncReceipt {
 #[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(optional_fields)]
 pub struct SyncSkipped {
-    #[ts(type = "false")]
-    synced: bool,
+    synced: Is<false>,
     reason: SyncReason,
     role: Option<SyncRole>,
 }
@@ -352,8 +384,7 @@ pub struct SyncSkipped {
 #[derive(Debug, Default, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(optional_fields)]
 pub struct SyncedReceipt {
-    #[ts(type = "true")]
-    synced: bool,
+    synced: Is<true>,
     role: SyncRole,
     e2ee: Option<bool>,
     /// Hoster leg: devices this share is currently granted to.
@@ -374,7 +405,7 @@ pub struct SyncedReceipt {
 /// `{ synced: false, reason [, role] }` skip envelope.
 fn skipped(reason: SyncReason, role: Option<SyncRole>) -> Result<SyncReceipt, CoreError> {
     Ok(SyncReceipt::Skipped(SyncSkipped {
-        synced: false,
+        synced: Is,
         reason,
         role,
     }))
@@ -383,7 +414,6 @@ fn skipped(reason: SyncReason, role: Option<SyncRole>) -> Result<SyncReceipt, Co
 /// Bare synced receipt; the e2ee legs fill their extras via struct update.
 fn synced(role: SyncRole) -> SyncedReceipt {
     SyncedReceipt {
-        synced: true,
         role,
         ..Default::default()
     }
@@ -936,7 +966,7 @@ mod tests {
             r#"{"synced":true,"role":"reader","e2ee":true,"applied":1,"no_key":2,"failed":0,"pending":true,"reason":"no key for any content","undecryptable":2}"#
         );
         let skip = SyncSkipped {
-            synced: false,
+            synced: Is,
             reason: SyncReason::Direction,
             role: Some(SyncRole::Hoster),
         };

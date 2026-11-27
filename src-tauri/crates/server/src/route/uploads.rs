@@ -215,6 +215,10 @@ async fn import_pdf_url_unknown_project_fails_before_fetch() {
     .unwrap_err();
     assert_eq!(err.status, 404);
     assert_eq!(err.detail, "Project 9999 not found");
+    // An empty url is refused before the project is looked at.
+    let body = json!({ "url": " ", "project_id": 9999 });
+    let err = post(&state(), "/api/papers/import/pdf-url", body).await;
+    assert_eq!(err.unwrap_err().detail, "url must not be empty");
 }
 
 #[tokio::test]
