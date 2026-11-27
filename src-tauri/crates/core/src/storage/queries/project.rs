@@ -9,7 +9,7 @@ use crate::storage::db::{transaction, Now};
 use crate::storage::query::{DbCommand, DbStatement};
 
 /// Multi-project filter (any combination of fields).
-#[derive(Debug, Clone, Default, Select)]
+#[derive(Default, Select)]
 #[dynamic]
 #[table("project_lists")]
 #[row(ProjectDetails)]
@@ -261,6 +261,7 @@ pub fn hard_delete_project(conn: &mut Connection, project_fk: i64) -> Result<()>
 mod tests {
     use super::*;
     use crate::storage::{self, db};
+    use crate::test_support::value;
 
     fn seed(conn: &Connection) {
         conn.execute_batch(
@@ -429,21 +430,13 @@ mod tests {
         hard_delete_project(&mut conn, id).unwrap();
         assert!(ProjectById { project_fk: id }.row(&conn).unwrap().is_none());
         assert!(get_paper_project_fks(&conn, 10).unwrap().is_empty());
-        let note_proj: Option<i64> = conn
-            .query_row(
-                "SELECT PROJECT_FK FROM NOTE WHERE SOURCE_FK = 10",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let note_proj: Option<i64> =
+            value(&conn, "SELECT PROJECT_FK FROM NOTE WHERE SOURCE_FK = 10");
         assert_eq!(note_proj, None, "note kept, PROJECT_FK NULLed (ADR-0009)");
-        let ann_proj: Option<i64> = conn
-            .query_row(
-                "SELECT PROJECT_FK FROM ANNOTATION WHERE SOURCE_FK = 10",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let ann_proj: Option<i64> = value(
+            &conn,
+            "SELECT PROJECT_FK FROM ANNOTATION WHERE SOURCE_FK = 10",
+        );
         assert_eq!(ann_proj, None, "annotation kept, PROJECT_FK NULLed");
         let tag_links: i64 = conn
             .query_row(

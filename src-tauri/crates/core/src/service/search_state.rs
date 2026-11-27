@@ -70,7 +70,7 @@ impl SearchGetState {
 }
 
 /// The saved state; the field order is the wire's key order.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[derive(Debug, PartialEq, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 #[table("SEARCH_STATE")]
 pub struct SearchState {
     #[column("CLAUSES_JSON")]
@@ -88,7 +88,7 @@ pub struct SearchState {
 }
 
 /// Save the Search page working set (one row, overwritten) and record its terms
-#[derive(Op, Insert, Args, Deserialize, JsonSchema, Debug, Default, Clone, TS)]
+#[derive(Op, Insert, Args, Deserialize, JsonSchema, Debug, Default, TS)]
 #[ts(optional_fields = nullable)]
 #[op(POST "/api/search/state", noun = search_state, verb = save, run = {
          save(conn, p)?;
@@ -149,13 +149,13 @@ fn default_max_results() -> i64 {
     25
 }
 
-#[derive(Debug, Clone, serde::Serialize, JsonSchema, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, JsonSchema, ts_rs::TS)]
 pub struct SearchHistoryResponse {
     pub suggestions: Vec<String>,
 }
 
 /// `search-state get` envelope: the saved state or `null`.
-#[derive(Debug, Clone, serde::Serialize, JsonSchema, TS)]
+#[derive(Debug, serde::Serialize, JsonSchema, TS)]
 pub struct SearchStateResponse {
     pub state: Option<SearchState>,
 }

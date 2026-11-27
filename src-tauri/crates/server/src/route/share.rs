@@ -2,7 +2,7 @@
 //! `papers.db`; the CRDT docs live under the injected share directory. They run in
 //! a process whose `Host` has a [`ShareState`], and have no such route elsewhere.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,9 +136,8 @@ impl ShareState {
             .is_ok()
     }
 
-    /// Tears the current node down (if any) and binds a fresh one with `relay` —
-    /// the "Save & Reconnect" flow. A bind failure leaves the node unbound
-    /// (sharing disabled) rather than silently keeping the previous relay.
+    /// Tear down the current node and bind a fresh one with `relay`; a bind
+    /// failure leaves the node unbound rather than keeping the old relay.
     pub async fn rebind(
         &self,
         p2p_dir: &Path,
@@ -169,10 +168,8 @@ impl ShareState {
     }
 }
 
-/// Resolve relay settings + bind the startup share node (app + headless bin).
-/// Bind failure or a required-but-missing relay warns and degrades to a
-/// store-only state (sharing disabled). `dek` comes from the caller (keychain
-/// access is sync). Returns `(state, node_bound)`.
+/// Resolve relay settings and bind the startup share node; a failure degrades
+/// to a store-only state. Returns `(state, node_bound)`.
 pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(ShareState, bool)> {
     let share_dir = config::data_dir().join("share");
     std::fs::create_dir_all(&share_dir)?;
@@ -463,10 +460,8 @@ pub fn received_rows(host: &Host, share: &ShareState) -> Result<Vec<SummaryRow>,
     Ok(out)
 }
 
-/// Mirrors under `e2ee/received` whose doc holds no content yet: `accept_invite`
-/// writes an empty placeholder when the host is unreachable, and an empty doc
-/// never hydrates, so the listing above drops it and the join vanishes. Surfaced
-/// as `pending` so the user can retry the sync (or leave) by hand.
+/// Empty `e2ee/received` placeholders (host unreachable at join) the listing
+/// above drops, surfaced as `pending` so the user can retry or leave.
 fn pending_received(dir: &Path, listed: &[SummaryRow]) -> Vec<SummaryRow> {
     doc_ids(&e2ee_received_dir(dir))
         .into_iter()
@@ -491,10 +486,8 @@ fn pending_received(dir: &Path, listed: &[SummaryRow]) -> Vec<SummaryRow> {
 #[op(GET "/api/share/received", verb = list_received, run = list_received)]
 pub struct ShareListReceived {}
 
-/// [`received_rows`] plus the reader's own capability (spec §7): each e2ee entry
-/// gets its `role` from a live `query_role` against this device's member id.
-/// Absent when the node is offline or on plain mirrors — the GUI treats an
-/// unknown role as editable; enforcement is server+crypto, this field is UX only.
+/// [`received_rows`] plus each e2ee entry's live `role` for this device; absent
+/// offline or on plain mirrors. UX only: enforcement is server and crypto.
 async fn list_received(host: Host, _: ShareListReceived) -> Result<ReceivedListing, CoreError> {
     let share = host.state::<ShareState>()?;
     let mut rows = received_rows(&host, &share)?;
@@ -521,14 +514,13 @@ async fn list_received(host: Host, _: ShareListReceived) -> Result<ReceivedListi
                     // same validated path the member routes use
                     // (admin_standing), so the label can't disagree with
                     // enforcement when the marker is garbage or forged.
-                    let mut the_admin = false;
-                    if role == Role::Admin {
-                        let sid = &rows[i].summary.share_id;
+                    let sid = &rows[i].summary.share_id;
+                    let the_admin = role == Role::Admin && {
                         let roster = fetch_roster(&node, share.share_dir(), sid).await;
-                        the_admin = admin_standing(&node, E2eeSide::Received, sid, &roster)
+                        admin_standing(&node, E2eeSide::Received, sid, &roster)
                             .await
-                            .is_ok_and(|s| s.the_admin);
-                    }
+                            .is_ok_and(|s| s.the_admin)
+                    };
                     rows[i].role = MemberRole::of(role, the_admin);
                 }
             }
@@ -582,10 +574,8 @@ async fn put_settings(host: Host, p: ShareSettingsSet) -> Result<ShareSettings, 
 
 // ── e2ee members sidecar (`share_dir/members/<id>.json`) ────────────────────
 
-/// One device invited FROM this device on an e2ee share. The sidecar is the
-/// local bookkeeping half of the members list (invite strings live only here);
-/// the doc's synced roster covers members invited elsewhere, and `query_role`
-/// is the live truth-check for both.
+/// One device invited from this device on an e2ee share; invite strings live
+/// only here, and `query_role` is the live check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct MemberEntry {
     pub member_id_hex: String,
@@ -594,26 +584,23 @@ pub(crate) struct MemberEntry {
     pub invited_at: String,
     #[serde(default)]
     pub revoked: bool,
-    /// The last invite string minted for this member, so the host can re-send it
-    /// without asking for the member code again. Absent on pre-upgrade sidecars;
-    /// cleared when the grant changes (revoke / role change) — it goes stale.
+    /// The last invite minted for this member, for re-sending; cleared when the
+    /// grant changes.
     // ponytail: a bearer capability at rest in the share dir, beside the doc
     // and key store it grants against; upgrade: store it in the key store.
     pub invite: Option<String>,
 }
 
-/// Devices this share is granted to, for the hoster sync line: the local
-/// invite sidecar unioned with the roster mirror (see [`fetch_roster`]), so
-/// members invited on a co-admin's device still count here. Locally-known
-/// revocations and the hoster row are excluded from both sides.
+/// Devices this share is granted to: the invite sidecar unioned with the roster
+/// mirror, minus known revocations and the hoster row.
 pub(crate) fn live_member_count(share_dir: &Path, share_id: &str) -> usize {
     let sidecar = shown(load_members(share_dir, share_id));
-    let dead: std::collections::HashSet<&str> = sidecar
+    let dead: HashSet<&str> = sidecar
         .iter()
         .filter(|m| m.revoked || m.role == EntryRole::Hoster)
         .map(|m| m.member_id_hex.as_str())
         .collect();
-    let mut ids: std::collections::HashSet<String> = sidecar
+    let mut ids: HashSet<String> = sidecar
         .iter()
         .filter(|m| !m.revoked && m.role != EntryRole::Hoster)
         .map(|m| m.member_id_hex.clone())
@@ -665,14 +652,12 @@ pub(crate) async fn fetch_roster(
     share_dir: &Path,
     share_id: &str,
 ) -> Vec<linxiv_share::MemberMeta> {
-    match e2ee_timeout(node.member_meta(share_id), "roster").await {
-        Ok(roster) => {
-            // Best-effort mirror: a failed write only staled the count, never the op.
-            let _ = write_sidecar(&roster_cache_path(share_dir, share_id), &roster);
-            roster
-        }
-        Err(_) => Vec::new(),
-    }
+    let Ok(roster) = e2ee_timeout(node.member_meta(share_id), "roster").await else {
+        return Vec::new();
+    };
+    // Best-effort mirror: a failed write only staled the count, never the op.
+    let _ = write_sidecar(&roster_cache_path(share_dir, share_id), &roster);
+    roster
 }
 
 fn members_path(share_dir: &Path, share_id: &str) -> PathBuf {
@@ -708,9 +693,8 @@ fn ensure_e2ee_hosted(share_dir: &Path, share_id: &str) -> Result<(), CoreError>
     }
 }
 
-/// Which side of an e2ee share this device is on. Member-management routes
-/// accept both: co-admin devices run keyhive delegation/PCS rotation
-/// themselves; only doc hosting stays a device property.
+/// Which side of an e2ee share this device is on; member routes accept both,
+/// only doc hosting is a device property.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum E2eeSide {
     Hosted,
@@ -738,9 +722,8 @@ fn received_not_found(share_id: &str) -> CoreError {
     CoreError::NotFound(format!("received share {share_id:?} not found"))
 }
 
-/// The acting device's admin standing on an e2ee share. THE ADMIN is named by
-/// the doc's marker; a pre-co-admin doc (no marker, no roster) falls back to
-/// "the hosting device is THE ADMIN".
+/// The acting device's admin standing on an e2ee share; a doc with no marker
+/// or roster treats the hosting device as THE ADMIN.
 struct Standing {
     self_hex: String,
     /// THE ADMIN's member id, from marker → roster root → hosted-self.
@@ -766,18 +749,14 @@ async fn admin_standing(
     // is ignored (falling back to the creator root = the repair path). A
     // keyhive-Admin holder is indistinguishable from a real transfer here;
     // that residual needs signed transfers (deferred).
-    let marker = match marker {
-        Some(hex) => {
-            if is_keyhive_admin(node, id, &hex).await? {
-                Some(hex)
-            } else {
-                eprintln!("share {id}: admin marker holder {hex} lacks keyhive Admin; ignoring");
-                None
-            }
+    let mut admin_hex = None;
+    if let Some(hex) = marker {
+        if is_keyhive_admin(node, id, &hex).await? {
+            admin_hex = Some(hex);
+        } else {
+            eprintln!("share {id}: admin marker holder {hex} lacks keyhive Admin; ignoring");
         }
-        None => None,
-    };
-    let mut admin_hex = marker;
+    }
     if admin_hex.is_none() {
         // Roster root (invited_by: None) is the project creator — but the
         // roster is member-writable too, so the root gets the same
@@ -837,12 +816,8 @@ impl Standing {
     }
 }
 
-/// Keyhive revocation (and role change, which revokes + regrants) needs causal
-/// seniority: the signer must be an ancestor issuer in the target's delegation
-/// lineage. The synced roster's `invited_by` chain mirrors that lineage, so
-/// this pre-empts a doomed op with a clear 409 instead of a keyhive NoProof.
-/// The hosted device is the creator (every lineage roots at it): always true.
-/// Unknown lineage (roster gap) → attempt anyway and let keyhive decide.
+/// Whether `actor_hex` is an ancestor issuer of `target_hex` in the roster's
+/// `invited_by` lineage; hosted side and unknown lineage say yes.
 fn lineage_allows(
     roster: &[MemberMeta],
     side: E2eeSide,
@@ -915,9 +890,8 @@ pub struct ShareUnpublish {
     pub id: String,
 }
 
-/// Parks the published doc as `<id>.automerge.unpublished` and deletes its settings
-/// sidecar. An e2ee doc revokes every active member first, which stops the beelay node
-/// serving it.
+/// Parks the doc and deletes its settings; an e2ee doc first revokes every
+/// active member, which stops beelay serving it.
 async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     check_share_id(id)?;
@@ -968,8 +942,7 @@ async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, 
     // Members granted from co-admin devices exist only in the synced roster,
     // not this sidecar — revoke them too, or their keyhive grant outlives the
     // unpublish and a later republish silently serves them again.
-    let sidecar_ids: std::collections::HashSet<&str> =
-        list.iter().map(|m| m.member_id_hex.as_str()).collect();
+    let sidecar_ids: HashSet<&str> = list.iter().map(|m| m.member_id_hex.as_str()).collect();
     for m in fetch_roster(&node, dir, id).await {
         // invited_by: None is the creator's own root entry — never revocable
         // (and never a granted device), even if the hoster sidecar row was
@@ -1015,9 +988,8 @@ pub struct ShareLeave {
     pub id: String,
 }
 
-/// Deletes the mirror, ticket and settings, and drops the beelay registration behind an
-/// e2ee mirror so a later rejoin adopts from scratch. `forgotten: false` = node down, so a
-/// rejoin reuses the old doc.
+/// Deletes the mirror, ticket and settings and forgets the e2ee beelay entry;
+/// `forgotten: false` = node down, so a rejoin reuses the old doc.
 async fn leave(host: Host, p: ShareLeave) -> Result<LeftReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     check_share_id(id)?;
@@ -1169,9 +1141,8 @@ async fn publish(host: Host, p: SharePublish) -> Result<PublishedReceipt, CoreEr
     })
 }
 
-/// Snapshot the project, refuse ids owned by a received or e2ee share, and save
-/// the plain doc under the returned write-lock guard — the shared half of
-/// `publish` and `ticket`.
+/// Snapshot the project, refuse received or e2ee ids, and save the plain doc
+/// under the returned write lock; shared by `publish` and `ticket`.
 async fn publish_plain(
     host: &Host,
     share: &ShareState,
@@ -1289,9 +1260,8 @@ fn joined(sp: SharedProject, e2ee: Option<bool>) -> JoinReply {
     JoinReply::Joined(JoinedSummary { summary, e2ee })
 }
 
-/// `join` fall-through for e2ee invites: accept the invite (adopts + one sync +
-/// mirror under `e2ee/received/`) and return the same joined-summary shape. No
-/// ticket sidecar — the host address lives in beelay state.
+/// `join` fall-through for e2ee invites: accept and mirror under
+/// `e2ee/received/`, returning the same joined-summary shape.
 async fn join_invite(
     share: &ShareState,
     raw: &str,
@@ -1678,7 +1648,7 @@ async fn rekey_blobs(
     let mut sp = linxiv_share::load(&e2ee_dir(dir), id).map_err(Dial)?;
     if sp.papers.iter().any(|p| p.pdf_blob.is_some()) {
         match share_sync::populate_pdf_blobs(host, node, dir, &mut sp, true).await {
-            Ok(()) => publish_e2ee(&node, &sp).await?,
+            Ok(()) => publish_e2ee(node, &sp).await?,
             Err(e) => eprintln!("share {id}: blob re-key after {after}: {e}"),
         }
     }
@@ -1692,14 +1662,8 @@ pub struct ShareMembers {
     pub id: String,
 }
 
-/// The roster (synced doc metadata ∪ the local invite sidecar), each entry truth-checked
-/// with a live `query_role`.
-///
-/// Co-admin: management ops run on whichever admin-tier device issues them —
-/// keyhive delegation and PCS rotation happen locally and propagate through
-/// the session preamble — so this and the other member routes accept hosted
-/// AND received e2ee shares. A hosted store-only state (no node; tests)
-/// degrades to the sidecar-only legacy listing.
+/// The roster unioned with the invite sidecar, each entry checked by a live
+/// `query_role`; a hosted store-only state lists the sidecar alone.
 async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
@@ -1807,8 +1771,7 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
     }))
     .await;
     let mut out = Vec::new();
-    for (e, check) in entries.into_iter().zip(checks) {
-        let Entry { meta, sidecar, .. } = e;
+    for (Entry { meta, sidecar, .. }, check) in entries.into_iter().zip(checks) {
         let mut revoked = sidecar.as_ref().is_some_and(|s| s.revoked);
         let mut verified = false;
         let the_admin = standing.admin_hex.as_deref() == Some(meta.member_id.as_str());
@@ -1847,11 +1810,8 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
     })
 }
 
-/// Online iff `last_seen` is inside the window in the past, or no further than
-/// the skew grace in the future. `last_seen` is member-self-reported: symmetric
-/// bounds mark a live member with a fast clock offline and mask their reading,
-/// unbounded future ones never expire at all.
-/// ponytail: fixed grace; a clock more than an hour ahead still reads offline.
+/// Online iff `last_seen` is inside the window, or at most the skew grace in
+/// the future. ponytail: fixed grace; a clock over an hour ahead reads offline.
 fn presence_online(now: chrono::DateTime<chrono::Utc>, last_seen: &str) -> bool {
     // Two interval passes, so one missed pass doesn't flip a member offline.
     let window = share_sync::INTERVAL_SYNC_PERIOD * 2;
@@ -1967,10 +1927,8 @@ pub struct ShareSetRole {
     pub role: MemberRole,
 }
 
-/// Runs from any admin-tier device. The capability layer revokes + regrants (a downgrade
-/// rotates the project key), so on the hosting device stored PDF blobs re-key + republish
-/// afterwards. Admin-tier targets and the co-admin grant are THE ADMIN's alone; THE ADMIN
-/// itself only changes role via `transfer_admin`.
+/// Runs from any admin-tier device; a hosted share re-keys its blobs after.
+/// Admin-tier targets and co-admin grants are THE ADMIN's alone.
 async fn set_member_role(host: Host, p: ShareSetRole) -> Result<RoleChanged, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
@@ -2004,8 +1962,7 @@ async fn set_member_role(host: Host, p: ShareSetRole) -> Result<RoleChanged, Cor
     }
     // Live truth under the lock: after a concurrent revoke, set_role on a
     // member with no delegation is a fresh grant, silently re-admitting them.
-    let current = e2ee_timeout(node.query_role(id, member), "member query").await?;
-    let Some(current) = current else {
+    let Some(current) = e2ee_timeout(node.query_role(id, member), "member query").await? else {
         return Err(CoreError::NotFound("member not found on this share".into()));
     };
     if current == Role::Admin && !standing.the_admin {
@@ -2167,9 +2124,8 @@ pub struct ShareTransferAdmin {
     pub member_id: String,
 }
 
-/// One marker write in the doc: an automerge LWW register, so two concurrent transfers
-/// still converge to exactly one THE ADMIN. The old admin keeps keyhive Admin and is a
-/// co-admin from here on — powers travel with the marker, hosting stays where it is.
+/// One LWW marker write, so concurrent transfers converge on one THE ADMIN;
+/// the old admin stays a co-admin and hosting does not move.
 async fn transfer_admin(host: Host, p: ShareTransferAdmin) -> Result<AdminTransferred, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
@@ -2219,17 +2175,15 @@ async fn transfer_admin(host: Host, p: ShareTransferAdmin) -> Result<AdminTransf
     })
 }
 
-/// Make a moved admin marker durable + visible now, not on the next interval
-/// pass: member side pushes a sync; the hosting side has no dial target, so
-/// it re-seals (the one exposed op that flushes a hosted doc).
+/// Make a moved admin marker durable now: a member pushes a sync, the host
+/// re-seals.
 async fn flush_admin_marker(node: &ShareNode, side: E2eeSide, id: &str) -> Result<(), CoreError> {
     match side {
         E2eeSide::Received => e2ee_timeout(node.sync_e2ee(id), "admin transfer")
             .await
-            .map(|_| ())?,
-        E2eeSide::Hosted => e2ee_timeout(node.rekey_e2ee(id), "admin transfer").await?,
+            .map(drop),
+        E2eeSide::Hosted => e2ee_timeout(node.rekey_e2ee(id), "admin transfer").await,
     }
-    Ok(())
 }
 
 /// Re-encrypt a hosted share so every current member can read all of it.
@@ -2239,12 +2193,8 @@ pub struct ShareRekey {
     pub id: String,
 }
 
-/// Re-encrypts the history under the current epoch, then republishes it (and re-keys its
-/// PDF blobs).
-///
-/// Invites re-seal on their own; this repairs shares sealed before a member was
-/// invited, which leaves them fetching commits they hold no key for
-/// (keyhive #136) with no way out but this.
+/// Re-encrypt the history under the current epoch and republish with re-keyed
+/// blobs; repairs shares sealed before a member was invited (keyhive #136).
 async fn rekey(host: Host, p: ShareRekey) -> Result<RekeyedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
@@ -2281,10 +2231,8 @@ pub struct ShareRemoveMember {
     pub mid: String,
 }
 
-/// Drops the sidecar row and roster entry entirely, so a re-invite of the same device starts
-/// clean (a revoked row keeps its stale role and dead invite string). Revoking is what
-/// withdraws the capability; the rows are bookkeeping. Already-revoked members skip to the
-/// row delete. Same admin-tier matrix as `revoke_member`.
+/// Revoke, then drop the sidecar row and roster entry so a re-invite starts
+/// clean. Same admin-tier matrix as `revoke_member`.
 async fn remove_member(host: Host, p: ShareRemoveMember) -> Result<RemovedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
@@ -2335,10 +2283,10 @@ async fn shared_pdf(host: Host, p: SharePdf) -> Result<SharedPdfSaved, CoreError
         .ok_or_else(|| CoreError::NotFound(format!("paper {source_id:?} not in share")))?;
     let ticket = paper
         .pdf_blob
-        .clone()
+        .as_deref()
         .ok_or_else(|| CoreError::NotFound("no PDF shared for this paper".into()))?;
     let version = paper.version;
-    let pdf_dir = host.pdf_dir.clone();
+    let pdf_dir = &host.pdf_dir;
     let dest = pdf_dir.join(pdf_on_disk_name(&source_id, version));
     // The paper row only exists once the share has been imported; the
     // crash-recovery re-register below needs it too.
@@ -2373,13 +2321,13 @@ async fn shared_pdf(host: Host, p: SharePdf) -> Result<SharedPdfSaved, CoreError
     let node = live_node(&share).await?;
     // Remaining pdf quota caps the transport fetch (413 past it).
     let max = config::UserSettings::load()?.pdf_save_limit_bytes();
-    let remaining = max.saturating_sub(files::pdf_storage_bytes(&pdf_dir));
-    let read = node.read_pdf_blob(id, &ticket, remaining);
+    let remaining = max.saturating_sub(files::pdf_storage_bytes(pdf_dir));
+    let read = node.read_pdf_blob(id, ticket, remaining);
     let bytes = timed(E2EE_NET_TIMEOUT, read, "shared PDF fetch").await?;
     let _lock = share.lock_writes(id).await;
     let mut wrote = false;
     if !dest.is_file() {
-        paper_import::check_pdf_storage_quota(&pdf_dir, bytes.len(), max)?;
+        paper_import::check_pdf_storage_quota(pdf_dir, bytes.len(), max)?;
         files::replace(&dest, &bytes)
             .map_err(|e| CoreError::Internal(format!("could not save shared PDF: {e}")))?;
         files::note_pdf_written(&dest, bytes.len() as u64);
@@ -2419,7 +2367,6 @@ mod tests {
     use crate::route::testutil::{self, state};
     use crate::route::{split_segments, ApiError};
     use linxiv_core::op;
-    use linxiv_core::op::Host;
     use linxiv_core::service::db_admin::Db;
     use serde_json::{json, Value};
 
@@ -2595,6 +2542,13 @@ mod tests {
         (state, project_id)
     }
 
+    /// A store-only share state over a fresh temp dir.
+    fn store() -> (tempfile::TempDir, Arc<ShareState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let share = Arc::new(ShareState::new(dir.path()));
+        (dir, share)
+    }
+
     /// One share request, through the door the app uses.
     async fn call(
         state: &Host,
@@ -2656,8 +2610,7 @@ mod tests {
     #[tokio::test]
     async fn list_publish_list_envelopes() {
         let (state, pid) = seeded_state();
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (_dir, share) = store();
 
         // Empty before any publish.
         assert_eq!(
@@ -2705,8 +2658,7 @@ mod tests {
     #[tokio::test]
     async fn publish_missing_project_is_404() {
         let (state, _pid) = seeded_state();
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (_dir, share) = store();
 
         let err = call(
             &state,
@@ -2725,8 +2677,7 @@ mod tests {
     #[tokio::test]
     async fn pending_mirror_is_listed() {
         let (state, _pid) = seeded_state();
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (dir, share) = store();
         let id = "11111111-2222-4333-8444-555555555555";
         let rec = e2ee_received_dir(dir.path());
         std::fs::create_dir_all(&rec).unwrap();
@@ -2773,8 +2724,7 @@ mod tests {
 
     #[tokio::test]
     async fn join_rejects_bad_ticket_with_400() {
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (_dir, share) = store();
 
         let body = json!({ "ticket": "not-a-valid-ticket" });
         let err = call(
@@ -2915,8 +2865,7 @@ mod tests {
     #[tokio::test]
     async fn unlink_clears_link_keeps_project_and_mirror() {
         let state = state();
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (dir, share) = store();
         save(&received_dir(dir.path()), &remote_shared(SID, "b")).unwrap();
         let fk = share_sync::import_received(&state, dir.path(), SID).unwrap();
 
@@ -2985,8 +2934,7 @@ mod tests {
         .unwrap();
         project_svc::adopt_share_id(&conn, fk, SID).unwrap();
         let state = Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (dir, share) = store();
         save(dir.path(), &remote_shared(SID, "b")).unwrap();
 
         assert_eq!(
@@ -3009,8 +2957,7 @@ mod tests {
 
     #[tokio::test]
     async fn leave_removes_mirror_ticket_and_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (dir, share) = store();
         save(&received_dir(dir.path()), &remote_shared("s-1", "b")).unwrap();
         std::fs::write(share_sync::ticket_path(dir.path(), "s-1"), "tkt").unwrap();
         share_sync::save_settings(dir.path(), "s-1", &share_sync::ShareSettings::default())
@@ -3048,8 +2995,7 @@ mod tests {
     #[tokio::test]
     async fn settings_roundtrip_and_validation() {
         let state = state();
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (dir, share) = store();
         save(&received_dir(dir.path()), &remote_shared("s-1", "b")).unwrap();
 
         // Defaults before any write.
@@ -3182,8 +3128,7 @@ mod tests {
 
     #[tokio::test]
     async fn join_garbage_is_400_with_both_parse_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (_dir, share) = store();
         let err = call(
             &state(),
             &share,
@@ -3205,8 +3150,7 @@ mod tests {
     #[tokio::test]
     async fn set_member_role_validates_before_network() {
         let state = state();
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (dir, share) = store();
         let viewer = json!({ "role": "viewer" });
 
         // Not an e2ee share on this device → 404.
@@ -3275,8 +3219,7 @@ mod tests {
         }
         // Received-side e2ee docs take the same route (co-admin devices manage
         // members too): validation reaches the node requirement, not a 404.
-        let dir2 = tempfile::tempdir().unwrap();
-        let share2 = Arc::new(ShareState::new(dir2.path()));
+        let (dir2, share2) = store();
         save(&e2ee_received_dir(dir2.path()), &remote_shared(SID, "b")).unwrap();
         let err = call(
             &state,
@@ -3293,8 +3236,7 @@ mod tests {
     // Transfer-route input validation, cheap (no node, store-only state).
     #[tokio::test]
     async fn transfer_admin_validates_before_network() {
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (dir, share) = store();
 
         let body = json!({ "member_id": "aa".repeat(32) });
         // Not an e2ee share on this device → 404.
@@ -3376,8 +3318,7 @@ mod tests {
     #[tokio::test]
     async fn shared_pdf_without_blob_is_404() {
         let state = state();
-        let dir = tempfile::tempdir().unwrap();
-        let share = Arc::new(ShareState::new(dir.path()));
+        let (dir, share) = store();
         save(&e2ee_received_dir(dir.path()), &remote_shared(SID, "b")).unwrap();
 
         let body = json!({ "source_id": "arxiv:9" });

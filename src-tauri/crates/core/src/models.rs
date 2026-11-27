@@ -271,7 +271,7 @@ fn is_orcid_shaped(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Search-result wire shape. D16: distinct from `PaperDetails`; do not unify.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, junc_opt::From)]
+#[derive(Debug, Serialize, JsonSchema, TS, junc_opt::From)]
 #[from(m: PaperMetadata)]
 pub struct SearchResultOut {
     #[from(strip_namespace(&m.source_id))]
@@ -293,7 +293,7 @@ pub struct SearchResultOut {
 }
 
 /// `doi save` reply.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct DoiSaveResponse {
     pub metadata: PaperMetadata,
     pub saved: bool,
@@ -302,7 +302,7 @@ pub struct DoiSaveResponse {
 }
 
 /// `{"ok": true}` — the bare acknowledgement for writes with nothing else to report.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct OkReceipt {
     pub ok: bool,
 }
@@ -348,7 +348,7 @@ pub struct PaperDetails {
 
 /// Aggregate of all stored versions. Latest version's display fields, except
 /// `published` (oldest); `versions` is oldest-first.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, TS, FromRow)]
+#[derive(Debug, Serialize, schemars::JsonSchema, TS, FromRow)]
 #[table("papers")]
 pub struct PaperDetailsAll {
     pub source_id: String,
@@ -384,7 +384,7 @@ pub struct PaperDetailsAll {
 // Authors
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("AUTHOR")]
 pub struct BasicAuthorDetails {
     #[column("AUTHOR_FK")]
@@ -400,7 +400,7 @@ pub struct BasicAuthorDetails {
 }
 
 /// Flattened `BasicAuthorDetails` base + `paper_count`.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("AUTHOR")]
 pub struct AuthorWithCount {
     #[serde(flatten)]
@@ -409,7 +409,7 @@ pub struct AuthorWithCount {
     pub paper_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("latest_papers")]
 pub struct AuthorPaperPreview {
     pub paper_id: i64,
@@ -421,7 +421,7 @@ pub struct AuthorPaperPreview {
 
 /// Flattened author + `paper_count` + `papers` — the author-detail composite every
 /// surface of the author get op emits.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct AuthorWithPapers {
     #[serde(flatten)]
     pub base: BasicAuthorDetails,
@@ -430,7 +430,7 @@ pub struct AuthorWithPapers {
 }
 
 /// Author merge reply: the canonical author's detail, its id and the ids folded in.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct AuthorMergeResponse {
     #[serde(flatten)]
     pub detail: AuthorWithPapers,
@@ -476,7 +476,7 @@ pub(crate) fn named<T: ValueEnum>(name: &str, what: String) -> crate::error::Res
     })
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, FromRow)]
 #[table("project_lists")]
 pub struct ProjectDetails {
     #[column("PROJECT_FK")]
@@ -504,7 +504,7 @@ pub struct ProjectDetails {
 
 // The one project wire shape: `ProjectDetails` is NOT Serialize, so no surface can
 // bypass its namespaced `source_ids` and `color_hex`.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("project_lists")]
 pub struct ProjectOut {
     #[column("PROJECT_FK")]
@@ -536,7 +536,7 @@ pub struct ProjectOut {
 // Note — `note_id` serializes as "id"
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("NOTE")]
 pub struct NoteDetails {
     /// NOTE_SK is the primary key; a read row always has one.
@@ -568,7 +568,7 @@ pub struct NoteDetails {
 // frontend renderer reads its structure); COMMENT defaults "".
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("ANNOTATION")]
 pub struct AnnotationDetails {
     #[serde(rename = "id")]
@@ -624,12 +624,11 @@ pub(crate) fn resolve_uuid(
 // Tag
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Serialize, FromRow)]
 #[table("TAG")]
 pub struct TagDetails {
     #[column("TAG_FK")]
     pub tag_id: i64,
-    #[serde(default)]
     #[column("TAG")]
     pub label: Option<String>,
 }

@@ -1,12 +1,5 @@
-//! Merge-import: fold another linXiv DB (e.g. a backup) into the live one.
-//!
-//! Unlike `restore`, nothing is replaced — rows missing from the live DB are
-//! inserted, matched by natural key: PAPER_ROOTS by SOURCE_ID, PAPER by
-//! (SOURCE_ID, VERSION), TAG by label (nocase), AUTHOR by full name (nocase),
-//! PROJECT by name (nocase, reading list matched by flag), NOTE/ANNOTATION by
-//! UUID. Surrogate ids are remapped via in-memory map tables; FTS stays consistent
-//! through the existing triggers. Transient tables (RSS, search history,
-//! version checks, quarantine) are not imported.
+//! Merge-import: insert another linXiv DB's missing rows into the live one, matched by
+//! natural key with ids remapped. Unlike `restore` nothing is replaced; transient tables stay.
 
 use std::path::Path;
 
@@ -22,7 +15,7 @@ use crate::storage::query::DbStatement;
 /// Rows inserted per entity by one `import_merge` run (`*_links` sums the
 /// respective link tables); `pdf_refs_cleared` counts imported papers whose
 /// PDF file was absent on this machine and had their PDF reference reset.
-#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Default, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportReport {
     pub roots: usize,
     pub papers: usize,
@@ -379,6 +372,7 @@ fn merge_attached(tx: &Transaction) -> Result<ImportReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{one, value};
 
     fn seeded_db(path: &Path) -> Connection {
         let conn = crate::storage::open(path).unwrap();
@@ -388,9 +382,8 @@ mod tests {
 
     #[test]
     fn merge_imports_missing_rows_and_dedupes_on_natural_keys() {
-        let dir = std::env::temp_dir().join(format!("linxiv-import-merge-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
 
         // Source: two papers (one shared with dest), a tag, a project, a note.
         let src_path = dir.join("src.db");
@@ -436,22 +429,16 @@ mod tests {
         );
 
         // Remap landed: note points at the imported paper's new dest ids.
-        let (src_fk, paper_fk, has_pdf): (i64, i64, bool) = dest
-            .query_row(
-                "SELECT n.SOURCE_FK, n.PAPER_ID_FK, p.HAS_PDF
+        let (src_fk, paper_fk, has_pdf): (i64, i64, bool) = one(
+            &dest,
+            "SELECT n.SOURCE_FK, n.PAPER_ID_FK, p.HAS_PDF
                  FROM NOTE n JOIN PAPER p ON p.PAPER_ID = n.PAPER_ID_FK
                  WHERE n.NOTE_UUID = 'uuid-1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        let dest_root: i64 = dest
-            .query_row(
-                "SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:only-src'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        );
+        let dest_root: i64 = value(
+            &dest,
+            "SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:only-src'",
+        );
         assert_eq!(src_fk, dest_root);
         assert!(paper_fk > 0);
         assert!(!has_pdf, "imported paper's dangling PDF flag cleared");
@@ -462,8 +449,6 @@ mod tests {
             (again.roots, again.papers, again.notes, again.projects),
             (0, 0, 0, 0)
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

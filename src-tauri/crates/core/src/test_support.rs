@@ -80,3 +80,47 @@ pub fn reading_status(conn: &Connection, project_fk: i64, source_fk: i64) -> Str
     conn.query_row(sql, [project_fk, source_fk], |r| r.get(0))
         .unwrap()
 }
+
+/// Every row of `sql`, each as a tuple.
+pub fn rows<T>(conn: &Connection, sql: &str) -> Vec<T>
+where
+    for<'r> T: TryFrom<&'r rusqlite::Row<'r>, Error = rusqlite::Error>,
+{
+    let mut stmt = conn.prepare(sql).unwrap();
+    let rows = stmt.query_map([], |r| r.try_into()).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// The one row of `sql`, as a tuple.
+pub fn one<T>(conn: &Connection, sql: &str) -> T
+where
+    for<'r> T: TryFrom<&'r rusqlite::Row<'r>, Error = rusqlite::Error>,
+{
+    conn.query_row(sql, [], |r| r.try_into()).unwrap()
+}
+
+/// The first column of `sql`'s one row.
+pub fn value<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Held by every test that sets or removes LINXIV_DATA_DIR, which is process-global.
+pub static DATA_DIR: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// LINXIV_DATA_DIR at `dir`, for as long as the guard lives.
+pub async fn data_dir_at(dir: &std::path::Path) -> DataDirAt {
+    let held = DATA_DIR.lock().await;
+    std::env::set_var("LINXIV_DATA_DIR", dir);
+    DataDirAt { _held: held }
+}
+
+/// Unsets LINXIV_DATA_DIR on drop, then releases [`DATA_DIR`]: `drop` runs before the field's.
+pub struct DataDirAt {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for DataDirAt {
+    fn drop(&mut self) {
+        std::env::remove_var("LINXIV_DATA_DIR");
+    }
+}

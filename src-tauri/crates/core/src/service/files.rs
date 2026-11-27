@@ -81,11 +81,6 @@ pub(crate) fn walk_pdf_files(pdf_dir: &Path) -> HashMap<std::ffi::OsString, u64>
     )
 }
 
-#[cfg(test)]
-fn walk_pdf_storage_bytes(pdf_dir: &Path) -> u64 {
-    walk_pdf_files(pdf_dir).values().sum()
-}
-
 /// Total bytes of all managed `*.pdf` files in `pdf_dir` — the basis of the
 /// `pdf_save_limit_mb` cap. Sums `PDF_STORAGE`, walking the dir to seed it when
 /// the entry is absent (first read, or after a rename dropped it).
@@ -261,7 +256,7 @@ pub fn delete_pdf(pdf_dir: &Path, path: &str) -> bool {
 
 /// Resolve the managed dest under the DI'd `pdf_dir`, then hand the fetch and its
 /// SSRF/size guards to `sources::download::download_pdf`.
-/// `max_total_bytes` is the `pdf_save_limit_mb` TOTAL-storage cap: the downloader gets
+/// The `pdf_save_limit_mb` setting is the TOTAL-storage cap: the downloader gets
 /// whatever the PDFs already in `pdf_dir` leave of it, capped again by that module's
 /// fixed per-download ceiling. An existing dest is returned as-is, never quota-blocked.
 pub async fn download_pdf(
@@ -269,8 +264,8 @@ pub async fn download_pdf(
     paper_id: &str,
     version: i64,
     url: &str,
-    max_total_bytes: u64,
 ) -> Result<PathBuf> {
+    let max_total_bytes = crate::config::UserSettings::load()?.pdf_save_limit_bytes();
     let dest = pdf_file(pdf_dir, paper_id, version);
     if dest.exists() {
         return Ok(dest); // idempotent re-return (mirrors sources::download) — no quota check
@@ -398,6 +393,7 @@ mod tests {
     fn pdf_storage_total_tracks_service_mutations_without_rewalk() {
         let dir = tempfile::tempdir().unwrap();
         let pdf_dir = dir.path();
+        let walk = || walk_pdf_files(pdf_dir).values().sum::<u64>();
         let a = write_pdf(pdf_dir, "av1.pdf", 100);
         write_pdf(pdf_dir, "bv1.pdf", 50);
 
@@ -407,7 +403,7 @@ mod tests {
         // Delete through the service seam → decrement, still equal to a fresh walk.
         assert!(delete_pdf(pdf_dir, a.to_str().unwrap()));
         assert_eq!(pdf_storage_bytes(pdf_dir), 50);
-        assert_eq!(pdf_storage_bytes(pdf_dir), walk_pdf_storage_bytes(pdf_dir));
+        assert_eq!(pdf_storage_bytes(pdf_dir), walk());
 
         // Write seam, then the counted remove (import rollback) → same.
         let c = write_pdf(pdf_dir, "cv1.pdf", 30);
@@ -419,13 +415,13 @@ mod tests {
         assert_eq!(pdf_storage_bytes(pdf_dir), 80);
         remove_pdf_counted(&c);
         assert_eq!(pdf_storage_bytes(pdf_dir), 50);
-        assert_eq!(pdf_storage_bytes(pdf_dir), walk_pdf_storage_bytes(pdf_dir));
+        assert_eq!(pdf_storage_bytes(pdf_dir), walk());
 
         // An out-of-band file is invisible to the cache (no re-walk happens)…
         write_pdf(pdf_dir, "sneakyv1.pdf", 7);
         assert_eq!(pdf_storage_bytes(pdf_dir), 50);
         // …which is exactly the ponytail drift ceiling: a fresh walk sees it.
-        assert_eq!(walk_pdf_storage_bytes(pdf_dir), 57);
+        assert_eq!(walk(), 57);
     }
 
     #[test]
@@ -463,18 +459,13 @@ mod tests {
         // sources::download's wiremock tests; the public-IP SSRF guard rejects loopback, so a
         // wiremock host can't drive the real guarded download without weakening that guard.
         let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::data_dir_at(dir.path()).await;
         let pdf_dir = dir.path();
         let body = b"%PDF-1.7 ok".to_vec();
         fs::write(pdf_dir.join("2204.00001v3.pdf"), &body).unwrap();
-        let out = download_pdf(
-            pdf_dir,
-            "2204.00001",
-            3,
-            "http://example.com/x.pdf",
-            1024 * 1024 * 1024,
-        )
-        .await
-        .unwrap();
+        let out = download_pdf(pdf_dir, "2204.00001", 3, "http://example.com/x.pdf")
+            .await
+            .unwrap();
         assert_eq!(out, pdf_dir.join("2204.00001v3.pdf"));
         assert_eq!(fs::read(&out).unwrap(), body);
     }
@@ -483,18 +474,19 @@ mod tests {
     async fn download_pdf_rejects_when_total_storage_full_before_any_network() {
         // Existing PDFs already meet the pdf_save_limit_mb quota → early TooLarge,
         // proven offline: the unresolvable URL would error differently if fetched.
+        // The limit counts whole MiB: 1 MiB, met by a 1 MiB seed.
         let dir = tempfile::tempdir().unwrap();
-        let pdf_dir = dir.path();
-        write_pdf(pdf_dir, "seedv1.pdf", 100);
-        let err = download_pdf(
-            pdf_dir,
-            "2204.00003",
-            1,
-            "http://example.invalid/x.pdf",
-            100,
+        let _env = crate::test_support::data_dir_at(dir.path()).await;
+        fs::write(
+            dir.path().join(crate::config::USER_SETTINGS_FILE),
+            r#"{"pdf_save_limit_mb": 1}"#,
         )
-        .await
-        .unwrap_err();
+        .unwrap();
+        let pdf_dir = dir.path();
+        write_pdf(pdf_dir, "seedv1.pdf", 1024 * 1024);
+        let err = download_pdf(pdf_dir, "2204.00003", 1, "http://example.invalid/x.pdf")
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, crate::error::CoreError::TooLarge(ref m) if m.contains("full")),
             "expected storage-full rejection, got {err}"
@@ -504,15 +496,9 @@ mod tests {
         // An already-downloaded dest is still returned even at a full quota.
         let body = b"%PDF-1.7 ok".to_vec();
         fs::write(pdf_dir.join("2204.00004v1.pdf"), &body).unwrap();
-        let out = download_pdf(
-            pdf_dir,
-            "2204.00004",
-            1,
-            "http://example.invalid/x.pdf",
-            100,
-        )
-        .await
-        .unwrap();
+        let out = download_pdf(pdf_dir, "2204.00004", 1, "http://example.invalid/x.pdf")
+            .await
+            .unwrap();
         assert_eq!(fs::read(&out).unwrap(), body);
     }
 
@@ -562,9 +548,10 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::data_dir_at(dir.path()).await;
         let pdf_dir = dir.path();
         let url = format!("{}/evil.pdf", server.uri());
-        let err = download_pdf(pdf_dir, "2204.00002", 1, &url, 1024 * 1024 * 1024)
+        let err = download_pdf(pdf_dir, "2204.00002", 1, &url)
             .await
             .unwrap_err();
         assert!(

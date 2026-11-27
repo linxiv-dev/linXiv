@@ -13,7 +13,8 @@ use reqwest::Url;
 use crate::error::{CoreError, Result};
 use crate::sources::http;
 
-/// Fixed SSRF/memory ceiling on one download.
+/// Fixed SSRF/memory ceiling on one download, enforced on the streamed bytes;
+/// `Content-Length` only rejects early.
 pub(super) const MAX_PDF_BYTES: u64 = 200 * 1024 * 1024;
 /// An empty/absent Content-Type is allowed; only a present type outside this list is rejected.
 const ALLOWED_CONTENT_TYPES: &[&str] = &["application/pdf", "application/octet-stream"];

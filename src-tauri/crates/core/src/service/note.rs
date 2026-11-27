@@ -228,7 +228,6 @@ pub struct DeletedNote {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::op::Job;
 
     use crate::storage::query::DbCommand;
     use crate::test_support::db;
@@ -375,14 +374,12 @@ mod tests {
         let id = create(&conn, &note).unwrap().note_id;
         let mut update = |note_id| {
             let (title, content) = (None, None);
-            match NoteUpdate::run(NoteUpdate {
+            let update = NoteUpdate::run(NoteUpdate {
                 note_id,
                 title,
                 content,
-            }) {
-                Job::Db(run) => run(&mut conn).unwrap_err(),
-                _ => unreachable!(),
-            }
+            });
+            update.on(&mut conn).unwrap_err()
         };
         assert!(matches!(update(id), CoreError::Validation(_)));
         assert!(matches!(update(999), CoreError::NotFound(_)));

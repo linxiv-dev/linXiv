@@ -155,7 +155,7 @@ struct TouchedRoot {
 }
 
 /// What happens to one loser version, decided by [`merge_plan`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum VersionAction {
     /// Winner has no row with this VERSION: the loser PAPER row is re-keyed to
     /// the winner (same VERSION), and its PDF file (if any) renamed with it.
@@ -179,7 +179,7 @@ pub enum VersionAction {
 
 /// Read-only merge plan: identities plus the per-version classification the
 /// service turns into filesystem renames.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MergePlan {
     pub winner_fk: i64,
     pub winner_id: String,
@@ -497,6 +497,7 @@ pub fn merge_paper_roots(
 mod tests {
     use super::*;
     use crate::storage::{db::open_in_memory, init_db};
+    use crate::test_support::{rows, value};
     use rusqlite::params;
 
     fn db() -> Connection {
@@ -888,15 +889,10 @@ mod tests {
         assert_eq!(stats.versions_collapsed, 1);
 
         // Winner owns v1 (its own) and v2 (transplanted), all under its id.
-        let versions: Vec<(String, i64, String)> = {
-            let mut stmt = conn
-                .prepare("SELECT SOURCE_ID, VERSION, TITLE FROM PAPER ORDER BY VERSION")
-                .unwrap();
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .unwrap();
-            rows.collect::<rusqlite::Result<_>>().unwrap()
-        };
+        let versions: Vec<(String, i64, String)> = rows(
+            &conn,
+            "SELECT SOURCE_ID, VERSION, TITLE FROM PAPER ORDER BY VERSION",
+        );
         assert_eq!(
             versions,
             vec![
@@ -1054,13 +1050,10 @@ mod tests {
         .unwrap();
         let plan = merge_plan(&conn, w, l, |_| true).unwrap();
         merge_paper_roots(&mut conn, &plan, &[]).unwrap();
-        let saved: String = conn
-            .query_row(
-                "SELECT SAVED_IDS_JSON FROM SEARCH_STATE WHERE ID = 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let saved: String = value(
+            &conn,
+            "SELECT SAVED_IDS_JSON FROM SEARCH_STATE WHERE ID = 1",
+        );
         // loser rewritten to winner, then deduped against the existing entry.
         assert_eq!(saved, r#"["arxiv:W",7,"arxiv:other"]"#);
     }
@@ -1341,11 +1334,7 @@ mod tests {
             0
         );
         // FK integrity of everything that remains.
-        let violations: i64 = conn
-            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let violations: i64 = value(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check");
         assert_eq!(violations, 0, "foreign_key_check found dangling rows");
     }
 }

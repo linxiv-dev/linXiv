@@ -107,6 +107,7 @@ mod tests {
     use super::super::*;
     use super::DbStatement;
     use crate::storage::{db::open_in_memory, init_db};
+    use crate::test_support::value;
     use rusqlite::{params, Connection};
 
     #[test]
@@ -179,13 +180,10 @@ mod tests {
         // INSERT: a v2 written with text gets its own row — one per version,
         // the older body stays searchable beside it.
         save_paper_metadata(&mut conn, &meta("arxiv:raw", 2), None).unwrap();
-        let v2: i64 = conn
-            .query_row(
-                "SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = 'arxiv:raw' AND VERSION = 2",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let v2: i64 = value(
+            &conn,
+            "SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = 'arxiv:raw' AND VERSION = 2",
+        );
         conn.execute("DELETE FROM PAPER_META WHERE PAPER_ID = ?", [v2])
             .unwrap();
         conn.execute(

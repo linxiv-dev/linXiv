@@ -308,7 +308,7 @@ pub fn link_imported(conn: &Connection, project_fk: i64, source_ids: &[String]) 
 }
 
 /// The projects a paper was removed from.
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct RemovedFromProjects {
     pub ok: bool,
     pub removed_from_projects: Vec<i64>,

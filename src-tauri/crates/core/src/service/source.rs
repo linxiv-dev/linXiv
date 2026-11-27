@@ -36,7 +36,7 @@ use crate::{config, sources};
 pub struct SourceList {}
 
 /// [`SourceFetch`] reply.
-#[derive(Debug, Clone, Serialize, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct FetchedPaper {
     pub paper: SearchResultOut,
     pub saved: bool,
@@ -49,7 +49,7 @@ pub struct FetchedPaper {
 }
 
 /// [`PaperMetadata`] without the `source_id` that [`FetchedPaper`] has its own of.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct OldFetchKeys {
     pub version: i64,
     pub title: String,
@@ -238,11 +238,7 @@ pub async fn save(host: Host, p: DoiSave) -> Result<DoiSaveResponse> {
     let pdf_saved = match p.pdf_url.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(url) => {
-            let fetched = async {
-                let max = config::UserSettings::load()?.pdf_save_limit_bytes();
-                files::download_pdf(&host.pdf_dir, &sid, ver, url, max).await
-            }
-            .await;
+            let fetched = files::download_pdf(&host.pdf_dir, &sid, ver, url).await;
             Some(
                 host.db
                     .with(|c| files::keep_fetched_pdf(c, &sid, ver, fetched)),

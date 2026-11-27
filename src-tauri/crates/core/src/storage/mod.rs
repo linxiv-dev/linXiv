@@ -134,6 +134,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::value;
 
     fn last_event(conn: &Connection) -> (Option<String>, String, String, Option<String>) {
         conn.query_row(
@@ -213,13 +214,10 @@ mod tests {
         assert!(report.starts_with(legacy_dir.join("backups")));
         // The copy is a pre-migration snapshot: still at 0.1.2, no new tables.
         let copy = rusqlite::Connection::open(&report).unwrap();
-        let v: String = copy
-            .query_row(
-                "SELECT VERSION FROM DB_VERSION ORDER BY VERSION_FK DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let v: String = value(
+            &copy,
+            "SELECT VERSION FROM DB_VERSION ORDER BY VERSION_FK DESC LIMIT 1",
+        );
         assert_eq!(v, "0.1.2");
         // Success stamped DB_VERSION, so the next launch is a quiet no-op.
         assert_eq!(

@@ -21,14 +21,14 @@ use crate::service::paper::{
     FullTextReceipt, GivenId, PaperRef, PaperSort, PaperVersionMeta, PaperVersionsResponse,
     RepairFields,
 };
-use crate::service::paper_merge::{self};
+use crate::service::paper_merge;
 use crate::service::pdf_ops::{check_version, version_rule};
 use crate::service::project::{self, RemovedFromProjects};
 use crate::storage::queries::search::{like_pattern, match_expr};
 use crate::storage::query::{DbCommand, DbStatement};
 
 /// A paper on the wire: its source id (a bare id resolves) or, all digits, its source_fk.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(from = "RawKey")]
 #[schemars(with = "String")]
 pub struct PaperKey(pub String);
@@ -63,9 +63,8 @@ impl PaperKey {
         if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
             return paper::resolve_source_fk(conn, raw);
         }
-        let fk = raw.parse::<i64>().ok();
-        match fk {
-            Some(fk)
+        match raw.parse::<i64>() {
+            Ok(fk)
                 if paper::RootByFk { source_fk: fk }
                     .scalar::<String>(conn)?
                     .is_some() =>
@@ -129,7 +128,7 @@ pub struct PaperList {
 }
 
 /// [`PaperList`] sort direction.
-#[derive(Clone, Copy, Debug, clap::ValueEnum, Deserialize, JsonSchema, TS)]
+#[derive(Clone, Copy, clap::ValueEnum, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum SortDir {
     Asc,
@@ -529,7 +528,7 @@ fn index_limit() -> usize {
 }
 
 /// [`PaperIndexSources`] reply.
-#[derive(Debug, Default, Serialize, JsonSchema, TS)]
+#[derive(Default, Serialize, JsonSchema, TS)]
 pub struct IndexSourcesReport {
     pub pending: usize,
     pub attempted: usize,
@@ -541,7 +540,7 @@ pub struct IndexSourcesReport {
 }
 
 /// One paper [`PaperIndexSources`] couldn't ingest.
-#[derive(Debug, Serialize, JsonSchema, TS)]
+#[derive(Serialize, JsonSchema, TS)]
 pub struct IndexFailure {
     pub source_id: String,
     pub error: String,
@@ -580,7 +579,7 @@ pub async fn index_sources(host: Host, p: PaperIndexSources) -> Result<IndexSour
             }
             Ok(_) => report.skipped += 1,
             Err(e) => report.failed.push(IndexFailure {
-                source_id: found.source_id.clone(),
+                source_id: found.source_id,
                 error: e.to_string(),
             }),
         }
@@ -726,13 +725,12 @@ fn diff_hunks(from: &str, to: &str) -> Result<Vec<DiffHunk>> {
 mod tests {
     use super::*;
     use crate::models::PaperMetadata;
-    use crate::op::Job;
     use crate::storage;
+    use serde_json::json;
 
     #[test]
     fn remove_from_all_projects_replies_with_the_envelope() {
-        let mut conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let mut conn = crate::test_support::db();
         conn.execute_batch(
             "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID, STATUS) VALUES (10, 'arxiv:1', 'active');
              INSERT INTO PROJECT (PROJECT_FK, NAME, STATUS, CREATED_AT, UPDATED_AT) VALUES
@@ -743,10 +741,8 @@ mod tests {
         .unwrap();
         let mut remove = |paper: &str| {
             let paper = PaperKey(paper.into());
-            match PaperRemoveFromAllProjects::run(PaperRemoveFromAllProjects { paper }) {
-                Job::Db(run) => run(&mut conn).map(|v| v.to_string()),
-                _ => unreachable!(),
-            }
+            let job = PaperRemoveFromAllProjects::run(PaperRemoveFromAllProjects { paper });
+            job.on(&mut conn).map(|v| v.to_string())
         };
         let removed = r#"{"ok":true,"removed_from_projects":[2,1]}"#;
         assert_eq!(remove("arxiv:1").unwrap(), removed);
@@ -757,12 +753,11 @@ mod tests {
 
     #[tokio::test]
     async fn index_sources_never_touches_the_network() {
-        let conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = crate::test_support::db();
         let dir = std::env::temp_dir();
         let host = Host::new(Db::held(conn), dir.clone(), dir);
         // An arXiv paper with no /pdf/ URL has no tarball to fetch, so it is off the work list.
-        let meta: PaperMetadata = serde_json::from_value(serde_json::json!({
+        let meta: PaperMetadata = serde_json::from_value(json!({
             "source_id": "arxiv:nopdf", "version": 1, "title": "T", "authors": ["Alice"],
             "published": "2024-01-01", "summary": "s", "category": "cs.LG",
             "url": "http://arxiv.org/abs/2v1", "source": "arxiv",
@@ -783,20 +778,19 @@ mod tests {
 
     #[test]
     fn deleting_a_trashed_paper_names_the_id_as_given() {
-        let mut conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        let meta: PaperMetadata = serde_json::from_value(serde_json::json!({
+        let mut conn = crate::test_support::db();
+        let meta: PaperMetadata = serde_json::from_value(json!({
             "source_id": "arxiv:2204.12985", "version": 1, "title": "T", "authors": ["A"],
             "published": "2024-01-01", "summary": "s", "category": "cs.LG",
             "url": "http://arxiv.org/abs/2204.12985v1", "source": "arxiv",
         }))
         .unwrap();
         paper::save_paper_metadata(&mut conn, &meta, None).unwrap();
-        let mut delete = |id: &str| match PaperDelete::run(PaperDelete {
-            source_id: id.into(),
-        }) {
-            crate::op::Job::Db(run) => run(&mut conn),
-            _ => unreachable!(),
+        let mut delete = |id: &str| {
+            PaperDelete::run(PaperDelete {
+                source_id: id.into(),
+            })
+            .on(&mut conn)
         };
         assert_eq!(delete("2204.12985").unwrap()["deleted"], "arxiv:2204.12985");
         let err = delete("2204.12985").unwrap_err();
@@ -806,35 +800,21 @@ mod tests {
         );
         // Trashed, then unknown: versions names the id as given too.
         for id in ["2204.12985", "9999.99999"] {
-            let crate::op::Job::Db(run) = PaperVersions::run(PaperVersions {
-                source_id: GivenId(id.into()),
-            }) else {
-                unreachable!()
-            };
-            let err = run(&mut conn).unwrap_err();
+            let source_id = GivenId(id.into());
+            let err = PaperVersions::run(PaperVersions { source_id }).on(&mut conn);
+            let err = err.unwrap_err();
             assert_eq!(
                 err.to_string(),
                 CoreError::PaperNotFound(id.into()).to_string()
             );
         }
     }
-}
 
-#[cfg(test)]
-mod wire_tests {
-    use crate::models::PaperMetadata;
-    use crate::service::paper;
-    use crate::service::paper_ops::PaperList;
-    use crate::storage::{self, query::DbCommand};
-    use serde_json::json;
-
-    /// `paper list` emits `PaperDetails` — pin the exact wire keys so a raw-row
-    /// regression (JSON-string lists, 0/1 ints, created_at/updated_at extras,
-    /// leaked full_text) can't come back.
+    /// `paper list` pins its exact wire keys against a raw-row regression
+    /// (JSON-string lists, 0/1 ints, created_at/updated_at, leaked full_text).
     #[test]
     fn list_emits_paper_details_wire_shape() {
-        let mut conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let mut conn = crate::test_support::db();
         let meta: PaperMetadata = serde_json::from_value(json!({
             "source_id": "arxiv:1234.5678",
             "version": 1,
@@ -888,8 +868,7 @@ mod wire_tests {
         assert_eq!(row["downloaded_source"], json!(true));
     }
 
-    /// Seed a temp-dir library with a
-    /// full-text paper and assert the hit comes back.
+    /// Seed a temp-dir library with a full-text paper; the hit comes back.
     #[test]
     fn local_search_finds_a_full_text_hit() {
         let dir =

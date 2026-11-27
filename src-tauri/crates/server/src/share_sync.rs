@@ -43,19 +43,15 @@ pub enum SyncDirection {
     LocalToShared,
 }
 
-/// The opt-in gate for the "reading …" indicator. The server enforces it, not
-/// the toggle in the UI: a member who opted out while p2p was down would
-/// otherwise stay published, because the POST that clears it can fail and
-/// nothing retries. Unreadable settings publish nothing.
+/// The server-side opt-in gate for the "reading …" indicator; the UI's clearing
+/// POST can fail while p2p is down. Unreadable settings publish nothing.
 pub fn reading_opt_in() -> bool {
     let off = "share sync: settings unreadable, presence reading off";
     crate::setting_on("share_presence_reading", off)
 }
 
-/// What a liveness heartbeat does to `reading`: `Some(None)` clears it, `None`
-/// keeps whatever the UI last set. Clear when the member has opted out, and
-/// once per share per process — an unclean exit never runs the UI's cleanup, so
-/// without this a killed app leaves "reading X" pinned for as long as it runs.
+/// `Some(None)` clears `reading`, `None` keeps it. Clears on opt-out and once per
+/// share per process, so a killed app's stale "reading X" does not stay pinned.
 fn heartbeat_reading(share_id: &str) -> Option<Option<String>> {
     (presence_passes(|s| !s.contains(share_id)) || !reading_opt_in()).then_some(None)
 }
@@ -70,9 +66,8 @@ pub fn presence_passes<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
         .get_or_insert_with(HashSet::new))
 }
 
-/// One liveness heartbeat, shared by both e2ee legs. Commits the boot clear only
-/// on `Ok`; callers hold `lock_writes` so the clear/keep decision cannot go
-/// stale against a concurrent `set_reading`.
+/// One liveness heartbeat for both e2ee legs; commits the boot clear only on `Ok`.
+/// Callers hold `lock_writes` so a concurrent `set_reading` cannot race it.
 async fn presence_heartbeat(node: &ShareNode, share_id: &str) {
     match node
         .touch_presence(share_id, heartbeat_reading(share_id))
@@ -155,10 +150,8 @@ fn local_pdf(host: &Host, p: &linxiv_share::SharedPaper) -> Option<PathBuf> {
     linxiv_core::service::files::pdf_path(&host.pdf_dir, &p.source_id, p.version, custom.as_deref())
 }
 
-/// Fill `pdf_blob` tickets before an e2ee publish: tickets already in the
-/// published doc carry forward by source_id; a paper with a local PDF but no
-/// ticket gets one stored. `rekey` skips the carry-forward and re-encrypts
-/// every blob under the new epoch. Blob failures are logged and skipped.
+/// Fill `pdf_blob` tickets before an e2ee publish, carrying prior ones forward;
+/// `rekey` re-encrypts every blob instead. Blob failures are logged and skipped.
 pub(crate) async fn populate_pdf_blobs(
     host: &Host,
     node: &ShareNode,
@@ -192,27 +185,25 @@ pub(crate) async fn populate_pdf_blobs(
         let Some(path) = local_pdf(host, p) else {
             // Rekey with no local PDF: re-encrypt from the prior blob under the
             // new epoch; on failure keep the old ticket.
-            if rekey {
-                if let Some(old) = prior_ticket {
-                    // Read falls back to a network fetch when the blob store lost the blob.
-                    let reencrypt = async {
-                        let bytes = node.read_pdf_blob(&sp.share_id, &old, u64::MAX).await?;
-                        node.store_pdf_blob(&sp.share_id, &bytes).await
-                    };
-                    let reencrypted = timed(
-                        E2EE_NET_TIMEOUT,
-                        reencrypt,
-                        "transport error: rekey blob read",
-                    );
-                    match reencrypted.await {
-                        Ok(ticket) => p.pdf_blob = Some(ticket),
-                        Err(e) => {
-                            eprintln!(
-                                "share {}: rekey blob for {}: {e}; keeping old-epoch ticket",
-                                sp.share_id, p.source_id
-                            );
-                            p.pdf_blob = Some(old);
-                        }
+            if let (true, Some(old)) = (rekey, prior_ticket) {
+                // Read falls back to a network fetch when the blob store lost the blob.
+                let reencrypt = async {
+                    let bytes = node.read_pdf_blob(&sp.share_id, &old, u64::MAX).await?;
+                    node.store_pdf_blob(&sp.share_id, &bytes).await
+                };
+                let reencrypted = timed(
+                    E2EE_NET_TIMEOUT,
+                    reencrypt,
+                    "transport error: rekey blob read",
+                );
+                match reencrypted.await {
+                    Ok(ticket) => p.pdf_blob = Some(ticket),
+                    Err(e) => {
+                        eprintln!(
+                            "share {}: rekey blob for {}: {e}; keeping old-epoch ticket",
+                            sp.share_id, p.source_id
+                        );
+                        p.pdf_blob = Some(old);
                     }
                 }
             }
@@ -253,9 +244,8 @@ fn baseline(mirror_dir: &Path, share_id: &str) -> Option<SharedProject> {
     applied.or_else(|_| load(mirror_dir, share_id)).ok()
 }
 
-/// Advance the deletion-propagation baseline to the just-applied mirror state.
-/// Only called after a successful import (+ removal) pass; best-effort — a
-/// failed copy just re-propagates from the older baseline next pass.
+/// Advance the deletion baseline to the just-applied mirror state. Best-effort:
+/// a failed copy re-propagates from the older baseline next pass.
 fn advance_applied(mirror_dir: &Path, share_id: &str) {
     let dst_dir = applied_dir(mirror_dir);
     if let Err(e) = std::fs::create_dir_all(&dst_dir).and_then(|()| {
@@ -327,28 +317,20 @@ pub enum SyncReason {
     RevokedOrAwaitingKey,
 }
 
-/// `B` on the wire, the receipt's kind: a JSON bool, typed as its value.
-#[derive(Debug, Default)]
+// `B` on the wire, the receipt's kind: a JSON bool typed as its value. Not a doc
+// comment: schemars would publish it.
+#[derive(Debug, Default, Clone, Serialize, schemars::JsonSchema)]
+#[serde(into = "bool")]
+#[schemars(inline)]
 pub struct Is<const B: bool>;
 
-impl<const B: bool> Serialize for Is<B> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bool(B)
+impl<const B: bool> From<Is<B>> for bool {
+    fn from(_: Is<B>) -> bool {
+        B
     }
 }
 
-impl<const B: bool> schemars::JsonSchema for Is<B> {
-    fn inline_schema() -> bool {
-        true
-    }
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        bool::schema_name()
-    }
-    fn json_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        bool::json_schema(g)
-    }
-}
-
+// By hand: ts-rs types a field by name, and its derive drops const generics.
 impl<const B: bool> ts_rs::TS for Is<B> {
     type WithoutGenerics = Self;
     type OptionInnerType = Self;
@@ -361,7 +343,7 @@ impl<const B: bool> ts_rs::TS for Is<B> {
 }
 
 /// What a sync pass did.
-#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS, derive_more::From)]
 #[serde(untagged)]
 pub enum SyncReceipt {
     Skipped(SyncSkipped),
@@ -370,7 +352,7 @@ pub enum SyncReceipt {
 
 /// Pass skipped, `reason` says why.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS, derive_more::Constructor)]
 #[ts(optional_fields)]
 pub struct SyncSkipped {
     synced: Is<false>,
@@ -401,15 +383,6 @@ pub struct SyncedReceipt {
     undecryptable: Option<usize>,
 }
 
-/// `{ synced: false, reason [, role] }` skip envelope.
-fn skipped(reason: SyncReason, role: Option<SyncRole>) -> Result<SyncReceipt, CoreError> {
-    Ok(SyncReceipt::Skipped(SyncSkipped {
-        synced: Is,
-        reason,
-        role,
-    }))
-}
-
 /// Bare synced receipt; the e2ee legs fill their extras via struct update.
 fn synced(role: SyncRole) -> SyncedReceipt {
     SyncedReceipt {
@@ -438,7 +411,7 @@ pub async fn sync_share(
     let dir = share.share_dir().to_path_buf();
     let settings = load_settings(&dir, share_id);
     if settings.paused {
-        return skipped(SyncReason::Paused, None);
+        return Ok(SyncSkipped::new(Is, SyncReason::Paused, None).into());
     }
     let _guard = share.lock_writes(share_id).await;
 
@@ -456,14 +429,14 @@ pub async fn sync_share(
         false => (SyncDirection::LocalToShared, SyncRole::Reader),
     };
     if docs.iter().any(|p| p.is_file()) && settings.direction == blocked {
-        return skipped(SyncReason::Direction, Some(role));
+        return Ok(SyncSkipped::new(Is, SyncReason::Direction, Some(role)).into());
     }
     macro_rules! live_or_skip {
         () => {
             match host.db.with(|c| LiveSharing { share_id }.scalar(c))? {
                 Some(fk) => fk,
                 // Doc + settings stay on disk; only explicit unpublish deletes them.
-                None => return skipped(SyncReason::ProjectGone, None),
+                None => return Ok(SyncSkipped::new(Is, SyncReason::ProjectGone, None).into()),
             }
         };
     }
@@ -473,7 +446,7 @@ pub async fn sync_share(
                 Some(node) => node,
                 None => {
                     eprintln!("share sync {share_id}: p2p offline");
-                    return skipped(SyncReason::P2pOffline, None);
+                    return Ok(SyncSkipped::new(Is, SyncReason::P2pOffline, None).into());
                 }
             }
         };
@@ -497,11 +470,11 @@ pub async fn sync_share(
         // import into the linked project.
         let Ok(raw) = std::fs::read_to_string(ticket_path(&dir, share_id)) else {
             eprintln!("share sync {share_id}: no ticket file");
-            return skipped(SyncReason::NoTicket, None);
+            return Ok(SyncSkipped::new(Is, SyncReason::NoTicket, None).into());
         };
         let Ok(ticket) = raw.trim().parse::<ShareTicket>() else {
             eprintln!("share sync {share_id}: bad ticket");
-            return skipped(SyncReason::BadTicket, None);
+            return Ok(SyncSkipped::new(Is, SyncReason::BadTicket, None).into());
         };
         let node = node_or_skip!();
         // Deletion-propagation baseline: the last mirror state actually APPLIED
@@ -592,9 +565,7 @@ pub async fn sync_share(
         match load_opt(&e2ee_received_dir(&dir), share_id)? {
             Some(sp) => {
                 if let Some(fk) = linked {
-                    host.db
-                        .with(|c| import_shared_project(c, &sp))
-                        .map(|_| ())?;
+                    host.db.with(|c| import_shared_project(c, &sp))?;
                     // Deletions propagate only from a CLEAN sync: undecryptable
                     // commits (no_key/failed) can hydrate the mirror incomplete,
                     // and prior − partial would delete content the host kept.
@@ -789,9 +760,8 @@ mod tests {
         Ok(serde_json::to_value(receipt)?)
     }
 
-    /// The stale-`reading` clear fires once per share, not every pass — but only
-    /// a LANDED write claims it (a failed one must keep owing the clear), and
-    /// leaving a share puts the debt back for the rejoin.
+    /// The stale-`reading` clear is claimed once per share, only by a landed
+    /// write; leaving a share owes it again.
     #[test]
     fn presence_pass_is_claimed_once_per_share() {
         assert!(presence_passes(|s| !s.contains("share-a")));
@@ -813,11 +783,15 @@ mod tests {
 
     const SID: &str = "test_share_id";
 
+    fn setup() -> (TempDir, Host, ShareState) {
+        let tmp = TempDir::new().unwrap();
+        let share = ShareState::new(tmp.path());
+        (tmp, state(), share)
+    }
+
     #[tokio::test]
     async fn paused_share_reports_paused() {
-        let tmp = TempDir::new().unwrap();
-        let state = state();
-        let share = ShareState::new(tmp.path());
+        let (tmp, state, share) = setup();
         let settings = ShareSettings {
             paused: true,
             ..Default::default()
@@ -830,9 +804,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_gone_keeps_doc_and_settings_files() {
-        let tmp = TempDir::new().unwrap();
-        let state = state();
-        let share = ShareState::new(tmp.path());
+        let (tmp, state, share) = setup();
         let doc = doc_path(tmp.path(), SID);
         fs::write(&doc, "dummy").unwrap();
         save_settings(tmp.path(), SID, &ShareSettings::default()).unwrap();
@@ -845,9 +817,7 @@ mod tests {
 
     #[tokio::test]
     async fn hoster_shared_to_local_reports_direction() {
-        let tmp = TempDir::new().unwrap();
-        let state = state();
-        let share = ShareState::new(tmp.path());
+        let (tmp, state, share) = setup();
         fs::write(doc_path(tmp.path(), SID), "dummy").unwrap();
         let settings = ShareSettings {
             paused: false,
@@ -864,9 +834,7 @@ mod tests {
 
     #[tokio::test]
     async fn reader_missing_ticket_reports_no_ticket() {
-        let tmp = TempDir::new().unwrap();
-        let state = state();
-        let share = ShareState::new(tmp.path());
+        let (tmp, state, share) = setup();
         let doc = doc_path(&received_dir(tmp.path()), SID);
         fs::create_dir_all(doc.parent().unwrap()).unwrap();
         fs::write(&doc, "dummy").unwrap();
@@ -976,6 +944,19 @@ mod tests {
     }
 
     #[test]
+    fn synced_is_an_inline_bool_in_the_schema() {
+        use schemars::{generate::SchemaSettings, JsonSchema};
+        fn synced<T: JsonSchema>() -> serde_json::Value {
+            let mut g = SchemaSettings::draft2020_12()
+                .for_serialize()
+                .into_generator();
+            g.root_schema_for::<T>().to_value()["properties"]["synced"].clone()
+        }
+        assert_eq!(synced::<SyncSkipped>(), json!({ "type": "boolean" }));
+        assert_eq!(synced::<SyncedReceipt>(), json!({ "type": "boolean" }));
+    }
+
+    #[test]
     fn settings_default_unpaused_two_way() {
         let tmp = TempDir::new().unwrap();
         let settings = load_settings(tmp.path(), "nonexistent");
@@ -1028,9 +1009,7 @@ mod tests {
 
     #[tokio::test]
     async fn paused_e2ee_share_reports_paused() {
-        let tmp = TempDir::new().unwrap();
-        let state = state();
-        let share = ShareState::new(tmp.path());
+        let (tmp, state, share) = setup();
         let doc = doc_path(&e2ee_received_dir(tmp.path()), E2EE_SID);
         fs::create_dir_all(doc.parent().unwrap()).unwrap();
         fs::write(&doc, "dummy").unwrap();
@@ -1046,9 +1025,7 @@ mod tests {
 
     #[tokio::test]
     async fn e2ee_project_gone_keeps_doc_and_settings_files() {
-        let tmp = TempDir::new().unwrap();
-        let state = state();
-        let share = ShareState::new(tmp.path());
+        let (tmp, state, share) = setup();
         let doc = doc_path(&e2ee_dir(tmp.path()), E2EE_SID);
         fs::create_dir_all(doc.parent().unwrap()).unwrap();
         fs::write(&doc, "dummy").unwrap();

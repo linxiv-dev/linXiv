@@ -198,7 +198,7 @@ pub struct MemberMeta {
 /// e2ee doc. Written by the member itself: `last_seen` on every sync pass,
 /// `reading` only when the member opted in. Viewer-role writes are served
 /// from a scratch core by the host and never land (write-enforcement §2.4).
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, Serialize, serde::Deserialize)]
+#[derive(Reconcile, Hydrate, Serialize, serde::Deserialize)]
 pub struct PresenceMeta {
     /// Keyhive member id, lowercase hex; CRDT list key.
     #[key]
@@ -212,7 +212,7 @@ pub struct PresenceMeta {
 
 /// Lightweight listing view — counts only, never a hydrated subgraph.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Default, Clone, PartialEq, Serialize, JsonSchema, TS)]
+#[derive(Debug, Default, Serialize, JsonSchema, TS)]
 #[ts(optional_fields)]
 pub struct SharedSummary {
     pub share_id: String,

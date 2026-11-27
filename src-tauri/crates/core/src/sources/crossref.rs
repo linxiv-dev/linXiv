@@ -49,30 +49,10 @@ async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
 }
 
 const SORTS: &[Sort] = &[
-    Sort {
-        value: "relevance",
-        label: "Relevance",
-        by: "score",
-        order: "desc",
-    },
-    Sort {
-        value: "newest",
-        label: "Newest",
-        by: "published",
-        order: "desc",
-    },
-    Sort {
-        value: "oldest",
-        label: "Oldest",
-        by: "published",
-        order: "asc",
-    },
-    Sort {
-        value: "citations",
-        label: "Most cited",
-        by: "is-referenced-by-count",
-        order: "desc",
-    },
+    Sort::new(["relevance", "Relevance", "score", "desc"]),
+    Sort::new(["newest", "Newest", "published", "desc"]),
+    Sort::new(["oldest", "Oldest", "published", "asc"]),
+    Sort::new(["citations", "Most cited", "is-referenced-by-count", "desc"]),
 ];
 
 #[derive(GET)]
@@ -282,34 +262,19 @@ mod tests {
     }
 
     #[test]
-    fn author_only_family_and_skips_nameless() {
-        let msg = serde_json::json!({
-            "title": ["t"],
-            "author": [{"family": "Einstein"}, {}, {"given": "Al", "family": "B"}],
-        });
-        let m = parse_work(&msg, "10.1/x");
-        assert_eq!(m.authors, vec!["Einstein".to_string(), "Al B".to_string()]);
-    }
-
-    #[test]
-    fn author_orcid_harvested_normalized_and_aligned_with_authors() {
+    fn author_names_skip_nameless_and_orcids_stay_aligned() {
         let msg = serde_json::json!({
             "title": ["t"],
             "author": [
-                {"given": "Jane", "family": "Doe", "ORCID": "http://orcid.org/0000-0002-1825-0097"},
-                {"given": "No", "family": "Orcid"},
+                {"family": "Einstein"},
                 {},
+                {"given": "Jane", "family": "Doe", "ORCID": "http://orcid.org/0000-0002-1825-0097"},
             ],
         });
         let m = parse_work(&msg, "10.1/x");
-        assert_eq!(
-            m.authors,
-            vec!["Jane Doe".to_string(), "No Orcid".to_string()]
-        );
-        assert_eq!(
-            m.author_orcids,
-            Some(vec![Some("0000-0002-1825-0097".to_string()), None])
-        );
+        assert_eq!(m.authors, ["Einstein", "Jane Doe"]);
+        let orcid = Some("0000-0002-1825-0097".to_string());
+        assert_eq!(m.author_orcids, Some(vec![None, orcid]));
     }
 
     #[test]
@@ -319,40 +284,27 @@ mod tests {
     }
 
     #[test]
-    fn date_parts_year_only_and_year_month_default_to_1() {
-        let yo = serde_json::json!({"title":["t"],"published":{"date-parts":[[2020]]}});
-        assert_eq!(
-            parse_work(&yo, "d").published,
-            NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()
-        );
-        let ym = serde_json::json!({"title":["t"],"published":{"date-parts":[[2020,7]]}});
-        assert_eq!(
-            parse_work(&ym, "d").published,
-            NaiveDate::from_ymd_opt(2020, 7, 1).unwrap()
-        );
-    }
-
-    #[test]
-    fn malformed_and_missing_date_fall_back_to_today() {
+    fn date_parts_default_to_1_and_bad_or_missing_dates_to_today() {
         let today = chrono::Utc::now().date_naive();
-        let bad = serde_json::json!({"title":["t"],"published":{"date-parts":[["bad"]]}});
-        assert_eq!(parse_work(&bad, "d").published, today);
-        let missing = serde_json::json!({"title":["t"]});
-        assert_eq!(parse_work(&missing, "d").published, today);
+        let ym = |y, m| NaiveDate::from_ymd_opt(y, m, 1).unwrap();
+        for (published, want) in [
+            (serde_json::json!({"date-parts": [[2020]]}), ym(2020, 1)),
+            (serde_json::json!({"date-parts": [[2020, 7]]}), ym(2020, 7)),
+            (serde_json::json!({"date-parts": [["bad"]]}), today),
+            (serde_json::Value::Null, today),
+        ] {
+            let msg = serde_json::json!({"title": ["t"], "published": published});
+            assert_eq!(parse_work(&msg, "d").published, want, "{published}");
+        }
     }
 
     #[test]
-    fn none_abstract_and_empty_container_title() {
-        let msg = serde_json::json!({"title":["t"],"abstract":null,"container-title":[]});
-        let m = parse_work(&msg, "10.1/x");
+    fn null_fields_are_empty_and_url_falls_back_to_doi() {
+        let msg =
+            serde_json::json!({"title":["t"],"abstract":null,"container-title":[],"URL":null});
+        let m = parse_work(&msg, "10.5678/abc");
         assert_eq!(m.summary, "");
         assert_eq!(m.category, None);
-    }
-
-    #[test]
-    fn url_falls_back_to_doi_when_absent() {
-        let msg = serde_json::json!({"title":["t"],"URL":null});
-        let m = parse_work(&msg, "10.5678/abc");
         assert_eq!(m.url, Some("https://doi.org/10.5678/abc".into()));
     }
 
@@ -406,7 +358,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let sort = Sort::find(SORTS, value).unwrap();
-            search_by_title_checked(at(&server, ""), "attention".into(), 5, sort)
+            search_by_title_checked(http::mock(&server.uri(), ""), "attention".into(), 5, sort)
                 .await
                 .unwrap();
         }
@@ -416,28 +368,29 @@ mod tests {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn at(server: &MockServer, mailto: &str) -> Ctx {
-        http::mock(&server.uri());
-        Ctx {
-            data_dir: std::env::temp_dir(),
-            mailto: Some(mailto.into()),
-        }
-    }
-
     #[tokio::test]
-    async fn checked_200_parses_ok_some() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/works/10.1000/xyz"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(WORK_BODY))
-            .mount(&server)
-            .await;
-
-        let m = fetch_by_doi_checked(at(&server, ""), "10.1000/xyz".into())
-            .await
-            .expect("200 is Ok")
-            .expect("title present is Some");
-        assert_eq!(m.source_id, "doi:10.1000/xyz");
+    async fn checked_only_a_404_is_ok_none() {
+        for (status, body, want) in [
+            (200, WORK_BODY, Some(Some("doi:10.1000/xyz"))),
+            (404, &b""[..], Some(None)),
+            // A malformed 200 body is Err, matching OpenAlex's json-parse-error path.
+            (200, &b"not json"[..], None),
+            (503, &b""[..], None),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/works/10.1000/xyz"))
+                .respond_with(ResponseTemplate::new(status).set_body_bytes(body))
+                .mount(&server)
+                .await;
+            let got =
+                fetch_by_doi_checked(http::mock(&server.uri(), ""), "10.1000/xyz".into()).await;
+            match (got.map(|m| m.map(|m| m.source_id)), want) {
+                (Ok(id), Some(want)) => assert_eq!(id.as_deref(), want),
+                (Err(e), None) => assert!(matches!(e, CoreError::Upstream(_)), "got {e}"),
+                (got, _) => panic!("{status}: got {got:?}"),
+            }
+        }
     }
 
     /// CROSSREF_MAILTO is a user-editable settings field, so this pins both that
@@ -456,56 +409,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        fetch_by_doi_checked(at(&server, "me@x.io\r\nX-Evil: 1"), "10.1000/xyz".into())
-            .await
-            .expect("the mock only matches when the sanitized polite UA is sent")
-            .expect("title present is Some");
-    }
-
-    #[tokio::test]
-    async fn checked_404_is_ok_none_not_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/works/10.1000/missing"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-
-        let m = fetch_by_doi_checked(at(&server, ""), "10.1000/missing".into())
-            .await
-            .expect("404 is Ok, not Err");
-        assert!(m.is_none());
-    }
-
-    #[tokio::test]
-    async fn checked_200_with_garbage_body_is_err_not_silently_none() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/works/10.1000/xyz"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
-            .mount(&server)
-            .await;
-
-        let err = fetch_by_doi_checked(at(&server, ""), "10.1000/xyz".into())
-            .await
-            .expect_err(
-                "malformed 200 body must be Err, matching OpenAlex's json-parse-error path",
-            );
-        assert!(matches!(err, CoreError::Upstream(_)), "got {err}");
-    }
-
-    #[tokio::test]
-    async fn checked_503_is_err_not_silently_none() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/works/10.1000/xyz"))
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&server)
-            .await;
-
-        let err = fetch_by_doi_checked(at(&server, ""), "10.1000/xyz".into())
-            .await
-            .expect_err("503 must be Err, not Ok(None)");
-        assert!(matches!(err, CoreError::Upstream(_)), "got {err}");
+        fetch_by_doi_checked(
+            http::mock(&server.uri(), "me@x.io\r\nX-Evil: 1"),
+            "10.1000/xyz".into(),
+        )
+        .await
+        .expect("the mock only matches when the sanitized polite UA is sent")
+        .expect("title present is Some");
     }
 }

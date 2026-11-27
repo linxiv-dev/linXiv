@@ -289,21 +289,13 @@ pub struct Required {
 impl Source {
     /// `parts` and no optional part; a source's literal names its own over it.
     pub const fn new(parts: Required) -> Self {
-        let Required {
-            name,
-            label,
-            rank,
-            id_prefix,
-            canonical_id,
-            fetch,
-        } = parts;
         Self {
-            name,
-            label,
-            rank,
-            id_prefix,
-            canonical_id,
-            fetch,
+            name: parts.name,
+            label: parts.label,
+            rank: parts.rank,
+            id_prefix: parts.id_prefix,
+            canonical_id: parts.canonical_id,
+            fetch: parts.fetch,
             mailto_key: None,
             search: None,
             versions: None,
@@ -442,7 +434,6 @@ pub struct Ctx {
 }
 
 /// Where each source's [`Ctx`] comes from.
-#[derive(Clone)]
 pub struct Env {
     pub data_dir: PathBuf,
     /// The contact address under a settings key, or empty.
@@ -465,7 +456,7 @@ impl Env {
 }
 
 /// A sort a source offers; `by` and `order` are its API's words for it.
-#[derive(Debug, Clone, Copy, Serialize, JsonSchema, TS)]
+#[derive(Serialize, JsonSchema, TS)]
 pub struct Sort {
     pub value: &'static str,
     pub label: &'static str,
@@ -476,20 +467,29 @@ pub struct Sort {
 }
 
 impl Sort {
+    pub(crate) const fn new([value, label, by, order]: [&'static str; 4]) -> Self {
+        Self {
+            value,
+            label,
+            by,
+            order,
+        }
+    }
+
     pub fn find(sorts: &'static [Sort], value: &str) -> Option<&'static Sort> {
         sorts.iter().find(|s| s.value == value)
     }
 }
 
 /// How a source writes structured queries: `<field prefix><term> <operator> ...`.
-#[derive(Debug, Clone, Copy, Serialize, JsonSchema, TS)]
+#[derive(Serialize, JsonSchema, TS)]
 pub struct QuerySyntax {
     pub fields: &'static [QueryWord],
     pub operators: &'static [QueryWord],
 }
 
 /// A query builder choice and the text it writes into the query.
-#[derive(Debug, Clone, Copy, Serialize, JsonSchema, TS)]
+#[derive(Serialize, JsonSchema, TS)]
 pub struct QueryWord {
     pub value: &'static str,
     pub label: &'static str,
@@ -507,7 +507,7 @@ pub struct FoundId {
     pub id: String,
 }
 
-fn id_kind<S: Serializer>(source: &SourceName, s: S) -> std::result::Result<S::Ok, S::Error> {
+fn id_kind<S: Serializer>(source: &SourceName, s: S) -> Ser<S> {
     s.serialize_str(&source.id_kind())
 }
 

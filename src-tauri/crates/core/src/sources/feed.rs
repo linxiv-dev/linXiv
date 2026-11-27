@@ -65,18 +65,6 @@ fn accented_base(chars: &[char], at: usize, allow_bare: bool) -> Option<(char, u
     base.is_ascii_alphabetic().then_some((base, 1))
 }
 
-/// The single-letter ligature a no-argument LaTeX control word collapses to
-/// (`\o` -> `ø`), or `None` if `cmd` isn't one of the four ligature commands.
-fn compute_ligature(cmd: char) -> Option<char> {
-    match cmd {
-        'o' => Some('ø'),
-        'O' => Some('Ø'),
-        'l' => Some('ł'),
-        'L' => Some('Ł'),
-        _ => None,
-    }
-}
-
 /// Decode common LaTeX accent/ligature macros (`\'e` -> é, `\o` -> ø) that arXiv's
 /// RSS leaks into author names; accents map to combining marks folded via NFC.
 /// Only safe on plain-text fields (author names) — NOT titles/abstracts, which carry
@@ -94,7 +82,14 @@ fn decode_latex_accents(s: &str) -> String {
     while i < chars.len() {
         if chars[i] == '\\' && i + 1 < chars.len() {
             let cmd = chars[i + 1];
-            let ligature = compute_ligature(cmd);
+            // The four single-letter ligatures (`\o` -> `ø`).
+            let ligature = match cmd {
+                'o' => Some('ø'),
+                'O' => Some('Ø'),
+                'l' => Some('ł'),
+                'L' => Some('Ł'),
+                _ => None,
+            };
             // No-argument control word: word-boundary check so `\oint`-style macros
             // aren't mistaken for `\o` + "int"; a boundary space is the terminator
             // and is swallowed too, not printed (`S\o rensen` -> "Sørensen").
@@ -275,7 +270,7 @@ impl Item {
 
 /// Parse RSS 2.0 or Atom bytes into a `Feed`; a malformed entry is dropped
 /// (`arxiv::parse_atom` aborts).
-pub fn parse_feed(xml: &[u8]) -> Result<Feed> {
+pub fn parse_feed(xml: &[u8]) -> Feed {
     let (mut title, mut entries) = (String::new(), Vec::new());
     for node in reply::elements(xml, &["item", "entry", "title"]) {
         match node.ok().and_then(|n| n.read().ok()) {
@@ -291,7 +286,7 @@ pub fn parse_feed(xml: &[u8]) -> Result<Feed> {
             _ => {}
         }
     }
-    Ok(Feed { title, entries })
+    Feed { title, entries }
 }
 
 /// Reject anything but http(s): this endpoint fetches arbitrary user URLs.
@@ -335,7 +330,7 @@ pub async fn fetch_feed(url: &str, data_dir: &Path) -> Result<Feed> {
         .map_err(|_| {
             CoreError::Upstream(format!("feed fetch timed out after {FETCH_TIMEOUT:?}"))
         })??;
-    parse_feed(&body)
+    Ok(parse_feed(&body))
 }
 
 /// GET via the shared redirect-follow helper (guards re-checked per hop; hops to a
@@ -366,7 +361,7 @@ mod tests {
 
     #[test]
     fn parses_arxiv_rss_items() {
-        let feed = parse_feed(ARXIV_RSS.as_bytes()).unwrap();
+        let feed = parse_feed(ARXIV_RSS.as_bytes());
         assert_eq!(feed.title, "cs.LG updates on arXiv.org");
         assert_eq!(feed.entries.len(), 2);
 
@@ -390,14 +385,8 @@ mod tests {
     }
 
     #[test]
-    fn version_none_for_non_arxiv_entries() {
-        let feed = parse_feed(ATOM.as_bytes()).unwrap();
-        assert_eq!(feed.entries[0].version, None);
-    }
-
-    #[test]
     fn parses_atom_entries() {
-        let feed = parse_feed(ATOM.as_bytes()).unwrap();
+        let feed = parse_feed(ATOM.as_bytes());
         assert_eq!(feed.title, "Example Atom Feed");
         assert_eq!(feed.entries.len(), 1);
         let e = &feed.entries[0];
@@ -408,6 +397,7 @@ mod tests {
         assert_eq!(e.published, "2024-02-01T00:00:00Z");
         assert_eq!(e.source_id, None);
         assert_eq!(e.arxiv_id, None);
+        assert_eq!(e.version, None);
     }
 
     #[test]
@@ -450,35 +440,38 @@ mod tests {
     }
 
     #[test]
-    fn decode_latex_accents_covers_common_macros() {
-        assert_eq!(decode_latex_accents("R\\^omulo"), "Rômulo");
-        assert_eq!(decode_latex_accents("M\\\"oller"), "Möller");
-        assert_eq!(decode_latex_accents("Erd\\H{o}s"), "Erdős");
-        assert_eq!(decode_latex_accents("Ren\\'e"), "René");
-        // Space-terminated control word: the terminator space is swallowed, not printed.
-        assert_eq!(decode_latex_accents("S\\o rensen"), "Sørensen");
-        assert_eq!(decode_latex_accents("Fran\\c{c}ois"), "François");
-        // Space-separated bare accent argument (no braces).
-        assert_eq!(decode_latex_accents("Fran\\c cois"), "François");
-        // Braced multi-char content isn't a simple accent -- left alone.
-        assert_eq!(decode_latex_accents("\\'{ab}"), "\\'{ab}");
-        // A non-letter base (braced or bare) isn't a simple accent either.
-        assert_eq!(decode_latex_accents("\\'{1}"), "\\'{1}");
-        assert_eq!(decode_latex_accents("\\'1"), "\\'1");
-        // No backslash -> untouched (and the common case, so it takes the fast path).
-        assert_eq!(decode_latex_accents("Ada Lovelace"), "Ada Lovelace");
-    }
-
-    #[test]
-    fn decode_latex_accents_leaves_real_math_macros_alone() {
-        // Letter-named accent commands (c, v, u, r, H, k) must not eat the first
-        // letter of a longer macro name with no space/braces to disambiguate.
-        assert_eq!(decode_latex_accents("$\\cos x$"), "$\\cos x$");
-        assert_eq!(decode_latex_accents("$\\rho$"), "$\\rho$");
-        assert_eq!(decode_latex_accents("$\\vec{v}$"), "$\\vec{v}$");
-        assert_eq!(decode_latex_accents("$\\kappa$"), "$\\kappa$");
-        assert_eq!(decode_latex_accents("$\\check{x}$"), "$\\check{x}$");
-        assert_eq!(decode_latex_accents("$\\underline{x}$"), "$\\underline{x}$");
+    fn decode_latex_accents_covers_common_macros_and_leaves_the_rest() {
+        for (raw, want) in [
+            ("R\\^omulo", "Rômulo"),
+            ("M\\\"oller", "Möller"),
+            ("Erd\\H{o}s", "Erdős"),
+            ("Ren\\'e", "René"),
+            // Space-terminated control word: the terminator space is swallowed, not printed.
+            ("S\\o rensen", "Sørensen"),
+            ("Fran\\c{c}ois", "François"),
+            // Space-separated bare accent argument (no braces).
+            ("Fran\\c cois", "François"),
+        ] {
+            assert_eq!(decode_latex_accents(raw), want, "{raw}");
+        }
+        for raw in [
+            // Braced multi-char content isn't a simple accent, nor is a non-letter base.
+            "\\'{ab}",
+            "\\'{1}",
+            "\\'1",
+            // No backslash: the common case, so it takes the fast path.
+            "Ada Lovelace",
+            // Letter-named accent commands (c, v, u, r, H, k) must not eat the first
+            // letter of a longer macro name with no space/braces to disambiguate.
+            "$\\cos x$",
+            "$\\rho$",
+            "$\\vec{v}$",
+            "$\\kappa$",
+            "$\\check{x}$",
+            "$\\underline{x}$",
+        ] {
+            assert_eq!(decode_latex_accents(raw), raw);
+        }
     }
 
     #[test]
@@ -524,69 +517,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_rejects_oversized_body() {
-        let big = vec![b'x'; MAX_FEED_BYTES as usize + 1];
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/big"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(big))
-            .mount(&server)
-            .await;
-
-        let err = fetch_feed(&format!("{}/big", server.uri()), &std::env::temp_dir())
-            .await
-            .unwrap_err();
-        assert_eq!(err.http_status(), 502);
-    }
-
-    #[tokio::test]
-    async fn fetch_rejects_redirect_loop() {
+    async fn fetch_rejects_oversized_body_and_redirect_loop() {
         let server = MockServer::start().await;
         let loop_url = format!("{}/loop", server.uri());
-        Mock::given(method("GET"))
-            .and(path("/loop"))
-            .respond_with(ResponseTemplate::new(302).insert_header("location", loop_url.as_str()))
-            .mount(&server)
-            .await;
-
-        let err = fetch_feed(&format!("{}/loop", server.uri()), &std::env::temp_dir())
-            .await
-            .unwrap_err();
-        assert_eq!(err.http_status(), 502);
+        let big = vec![b'x'; MAX_FEED_BYTES as usize + 1];
+        for (at, reply) in [
+            ("/big", ResponseTemplate::new(200).set_body_bytes(big)),
+            (
+                "/loop",
+                ResponseTemplate::new(302).insert_header("location", loop_url.as_str()),
+            ),
+        ] {
+            let mock = Mock::given(method("GET")).and(path(at));
+            mock.respond_with(reply).mount(&server).await;
+            let url = format!("{}{at}", server.uri());
+            let err = fetch_feed(&url, &std::env::temp_dir()).await.unwrap_err();
+            assert_eq!(err.http_status(), 502, "{at}");
+        }
     }
 
     #[test]
-    fn parses_title_with_nested_markup() {
-        const RSS_WITH_MARKUP: &str = include_str!("testdata/feed/rss_with_markup.xml");
-
-        let feed = parse_feed(RSS_WITH_MARKUP.as_bytes()).unwrap();
-        assert_eq!(feed.entries.len(), 1);
+    fn odd_markup_keeps_the_one_entry_whole() {
+        let only = |xml: &[u8]| {
+            let feed = parse_feed(xml);
+            assert_eq!(feed.entries.len(), 1, "{feed:?}");
+            (feed.title, feed.entries.into_iter().next().unwrap())
+        };
         // Nested tags ignored; text before and after them accumulates.
-        assert_eq!(feed.entries[0].title, "Foo Bar Baz");
-    }
-
-    #[test]
-    fn parses_feed_with_invalid_char_ref() {
-        // An invalid numeric char ref must not abort the parse.
-        const RSS_WITH_BAD_REF: &str = include_str!("testdata/feed/rss_with_bad_ref.xml");
-
-        let feed = parse_feed(RSS_WITH_BAD_REF.as_bytes()).unwrap();
-        assert_eq!(feed.entries.len(), 1);
-        // Invalid ref &#0; is dropped; the spaces around it stay.
-        assert_eq!(feed.entries[0].summary, "Before  after");
-    }
-
-    #[test]
-    fn feed_title_not_corrupted_by_preceding_sibling_elements() {
+        let (_, e) = only(include_bytes!("testdata/feed/rss_with_markup.xml"));
+        assert_eq!(e.title, "Foo Bar Baz");
+        // An invalid char ref (&#0;) is dropped, not an abort; the spaces around it stay.
+        let (_, e) = only(include_bytes!("testdata/feed/rss_with_bad_ref.xml"));
+        assert_eq!(e.summary, "Before  after");
         // Real Atom feeds (e.g. GitHub's commits.atom) put <id>/<link> before
         // <title>; their text must not leak into the feed title.
-        const ATOM_WITH_ID_BEFORE_TITLE: &str =
-            include_str!("testdata/feed/atom_with_id_before_title.xml");
-
-        let feed = parse_feed(ATOM_WITH_ID_BEFORE_TITLE.as_bytes()).unwrap();
-        assert_eq!(feed.title, "My Feed");
-        assert_eq!(feed.entries.len(), 1);
-        assert_eq!(feed.entries[0].title, "Entry One");
+        let (title, e) = only(include_bytes!(
+            "testdata/feed/atom_with_id_before_title.xml"
+        ));
+        assert_eq!((title.as_str(), e.title.as_str()), ("My Feed", "Entry One"));
+        // Regression: an explicit <link> wins over an earlier <guid isPermaLink>.
+        let (_, e) = only(include_bytes!("testdata/feed/rss_guid_before_link.xml"));
+        assert_eq!(e.link, "https://example.com/real-link");
     }
 
     #[test]
@@ -595,7 +566,7 @@ mod tests {
         // parser must skip that entry and still return its good siblings.
         const RSS_WITH_BAD_ITEM: &str = include_str!("testdata/feed/rss_with_bad_item.xml");
 
-        let feed = parse_feed(RSS_WITH_BAD_ITEM.as_bytes()).unwrap();
+        let feed = parse_feed(RSS_WITH_BAD_ITEM.as_bytes());
         let titles: Vec<&str> = feed.entries.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, vec!["Good One", "Good Two"]);
         assert_eq!(feed.entries[1].link, "https://example.com/3");
@@ -603,7 +574,7 @@ mod tests {
 
     #[test]
     fn odd_elements_keep_their_entry() {
-        let feed = parse_feed(include_bytes!("testdata/feed/rss_odd_item.xml")).unwrap();
+        let feed = parse_feed(include_bytes!("testdata/feed/rss_odd_item.xml"));
         let [odd, plain] = &feed.entries[..] else {
             panic!("{feed:?}")
         };
@@ -617,17 +588,6 @@ mod tests {
 
         let (open, close) = ("<a>".repeat(100_000), "</a>".repeat(100_000));
         let deep = format!("<item><title>T</title>{open}deep{close}</item>");
-        assert_eq!(parse_feed(deep.as_bytes()).unwrap().entries[0].title, "T");
-    }
-
-    #[test]
-    fn guid_before_link_prefers_explicit_link() {
-        // Regression: when <guid isPermaLink> appears before <link>,
-        // the explicit <link> should take precedence, not the guid.
-        const RSS_GUID_BEFORE_LINK: &str = include_str!("testdata/feed/rss_guid_before_link.xml");
-
-        let feed = parse_feed(RSS_GUID_BEFORE_LINK.as_bytes()).unwrap();
-        assert_eq!(feed.entries.len(), 1);
-        assert_eq!(feed.entries[0].link, "https://example.com/real-link");
+        assert_eq!(parse_feed(deep.as_bytes()).entries[0].title, "T");
     }
 }

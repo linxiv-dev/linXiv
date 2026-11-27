@@ -13,7 +13,7 @@ use crate::storage::query::DbStatement;
 pub const MAX_VERSION_CHECK_BATCH: i64 = 100;
 
 /// One saved paper due for a check: its root + the newest stored version.
-#[derive(Debug, Clone, FromRow)]
+#[derive(FromRow)]
 #[table("PAPER_ROOTS")]
 pub struct Candidate {
     pub source_id: String,
@@ -93,6 +93,7 @@ mod tests {
     use crate::service::version_monitor::VersionAck;
     use crate::service::version_monitor::VersionNew;
     use crate::storage::{self, db};
+    use crate::test_support::{one, value};
     use rusqlite::params;
 
     /// Insert an active root + one PAPER row per version. Returns the SOURCE_FK.
@@ -277,9 +278,7 @@ mod tests {
         }
         .execute(&conn)
         .unwrap();
-        let flag: Option<i64> = conn
-            .query_row("SELECT NEW_VERSION FROM VERSION_CHECK", [], |r| r.get(0))
-            .unwrap();
+        let flag: Option<i64> = value(&conn, "SELECT NEW_VERSION FROM VERSION_CHECK");
         assert_eq!(flag, None);
 
         Check {
@@ -301,20 +300,15 @@ mod tests {
         }
         .execute(&conn)
         .unwrap();
-        let (flag, checked): (Option<i64>, String) = conn
-            .query_row(
-                "SELECT NEW_VERSION, LAST_CHECKED_AT FROM VERSION_CHECK",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let (flag, checked): (Option<i64>, String) = one(
+            &conn,
+            "SELECT NEW_VERSION, LAST_CHECKED_AT FROM VERSION_CHECK",
+        );
         assert_eq!(flag, Some(2), "an un-acked flag must survive a quiet pass");
         assert_ne!(checked, "2026-01-01 00:00:00");
 
         // Exactly one row per root: the ON CONFLICT is an update, not an insert.
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM VERSION_CHECK", [], |r| r.get(0))
-            .unwrap();
+        let rows: i64 = value(&conn, "SELECT COUNT(*) FROM VERSION_CHECK");
         assert_eq!(rows, 1);
     }
 
@@ -416,9 +410,7 @@ mod tests {
         conn.execute("DELETE FROM PAPER_ROOTS WHERE SOURCE_FK = ?1", [fk])
             .unwrap();
 
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM VERSION_CHECK", [], |r| r.get(0))
-            .unwrap();
+        let rows: i64 = value(&conn, "SELECT COUNT(*) FROM VERSION_CHECK");
         assert_eq!(rows, 0);
     }
 }

@@ -391,7 +391,7 @@ mod tests {
     async fn verifies_at_most_one_candidate_the_source_id_first() {
         // Nothing is found, so a second candidate would be asked if there were one.
         let server = wiremock::MockServer::start().await;
-        crate::sources::http::mock(&server.uri());
+        crate::sources::http::mock(&server.uri(), "");
         let dir = tempfile::tempdir().unwrap();
         let asked = async |raw: &Extracted| {
             server.reset().await;

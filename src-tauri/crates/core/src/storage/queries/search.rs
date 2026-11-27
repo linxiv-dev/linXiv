@@ -90,7 +90,7 @@ fn push_term(out: &mut Vec<String>, term: &str, prefix: bool) {
 mod tests {
     use super::*;
     use crate::storage::{self, db};
-    use crate::test_support::search_full_text;
+    use crate::test_support::{search_full_text, value};
     use chrono::NaiveDate;
     use rusqlite::Connection;
 
@@ -557,13 +557,10 @@ mod tests {
             ["arxiv:2204.12985"],
         )
         .unwrap();
-        let note_sk: i64 = conn
-            .query_row(
-                "SELECT NOTE_SK FROM NOTE WHERE NOTE = 'aardvark reminder'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let note_sk: i64 = value(
+            &conn,
+            "SELECT NOTE_SK FROM NOTE WHERE NOTE = 'aardvark reminder'",
+        );
         assert_eq!(search_full_text(&conn, "aardvark", 20).unwrap().len(), 1);
 
         conn.execute(

@@ -46,7 +46,7 @@ impl fmt::Display for PaperRef {
 }
 
 /// Resolution outcome for one ref.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum RefStatus {
     /// The cited version is the latest stored one.
@@ -60,7 +60,7 @@ pub enum RefStatus {
 }
 
 /// `resolve_refs` row: the input echoed with what the library knows about it.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, TS)]
 pub struct RefResolution {
     pub r#ref: String,
     pub status: RefStatus,
@@ -70,7 +70,7 @@ pub struct RefResolution {
 }
 
 /// `paper_ref` envelope: the handle for one stored version of a paper.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, TS)]
 pub struct PaperRefOut {
     pub r#ref: String,
     pub source_id: String,

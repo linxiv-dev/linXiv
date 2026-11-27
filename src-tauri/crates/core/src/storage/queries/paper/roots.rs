@@ -99,7 +99,7 @@ pub fn ensure_paper_root(conn: &mut Connection, source_id: &str) -> Result<i64> 
 }
 
 /// A PAPER_ROOTS row.
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Serialize, FromRow)]
 #[table("PAPER_ROOTS")]
 pub struct PaperRoot {
     pub source_fk: i64,

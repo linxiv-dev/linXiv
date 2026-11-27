@@ -86,7 +86,7 @@ pub fn is_paper_deleted(conn: &Connection, source_id: &str) -> Result<bool> {
 }
 
 /// A soft-deleted paper; the service fills in its project memberships.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
 #[table("deleted_papers")]
 pub struct DeletedPaperDetails {
     pub source_fk: i64,

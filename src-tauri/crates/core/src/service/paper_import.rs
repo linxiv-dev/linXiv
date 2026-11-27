@@ -27,7 +27,7 @@ use std::sync::Mutex;
 pub(crate) static IMPORT_ROOT_LOCK: Mutex<()> = Mutex::new(());
 
 /// `POST /api/papers/import/pdf` envelope; MCP emits it verbatim.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PaperImportResult {
     pub source_id: String,
     pub title: String,
@@ -162,7 +162,7 @@ pub use crate::sources::pdf_metadata::PDF_META_SUBCOMMAND;
 
 /// `POST /api/papers/import/bibtex` receipt; all three surfaces emit it.
 /// Counts DISTINCT roots, not input entries — `saved_count == source_ids.len()`.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct BibtexImportReceipt {
     pub saved_count: usize,
     pub source_ids: Vec<String>,

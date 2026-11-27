@@ -30,7 +30,7 @@ use crate::storage::query::DbStatement;
 // restored list keeps the row a fan-out skipped while it was trashed.
 
 /// `GET /api/reading-status` envelope — a sparse `SOURCE_ID → status` map (unread papers absent).
-#[derive(Debug, Clone, serde::Serialize, JsonSchema, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, JsonSchema, ts_rs::TS)]
 pub struct ReadingStatusesResponse {
     #[ts(type = "Record<string, \"reading\" | \"read\">")]
     #[schemars(with = "std::collections::BTreeMap<String, ReadingStatus>")]
@@ -38,7 +38,7 @@ pub struct ReadingStatusesResponse {
 }
 
 /// `PUT /api/reading-status/{source_id}` envelope; `applied` = reading lists written (0 = no-op).
-#[derive(Debug, Clone, serde::Serialize, JsonSchema, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, JsonSchema, ts_rs::TS)]
 pub struct ReadingStatusReceipt {
     pub ok: bool,
     pub applied: usize,

@@ -40,6 +40,8 @@ automerge = "0.11.0"
 hex = "0.4"
 # Default for RingLog<T> without `T: Default`; keyhive's, already built.
 derive-where = "1.6"
+# The sync receipts' constructors and enum From (share_sync.rs).
+derive_more = { version = "2.1", default-features = false, features = ["constructor", "from"] }
 serde = { version = "1", features = ["derive"] }
 # TS derives on the route request structs + the ts_bindings generator (moved
 # here from core: it sees every crate's wire types).

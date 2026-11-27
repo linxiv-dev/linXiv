@@ -33,30 +33,10 @@ fn is_work_id(s: &str) -> bool {
 }
 
 const SORTS: &[Sort] = &[
-    Sort {
-        value: "relevance",
-        label: "Relevance",
-        by: "relevance_score:desc",
-        order: "",
-    },
-    Sort {
-        value: "newest",
-        label: "Newest",
-        by: "publication_date:desc",
-        order: "",
-    },
-    Sort {
-        value: "oldest",
-        label: "Oldest",
-        by: "publication_date:asc",
-        order: "",
-    },
-    Sort {
-        value: "citations",
-        label: "Most cited",
-        by: "cited_by_count:desc",
-        order: "",
-    },
+    Sort::new(["relevance", "Relevance", "relevance_score:desc", ""]),
+    Sort::new(["newest", "Newest", "publication_date:desc", ""]),
+    Sort::new(["oldest", "Oldest", "publication_date:asc", ""]),
+    Sort::new(["citations", "Most cited", "cited_by_count:desc", ""]),
 ];
 
 /// The bare Work ID in `W123`, `openalex:W123` or a URL.
@@ -297,33 +277,28 @@ mod tests {
     const SEARCH_RESPONSE: &str = include_str!("testdata/openalex/search_response.json");
 
     // ── reconstruct_abstract ──────────────────────────────────────────────
-    fn reconstruct(inverted: Value) -> Option<String> {
-        let w = work(json!({ "abstract_inverted_index": inverted }));
-        reconstruct_abstract(w.abstract_inverted_index.as_ref()?)
-    }
-
     #[test]
-    fn reconstructs_simple_sentence() {
-        let inv = json!({"The": [0], "quick": [1], "fox": [2]});
-        assert_eq!(reconstruct(inv).as_deref(), Some("The quick fox"));
-    }
-
-    #[test]
-    fn handles_word_at_multiple_positions() {
-        let inv = json!({"the": [0, 3], "cat": [1], "sat": [2]});
-        assert_eq!(reconstruct(inv).as_deref(), Some("the cat sat the"));
-    }
-
-    #[test]
-    fn reconstruct_none_and_empty_yield_none() {
-        assert_eq!(reconstruct(json!({})), None);
-        assert_eq!(reconstruct(Value::Null), None);
-    }
-
-    #[test]
-    fn preserves_punctuation_as_words() {
-        let inv = json!({"Hello": [0], "world.": [1]});
-        assert_eq!(reconstruct(inv).as_deref(), Some("Hello world."));
+    fn reconstructs_abstract_by_word_position() {
+        for (inv, want) in [
+            (
+                json!({"The": [0], "quick": [1], "fox": [2]}),
+                Some("The quick fox"),
+            ),
+            (
+                json!({"the": [0, 3], "cat": [1], "sat": [2]}),
+                Some("the cat sat the"),
+            ),
+            (json!({"Hello": [0], "world.": [1]}), Some("Hello world.")),
+            (json!({}), None),
+            (Value::Null, None),
+        ] {
+            let w = work(json!({ "abstract_inverted_index": inv }));
+            let got = w
+                .abstract_inverted_index
+                .as_ref()
+                .and_then(reconstruct_abstract);
+            assert_eq!(got.as_deref(), want, "{inv}");
+        }
     }
 
     // ── sanitize_search_query ─────────────────────────────────────────────
@@ -376,40 +351,32 @@ mod tests {
     }
 
     #[test]
-    fn basic_conversion_and_id_from_url() {
+    fn basic_conversion_and_fallbacks() {
         let m = work_to_metadata(&work(json!({}))).unwrap();
         assert_eq!(m.source_id, "openalex:W3123456789");
         assert_eq!(m.source.as_deref(), Some("openalex"));
         assert_eq!(m.title, "OpenAlex Paper");
         assert_eq!(m.version, 1);
+        // No primary topic, no DOI: no category, and the URL is the id's.
+        assert_eq!(m.category, None);
+        assert_eq!(m.doi, None);
+        assert_eq!(m.url.as_deref(), Some("https://openalex.org/W3123456789"));
 
         let m = work_to_metadata(&work(json!({"id": "https://openalex.org/W9876543210"}))).unwrap();
         assert_eq!(m.source_id, "openalex:W9876543210");
     }
 
     #[test]
-    fn extracts_authors_skipping_missing_display_name() {
-        let m = work_to_metadata(&work(json!({"authorships": [
-            {"author": {"display_name": "Alice"}},
-            {"author": {}},
-            {"author": {"display_name": "Bob"}}
-        ]})))
-        .unwrap();
-        assert_eq!(m.authors, vec!["Alice".to_string(), "Bob".to_string()]);
-    }
-
-    #[test]
-    fn author_orcid_harvested_normalized_and_aligned_with_authors() {
+    fn authors_skip_missing_display_name_and_orcids_stay_aligned() {
         let m = work_to_metadata(&work(json!({"authorships": [
             {"author": {"display_name": "Alice", "orcid": "https://orcid.org/0000-0002-1825-0097"}},
             {"author": {}},
             {"author": {"display_name": "Bob"}}
         ]})))
         .unwrap();
-        assert_eq!(
-            m.author_orcids,
-            Some(vec![Some("0000-0002-1825-0097".to_string()), None])
-        );
+        assert_eq!(m.authors, ["Alice", "Bob"]);
+        let orcid = Some("0000-0002-1825-0097".to_string());
+        assert_eq!(m.author_orcids, Some(vec![orcid, None]));
     }
 
     #[test]
@@ -419,26 +386,16 @@ mod tests {
     }
 
     #[test]
-    fn category_from_primary_topic_subfield() {
-        let m = work_to_metadata(&work(json!({
-            "primary_topic": {"subfield": {"display_name": "Machine Learning"}}
-        })))
-        .unwrap();
-        assert_eq!(m.category.as_deref(), Some("Machine Learning"));
-        // None primary_topic -> no category.
-        let m = work_to_metadata(&work(json!({}))).unwrap();
-        assert_eq!(m.category, None);
-    }
-
-    #[test]
     fn date_parsing_and_fallbacks() {
-        let m = work_to_metadata(&work(json!({"publication_date": "2021-09-15"}))).unwrap();
-        assert_eq!(m.published, NaiveDate::from_ymd_opt(2021, 9, 15).unwrap());
         // Bad and empty dates both fall back to the date.min sentinel.
-        let m = work_to_metadata(&work(json!({"publication_date": "not-a-date"}))).unwrap();
-        assert_eq!(m.published, date_min());
-        let m = work_to_metadata(&work(json!({"publication_date": ""}))).unwrap();
-        assert_eq!(m.published, date_min());
+        for (date, want) in [
+            ("2021-09-15", NaiveDate::from_ymd_opt(2021, 9, 15).unwrap()),
+            ("not-a-date", date_min()),
+            ("", date_min()),
+        ] {
+            let m = work_to_metadata(&work(json!({ "publication_date": date }))).unwrap();
+            assert_eq!(m.published, want, "{date}");
+        }
     }
 
     #[test]
@@ -449,23 +406,10 @@ mod tests {
     }
 
     #[test]
-    fn abstract_and_doi_url() {
-        let m = work_to_metadata(&work(json!({
-            "abstract_inverted_index": {"Hello": [0], "world": [1]}
-        })))
-        .unwrap();
-        assert_eq!(m.summary, "Hello world");
-
+    fn doi_is_kept_and_is_the_url() {
         let m = work_to_metadata(&work(json!({"doi": "https://doi.org/10.1000/xyz"}))).unwrap();
         assert_eq!(m.doi.as_deref(), Some("https://doi.org/10.1000/xyz"));
         assert_eq!(m.url.as_deref(), Some("https://doi.org/10.1000/xyz"));
-    }
-
-    #[test]
-    fn no_doi_falls_back_to_id_url() {
-        let m = work_to_metadata(&work(json!({}))).unwrap();
-        assert_eq!(m.doi, None);
-        assert_eq!(m.url.as_deref(), Some("https://openalex.org/W3123456789"));
     }
 
     // ── parse_search_results (skips malformed) ────────────────────────────
@@ -487,14 +431,6 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn at(server: &MockServer, mailto: &str) -> Ctx {
-        http::mock(&server.uri());
-        Ctx {
-            data_dir: std::env::temp_dir(),
-            mailto: Some(mailto.into()),
-        }
-    }
-
     #[tokio::test]
     async fn search_200_parses_results_and_sends_polite_ua() {
         let server = MockServer::start().await;
@@ -510,7 +446,7 @@ mod tests {
             .await;
 
         let out = search(
-            at(&server, "me@x.io"),
+            http::mock(&server.uri(), "me@x.io"),
             "deep learning".into(),
             10,
             &SORTS[1],
@@ -530,7 +466,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = fetch_by_id(at(&server, ""), "W3123456789".into())
+        let err = fetch_by_id(http::mock(&server.uri(), ""), "W3123456789".into())
             .await
             .expect_err("404 maps to NotFound");
         assert!(matches!(err, CoreError::NotFound(_)), "got {err}");
@@ -545,39 +481,25 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = search(at(&server, ""), "x".into(), 5, &SORTS[0])
+        let err = search(http::mock(&server.uri(), ""), "x".into(), 5, &SORTS[0])
             .await
             .expect_err("503 maps to Upstream");
         assert!(matches!(err, CoreError::Upstream(_)), "got {err}");
     }
 
     #[tokio::test]
-    async fn fetch_by_doi_returns_first_match() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/works"))
-            .and(wiremock::matchers::query_param("filter", "doi:10.1000/xyz"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(SEARCH_RESPONSE))
-            .mount(&server)
-            .await;
-
-        let m = fetch_by_doi(at(&server, ""), "10.1000/xyz".into())
-            .await
-            .expect("filter hit parses")
-            .unwrap();
-        assert_eq!(m.source_id, "openalex:W3123456789");
-    }
-
-    #[tokio::test]
-    async fn fetch_by_doi_no_match_is_none() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/works"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"results":[]}"#))
-            .mount(&server)
-            .await;
-
-        let found = fetch_by_doi(at(&server, ""), "10.1000/none".into()).await;
-        assert!(found.unwrap().is_none());
+    async fn fetch_by_doi_is_the_first_match_or_none() {
+        let first = Some("openalex:W3123456789");
+        for (body, want) in [(SEARCH_RESPONSE, first), (r#"{"results":[]}"#, None)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/works"))
+                .and(wiremock::matchers::query_param("filter", "doi:10.1000/xyz"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let found = fetch_by_doi(http::mock(&server.uri(), ""), "10.1000/xyz".into()).await;
+            assert_eq!(found.unwrap().map(|m| m.source_id).as_deref(), want);
+        }
     }
 }

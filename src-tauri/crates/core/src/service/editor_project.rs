@@ -126,7 +126,7 @@ fn whole_seconds(v: ValueRef<'_>) -> FromSqlResult<Option<Seconds>> {
 }
 
 /// One editor project's listing summary (camelCase wire keys).
-#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema, ts_rs::TS, FromRow)]
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS, FromRow)]
 #[serde(rename_all = "camelCase")]
 #[table("NOTE")]
 pub struct EditorProjectSummary {
@@ -184,7 +184,7 @@ struct NotesContaining<'a> {
     project_fk: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema, ts_rs::TS)]
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]
 pub struct EditorProjectsResponse {
     pub projects: Vec<EditorProjectSummary>,
 }
@@ -203,7 +203,7 @@ fn to_summary(note: EditorNote, meta: Frontmatter) -> EditorProjectSummary {
 
 /// Body of `GET /api/editor/projects/{id}/doc`. `files` is empty: the guest
 /// pulls each file over the vault FS RPC instead.
-#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DocOpenPayload {
     pub main_file: String,
@@ -244,7 +244,7 @@ pub fn list_projects(
 }
 
 /// Result of `create_project` — the 3-key wire shape, not a full summary.
-#[derive(Debug, Clone, Serialize, PartialEq, JsonSchema, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedProject {
     pub note_id: i64,

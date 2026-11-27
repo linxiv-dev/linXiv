@@ -13,7 +13,7 @@ use crate::error::{CoreError, Result};
 use crate::models::{ProjectIn, ProjectOut, Status};
 use crate::op::{register_op, Op};
 use crate::service::paper as svc_paper;
-use crate::service::project::{self as svc};
+use crate::service::project as svc;
 use crate::service::tag::{clean_tags, TagsIn};
 use crate::service::trash::RestoredProject;
 use crate::storage::db::{list_from_sql, ActiveStatus, ArchivedStatus, DeletedStatus, Now};
