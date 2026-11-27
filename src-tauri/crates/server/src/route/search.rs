@@ -5,18 +5,14 @@ use serde_json::json;
 use crate::route::testutil::{req, state};
 
 #[tokio::test]
-async fn history_empty_prefix_is_empty_list() {
+async fn state_roundtrips_and_records_clause_history() {
+    let s = state();
     assert_eq!(
-        req(&state(), "GET", "/api/search/history?prefix=", None)
+        req(&s, "GET", "/api/search/history?prefix=", None)
             .await
             .unwrap(),
         json!({ "suggestions": [] })
     );
-}
-
-#[tokio::test]
-async fn state_roundtrips_and_records_clause_history() {
-    let s = state();
     assert_eq!(
         req(&s, "GET", "/api/search/state", None).await.unwrap(),
         json!({ "state": null })

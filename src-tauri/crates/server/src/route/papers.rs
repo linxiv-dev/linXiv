@@ -5,26 +5,18 @@ use serde_json::{json, Value};
 use linxiv_core::models::PaperMetadata;
 use linxiv_core::service::paper::{self as svc_paper, PaperRef};
 
-use super::testutil::{req, state};
+use super::testutil::{self, req, state};
 use linxiv_core::op::Host;
-
-#[tokio::test]
-async fn list_on_empty_db_is_an_empty_array() {
-    assert_eq!(
-        req(&state(), "GET", "/api/papers", None).await.unwrap(),
-        json!([])
-    );
-}
 
 #[tokio::test]
 async fn list_sorts_pages_and_refuses_unknown_sorts() {
     let st = state();
-    st.db
-        .with(|conn| {
-            svc_paper::save_paper_metadata(conn, &meta("arxiv:a", None), None)?;
-            svc_paper::save_paper_metadata(conn, &meta("arxiv:b", None), None)
-        })
-        .unwrap();
+    assert_eq!(
+        req(&st, "GET", "/api/papers", None).await.unwrap(),
+        json!([])
+    );
+    save(&st, &meta("arxiv:a", None));
+    save(&st, &meta("arxiv:b", None));
     let ids = |v: Value| -> Vec<String> {
         let rows = v.as_array().unwrap().iter();
         rows.map(|p| p["source_id"].as_str().unwrap().to_string())
@@ -38,41 +30,46 @@ async fn list_sorts_pages_and_refuses_unknown_sorts() {
         .await
         .unwrap();
     assert_eq!(ids(page), ["arxiv:a"]);
-    let err = req(&st, "GET", "/api/papers?sort=nope", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
 }
 
 #[tokio::test]
-async fn list_non_integer_project_is_422() {
-    let err = req(&state(), "GET", "/api/papers?project=abc", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
+async fn bad_list_params_answer_422() {
+    #[rustfmt::skip]
+    let paths = [
+        "/api/papers?sort=nope",
+        "/api/papers?project=abc",
+        "/api/papers/sfk/1?version=abc",
+        "/api/papers/sfk/1?version=0",
+    ];
+    for path in paths {
+        let err = req(&state(), "GET", path, None).await.unwrap_err();
+        assert_eq!(err.status, 422, "{path}");
+    }
 }
 
 #[tokio::test]
-async fn get_missing_paper_is_404() {
-    let err = req(&state(), "GET", "/api/papers/arxiv:nope", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Paper arxiv:nope not found");
-}
-
-#[tokio::test]
-async fn delete_missing_paper_is_404() {
-    let err = req(&state(), "DELETE", "/api/papers/arxiv:nope", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Paper arxiv:nope not found");
+async fn get_and_delete_miss_a_missing_paper_with_404() {
+    for method in ["GET", "DELETE"] {
+        let err = req(&state(), method, "/api/papers/arxiv:nope", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.detail.as_str()),
+            (404, "Paper arxiv:nope not found"),
+            "{method}"
+        );
+    }
 }
 
 fn save(st: &Host, m: &PaperMetadata) -> (String, i64) {
     st.db
         .with(|conn| svc_paper::save_paper_metadata(conn, m, None))
+        .unwrap()
+}
+
+fn full_text(st: &Host, source_id: &str, version: i64, text: &str) {
+    st.db
+        .with(|conn| svc_paper::set_full_text(conn, source_id, version, text))
         .unwrap()
 }
 
@@ -83,15 +80,7 @@ fn root(st: &Host, source_id: &str) -> i64 {
 }
 
 fn meta(source_id: &str, doi: Option<&str>) -> PaperMetadata {
-    let mut m: PaperMetadata = serde_json::from_value(json!({
-        "source_id": source_id,
-        "version": 1,
-        "title": "T",
-        "authors": ["A"],
-        "published": "2024-01-01",
-        "summary": "S",
-    }))
-    .unwrap();
+    let mut m = testutil::paper_meta(source_id);
     m.doi = doi.map(String::from);
     m
 }
@@ -101,12 +90,10 @@ fn meta(source_id: &str, doi: Option<&str>) -> PaperMetadata {
 #[tokio::test]
 async fn saved_reports_active_stored_ids_verbatim() {
     let st = state();
+    save(&st, &meta("arxiv:2204.12985", None));
+    save(&st, &meta("openalex:W123", None));
     st.db
-        .with(|conn| {
-            svc_paper::save_paper_metadata(conn, &meta("arxiv:2204.12985", None), None)?;
-            svc_paper::save_paper_metadata(conn, &meta("openalex:W123", None), None)?;
-            svc_paper::delete(conn, &PaperRef::source("openalex:W123".to_string()))
-        })
+        .with(|conn| svc_paper::delete(conn, &PaperRef::source("openalex:W123".to_string())))
         .unwrap();
 
     // stored -> reported as sent; trashed and never-saved -> absent
@@ -136,41 +123,18 @@ async fn merge_maps_guards_to_404_409_and_returns_the_receipt() {
     let loser = meta("local:L", Some("10.1/x"));
     save(&st, &winner);
     save(&st, &loser);
-    let sfk_of = |sid: &str| -> i64 {
-        st.db
-            .with(|conn| svc_paper::resolve_source_fk(conn, sid))
-            .unwrap()
-    };
-    let (w, l) = (sfk_of("arxiv:W"), sfk_of("local:L"));
+    let (w, l) = (root(&st, "arxiv:W"), root(&st, "local:L"));
 
-    let err = req(
-        &st,
-        "POST",
-        &format!("/api/papers/sfk/{w}/merge"),
-        Some(json!({ "loser": 9999 })),
-    )
-    .await
-    .unwrap_err();
+    let path = format!("/api/papers/sfk/{w}/merge");
+    let merge = |loser: i64| req(&st, "POST", &path, Some(json!({ "loser": loser })));
+
+    let err = merge(9999).await.unwrap_err();
     assert_eq!(err.status, 404);
 
-    let err = req(
-        &st,
-        "POST",
-        &format!("/api/papers/sfk/{w}/merge"),
-        Some(json!({ "loser": w })),
-    )
-    .await
-    .unwrap_err();
+    let err = merge(w).await.unwrap_err();
     assert_eq!(err.status, 409, "self-merge must 409: {}", err.detail);
 
-    let receipt = req(
-        &st,
-        "POST",
-        &format!("/api/papers/sfk/{w}/merge"),
-        Some(json!({ "loser": l })),
-    )
-    .await
-    .unwrap();
+    let receipt = merge(l).await.unwrap();
     assert_eq!(receipt["winner_source_id"], "arxiv:W");
     assert_eq!(receipt["merged_source_id"], "local:L");
     assert_eq!(receipt["versions_collapsed"], 1);
@@ -195,13 +159,15 @@ async fn merge_maps_guards_to_404_409_and_returns_the_receipt() {
 /// The guards that run before any network call. The happy path needs a real
 /// arXiv fetch: `source_get` rewrites any host to `export.arxiv.org`.
 #[tokio::test]
-async fn fetch_full_text_rejects_before_reaching_the_network() {
+async fn fetch_full_text_checks_guards_before_the_network() {
     let st = state();
     let err = req(&st, "POST", "/api/papers/arxiv:nope/full-text", None)
         .await
         .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Paper arxiv:nope not found");
+    assert_eq!(
+        (err.status, err.detail.as_str()),
+        (404, "Paper arxiv:nope not found")
+    );
 
     // An arXiv paper saved without a `/pdf/` URL → refused as unfetchable.
     let mut no_url = meta("arxiv:2", None);
@@ -233,24 +199,14 @@ async fn fetch_full_text_rejects_before_reaching_the_network() {
         "unexpected detail: {}",
         err.detail
     );
-}
 
-/// An already-indexed paper short-circuits instead of re-fetching; `force`
-/// is what gets past it.
-#[tokio::test]
-async fn fetch_full_text_skips_an_already_indexed_paper() {
-    let st = state();
+    // An indexed paper short-circuits; force falls through to the URL refusal.
     save(&st, &meta("arxiv:3", None));
-    st.db
-        .with(|conn| svc_paper::set_full_text(conn, "arxiv:3", 1, "already here"))
-        .unwrap();
+    full_text(&st, "arxiv:3", 1, "already here");
     let out = req(&st, "POST", "/api/papers/arxiv:3/full-text", None)
         .await
         .unwrap();
     assert_eq!(out["indexed"], json!(false));
-
-    // With force=true the skip no longer applies, so it falls through to the
-    // unfetchable-URL refusal rather than returning `indexed: false`.
     let err = req(
         &st,
         "POST",
@@ -268,9 +224,7 @@ async fn fetch_full_text_skips_an_already_indexed_paper() {
 async fn paper_responses_omit_the_indexed_full_text() {
     let st = state();
     save(&st, &meta("arxiv:4", None));
-    st.db
-        .with(|conn| svc_paper::set_full_text(conn, "arxiv:4", 1, "the whole tex body"))
-        .unwrap();
+    full_text(&st, "arxiv:4", 1, "the whole tex body");
 
     let one = req(&st, "GET", "/api/papers/arxiv:4", None).await.unwrap();
     assert!(one.get("full_text").is_none(), "leaked full_text: {one}");
@@ -309,74 +263,33 @@ fn apply_hunks(from: &str, hunks: &Value) -> String {
     out
 }
 
-/// Replaying the hunks over `from` reproduces `to` exactly (offsets count
-/// chars, so multibyte text too), and the reverse diff works.
+/// Replaying hunks reproduces `to` (char offsets, multibyte too); bad or equal
+/// versions are 422s and a version without stored text is a typed 404.
 #[tokio::test]
-async fn full_text_diff_hunks_replay_from_into_to() {
+async fn full_text_diff_replays_and_rejects_bad_params() {
     let st = state();
     let v1 = "intro\nthe naïve λ-calculus section\nconclusion";
     let v2 = "intro\nthe typed λ-calculus section, revised\nconclusion";
-    st.db
-        .with(|conn| {
-            svc_paper::save_paper_metadata(conn, &meta("arxiv:9", None), None)?;
-            let mut m2 = meta("arxiv:9", None);
-            m2.version = 2;
-            svc_paper::save_paper_metadata(conn, &m2, None)?;
-            svc_paper::set_full_text(conn, "arxiv:9", 1, v1)?;
-            svc_paper::set_full_text(conn, "arxiv:9", 2, v2)
-        })
-        .unwrap();
+    save(&st, &meta("arxiv:9", None));
+    let mut m2 = meta("arxiv:9", None);
+    m2.version = 2;
+    save(&st, &m2);
+    full_text(&st, "arxiv:9", 1, v1);
+    full_text(&st, "arxiv:9", 2, v2);
+    let diff = |q: &str| format!("/api/papers/arxiv:9/full-text-diff?{q}");
 
-    let out = req(
-        &st,
-        "GET",
-        "/api/papers/arxiv:9/full-text-diff?from=1&to=2",
-        None,
-    )
-    .await
-    .unwrap();
+    let out = req(&st, "GET", &diff("from=1&to=2"), None).await.unwrap();
     assert_eq!(out["from_version"], json!(1));
     assert_eq!(out["to_version"], json!(2));
     assert!(!out["hunks"].as_array().unwrap().is_empty());
     assert_eq!(apply_hunks(v1, &out["hunks"]), v2);
-
-    let back = req(
-        &st,
-        "GET",
-        "/api/papers/arxiv:9/full-text-diff?from=2&to=1",
-        None,
-    )
-    .await
-    .unwrap();
+    let back = req(&st, "GET", &diff("from=2&to=1"), None).await.unwrap();
     assert_eq!(apply_hunks(v2, &back["hunks"]), v1);
 
     // Identical bodies (stored twice) diff to no hunks — not an error.
-    st.db
-        .with(|conn| svc_paper::set_full_text(conn, "arxiv:9", 2, v1))
-        .unwrap();
-    let same = req(
-        &st,
-        "GET",
-        "/api/papers/arxiv:9/full-text-diff?from=1&to=2",
-        None,
-    )
-    .await
-    .unwrap();
+    full_text(&st, "arxiv:9", 2, v1);
+    let same = req(&st, "GET", &diff("from=1&to=2"), None).await.unwrap();
     assert_eq!(same["hunks"], json!([]));
-}
-
-/// The guards: bad/equal version params are 422s; a version without stored
-/// text (never fetched, empty extract, or unknown paper) is a typed 404.
-#[tokio::test]
-async fn full_text_diff_rejects_bad_params_and_missing_text() {
-    let st = state();
-    st.db
-        .with(|conn| {
-            svc_paper::save_paper_metadata(conn, &meta("arxiv:10", None), None)?;
-            svc_paper::set_full_text(conn, "arxiv:10", 1, "only body")
-        })
-        .unwrap();
-    let diff = |q: &str| format!("/api/papers/arxiv:10/full-text-diff?{q}");
 
     for q in [
         "from=1",
@@ -388,13 +301,14 @@ async fn full_text_diff_rejects_bad_params_and_missing_text() {
         let err = req(&st, "GET", &diff(q), None).await.unwrap_err();
         assert_eq!(err.status, 422, "query {q:?}: {}", err.detail);
     }
-    // v2 exists in no form at all — same 404 as an empty-text version.
-    let err = req(&st, "GET", &diff("from=1&to=2"), None)
+    // v3 exists in no form at all — same 404 as an empty-text version.
+    let err = req(&st, "GET", &diff("from=1&to=3"), None)
         .await
         .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "No stored full text for arxiv:10 v2");
-
+    assert_eq!(
+        (err.status, err.detail.as_str()),
+        (404, "No stored full text for arxiv:9 v3")
+    );
     let err = req(
         &st,
         "GET",
@@ -404,15 +318,6 @@ async fn full_text_diff_rejects_bad_params_and_missing_text() {
     .await
     .unwrap_err();
     assert_eq!(err.status, 404);
-}
-
-#[tokio::test]
-async fn doi_candidates_missing_paper_is_404() {
-    let err = req(&state(), "GET", "/api/papers/sfk/999/doi-candidates", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Paper 999 not found");
 }
 
 #[tokio::test]
@@ -437,16 +342,7 @@ async fn doi_candidates_matches_same_doi_across_sources() {
 }
 
 #[tokio::test]
-async fn versions_missing_is_404() {
-    let err = req(&state(), "GET", "/api/papers/sfk/999/versions", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Paper 999 not found");
-}
-
-#[tokio::test]
-async fn versions_lists_scalars_oldest_first() {
+async fn versions_read_by_sfk_and_by_source_id() {
     let st = state();
     save(&st, &meta("arxiv:2204.00001", None));
     let mut v2 = meta("arxiv:2204.00001", None);
@@ -469,45 +365,13 @@ async fn versions_lists_scalars_oldest_first() {
             ]
         })
     );
-}
 
-#[tokio::test]
-async fn by_sfk_missing_is_404_both_branches() {
-    let st = state();
-    assert_eq!(
-        req(&st, "GET", "/api/papers/sfk/999", None)
-            .await
-            .unwrap_err()
-            .detail,
-        "Paper 999 not found"
-    );
-    // version branch: unknown sfk is the typed miss (source_id resolves to None).
-    assert_eq!(
-        req(&st, "GET", "/api/papers/sfk/999?version=2", None)
-            .await
-            .unwrap_err()
-            .detail,
-        "Paper 999 not found"
-    );
-}
-
-#[tokio::test]
-async fn a_non_numeric_sfk_resolves_as_a_source_id() {
-    let err = req(&state(), "GET", "/api/papers/sfk/abc/versions", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-}
-
-#[tokio::test]
-async fn paper_versions_aggregates_every_stored_version() {
-    let st = state();
-    save(&st, &meta("arxiv:2204.00002", None));
-    let all = req(&st, "GET", "/api/papers/2204.00002/versions", None)
+    // The source-id route aggregates the same rows and is a typed miss too.
+    let all = req(&st, "GET", "/api/papers/2204.00001/versions", None)
         .await
         .unwrap();
-    assert_eq!(all["source_id"], "arxiv:2204.00002");
-    assert_eq!(all["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(all["source_id"], "arxiv:2204.00001");
+    assert_eq!(all["versions"].as_array().unwrap().len(), 2);
     let err = req(&st, "GET", "/api/papers/arxiv:nope/versions", None)
         .await
         .unwrap_err();
@@ -515,6 +379,31 @@ async fn paper_versions_aggregates_every_stored_version() {
         (err.status, err.detail.as_str()),
         (404, "Paper arxiv:nope not found")
     );
+}
+
+/// Every `/sfk/` route resolves the paper key first: an unknown numeric key is
+/// the typed 404, never an empty list.
+#[tokio::test]
+async fn every_sfk_route_misses_an_unknown_paper_with_404() {
+    let repair = Some(json!({"title":"T","authors":["A"],"published":"2024-01-01","summary":"s"}));
+    #[rustfmt::skip]
+    let cases = [
+        ("GET", "/api/papers/sfk/999/doi-candidates", None, "Paper 999 not found"),
+        ("GET", "/api/papers/sfk/999/versions", None, "Paper 999 not found"),
+        ("GET", "/api/papers/sfk/999", None, "Paper 999 not found"),
+        ("GET", "/api/papers/sfk/999?version=2", None, "Paper 999 not found"),
+        ("GET", "/api/papers/sfk/abc/versions", None, "Paper abc not found"),
+        ("PUT", "/api/papers/sfk/999", repair, "Paper 999 not found"),
+        ("DELETE", "/api/papers/sfk/999/projects", None, "Paper 999 not found"),
+    ];
+    for (method, path, body, detail) in cases {
+        let err = req(&state(), method, path, body).await.unwrap_err();
+        assert_eq!(
+            (err.status, err.detail.as_str()),
+            (404, detail),
+            "{method} {path}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -548,37 +437,30 @@ async fn set_text_indexes_a_local_file() {
 }
 
 #[tokio::test]
-async fn search_short_query_is_422() {
-    let err = req(&state(), "GET", "/api/papers/search?q=ab", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
-    assert_eq!(
-        err.detail,
-        "Query must contain at least 3 non-whitespace characters"
-    );
-}
-
-#[tokio::test]
-async fn search_whitespace_only_query_is_422() {
+async fn search_short_or_whitespace_query_is_422() {
     // q is trimmed before the length check.
-    let err = req(&state(), "GET", "/api/papers/search?q=%20%20a%20%20", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
+    for q in ["ab", "%20%20a%20%20"] {
+        let err = req(&state(), "GET", &format!("/api/papers/search?q={q}"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.detail.as_str()),
+            (
+                422,
+                "Query must contain at least 3 non-whitespace characters"
+            ),
+            "{q}"
+        );
+    }
 }
 
 /// FTS5 reads `-` as column-filter syntax; a hyphenated query from the
 /// GUI search box must still match.
 #[tokio::test]
-async fn search_matches_a_hyphenated_query() {
+async fn search_handles_hyphenated_and_adversarial_queries() {
     let st = state();
     save(&st, &meta("arxiv:5", None));
-    st.db
-        .with(|conn| {
-            svc_paper::set_full_text(conn, "arxiv:5", 1, "an encoder-decoder, state-of-the-art")
-        })
-        .unwrap();
+    full_text(&st, "arxiv:5", 1, "an encoder-decoder, state-of-the-art");
 
     for q in ["encoder-decoder", "state-of-the-art", "encoder decoder"] {
         let out = req(&st, "GET", &format!("/api/papers/search?q={q}"), None)
@@ -586,25 +468,16 @@ async fn search_matches_a_hyphenated_query() {
             .unwrap();
         assert_eq!(out[0]["source_id"], json!("arxiv:5"), "query {q:?}");
     }
-}
 
-/// Adversarial FTS5 syntax: unterminated quote, dangling operators.
-#[tokio::test]
-async fn search_adversarial_queries_do_not_error() {
-    let st = state();
+    // Adversarial FTS5 syntax: unterminated quote, dangling operators.
     save(&st, &meta("arxiv:6", None));
-    st.db
-        .with(|conn| svc_paper::set_full_text(conn, "arxiv:6", 1, "an abc term"))
-        .unwrap();
-
-    // %22abc decodes to `"abc` (unterminated quote): still finds the seeded paper.
+    full_text(&st, "arxiv:6", 1, "an abc term");
+    // %22abc decodes to `"abc` (unterminated quote): still finds the paper.
     let out = req(&st, "GET", "/api/papers/search?q=%22abc", None)
         .await
         .unwrap();
     assert_eq!(out[0]["source_id"], json!("arxiv:6"));
-
-    // AND%20OR decodes to `AND OR` (dangling operators, nothing searchable):
-    // succeeds with an empty result rather than erroring.
+    // AND%20OR decodes to `AND OR` (nothing searchable): empty, not an error.
     let out = req(&st, "GET", "/api/papers/search?q=AND%20OR", None)
         .await
         .unwrap();
@@ -612,99 +485,23 @@ async fn search_adversarial_queries_do_not_error() {
 }
 
 #[tokio::test]
-async fn search_empty_db_is_an_empty_array() {
-    assert_eq!(
-        req(&state(), "GET", "/api/papers/search?q=manifold", None)
-            .await
-            .unwrap(),
-        json!([])
-    );
-}
-
-#[tokio::test]
-async fn repair_missing_paper_is_404() {
-    let body = json!({"title":"T","authors":["A"],"published":"2024-01-01","summary":"s"});
-    let err = req(&state(), "PUT", "/api/papers/sfk/999", Some(body))
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Paper 999 not found");
-}
-
-#[tokio::test]
-async fn repair_bad_date_is_422() {
+async fn repair_refuses_a_bad_date_or_invalid_fields_with_422() {
     let st = state();
-    // The date is parsed after the existence check, so the paper must exist
-    // to reach it — an absent one answers 404 first (repair_missing_paper_is_404).
-    save(&st, &meta("arxiv:8", None));
-    let fk = root(&st, "arxiv:8");
-
-    let body = json!({"title":"T","authors":["A"],"published":"not-a-date","summary":"s"});
-    let err = req(&st, "PUT", &format!("/api/papers/sfk/{fk}"), Some(body))
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
-}
-
-#[tokio::test]
-async fn repair_validators_reject_blank_title_empty_authors_and_empty_doi() {
-    let st = state();
-    // svc_paper::repair_paper validates, so the paper must exist to reach it.
+    // The paper must exist to reach validation (the sfk table covers the 404).
     save(&st, &meta("arxiv:7", None));
     let fk = root(&st, "arxiv:7");
     let path = format!("/api/papers/sfk/{fk}");
-
-    let blank_title = json!({"title":"   ","authors":["A"],"published":"2024-01-01"});
-    assert_eq!(
-        req(&st, "PUT", &path, Some(blank_title))
+    for body in [
+        json!({"title":"T","authors":["A"],"published":"not-a-date","summary":"s"}),
+        json!({"title":"   ","authors":["A"],"published":"2024-01-01"}),
+        json!({"title":"T","authors":["  ",""],"published":"2024-01-01"}),
+        json!({"title":"T","authors":["A"],"published":"2024-01-01","doi":""}),
+    ] {
+        let err = req(&st, "PUT", &path, Some(body.clone()))
             .await
-            .unwrap_err()
-            .status,
-        422
-    );
-    let no_authors = json!({"title":"T","authors":["  ",""],"published":"2024-01-01"});
-    assert_eq!(
-        req(&st, "PUT", &path, Some(no_authors))
-            .await
-            .unwrap_err()
-            .status,
-        422
-    );
-    let empty_doi = json!({"title":"T","authors":["A"],"published":"2024-01-01","doi":""});
-    assert_eq!(
-        req(&st, "PUT", &path, Some(empty_doi))
-            .await
-            .unwrap_err()
-            .status,
-        422
-    );
-}
-
-#[tokio::test]
-async fn by_sfk_invalid_version_is_422() {
-    let st = state();
-    assert_eq!(
-        req(&st, "GET", "/api/papers/sfk/1?version=abc", None)
-            .await
-            .unwrap_err()
-            .status,
-        422
-    );
-    assert_eq!(
-        req(&st, "GET", "/api/papers/sfk/1?version=0", None)
-            .await
-            .unwrap_err()
-            .status,
-        422
-    );
-}
-
-#[tokio::test]
-async fn remove_from_projects_unknown_paper_is_404() {
-    let err = req(&state(), "DELETE", "/api/papers/sfk/999/projects", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
+            .unwrap_err();
+        assert_eq!(err.status, 422, "{body}");
+    }
 }
 
 /// The backlog is every active arXiv paper with a `/pdf/` url and no TeX yet;

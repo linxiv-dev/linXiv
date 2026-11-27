@@ -317,7 +317,7 @@ async fn handle(
             state,
             &crate::journal::journal_dir(),
             &actor,
-            || route::route_remote(state, req),
+            route::route_remote(state, req),
         )
         .await
     };
@@ -460,11 +460,16 @@ mod tests {
 #[cfg(test)]
 mod proto_tests {
     use super::*;
-    use iroh::{endpoint::presets, protocol::Router, Endpoint};
+    use iroh::{
+        endpoint::{presets, Connection},
+        protocol::Router,
+        Endpoint,
+    };
     use linxiv_core::models::PaperMetadata;
     use linxiv_core::service::db_admin::Db;
     use linxiv_core::service::paper as svc_paper;
     use serde_json::json;
+    use std::convert::identity;
 
     const RATE: u64 = 1_000_000;
 
@@ -519,6 +524,62 @@ mod proto_tests {
         json!({ "method": method, "path": path, "body": body })
     }
 
+    /// A fresh client, listed as `role` under `case` of its id, connected to a served `state`.
+    async fn admitted(
+        state: Host,
+        role: Role,
+        case: fn(String) -> String,
+    ) -> (Endpoint, Node, Connection) {
+        let ep = client().await;
+        let id = case(ep.id().to_string());
+        let node = serve(
+            state,
+            vec![Member {
+                id,
+                role,
+                ..Default::default()
+            }],
+        )
+        .await;
+        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
+        (ep, node, conn)
+    }
+
+    /// The envelope `conn` gets back for one request.
+    async fn ask(conn: &Connection, method: &str, path: &str, body: Value) -> Value {
+        api::request(conn, &req(method, path, body)).await.unwrap()
+    }
+
+    /// A state holding arxiv:2204.12985 with `pdf` as its managed PDF.
+    fn saved_pdf(dir: &std::path::Path, pdf: &[u8]) -> Host {
+        let st = state(dir);
+        let meta: PaperMetadata = serde_json::from_value(json!({
+            "source_id": "arxiv:2204.12985",
+            "version": 1,
+            "title": "T",
+            "authors": ["A"],
+            "published": "2024-01-01",
+            "summary": "S",
+        }))
+        .unwrap();
+        st.db
+            .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
+            .unwrap();
+        let name = svc_paper::pdf_on_disk_name("arxiv:2204.12985", 1);
+        std::fs::write(dir.join(name), pdf).unwrap();
+        st
+    }
+
+    /// Poll `done` for up to a second: the lane logs after its own finish().
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..50 {
+            if done() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// Share's node, as headless installs it: the api ALPN is refused until set, then served.
     #[tokio::test(flavor = "multi_thread")]
     async fn share_node_serves_the_api_once_set() {
@@ -568,21 +629,9 @@ mod proto_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn read_member_is_get_only_and_gated() {
         let dir = tempfile::tempdir().unwrap();
-        let ep = client().await;
-        let node = serve(
-            state(dir.path()),
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::Read,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
+        let (_ep, node, conn) = admitted(state(dir.path()), Role::Read, identity).await;
         // GET papers: through the gate, answered by route().
-        let env = api::request(&conn, &req("GET", "/api/papers", Value::Null))
-            .await
-            .unwrap();
+        let env = ask(&conn, "GET", "/api/papers", Value::Null).await;
         assert_eq!(env["status"], 200, "got {env}");
         assert!(env["body"].is_array(), "got {env}");
         // Writes, operator groups and provider fetches: 403 before route()
@@ -596,9 +645,7 @@ mod proto_tests {
             ("GET", "/api/feed?url=http%3A%2F%2F10.0.0.5%2F"),
             ("GET", "/api/papers/2204.12985/pdf-path"),
         ] {
-            let env = api::request(&conn, &req(method, path, json!({ "name": "P" })))
-                .await
-                .unwrap();
+            let env = ask(&conn, method, path, json!({ "name": "P" })).await;
             assert_eq!(env["status"], 403, "{method} {path}: {env}");
         }
         assert!(node.knocks.lock().unwrap().is_empty());
@@ -608,32 +655,16 @@ mod proto_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn read_write_member_can_write_and_reach_sources() {
         let dir = tempfile::tempdir().unwrap();
-        let ep = client().await;
-        let node = serve(
-            state(dir.path()),
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::ReadWrite,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
-        let env = api::request(&conn, &req("POST", "/api/projects", json!({ "name": "P" })))
-            .await
-            .unwrap();
+        let (_ep, node, conn) = admitted(state(dir.path()), Role::ReadWrite, identity).await;
+        let env = ask(&conn, "POST", "/api/projects", json!({ "name": "P" })).await;
         assert_eq!(env["status"], 200, "got {env}");
         // Past the Provider Access gate: an unrouted provider path is a plain
         // 404 from route(), not the gate's 403 (no network touched).
-        let env = api::request(&conn, &req("GET", "/api/arxiv/nope", Value::Null))
-            .await
-            .unwrap();
+        let env = ask(&conn, "GET", "/api/arxiv/nope", Value::Null).await;
         assert_eq!(env["status"], 404, "got {env}");
         // Operator groups stay closed even for read-write.
         for (method, path) in [("PATCH", "/api/settings"), ("PATCH", "/api/env")] {
-            let env = api::request(&conn, &req(method, path, json!({})))
-                .await
-                .unwrap();
+            let env = ask(&conn, method, path, json!({})).await;
             assert_eq!(env["status"], 403, "{method} {path}: {env}");
         }
         node.router.shutdown().await.unwrap();
@@ -645,38 +676,14 @@ mod proto_tests {
         // ~2 MiB body: past the read cap, well under the read-write cap.
         let big = json!({ "pad": "x".repeat(2 * 1024 * 1024) });
         // read: the transport answers 413 before any routing.
-        let ep = client().await;
-        let node = serve(
-            state(dir.path()),
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::Read,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
-        let env = api::request(&conn, &req("GET", "/api/papers", big.clone()))
-            .await
-            .unwrap();
+        let (_ep, node, conn) = admitted(state(dir.path()), Role::Read, identity).await;
+        let env = ask(&conn, "GET", "/api/papers", big.clone()).await;
         assert_eq!(env["status"], 413, "got {env}");
         node.router.shutdown().await.unwrap();
         // read-write: the same body clears the cap — an unrouted path is
         // route()'s 404, proving the request was read and dispatched.
-        let ep = client().await;
-        let node = serve(
-            state(dir.path()),
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::ReadWrite,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
-        let env = api::request(&conn, &req("POST", "/api/nope", big))
-            .await
-            .unwrap();
+        let (_ep, node, conn) = admitted(state(dir.path()), Role::ReadWrite, identity).await;
+        let env = ask(&conn, "POST", "/api/nope", big).await;
         assert_eq!(env["status"], 404, "got {env}");
         node.router.shutdown().await.unwrap();
     }
@@ -684,35 +691,11 @@ mod proto_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pdf_lane_delivers_exact_bytes_and_logs_the_transfer() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path());
-        // A saved paper whose managed PDF exists on disk.
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:2204.12985",
-            "version": 1,
-            "title": "T",
-            "authors": ["A"],
-            "published": "2024-01-01",
-            "summary": "S",
-        }))
-        .unwrap();
-        st.db
-            .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
-            .unwrap();
         let bytes: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
-        let name = svc_paper::pdf_on_disk_name("arxiv:2204.12985", 1);
-        std::fs::write(dir.path().join(name), &bytes).unwrap();
+        let st = saved_pdf(dir.path(), &bytes);
 
-        let ep = client().await;
-        let node = serve(
-            st,
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::Read, // GET: the lane is open to readers
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
+        // GET: the lane is open to readers.
+        let (ep, node, conn) = admitted(st, Role::Read, identity).await;
         let (header, lane) = api::request_bytes(
             &conn,
             &req("GET", "/api/papers/arxiv%3A2204.12985/pdf", Value::Null),
@@ -727,12 +710,7 @@ mod proto_tests {
         assert_eq!(lane.read_to_vec().await.unwrap(), bytes);
         // The sender logs Delivered after its own finish(), which races our
         // read completing; poll briefly like the p2p crate's lane test.
-        for _ in 0..50 {
-            if !node.transfers.lock().unwrap().entries.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        until(|| !node.transfers.lock().unwrap().entries.is_empty()).await;
         {
             let transfers = node.transfers.lock().unwrap();
             let entry = transfers.entries.back().expect("a logged transfer");
@@ -760,43 +738,14 @@ mod proto_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pdf_lane_bookkeeping_survives_member_id_casing() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path());
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:2204.12985",
-            "version": 1,
-            "title": "T",
-            "authors": ["A"],
-            "published": "2024-01-01",
-            "summary": "S",
-        }))
-        .unwrap();
-        st.db
-            .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
-            .unwrap();
-        let name = svc_paper::pdf_on_disk_name("arxiv:2204.12985", 1);
-        std::fs::write(dir.path().join(name), b"%PDF-tiny").unwrap();
+        let st = saved_pdf(dir.path(), b"%PDF-tiny");
 
-        let ep = client().await;
-        let node = serve(
-            st,
-            vec![Member {
-                id: ep.id().to_string().to_ascii_uppercase(),
-                role: Role::Read,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
+        let (_ep, node, conn) = admitted(st, Role::Read, |id| id.to_ascii_uppercase()).await;
         for done in 0..2u64 {
             // Wait for the previous transfer's decrement (the wrapped
             // transfer_log decrements before it logs) so admissions never
             // legitimately overlap.
-            for _ in 0..50 {
-                if node.transfers.lock().unwrap().entries.len() as u64 == done {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            until(|| node.transfers.lock().unwrap().entries.len() as u64 == done).await;
             let (header, lane) = api::request_bytes(
                 &conn,
                 &req("GET", "/api/papers/arxiv%3A2204.12985/pdf", Value::Null),

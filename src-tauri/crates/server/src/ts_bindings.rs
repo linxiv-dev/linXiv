@@ -136,18 +136,20 @@ mod tests {
         }
         // Report the first differing line, not two full files: `assert_eq!` on
         // the whole of generated.ts prints an unreadable escaped blob.
-        let (n, checked_in, generated) = have
+        let n = have
             .lines()
-            .map(Some)
-            .chain(std::iter::repeat(None))
-            .zip(want.lines().map(Some).chain(std::iter::repeat(None)))
-            .enumerate()
-            .find(|(_, (a, b))| a != b)
-            .map(|(i, (a, b))| (i + 1, a.unwrap_or("<eof>"), b.unwrap_or("<eof>")))
-            .expect("contents differ, so some line differs");
+            .zip(want.lines())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| have.lines().count().min(want.lines().count()));
+        fn at(text: &str, n: usize) -> &str {
+            text.lines().nth(n).unwrap_or("<eof>")
+        }
         panic!(
             "src/types/generated.ts is stale — run `npm run types:gen`\n\
-             line {n}:\n  checked in: {checked_in}\n  generated:  {generated}"
+             line {}:\n  checked in: {}\n  generated:  {}",
+            n + 1,
+            at(&have, n),
+            at(&want, n)
         );
     }
 }

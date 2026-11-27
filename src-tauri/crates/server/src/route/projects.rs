@@ -1,59 +1,49 @@
 //! The project ops (`linxiv_core::service::project_ops`) through `route()`.
 
 use crate::route::testutil::{req, state};
+use linxiv_core::op::Host;
 use serde_json::{json, Value};
 
+/// Every project route resolves the id first: an unknown one is the typed 404.
 #[tokio::test]
-async fn list_on_empty_db_is_empty_array() {
-    assert_eq!(
-        req(&state(), "GET", "/api/projects", None).await.unwrap(),
-        json!([])
-    );
+async fn every_project_route_misses_an_unknown_project_with_404() {
+    let add = Some(json!({ "source_id": "arxiv:1" }));
+    #[rustfmt::skip]
+    let cases = [
+        ("GET", "/api/projects/999", None),
+        ("DELETE", "/api/projects/999", None),
+        ("PATCH", "/api/projects/999", Some(json!({ "name": "x" }))),
+        ("POST", "/api/projects/999/papers", add),
+    ];
+    for (method, path, body) in cases {
+        let err = req(&state(), method, path, body).await.unwrap_err();
+        let got = (err.status, err.detail);
+        assert_eq!(
+            got,
+            (404, "Project 999 not found".into()),
+            "{method} {path}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn get_missing_project_is_404() {
-    let err = req(&state(), "GET", "/api/projects/999", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Project 999 not found");
-}
-
-#[tokio::test]
-async fn non_integer_id_is_422() {
-    let err = req(&state(), "GET", "/api/projects/abc", None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.status, 422);
-}
-
-#[tokio::test]
-async fn create_blank_name_is_422() {
-    let err = req(
-        &state(),
-        "POST",
-        "/api/projects",
-        Some(json!({ "name": "   " })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 422);
-    assert_eq!(err.detail, "name cannot be blank");
-}
-
-#[tokio::test]
-async fn create_bad_color_is_422() {
-    let err = req(
-        &state(),
-        "POST",
-        "/api/projects",
-        Some(json!({ "name": "P", "color_hex": "zzz" })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 422);
-    assert_eq!(err.detail, "Invalid color_hex");
+async fn bad_project_bodies_answer_422_naming_the_field() {
+    #[rustfmt::skip]
+    let cases = [
+        ("POST", "/api/projects", Some(json!({ "name": "   " })), "name cannot be blank"),
+        ("POST", "/api/projects", Some(json!({ "name": "P", "color_hex": "zzz" })), "Invalid color_hex"),
+        ("PATCH", "/api/projects/1", Some(json!({ "status": "nope" })), "nope"),
+        ("GET", "/api/projects/abc", None, ""),
+    ];
+    for (method, path, body, needle) in cases {
+        let err = req(&state(), method, path, body).await.unwrap_err();
+        assert_eq!(err.status, 422);
+        assert!(
+            err.detail.contains(needle),
+            "{method} {path}: {}",
+            err.detail
+        );
+    }
 }
 
 /// Canonical wire keys of `ProjectOut` (SERIALIZER 3), in order.
@@ -71,6 +61,12 @@ const WIRE_KEYS: [&str; 12] = [
     "archived_at",
     "share_id",
 ];
+
+/// Create a project from `body` and return its id.
+async fn project(st: &Host, body: Value) -> i64 {
+    let created = req(st, "POST", "/api/projects", Some(body)).await.unwrap();
+    created["id"].as_i64().unwrap()
+}
 
 fn assert_wire_shape(v: &Value, pid: i64) {
     let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
@@ -90,6 +86,10 @@ fn assert_wire_shape(v: &Value, pid: i64) {
 #[tokio::test]
 async fn create_then_get_and_list_emit_canonical_wire_shape() {
     let st = state();
+    assert_eq!(
+        req(&st, "GET", "/api/projects", None).await.unwrap(),
+        json!([])
+    );
     let created = req(
         &st,
         "POST",
@@ -112,86 +112,22 @@ async fn create_then_get_and_list_emit_canonical_wire_shape() {
 }
 
 #[tokio::test]
-async fn patch_invalid_status_is_422() {
-    let err = req(
-        &state(),
-        "PATCH",
-        "/api/projects/1",
-        Some(json!({ "status": "nope" })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 422);
-    assert!(err.detail.contains("nope"), "{}", err.detail);
-}
-
-#[tokio::test]
-async fn patch_missing_project_is_404() {
-    let err = req(
-        &state(),
-        "PATCH",
-        "/api/projects/999",
-        Some(json!({ "name": "x" })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Project 999 not found");
-}
-
-#[tokio::test]
-async fn delete_missing_project_is_404() {
-    let err = req(&state(), "DELETE", "/api/projects/999", None)
+async fn adding_a_ghost_paper_fails_single_and_bulk() {
+    let st = state();
+    let pid = project(&st, json!({ "name": "P" })).await;
+    let path = format!("/api/projects/{pid}/papers");
+    let err = req(&st, "POST", &path, Some(json!({ "source_id": "ghost" })))
         .await
         .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Project 999 not found");
-}
+    assert_eq!(
+        (err.status, err.detail.as_str()),
+        (404, "Paper ghost not found")
+    );
 
-#[tokio::test]
-async fn add_paper_missing_project_is_404() {
-    let err = req(
-        &state(),
-        "POST",
-        "/api/projects/999/papers",
-        Some(json!({ "source_id": "arxiv:1" })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Project 999 not found");
-}
-
-#[tokio::test]
-async fn add_unknown_paper_to_real_project_is_404() {
-    let st = state();
-    let created = req(&st, "POST", "/api/projects", Some(json!({ "name": "P" })))
-        .await
-        .unwrap();
-    let pid = created["id"].as_i64().unwrap();
-    let err = req(
-        &st,
-        "POST",
-        &format!("/api/projects/{pid}/papers"),
-        Some(json!({ "source_id": "ghost" })),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err.status, 404);
-    assert_eq!(err.detail, "Paper ghost not found");
-}
-
-#[tokio::test]
-async fn bulk_add_reports_failed_verbatim() {
-    let st = state();
-    let created = req(&st, "POST", "/api/projects", Some(json!({ "name": "P" })))
-        .await
-        .unwrap();
-    let pid = created["id"].as_i64().unwrap();
     let out = req(
         &st,
         "POST",
-        &format!("/api/projects/{pid}/papers/bulk"),
+        &format!("{path}/bulk"),
         Some(json!({ "source_ids": ["ghost"] })),
     )
     .await
@@ -207,10 +143,7 @@ async fn bulk_add_reports_failed_verbatim() {
 #[tokio::test]
 async fn archive_then_restore_moves_between_status_lists() {
     let st = state();
-    let created = req(&st, "POST", "/api/projects", Some(json!({ "name": "P" })))
-        .await
-        .unwrap();
-    let pid = created["id"].as_i64().unwrap();
+    let pid = project(&st, json!({ "name": "P" })).await;
     let out = req(&st, "POST", &format!("/api/projects/{pid}/archive"), None)
         .await
         .unwrap();
@@ -232,15 +165,7 @@ async fn archive_then_restore_moves_between_status_lists() {
 #[tokio::test]
 async fn update_returns_row_and_empty_color_clears() {
     let st = state();
-    let created = req(
-        &st,
-        "POST",
-        "/api/projects",
-        Some(json!({ "name": "P", "color_hex": "#00ff00" })),
-    )
-    .await
-    .unwrap();
-    let pid = created["id"].as_i64().unwrap();
+    let pid = project(&st, json!({ "name": "P", "color_hex": "#00ff00" })).await;
     let path = format!("/api/projects/{pid}");
     let out = req(&st, "PATCH", &path, Some(json!({ "name": " Q " })))
         .await
@@ -256,10 +181,7 @@ async fn update_returns_row_and_empty_color_clears() {
 #[tokio::test]
 async fn project_tags_add_list_remove() {
     let st = state();
-    let created = req(&st, "POST", "/api/projects", Some(json!({ "name": "P" })))
-        .await
-        .unwrap();
-    let pid = created["id"].as_i64().unwrap();
+    let pid = project(&st, json!({ "name": "P" })).await;
     let path = format!("/api/projects/{pid}/tags");
     let out = req(
         &st,

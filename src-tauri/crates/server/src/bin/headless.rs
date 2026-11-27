@@ -1,6 +1,7 @@
 //! Headless linXiv node: the `/api/*` router over HTTP, the share node, sync and `/mcp`.
 //! `LINXIV_API_TOKEN` bearer-gates all but `GET /admin`; non-loopback needs a token.
 
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -415,7 +416,6 @@ impl RelayLog {
         // next entry doesn't merge into it and take both down at parse time.
         if !current.is_empty() && !current.ends_with('\n') {
             if let Some(f) = &mut file {
-                use std::io::Write;
                 let _ = f.write_all(b"\n");
             }
         }
@@ -450,7 +450,6 @@ impl RelayLog {
                 .ok();
         }
         if let Some(f) = &mut self.file {
-            use std::io::Write;
             let line = serde_json::to_string(&entry).expect("plain fields");
             if let Err(e) = writeln!(f, "{line}") {
                 eprintln!(
@@ -652,25 +651,19 @@ fn upsert_member(
     name: Option<Option<String>>,
     actors: Option<Vec<String>>,
 ) {
-    match members.iter_mut().find(|m| m.id.eq_ignore_ascii_case(&id)) {
-        Some(m) => {
-            if let Some(role) = role {
-                m.role = role;
-            }
-            if let Some(name) = name {
-                m.name = name;
-            }
-            if let Some(actors) = actors {
-                m.actors = actors;
-            }
+    let m = match members.iter().position(|m| m.id.eq_ignore_ascii_case(&id)) {
+        Some(i) => &mut members[i],
+        None => {
+            members.push(Member {
+                id,
+                ..Default::default()
+            });
+            members.last_mut().unwrap()
         }
-        None => members.push(Member {
-            id,
-            role: role.unwrap_or_default(),
-            name: name.flatten(),
-            actors: actors.unwrap_or_default(),
-        }),
-    }
+    };
+    m.role = role.unwrap_or(m.role);
+    m.name = name.unwrap_or_else(|| m.name.take());
+    m.actors = actors.unwrap_or_else(|| std::mem::take(&mut m.actors));
 }
 
 /// One journal actor seen in this node's docs.
@@ -773,9 +766,7 @@ fn backup_filename() -> String {
 
 /// What an import does with the library; always explicit, so a dropped field can never
 /// turn a merge into a destructive replace.
-#[derive(
-    Deserialize, Serialize, Clone, Copy, PartialEq, Debug, clap::ValueEnum, JsonSchema, TS,
-)]
+#[derive(Deserialize, Serialize, Clone, clap::ValueEnum, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 enum DbImportMode {
     Merge,
@@ -783,7 +774,7 @@ enum DbImportMode {
 }
 
 /// What an import did; a replace has no counts to report.
-#[derive(Serialize, Debug, JsonSchema, TS)]
+#[derive(Serialize, JsonSchema, TS)]
 struct DbImportResponse {
     mode: DbImportMode,
     report: Option<db_admin::ImportReport>,
@@ -865,12 +856,6 @@ async fn dispatch(State(ctx): State<Ctx>, mut req: Request) -> Response {
     http::api_response(http::answer(&ctx.state, req).await)
 }
 
-/// Most recent `synced_at` across share listings. All values come from one
-/// `to_rfc3339` (UTC, fixed offset), so lexicographic max is chronological.
-fn latest_synced_at<'a>(stamps: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
-    stamps.into_iter().flatten().max()
-}
-
 #[derive(Serialize, JsonSchema, TS)]
 struct StatusResponse {
     node_bound: bool,
@@ -914,7 +899,9 @@ async fn status(host: Host, _: NodeStatus) -> Result<StatusResponse> {
         relay,
         hosted_shares: hosted.as_ref().map(Vec::len),
         received_shares: received.as_ref().map(Vec::len),
-        last_synced_at: latest_synced_at(listed.map(|r| r.synced_at.as_deref())).map(str::to_owned),
+        // Every `synced_at` comes from one `to_rfc3339` (UTC, fixed offset),
+        // so the lexicographic max is the most recent.
+        last_synced_at: listed.filter_map(|r| r.synced_at.clone()).max(),
         full_text_worker_enabled: settings
             .as_ref()
             .and_then(|s| s.read("full_text_worker_enabled"))
@@ -927,7 +914,6 @@ async fn status(host: Host, _: NodeStatus) -> Result<StatusResponse> {
 
 #[cfg(test)]
 mod tests {
-    use super::latest_synced_at;
     use linxiv_core::service::db_admin::Db;
     use serde_json::json;
 
@@ -1001,72 +987,33 @@ mod tests {
         assert_eq!(b.role, Some(Role::ReadWrite));
     }
 
+    /// Absent fields preserve, present ones replace, `Some(None)` name and
+    /// empty actors clear; ids match case-insensitively; new members get none.
     #[test]
-    fn upsert_absent_role_preserves_existing_and_defaults_new_to_none() {
+    fn upsert_member_preserves_clears_and_replaces() {
         use super::{upsert_member, Member, Role};
         let id = "ab".repeat(32);
+        let want = |role, name: Option<&str>, actors: &[&str]| Member {
+            id: id.clone(),
+            role,
+            name: name.map(Into::into),
+            actors: actors.iter().map(|a| a.to_string()).collect(),
+        };
+        let actors = |a: &[&str]| Some(a.iter().map(|a| a.to_string()).collect());
+        #[rustfmt::skip]
+        let steps = [
+            (id.clone(), None, None, None, want(Role::None, None, &[])),
+            (id.to_uppercase(), Some(Role::Read), None, None, want(Role::Read, None, &[])),
+            (id.clone(), None, Some(Some("Ada".into())), actors(&["aa11"]), want(Role::Read, Some("Ada"), &["aa11"])),
+            (id.clone(), None, None, None, want(Role::Read, Some("Ada"), &["aa11"])),
+            (id.clone(), None, None, actors(&["bb22", "cc33"]), want(Role::Read, Some("Ada"), &["bb22", "cc33"])),
+            (id.clone(), None, Some(None), actors(&[]), want(Role::Read, None, &[])),
+        ];
         let mut members = Vec::new();
-        // New member, no role: defaults to none.
-        upsert_member(&mut members, id.clone(), None, None, None);
-        assert_eq!(
-            members,
-            vec![Member {
-                id: id.clone(),
-                role: Role::None,
-                ..Default::default()
-            }]
-        );
-        // Role grant sticks (case-insensitive id match, no duplicate).
-        upsert_member(
-            &mut members,
-            id.to_uppercase(),
-            Some(Role::Read),
-            None,
-            None,
-        );
-        assert_eq!(members.len(), 1);
-        assert_eq!(members[0].role, Role::Read);
-        // Idempotent re-add without a role: rights are preserved, not reset.
-        upsert_member(&mut members, id, None, None, None);
-        assert_eq!(members[0].role, Role::Read);
-    }
-
-    /// Attribution fields mirror the role contract: absent preserves,
-    /// `Some(None)` name / empty actors clears, present actors replaces.
-    #[test]
-    fn upsert_name_and_actors_preserve_clear_and_replace() {
-        use super::{upsert_member, Role};
-        let id = "cd".repeat(32);
-        let mut members = Vec::new();
-        upsert_member(
-            &mut members,
-            id.clone(),
-            None,
-            Some(Some("Ada".into())),
-            Some(vec!["aa11".into()]),
-        );
-        assert_eq!(members[0].name.as_deref(), Some("Ada"));
-        assert_eq!(members[0].actors, vec!["aa11"]);
-        // Absent name + actors (a bare role change) preserves both.
-        upsert_member(&mut members, id.clone(), Some(Role::Read), None, None);
-        assert_eq!(members[0].name.as_deref(), Some("Ada"));
-        assert_eq!(members[0].actors, vec!["aa11"]);
-        assert_eq!(members[0].role, Role::Read);
-        // Present actors replaces wholesale; empty clears. Name clear is
-        // Some(None) — what an empty-after-trim input parses to.
-        upsert_member(
-            &mut members,
-            id.clone(),
-            None,
-            None,
-            Some(vec!["bb22".into(), "cc33".into()]),
-        );
-        assert_eq!(members[0].actors, vec!["bb22", "cc33"]);
-        upsert_member(&mut members, id.clone(), None, Some(None), Some(Vec::new()));
-        assert_eq!(members[0].name, None);
-        assert!(members[0].actors.is_empty());
-        assert_eq!(members[0].role, Role::Read); // untouched throughout
-        assert_eq!(members.len(), 1);
+        for (step, (id, role, name, actors, want)) in steps.into_iter().enumerate() {
+            upsert_member(&mut members, id, role, name, actors);
+            assert_eq!(members, vec![want], "step {step}");
+        }
     }
 
     #[test]
@@ -1105,16 +1052,21 @@ mod tests {
         assert!(rows[0].last_time > 0, "save() stamps wall-clock time");
     }
 
+    /// A relay log file under `dir` holding two persisted entries.
+    fn two_entry_log(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("relay_access_log.jsonl");
+        let mut log = super::RelayLog::open(path.clone());
+        log.push(Some("aa"), false, "relay");
+        log.push(None, true, "api");
+        path
+    }
+
     /// Restart survival: a reopened log continues the sequence and still
     /// holds the persisted entries.
     #[test]
     fn relay_log_persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("relay_access_log.jsonl");
-        let mut log = super::RelayLog::open(path.clone());
-        log.push(Some("aa"), false, "relay");
-        log.push(None, true, "api");
-        drop(log);
+        let path = two_entry_log(dir.path());
         let mut reopened = super::RelayLog::open(path);
         assert_eq!(reopened.recent.entries.len(), 2);
         assert_eq!(reopened.recent.seq, 2);
@@ -1127,11 +1079,7 @@ mod tests {
     #[test]
     fn relay_log_reads_rotated_generation_on_open() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("relay_access_log.jsonl");
-        let mut log = super::RelayLog::open(path.clone());
-        log.push(Some("aa"), false, "relay");
-        log.push(None, true, "api");
-        drop(log);
+        let path = two_entry_log(dir.path());
         std::fs::rename(&path, path.with_extension("jsonl.1")).unwrap();
         let reopened = super::RelayLog::open(path);
         assert_eq!(reopened.recent.entries.len(), 2);
@@ -1541,16 +1489,5 @@ mod tests {
         assert!(body.starts_with(b"SQLite format 3"));
         let (status, kind, _, _) = send("GET", "/api/status", true).await;
         assert_eq!((status, &*kind), (200, "application/json"));
-    }
-
-    #[test]
-    fn latest_synced_at_picks_max_and_skips_nulls() {
-        let stamps = [
-            Some("2026-08-01T00:00:00+00:00"),
-            None, // pending mirror
-            Some("2026-09-01T12:30:00+00:00"),
-        ];
-        assert_eq!(latest_synced_at(stamps), Some("2026-09-01T12:30:00+00:00"));
-        assert_eq!(latest_synced_at([]), None);
     }
 }
