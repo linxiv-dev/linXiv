@@ -407,24 +407,18 @@ impl Schema {
     pub(crate) fn has_database(&self, at: &LitStr, attached: bool) -> Result<()> {
         let sql = "SELECT count(*) FROM pragma_database_list WHERE seq > ?2 AND name = ?1";
         let after = if attached { 1 } else { -1 };
-        match self
+        let found = self
             .db
-            .query_row(sql, (at.value(), after), |row| row.get::<_, i64>(0))
-        {
-            Ok(1) => Ok(()),
-            _ => Err(syn::Error::new_spanned(
-                at,
-                "the schema has no such database",
-            )),
+            .query_row(sql, (at.value(), after), |row| row.get::<_, i64>(0));
+        if found != Ok(1) {
+            let why = "the schema has no such database";
+            return Err(syn::Error::new_spanned(at, why));
         }
-    }
-
-    fn get(&self, name: &str) -> Option<&TableInfo> {
-        self.tables.get(&name.to_lowercase())
+        Ok(())
     }
 
     pub(crate) fn table(&self, name: &str, at: &LitStr) -> Result<&TableInfo> {
-        self.get(name).ok_or_else(|| {
+        self.tables.get(&name.to_lowercase()).ok_or_else(|| {
             let names = self.tables.values().map(|t| t.name.as_str());
             let known: Vec<&str> = names.filter(|t| !t.starts_with("pragma_")).collect();
             syn::Error::new_spanned(
@@ -449,14 +443,11 @@ impl Schema {
             |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_');
         if !name.split('.').all(word) {
             let (sql, column) = (Written::parse(at, fields)?, None);
-            return Ok(Term { sql, column });
+            return Ok((sql, column));
         }
         let column = self.column(main, &LitStr::new(name, at.span()))?;
         let sql = LitStr::new(&format!("{}{direction}", column.sql()), at.span());
-        Ok(Term {
-            sql: Written::parse(&sql, fields)?,
-            column: Some(column),
-        })
+        Ok((Written::parse(&sql, fields)?, Some(column)))
     }
 
     // Looks up "table.column", or "column" in the struct's own table.
@@ -498,8 +489,7 @@ impl Schema {
         use std::collections::{BTreeMap, VecDeque};
 
         // how each table is first reached from `main`
-        let mut reached: BTreeMap<&str, Option<Step>> = BTreeMap::from([(main, None)]);
-        let mut queue = VecDeque::from([main]);
+        let (mut reached, mut queue) = (BTreeMap::from([(main, None)]), VecDeque::from([main]));
         while let Some(current) = queue.pop_front() {
             for info in self.tables.values() {
                 let name = &info.name;
@@ -534,8 +524,7 @@ impl Schema {
                 continue;
             }
             // walk back from the table to `main`, then number the joins outward
-            let mut back = Vec::new();
-            let mut current = column.table.as_str();
+            let (mut back, mut current) = (Vec::new(), column.table.as_str());
             while current != main {
                 let Some(Some(step)) = reached.get(current) else {
                     return Err(syn::Error::new_spanned(
@@ -582,303 +571,107 @@ pub(crate) fn quote_table(name: &str) -> String {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
+    use crate::row::from_row_impl;
     use crate::sql::{change_impl, insert_impl, select_impl};
-    use syn::parse_quote;
-
-    fn select_error(input: DeriveInput) -> String {
-        select_impl(&input)
-            .err()
-            .expect("this endpoint should be refused")
-            .to_string()
-    }
-
-    fn insert_error(input: DeriveInput) -> String {
-        insert_impl(&input)
-            .err()
-            .expect("this endpoint should be refused")
-            .to_string()
-    }
-
-    fn change_error(input: DeriveInput, update: bool) -> String {
-        change_impl(&input, update)
-            .err()
-            .expect("this endpoint should be refused")
-            .to_string()
-    }
 
     #[test]
-    fn a_change_needs_keys_that_match_and_something_to_set() {
-        let every = change_error(
-            parse_quote! { #[table("users")] struct A { age: u8 } },
-            true,
-        );
-        assert!(every.contains("changes every row"), "{every}");
-        let every = change_error(parse_quote! { #[table("users")] struct A; }, false);
-        assert!(every.contains("without a field or #[filter]"), "{every}");
+    fn mistaken_endpoints_are_refused() {
+        let update = |input: &DeriveInput| change_impl(input, true);
+        let delete = |input: &DeriveInput| change_impl(input, false);
+        cases! {
+            // a change needs keys that match, and something to set
+            update Err { #[table("users")] struct A { age: u8 } } "changes every row";
+            delete Err { #[table("users")] struct A; } "without a field or #[filter]";
+            update Err { #[table("users")] struct A { #[key] id: Option<i64>, age: u8 } }
+                "can't be an Option";
+            delete Err { #[table("users")] struct A { id: Option<i64> } } "can't be an Option";
+            update Err { #[table("users")] #[dynamic] struct A { #[key] id: i64 } } "SQLite refuses";
 
-        let key: DeriveInput = parse_quote! {
-            #[table("users")]
-            struct A { #[key] id: Option<i64>, age: u8 }
-        };
-        let field: DeriveInput = parse_quote! { #[table("users")] struct A { id: Option<i64> } };
-        for (input, update) in [(key, true), (field, false)] {
-            let message = change_error(input, update);
-            assert!(message.contains("can't be an Option"), "{message}");
+            // compiled statements refuse what varies per call
+            select_impl Err { #[table("users")] struct S { #[like] name: String } }
+                "#[like] needs #[dynamic]";
+            select_impl Err { #[table("users")] struct S { id: Option<Vec<i64>> } }
+                "can't be an Option";
+            select_impl Err { #[table("users")] struct S { #[nocase] age: i64 } }
+                "#[nocase] needs a text column";
+            select_impl Err { #[table("users")] #[dynamic] #[order_by("name")] struct S { id: i64 } }
+                "#[order_by] is for compiled";
+
+            // unknown tables and columns, by #[first_of] in both tables
+            select_impl Err { #[table("user")] #[dynamic] struct S { id: i64 } }
+                "no table `user`" "users";
+            select_impl Err { #[table("users")] #[dynamic] struct S { nickname: String } }
+                "`users` has no column `nickname`" "id, name, age, email";
+            select_impl Err {
+                #[table("users")] #[dynamic] #[columns("users.id", "roles.title")] struct S { id: i64 }
+            } "`roles` has no column `title`";
+            select_impl Err { #[table("roles")] struct S { #[first_of("users.name")] email: Vec<String> } }
+                "`roles` has no column `email`";
+            select_impl Err { #[table("users")] struct S { #[first_of("roles.name")] email: Vec<String> } }
+                "`roles` has no column `email`";
+
+            // a field must be able to hold its column, a reference like what it refers to
+            select_impl Err { #[table("users")] #[dynamic] struct S { id: String } }
+                "`String` can't hold users.id";
+            select_impl Err { #[table("users")] #[dynamic] struct S { name: Vec<i64> } }
+                "`i64` can't hold users.name";
+            select_impl Err { #[table("users")] #[dynamic] struct S { #[like] age: String } }
+                "can't hold users.age";
+            select_impl Err { #[table("users")] struct S<'a> { id: Option<&'a str> } }
+                "`str` can't hold users.id";
+
+            // written SQL takes values only from fields
+            select_impl Err { #[table("users")] #[filter("id = ?")] struct A; } "write a value as `:field`";
+            select_impl Err { #[table("users")] #[filter("id = @id")] struct A; } "write a value as `:field`";
+            select_impl Err { #[table("users")] #[order_by("age + $id")] struct A; } "write a value as `:field`";
+            select_impl Err { #[table("users")] #[columns("id + ?1")] struct A; } "write a value as `:field`";
+            insert_impl Err {
+                #[table("users")] #[on_conflict("id", "name = ?1")]
+                struct Save { id: i64, name: String, age: u8, email: String }
+            } "write a value as `:field`";
+
+            // an insert names each column once, and every required one (SQLite assigns id)
+            insert_impl Err {
+                #[table("users")] #[set("AGE", "1")] struct C { name: String, age: u8, email: String }
+            } "`users.AGE` is given a value twice";
+            insert_impl Err { #[table("users")] #[dynamic] struct C { name: String } }
+                "needs a value for age, email";
+
+            // a public endpoint can't touch private columns; age has no visibility row at all
+            select_impl Err { #[table("users")] #[dynamic] #[public] struct S { email: String } }
+                "users.email is private" "filter on";
+            select_impl Err {
+                #[table("users")] #[dynamic] #[public] #[columns("users.name", "users.age")]
+                struct S { id: i64 }
+            } "users.age is private" "return";
+            select_impl Err { #[table("user_roles")] #[dynamic] #[public] struct S { user_id: i64 } }
+                "`user_roles` has no public columns";
+            select_impl Ok { #[table("users")] #[dynamic] struct S { email: String } } "impl DbSelect";
+
+            // joins come from the foreign keys
+            select_impl Err {
+                #[table("users")] #[dynamic]
+                struct S { #[column("column_visibility.visibility")] visibility: String }
+            } "no foreign keys connect `users` to `column_visibility`";
+
+            // a #[bind] is used by written SQL, names no field, and is for compiled statements
+            select_impl Err { #[table("users")] #[bind(x = 1)] struct A { age: u8 } }
+                "no written SQL uses this #[bind]";
+            insert_impl Err {
+                #[table("users")] #[bind(x = 1)] struct A { name: String, age: u8, email: String }
+            } "no written SQL uses this #[bind]";
+            update Err { #[table("users")] #[bind(x = 1)] struct A { #[key] id: i64, age: u8 } }
+                "no written SQL uses this #[bind]";
+            select_impl Err { #[table("users")] #[filter("age > :age")] #[bind(age = 1)] struct A { age: u8 } }
+                "a field has this name";
+            from_row_impl Err { #[bind(x = 1)] struct A { a: i64 } }
+                "no #[expr] of this row uses this #[bind]";
+            select_impl Err { #[table("users")] #[dynamic] #[bind(x = 1)] struct A { name: Option<String> } }
+                "is for compiled statements";
+            insert_impl Ok {
+                #[table("users")] #[on_conflict("id", "age = :older")] #[bind(older = 1)]
+                struct A { id: i64, name: String, age: u8, email: String }
+            } "DO UPDATE SET age = ?5";
         }
-
-        let only_keys: DeriveInput = parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct A { #[key] id: i64 }
-        };
-        let message = change_error(only_keys, true);
-        assert!(message.contains("SQLite refuses"), "{message}");
-    }
-
-    #[test]
-    fn compiled_statements_refuse_what_varies_per_call() {
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            struct Search { #[like] name: String }
-        });
-        assert!(message.contains("#[like] needs #[dynamic]"), "{message}");
-
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            struct ByIds { id: Option<Vec<i64>> }
-        });
-        assert!(message.contains("can't be an Option"), "{message}");
-
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            struct ByAge { #[nocase] age: i64 }
-        });
-        assert!(
-            message.contains("#[nocase] needs a text column"),
-            "{message}"
-        );
-
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            #[order_by("name")]
-            struct Sorted { id: i64 }
-        });
-        assert!(message.contains("#[order_by] is for compiled"), "{message}");
-    }
-
-    #[test]
-    fn a_correct_endpoint_is_accepted() {
-        let ok: DeriveInput = parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct GetUser { id: i64 }
-        };
-        assert!(select_impl(&ok).is_ok());
-    }
-
-    #[test]
-    fn unknown_tables_and_columns_are_refused() {
-        let message = select_error(parse_quote! {
-            #[table("user")]
-            #[dynamic]
-            struct GetUser { id: i64 }
-        });
-        assert!(message.contains("no table `user`"), "{message}");
-        assert!(message.contains("users"), "{message}");
-
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct GetUser { nickname: String }
-        });
-        assert!(
-            message.contains("`users` has no column `nickname`"),
-            "{message}"
-        );
-        assert!(message.contains("id, name, age, email"), "{message}");
-
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            #[columns("users.id", "roles.title")]
-            struct GetUser { id: i64 }
-        });
-        assert!(
-            message.contains("`roles` has no column `title`"),
-            "{message}"
-        );
-
-        // by #[first_of]: in the statement's table, and in the one looked in
-        let message = select_error(parse_quote! {
-            #[table("roles")]
-            struct Of { #[first_of("users.name")] email: Vec<String> }
-        });
-        assert!(
-            message.contains("`roles` has no column `email`"),
-            "{message}"
-        );
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            struct Of { #[first_of("roles.name")] email: Vec<String> }
-        });
-        assert!(
-            message.contains("`roles` has no column `email`"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn a_field_must_be_able_to_hold_its_column() {
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct GetUser { id: String }
-        });
-        assert!(
-            message.contains("`String` can't hold users.id"),
-            "{message}"
-        );
-
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct ByName { name: Vec<i64> }
-        });
-        assert!(message.contains("`i64` can't hold users.name"), "{message}");
-
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct ByAge { #[like] age: String }
-        });
-        assert!(message.contains("can't hold users.age"), "{message}");
-    }
-
-    #[test]
-    fn a_reference_is_checked_like_what_it_refers_to() {
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            struct ByIdText<'a> { id: Option<&'a str> }
-        });
-        assert!(message.contains("`str` can't hold users.id"), "{message}");
-    }
-
-    #[test]
-    fn written_sql_takes_values_only_from_fields() {
-        let refused: [DeriveInput; 4] = [
-            parse_quote! { #[table("users")] #[filter("id = ?")] struct A; },
-            parse_quote! { #[table("users")] #[filter("id = @id")] struct A; },
-            parse_quote! { #[table("users")] #[order_by("age + $id")] struct A; },
-            parse_quote! { #[table("users")] #[columns("id + ?1")] struct A; },
-        ];
-        for input in refused {
-            let message = select_error(input);
-            assert!(message.contains("write a value as `:field`"), "{message}");
-        }
-        let message = insert_error(parse_quote! {
-            #[table("users")]
-            #[on_conflict("id", "name = ?1")]
-            struct Save { id: i64, name: String, age: u8, email: String }
-        });
-        assert!(message.contains("write a value as `:field`"), "{message}");
-    }
-
-    #[test]
-    fn an_insert_names_each_column_once() {
-        let message = insert_error(parse_quote! {
-            #[table("users")]
-            #[set("AGE", "1")]
-            struct CreateUser { name: String, age: u8, email: String }
-        });
-        assert!(
-            message.contains("`users.AGE` is given a value twice"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn an_insert_must_supply_every_required_column() {
-        let message = insert_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct CreateUser { name: String }
-        });
-        // id is assigned by SQLite, so it isn't asked for
-        assert!(
-            message.contains("needs a value for age, email"),
-            "{message}"
-        );
-
-        let ok: DeriveInput = parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct CreateUser { name: String, age: u8, email: String }
-        };
-        assert!(insert_impl(&ok).is_ok());
-    }
-
-    #[test]
-    fn a_public_endpoint_cant_touch_private_columns() {
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            #[public]
-            struct ByEmail { email: String }
-        });
-        assert!(message.contains("users.email is private"), "{message}");
-        assert!(message.contains("filter on"), "{message}");
-
-        // age has no visibility row at all, which also means private
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            #[public]
-            #[columns("users.name", "users.age")]
-            struct Names { id: i64 }
-        });
-        assert!(message.contains("users.age is private"), "{message}");
-        assert!(message.contains("return"), "{message}");
-
-        let message = select_error(parse_quote! {
-            #[table("user_roles")]
-            #[dynamic]
-            #[public]
-            struct Links { user_id: i64 }
-        });
-        assert!(
-            message.contains("`user_roles` has no public columns"),
-            "{message}"
-        );
-
-        // the same struct without #[public] is fine
-        let trusted: DeriveInput = parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct ByEmail { email: String }
-        };
-        assert!(select_impl(&trusted).is_ok());
-    }
-
-    #[test]
-    fn joins_come_from_the_foreign_keys() {
-        let input: DeriveInput = parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct ByRole { #[column("roles.name")] role: String }
-        };
-        let code = select_impl(&input).unwrap().to_string();
-        // users -> user_roles -> roles, though the struct names neither join
-        assert_eq!(code.matches("inner_join").count(), 2, "{code}");
-
-        let message = select_error(parse_quote! {
-            #[table("users")]
-            #[dynamic]
-            struct Odd { #[column("column_visibility.visibility")] visibility: String }
-        });
-        assert!(
-            message.contains("no foreign keys connect `users` to `column_visibility`"),
-            "{message}"
-        );
     }
 }

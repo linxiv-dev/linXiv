@@ -21,7 +21,7 @@ use crate::service::project;
 use crate::service::tag::TagLabel;
 use crate::storage::queries::graph::{GraphPapers, PaperAuthor, PaperAuthors};
 use crate::storage::queries::tag::READING_LIST_TAG;
-use crate::storage::query::{self, DbCommand, DbStatement};
+use crate::storage::query::{DbCommand, DbStatement};
 
 pub use crate::storage::queries::graph::{GraphAuthor, GraphPaper};
 
@@ -108,7 +108,7 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
     // Canonical tag spellings, indexed by key. `TagLabel` walks the TAG
     // table, so this answers for tags no paper carries too — the narrowing
     // below is what keeps those out of the payload.
-    let canonical: HashMap<String, String> = query::fetch::<TagLabel>(conn, [])?
+    let canonical: HashMap<String, String> = TagLabel::every(conn)?
         .into_iter()
         .map(|t| (norm_tag(&t.label), t.label.trim().to_string()))
         .collect();
@@ -219,7 +219,7 @@ pub fn graph_view(conn: &Connection, exclude_single_authors: bool) -> Result<Gra
         authors,
         tags,
         edges,
-        categories: query::fetch::<Category>(conn, [])?
+        categories: Category::every(conn)?
             .into_iter()
             .map(|c| c.category)
             .collect(),

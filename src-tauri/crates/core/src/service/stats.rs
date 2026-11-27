@@ -6,7 +6,7 @@ use crate::models::PaperDetails;
 use crate::op::{register_op, Op};
 use crate::service::paper_ops::{Category, PaperList};
 use crate::service::tag::TagLabel;
-use crate::storage::query::{self, DbCommand, DbStatement};
+use crate::storage::query::{DbCommand, DbStatement};
 use clap::Args;
 use junc_opt::Select;
 use rusqlite::Connection;
@@ -40,8 +40,8 @@ struct PaperCounts;
 
 pub fn stats(conn: &Connection) -> Result<Stats> {
     let (paper_count, pdf_count) = PaperCounts.row(conn)?.unwrap_or_default();
-    let tag_count = query::fetch::<TagLabel>(conn, [])?.len();
-    let category_count = query::fetch::<Category>(conn, [])?.len();
+    let tag_count = TagLabel::every(conn)?.len();
+    let category_count = Category::every(conn)?.len();
     let recent = PaperList {
         limit: Some(10),
         ..Default::default()

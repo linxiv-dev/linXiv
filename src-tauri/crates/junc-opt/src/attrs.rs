@@ -66,7 +66,10 @@ pub(crate) fn fields_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         if !has_attr(&field.attrs, "nested") {
             return quote! { paths.push(#name.to_string()); };
         }
-        let of = innermost(&field.ty);
+        let mut of = &field.ty;
+        while let Some(inner) = inner(of) {
+            of = inner;
+        }
         quote! { paths.extend(<#of>::paths().iter().map(|p| format!("{}.{p}", #name))); }
     });
     Ok(quote! {
@@ -125,14 +128,6 @@ pub(crate) fn inner(ty: &Type) -> Option<&Type> {
     }
 }
 
-// the `T` in `Vec<Option<T>>`
-fn innermost(mut ty: &Type) -> &Type {
-    while let Some(of) = inner(ty) {
-        ty = of;
-    }
-    ty
-}
-
 // the column a field is about: `#[column("roles.name")]`, or its own name
 pub(crate) fn column_name(field: &Field) -> Result<LitStr> {
     let ident = field.ident.as_ref().unwrap();
@@ -163,8 +158,10 @@ pub(crate) fn sql_fields(input: &DeriveInput) -> Result<Vec<&Field>> {
             p.parse::<Token![=]>()?;
             Ok((name, p.parse::<syn::Expr>()?))
         })?;
-        let tokens = quote! { #[bound(#expr)] #name: _ };
-        let field = syn::parse::Parser::parse2(Field::parse_named, tokens)?;
+        if fields.iter().any(|f| f.ident.as_ref() == Some(&name)) {
+            return Err(syn::Error::new_spanned(name, "a field has this name"));
+        }
+        let field = syn::parse_quote! { #[bound(#expr)] #name: _ };
         fields.push(Box::leak(Box::new(field)));
     }
     Ok(fields)
@@ -186,12 +183,14 @@ pub(crate) fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
     find_attr(attrs, name).is_some()
 }
 
-// a compile error at `#[name]`, if it is there
-pub(crate) fn refuse_attr(attrs: &[syn::Attribute], name: &str, why: &str) -> Result<()> {
-    match find_attr(attrs, name) {
-        Some(attr) => Err(syn::Error::new_spanned(attr, format!("#[{name}] {why}"))),
-        None => Ok(()),
+// a compile error at the first of `names` that is there, `#[name]`
+pub(crate) fn refuse_attr(attrs: &[syn::Attribute], names: &[&str], why: &str) -> Result<()> {
+    for name in names {
+        if let Some(attr) = find_attr(attrs, name) {
+            return Err(syn::Error::new_spanned(attr, format!("#[{name}] {why}")));
+        }
     }
+    Ok(())
 }
 
 // A macro never sees real types, only how they are spelled. So "is this a

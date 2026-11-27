@@ -37,6 +37,9 @@ use crate::endpoint::Endpoint;
 // `reply` names the object that `every` or `rows` come in. `check`, an expression over `conn` and `p`, comes
 // first: `check |conn, p| { expr } row(noun, param)`. `missing`, an expression over `p`, is the error
 // when there is no row or nothing changed: `row |p| { expr }`, `done { reply } |p| { expr }`.
+// `resolve`, an expression over `conn` and `p` that is a `Result`, comes before a `run = path`,
+// which takes `conn` and its value instead of `p`; `reply = Name { .., key }` then wraps what
+// `run` returns as `key`: `resolve |conn, p| { expr } fn path => |key| Name { .., key }`.
 // ---------------------------------------------------------------------------
 
 pub(crate) enum OpArg {
@@ -126,10 +129,8 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     }
 
     let (mut noun, mut verb, mut run, mut remote, mut reply) = (None, None, None, None, None);
-    let (mut mutates, mut check, mut missing) = (None, None, None);
-    let mut aliases = Vec::new();
-    let mut route_aliases = Vec::new();
-    let mut mcp_aliases = Vec::new();
+    let (mut mutates, mut check, mut missing, mut resolve) = (None, None, None, None);
+    let (mut aliases, mut route_aliases, mut mcp_aliases) = (Vec::new(), Vec::new(), Vec::new());
     let mut named = false;
     for arg in &endpoint.args {
         match arg {
@@ -172,6 +173,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                     "check" => &mut check,
                     "missing" => &mut missing,
                     "reply" => &mut reply,
+                    "resolve" => &mut resolve,
                     _ => return Err(syn::Error::new_spanned(key, "unknown #[op] key")),
                 };
                 if slot.replace(value).is_some() {
@@ -214,34 +216,59 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
         return Err(syn::Error::new_spanned(given, why));
     }
     let missing = missing.map(|m| quote! { |p| { #m } });
-    let run = match run {
-        Some(syn::Expr::Path(path)) => quote! { fn #path },
-        Some(expr) => run_expr(expr),
-        None if !has_attr(&input.attrs, "table") => {
-            return Err(syn::Error::new_spanned(
-                &endpoint.path,
-                "missing `run =`, or a statement (a #[table]) to run",
-            ));
+    let run = match (resolve, run) {
+        (Some(given), Some(syn::Expr::Path(path))) => {
+            let wrap = match reply.take() {
+                None => quote! {},
+                Some(syn::Expr::Struct(s))
+                    if s.fields.last().is_some_and(|f| f.colon_token.is_none()) =>
+                {
+                    let key = &s.fields.last().unwrap().member;
+                    quote! { => |#key| #s }
+                }
+                Some(other) => {
+                    let why = "expected `Name { field: value, .., key }`, `key` taking what `run` returns";
+                    return Err(syn::Error::new_spanned(other, why));
+                }
+            };
+            quote! { resolve |conn, p| { #given } fn #path #wrap }
         }
-        None => {
-            let last = endpoint.params.last();
-            let ends = last.is_some_and(|(_, seg)| path.ends_with(seg.as_str()));
-            let param = last.map(|(param, _)| syn::Ident::new(param, endpoint.path.span()));
-            match (method == "GET", param) {
-                (true, _) if is_row => quote! { every },
-                (true, Some(param)) if ends && missing.is_none() => quote! { row(#noun, #param) },
-                (true, _) if missing.is_none() => quote! { rows },
-                (false, _) if !has_attr(&input.attrs, "row") => match reply.take() {
-                    Some(reply) => quote! { done { #reply } #missing },
-                    None => {
-                        let why = "a change needs `run =`, `reply =`, or a #[row] to reply with";
-                        return Err(syn::Error::new_spanned(&endpoint.path, why));
-                    }
-                },
-                (_, Some(param)) if missing.is_none() => quote! { row(#noun, #param) },
-                _ => quote! { row #missing },
+        (Some(given), _) => {
+            let why = "`resolve` is for `run = path`, which then takes its value instead of `p`";
+            return Err(syn::Error::new_spanned(given, why));
+        }
+        (None, run) => match run {
+            Some(syn::Expr::Path(path)) => quote! { fn #path },
+            Some(expr) => run_expr(expr),
+            None if !has_attr(&input.attrs, "table") => {
+                return Err(syn::Error::new_spanned(
+                    &endpoint.path,
+                    "missing `run =`, or a statement (a #[table]) to run",
+                ));
             }
-        }
+            None => {
+                let last = endpoint.params.last();
+                let ends = last.is_some_and(|(_, seg)| path.ends_with(seg.as_str()));
+                let param = last.map(|(param, _)| syn::Ident::new(param, endpoint.path.span()));
+                match (method == "GET", param) {
+                    (true, _) if is_row => quote! { every },
+                    (true, Some(param)) if ends && missing.is_none() => {
+                        quote! { row(#noun, #param) }
+                    }
+                    (true, _) if missing.is_none() => quote! { rows },
+                    (false, _) if !has_attr(&input.attrs, "row") => match reply.take() {
+                        Some(reply) => quote! { done { #reply } #missing },
+                        None => {
+                            let why =
+                                "a change needs `run =`, `reply =`, or a #[row] to reply with";
+                            return Err(syn::Error::new_spanned(&endpoint.path, why));
+                        }
+                    },
+                    (_, Some(param)) if missing.is_none() => quote! { row(#noun, #param) },
+                    _ => quote! { row #missing },
+                }
+            }
+        },
     };
     let check = check.map(|c| quote! { check |conn, p| { #c } });
     let listed = ["every", "rows"].contains(&run.to_string().as_str());
@@ -395,12 +422,11 @@ fn json_keys(input: &DeriveInput, field: &syn::Ident) -> Result<Vec<String>> {
 
 // The struct's doc comment, lines joined by spaces.
 fn doc_text(input: &DeriveInput) -> String {
-    let lines = attrs_named(&input.attrs, "doc").filter_map(|a| meta_text(&a.meta));
-    let lines = lines.map(|l| l.trim().to_string());
-    lines
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let lines = attrs_named(&input.attrs, "doc")
+        .filter_map(|a| meta_text(&a.meta))
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty());
+    lines.collect::<Vec<_>>().join(" ")
 }
 
 // The naming rule, written once:
@@ -431,15 +457,26 @@ fn derived_verb(method: &str, path: &str) -> Option<String> {
     Some(verb.to_string())
 }
 
-// `MemberUpsertBody` -> ("member", "upsert-body")
+// `MemberUpsertBody` -> ("member", "upsert-body"), `MCPCall` -> ("mcp", "call"); the
+// name is a `cli_word` first. A word starts at a capital after a small letter, or at
+// the last capital of a run before a small one.
 fn name_words(ident: &syn::Ident) -> (String, String) {
-    let mut words = Vec::<String>::new();
-    for c in ident.to_string().chars() {
-        match words.last_mut() {
-            Some(word) if !c.is_uppercase() => word.push(c),
-            _ => words.push(c.to_lowercase().collect()),
+    let chars: Vec<char> = cli_word(ident).chars().collect();
+    let mut words = vec![String::new()];
+    for (i, &c) in chars.iter().enumerate() {
+        let after = |p: fn(&char) -> bool| i > 0 && p(&chars[i - 1]);
+        let before_small = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+        let capital = c.is_uppercase()
+            && (after(|p| p.is_lowercase() || p.is_ascii_digit())
+                || after(|p| p.is_uppercase()) && before_small);
+        if c == '-' || capital {
+            words.push(String::new());
+        }
+        if c != '-' {
+            words.last_mut().expect("one word").extend(c.to_lowercase());
         }
     }
+    words.retain(|word| !word.is_empty());
     let first = words.remove(0);
     (first, words.join("-"))
 }
@@ -497,8 +534,22 @@ mod op_tests {
         assert_eq!(derived_verb("ANY", "/mcp").as_deref(), Some("call"));
         assert_eq!(derived_verb("PUT", "/api/tags"), None);
         assert_eq!(mcp_name("tag-label", "list-all"), "tag_label_list_all");
-        let ident = syn::Ident::new("MemberUpsertBody", proc_macro2::Span::call_site());
-        assert_eq!(name_words(&ident), ("member".into(), "upsert-body".into()));
+        let words = |name: &str| {
+            let span = proc_macro2::Span::call_site();
+            let ident = match name.strip_prefix("r#") {
+                Some(raw) => syn::Ident::new_raw(raw, span),
+                None => syn::Ident::new(name, span),
+            };
+            name_words(&ident)
+        };
+        assert_eq!(
+            words("MemberUpsertBody"),
+            ("member".into(), "upsert-body".into())
+        );
+        // an uppercase run is one word; a raw ident names the word itself
+        assert_eq!(words("MCPCall"), ("mcp".into(), "call".into()));
+        assert_eq!(words("HTTPServerLog"), ("http".into(), "server-log".into()));
+        assert_eq!(words("r#Match"), ("match".into(), String::new()));
 
         let out = op(parse_quote! {
             /// Add tags.
@@ -539,178 +590,92 @@ mod op_tests {
 
     #[test]
     fn runs_are_handed_on() {
-        for (input, part) in [
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = g::f)] struct X {} },
-                "run : { fn g :: f } , reply : { }",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = Ok(R { b: f(conn, p.c)? }))] struct X { c: i64 } },
-                "params : own , method",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f(conn, p.c))] struct X { c: i64 } },
-                "run : { conn | conn , p | f (conn , p . c) }",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = host.with(|conn| f(conn)))] struct X {} },
-                "run : { host | host , p |",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f(p.c).await)] struct X { c: i64 } },
-                "run : { host | host , p |",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a/{id}")] #[table("t")] #[row(R)] struct X { id: i64 } },
-                r#"run : { row ("a" , id) }"#,
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", reply = R { b })] #[table("t")] #[row(S)] struct X { c: i64 } },
-                "run : { rows } , reply : { R { b } }",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(DELETE "/a/{id}")] #[table("t")] #[row(R)] struct X { id: i64 } },
-                r#"run : { row ("a" , id) }"#,
-            ),
-            (
-                parse_quote! { /// x
-                #[op(POST "/a/{id}/b")] #[table("t")] #[row(R)] struct X { id: i64 } },
-                r#"run : { row ("a" , id) }"#,
-            ),
-            (
-                parse_quote! { /// x
-                #[op(POST "/a", check = f(p))] #[table("t")] #[row(R)] struct X { id: i64 } },
-                "run : { check | conn , p | { f (p) } row }",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(POST "/a", reply = R { b: 1 })] #[table("t")] struct X { id: i64 } },
-                "run : { done { R { b : 1 } } } , reply : { }",
-            ),
-            (
-                parse_quote! { /// x
+        cases! {
+            op_impl Ok { /// x
+                #[op(GET "/a", run = g::f)] struct X {} } "run : { fn g :: f } , reply : { }";
+            op_impl Ok { /// x
+                #[op(GET "/a", run = Ok(R { b: f(conn, p.c)? }))] struct X { c: i64 } }
+                "params : own , method";
+            op_impl Ok { /// x
+                #[op(GET "/a", run = f(conn, p.c))] struct X { c: i64 } }
+                "run : { conn | conn , p | f (conn , p . c) }";
+            op_impl Ok { /// x
+                #[op(GET "/a", run = host.with(|conn| f(conn)))] struct X {} }
+                "run : { host | host , p |";
+            op_impl Ok { /// x
+                #[op(GET "/a", run = f(p.c).await)] struct X { c: i64 } } "run : { host | host , p |";
+            op_impl Ok { /// x
+                #[op(GET "/a/{id}")] #[table("t")] #[row(R)] struct X { id: i64 } }
+                r#"run : { row ("a" , id) }"#;
+            op_impl Ok { /// x
+                #[op(GET "/a", reply = R { b })] #[table("t")] #[row(S)] struct X { c: i64 } }
+                "run : { rows } , reply : { R { b } }";
+            op_impl Ok { /// x
+                #[op(DELETE "/a/{id}")] #[table("t")] #[row(R)] struct X { id: i64 } }
+                r#"run : { row ("a" , id) }"#;
+            op_impl Ok { /// x
+                #[op(POST "/a/{id}/b")] #[table("t")] #[row(R)] struct X { id: i64 } }
+                r#"run : { row ("a" , id) }"#;
+            op_impl Ok { /// x
+                #[op(POST "/a", check = f(p))] #[table("t")] #[row(R)] struct X { id: i64 } }
+                "run : { check | conn , p | { f (p) } row }";
+            op_impl Ok { /// x
+                #[op(POST "/a", reply = R { b: 1 })] #[table("t")] struct X { id: i64 } }
+                "run : { done { R { b : 1 } } } , reply : { }";
+            op_impl Ok { /// x
                 #[op(POST "/a", reply = R { b: 1 }, missing = f(p))] #[table("t")]
-                struct X { id: i64 } },
-                "run : { done { R { b : 1 } } | p | { f (p) } }",
-            ),
-            (
-                parse_quote! { /// x
+                struct X { id: i64 } } "run : { done { R { b : 1 } } | p | { f (p) } }";
+            op_impl Ok { /// x
                 #[op(GET "/a/{id}/b", missing = f(p))] #[table("t")] #[row(R)]
-                struct X { id: i64 } },
-                "run : { row | p | { f (p) } }",
-            ),
-        ] {
-            let out = op(input).unwrap();
-            assert!(out.contains(part), "{part} missing from {out}");
+                struct X { id: i64 } } "run : { row | p | { f (p) } }";
         }
     }
 
     #[test]
     fn mistaken_ops_are_refused() {
-        let refused = [
-            (
-                parse_quote! { #[op(GET "/a", run = f)] struct X {} },
-                "doc comment",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a/{id}", run = f)] struct X {} },
-                "`id` has no field",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a/{x..}/{y..}", run = f)] struct X { x: String, y: String } },
-                "bad path param",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a?b=c", run = f)] struct X {} },
-                "its fields",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(PUT "/a", run = f)] struct X {} },
-                "verb =",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a")] struct X {} },
-                "run =",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(ANY "/a/{x}", verb = b, run = f)] struct X { x: String, y: i64 } },
-                "its path params",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f, check = g(p))] struct X {} },
-                "without `run`",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(DELETE "/a/{id}")] #[table("t")] struct X { id: i64 } },
-                "a #[row] to reply with",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f, alias())] struct X {} },
-                "alias(word, ...)",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f, alias(cli = b))] struct X {} },
-                "alias(mcp = name)",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f, alias(mcp = b, without()))] struct X { x: String } },
-                "without(field, ...)",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f, alias(mcp = b, with(x)))] struct X { x: String } },
-                "without(field, ...)",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f, alias(mcp = b, without(y)))] struct X { x: String } },
-                "no field `y`",
-            ),
-            (
-                parse_quote! { /// x
+        cases! {
+            op_impl Err { #[op(GET "/a", run = f)] struct X {} } "doc comment";
+            op_impl Err { /// x
+                #[op(GET "/a/{id}", run = f)] struct X {} } "`id` has no field";
+            op_impl Err { /// x
+                #[op(GET "/a/{x..}/{y..}", run = f)] struct X { x: String, y: String } }
+                "bad path param";
+            op_impl Err { /// x
+                #[op(GET "/a?b=c", run = f)] struct X {} } "its fields";
+            op_impl Err { /// x
+                #[op(PUT "/a", run = f)] struct X {} } "verb =";
+            op_impl Err { /// x
+                #[op(GET "/a")] struct X {} } "run =";
+            op_impl Err { /// x
+                #[op(ANY "/a/{x}", verb = b, run = f)] struct X { x: String, y: i64 } }
+                "its path params";
+            op_impl Err { /// x
+                #[op(GET "/a", run = f, check = g(p))] struct X {} } "without `run`";
+            op_impl Err { /// x
+                #[op(DELETE "/a/{id}")] #[table("t")] struct X { id: i64 } } "a #[row] to reply with";
+            op_impl Err { /// x
+                #[op(GET "/a", run = f, alias())] struct X {} } "alias(word, ...)";
+            op_impl Err { /// x
+                #[op(GET "/a", run = f, alias(cli = b))] struct X {} } "alias(mcp = name)";
+            op_impl Err { /// x
+                #[op(GET "/a", run = f, alias(mcp = b, without()))] struct X { x: String } }
+                "without(field, ...)";
+            op_impl Err { /// x
+                #[op(GET "/a", run = f, alias(mcp = b, with(x)))] struct X { x: String } }
+                "without(field, ...)";
+            op_impl Err { /// x
+                #[op(GET "/a", run = f, alias(mcp = b, without(y)))] struct X { x: String } }
+                "no field `y`";
+            op_impl Err { /// x
                 #[op(GET "/a", run = f, alias(mcp = b, without(x)))]
-                struct X { #[serde(flatten)] x: Y } },
-                "can't follow",
-            ),
-            (
-                parse_quote! { /// x
+                struct X { #[serde(flatten)] x: Y } } "can't follow";
+            op_impl Err { /// x
                 #[op(GET "/a", run = f, alias(mcp = b, without(x)))]
-                #[serde(rename_all = "camelCase")] struct X { x: String } },
-                "can't follow",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a/{x}", run = f, alias("/b"))] struct X { x: String } },
-                "own path params",
-            ),
-            (
-                parse_quote! { /// x
-                #[op(GET "/a", run = f, alias("/b", noun = c))] struct X {} },
-                "one path",
-            ),
-        ];
-        for (input, expected) in refused {
-            let err = op(input).unwrap_err();
-            assert!(err.contains(expected), "{err:?} lacks {expected:?}");
+                #[serde(rename_all = "camelCase")] struct X { x: String } } "can't follow";
+            op_impl Err { /// x
+                #[op(GET "/a/{x}", run = f, alias("/b"))] struct X { x: String } } "own path params";
+            op_impl Err { /// x
+                #[op(GET "/a", run = f, alias("/b", noun = c))] struct X {} } "one path";
         }
     }
 }

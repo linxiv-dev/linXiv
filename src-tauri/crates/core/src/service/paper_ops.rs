@@ -420,13 +420,9 @@ pub struct PaperMerge {
 // By design one key: the GUI passes a source_fk, the CLI a source id.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/papers/sfk/{paper}/projects", verb = remove_from_all_projects,
-     run = {
-         let source_fk = p.paper.source_fk(conn)?;
-         Ok(RemovedFromProjects {
-             ok: true,
-             removed_from_projects: project::remove_paper_from_all_projects(conn, source_fk)?,
-         })
-     }, remote = Write, alias(mcp = remove_paper_from_all_projects))]
+     resolve = p.paper.source_fk(conn), run = project::remove_paper_from_all_projects,
+     reply = RemovedFromProjects { ok: true, removed_from_projects },
+     remote = Write, alias(mcp = remove_paper_from_all_projects))]
 pub struct PaperRemoveFromAllProjects {
     /// Source id or numeric source_fk.
     #[serde(alias = "paper_id")]
@@ -730,7 +726,34 @@ fn diff_hunks(from: &str, to: &str) -> Result<Vec<DiffHunk>> {
 mod tests {
     use super::*;
     use crate::models::PaperMetadata;
+    use crate::op::Job;
     use crate::storage;
+
+    #[test]
+    fn remove_from_all_projects_replies_with_the_envelope() {
+        let mut conn = storage::open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID, STATUS) VALUES (10, 'arxiv:1', 'active');
+             INSERT INTO PROJECT (PROJECT_FK, NAME, STATUS, CREATED_AT, UPDATED_AT) VALUES
+                 (1, 'A', 'active', '2024-01-01T00:00:00', '2024-01-01T00:00:00'),
+                 (2, 'B', 'active', '2024-01-01T00:00:00', '2024-01-01T00:00:00');
+             INSERT INTO PROJECT_TO_PAPER (PROJECT_FK, SOURCE_FK) VALUES (2, 10), (1, 10);",
+        )
+        .unwrap();
+        let mut remove = |paper: &str| {
+            let paper = PaperKey(paper.into());
+            match PaperRemoveFromAllProjects::run(PaperRemoveFromAllProjects { paper }) {
+                Job::Db(run) => run(&mut conn).map(|v| v.to_string()),
+                _ => unreachable!(),
+            }
+        };
+        let removed = r#"{"ok":true,"removed_from_projects":[2,1]}"#;
+        assert_eq!(remove("arxiv:1").unwrap(), removed);
+        let none = r#"{"ok":true,"removed_from_projects":[]}"#;
+        assert_eq!(remove("10").unwrap(), none);
+        assert!(matches!(remove("999"), Err(CoreError::PaperNotFound(_))));
+    }
 
     #[tokio::test]
     async fn index_sources_never_touches_the_network() {

@@ -282,7 +282,7 @@ mod tests {
     fn list_all_tags_ordered() {
         let conn = seeded();
         assert_eq!(
-            crate::storage::query::fetch::<TagLabel>(&conn, [])
+            TagLabel::every(&conn)
                 .unwrap()
                 .into_iter()
                 .map(|t| t.label)

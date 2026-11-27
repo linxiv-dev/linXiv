@@ -79,7 +79,7 @@ pub(crate) fn derive_api(input: &DeriveInput, method: &str) -> Result<proc_macro
             }
         }
         if in_path {
-            refuse_attr(&field.attrs, "header", "the path takes this field")?;
+            refuse_attr(&field.attrs, &["header"], "the path takes this field")?;
             continue;
         }
         let ident = field.ident.as_ref().unwrap();
@@ -172,14 +172,9 @@ pub(crate) struct Endpoint {
 
 impl syn::parse::Parse for Endpoint {
     fn parse(input: syn::parse::ParseStream) -> Result<Self> {
-        let method = if input.peek(syn::Ident) {
-            Some(input.parse()?)
-        } else {
-            None
-        };
+        let method = input.parse::<Option<syn::Ident>>()?;
         let path: LitStr = input.parse()?;
-        let mut params = Vec::new();
-        let mut rest = false;
+        let (mut params, mut rest) = (Vec::new(), false);
         let text = path.value();
         // The query is one more segment, which its `?` keeps from being a param.
         let query = text.find('?').unwrap_or(text.len());
@@ -257,41 +252,19 @@ impl Endpoint {
 #[cfg(test)]
 mod request_tests {
     use super::*;
-    use syn::parse_quote;
 
     #[test]
     fn mistaken_requests_are_refused() {
-        let refused: [(DeriveInput, &str); 6] = [
-            (
-                parse_quote! { #[endpoint("/a?b={x}")] struct X { x: u8 } },
-                "bad path segment",
-            ),
-            (
-                parse_quote! { #[endpoint("/a")] #[serde(rename_all = "UPPERCASE")]
-                struct X { x: u8 } },
-                "camelCase",
-            ),
-            (
-                parse_quote! { #[endpoint("/{x}")] struct X { #[serde(rename = "y")] x: u8 } },
-                "of a pair",
-            ),
-            (
-                parse_quote! { #[endpoint("/{x}")] struct X { #[header("Y")] x: u8 } },
-                "the path takes",
-            ),
-            (
-                parse_quote! { #[endpoint("/a")]
-                struct X { #[header("Y")] #[serde(rename = "y")] x: u8 } },
-                "of a pair",
-            ),
-            (
-                parse_quote! { #[endpoint("/a")] struct X { #[serde(default)] x: u8 } },
-                "of a pair",
-            ),
-        ];
-        for (input, expected) in refused {
-            let err = derive_api(&input, "GET").unwrap_err().to_string();
-            assert!(err.contains(expected), "{err:?} lacks {expected:?}");
+        let get = |input: &DeriveInput| derive_api(input, "GET");
+        cases! {
+            get Err { #[endpoint("/a?b={x}")] struct X { x: u8 } } "bad path segment";
+            get Err { #[endpoint("/a")] #[serde(rename_all = "UPPERCASE")] struct X { x: u8 } }
+                "camelCase";
+            get Err { #[endpoint("/{x}")] struct X { #[serde(rename = "y")] x: u8 } } "of a pair";
+            get Err { #[endpoint("/{x}")] struct X { #[header("Y")] x: u8 } } "the path takes";
+            get Err { #[endpoint("/a")] struct X { #[header("Y")] #[serde(rename = "y")] x: u8 } }
+                "of a pair";
+            get Err { #[endpoint("/a")] struct X { #[serde(default)] x: u8 } } "of a pair";
         }
     }
 }
