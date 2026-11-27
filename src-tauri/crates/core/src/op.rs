@@ -824,6 +824,13 @@ macro_rules! op_run {
             out
         }
     };
+    ($ty:ident, $p:path, [], resolve |$conn:ident, $a:ident| { $e:expr } fn $run:path
+        $(=> |$key:ident| $wrap:expr)?) => {
+        |$conn: &mut $crate::op::Connection, $a: &$p| -> $crate::error::Result<_> {
+            let resolved = $e?;
+            $run($conn, resolved)$(.map(|$key| $wrap))?
+        }
+    };
     ($ty:ident, $p:path, [$($w:tt)*], check |$conn:ident, $a:ident| { $e:expr } $($run:tt)+) => {
         |$conn: &$crate::op::Connection, $a: &$p| {
             let checked: $crate::error::Result<()> = $e;
@@ -833,7 +840,7 @@ macro_rules! op_run {
     };
     ($ty:ident, $p:path, [$($w:ident { $key:ident })?], every) => {
         |conn: &$crate::op::Connection| {
-            $crate::storage::query::fetch::<$ty>(conn, <$ty>::BOUND)$(.map(|$key| $w { $key }))?
+            <$ty>::every(conn).map_err($crate::error::CoreError::from)$(.map(|$key| $w { $key }))?
         }
     };
     ($ty:ident, $p:path, [$($w:ident { $key:ident })?], rows) => {

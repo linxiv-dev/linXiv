@@ -206,15 +206,15 @@ pub fn remove_project_tags(
 mod tests {
     use super::*;
     use crate::service::tag::{TagLabel, TagWithCount};
-    use crate::storage::{self, db, query};
+    use crate::storage::{self, db};
 
     fn labels(conn: &Connection) -> Vec<String> {
-        let rows = query::fetch::<TagLabel>(conn, []).unwrap();
+        let rows = TagLabel::every(conn).unwrap();
         rows.into_iter().map(|t| t.label).collect()
     }
 
     fn counted(conn: &Connection) -> Vec<TagWithCount> {
-        query::fetch::<TagWithCount>(conn, TagWithCount::BOUND).unwrap()
+        TagWithCount::every(conn).unwrap()
     }
 
     #[test]

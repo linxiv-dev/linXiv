@@ -38,12 +38,9 @@ pub(crate) fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStr
         None => None,
     };
 
-    let mut list = Vec::new();
-    let mut parts = Vec::new();
-    let mut reads = Vec::new();
+    let (mut list, mut parts, mut reads) = (Vec::new(), Vec::new(), Vec::new());
     // other tables the columns are from, and what says so for flattened rows
-    let mut others: Vec<String> = Vec::new();
-    let mut nested = Vec::new();
+    let (mut others, mut nested): (Vec<String>, Vec<_>) = (Vec::new(), Vec::new());
     let fields = named_fields(input)?;
     let binds = sql_fields(input)?.split_off(fields.len());
     let (mut used, mut alone) = (Vec::new(), Vec::new());
@@ -133,11 +130,8 @@ pub(crate) fn from_row_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStr
         }
         None => quote! {},
     };
-    // the binds are the row's if its #[expr]s use any, and then each must be
-    let bound = match used.is_empty() {
-        true => Vec::new(),
-        false => binds.iter().filter_map(|f| bound(f)).collect(),
-    };
+    // a row's binds are its #[expr]s', each used
+    let bound: Vec<_> = binds.iter().filter_map(|f| bound(f)).collect();
     if let Some(unused) = (0..bound.len()).find(|i| !used.contains(i)) {
         let why = "no #[expr] of this row uses this #[bind]";
         return Err(syn::Error::new_spanned(&binds[unused].ident, why));

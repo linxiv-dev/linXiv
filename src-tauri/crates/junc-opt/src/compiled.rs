@@ -2,8 +2,8 @@ use quote::quote;
 use syn::{DeriveInput, Type, parse::Result};
 
 use crate::attrs::{
-    bound, column_name, find_attr, has_attr, is_optional_vec, is_vec, refuse_attr, sql_fields,
-    string_list_attr, table_name,
+    bound, column_name, find_attr, has_attr, is_optional_vec, is_vec, named_fields, refuse_attr,
+    sql_fields, string_list_attr, table_name,
 };
 use crate::op::fields_are_row;
 use crate::row::from_row_impl;
@@ -46,16 +46,14 @@ pub(crate) fn select_compiled(
     let table_lit = table_name(input)?;
     let table = schema.table(&table_lit.value(), &table_lit)?.name.clone();
     let fixed = "needs #[dynamic]: a compiled statement's text can't change per call";
-    refuse_attr(&input.attrs, "public", fixed)?;
+    refuse_attr(&input.attrs, &["public"], fixed)?;
 
     let is_row = fields_are_row(input);
-    let fields = match is_row {
+    let mut fields = match is_row {
         true => Vec::new(),
-        false => {
-            let fields = sql_fields(input)?.into_iter();
-            fields.filter(|f| !has_attr(&f.attrs, "skip")).collect()
-        }
+        false => sql_fields(input)?,
     };
+    fields.retain(|f| !has_attr(&f.attrs, "skip"));
     let terms = |name: &str| -> Result<Vec<Term>> {
         let list = string_list_attr(input, name)?.unwrap_or_default();
         list.iter()
@@ -67,18 +65,14 @@ pub(crate) fn select_compiled(
     let group = terms("group_by")?;
     let predicates = predicates(input, &fields)?;
     let withs = named_sql(input, "with", &fields)?;
-    let mut filters = Vec::new();
-    let mut wheres = Vec::new();
-    let mut idents = Vec::new();
+    let (mut filters, mut wheres, mut idents) = (Vec::new(), Vec::new(), Vec::new());
     for (index, field) in fields.iter().enumerate() {
         idents.push(field.ident.as_ref().unwrap());
-        for word in ["like", "table", "order_by"] {
-            refuse_attr(&field.attrs, word, fixed)?;
-        }
+        refuse_attr(&field.attrs, &["like", "table", "order_by"], fixed)?;
         let terms = returned.iter().chain(&order).chain(&group);
-        let terms = terms.map(|term| &term.sql);
+        let terms = terms.map(|term| &term.0);
         let written = withs.iter().map(|(_, sql)| sql).chain(terms);
-        if !filters_column(&fields, index, predicates.iter().chain(written)) {
+        if !filters_column(&fields, index, predicates.iter().chain(written))? {
             continue;
         }
         if is_optional_vec(&field.ty) {
@@ -86,9 +80,7 @@ pub(crate) fn select_compiled(
             return Err(syn::Error::new_spanned(field, why));
         }
         if is_vec(&field.ty) || has_attr(&field.attrs, "first_of") {
-            for word in ["nocase", "not"] {
-                refuse_attr(&field.attrs, word, "doesn't go with a list")?;
-            }
+            refuse_attr(&field.attrs, &["nocase", "not"], "doesn't go with a list")?;
         }
         let column = schema.column(&table, &column_name(field)?)?;
         let equals = equals(schema, &column, field, &mark(index))?;
@@ -114,7 +106,7 @@ pub(crate) fn select_compiled(
 
     let by_hand = written_joins(input, schema, &table)?;
     let mentioned: Vec<&ColumnRef> = (returned.iter().chain(&order).chain(&group))
-        .filter_map(|term| term.column.as_ref())
+        .filter_map(|term| term.1.as_ref())
         .chain(&filters)
         .collect();
     let plan = match by_hand.is_empty() {
@@ -141,11 +133,11 @@ pub(crate) fn select_compiled(
     } else {
         returned
             .iter()
-            .map(|term| match &term.column {
+            .map(|term| match &term.1 {
                 Some(c) if c.table != table => {
                     format!("{} AS {}", c.sql(), quote_ident(&c.to_string()))
                 }
-                _ => term.sql.sql(mark),
+                _ => term.0.sql(mark),
             })
             .collect()
     };
@@ -177,7 +169,7 @@ pub(crate) fn select_compiled(
     }
     for (word, terms) in [("GROUP", group), ("ORDER", order)] {
         if !terms.is_empty() {
-            let terms: Vec<String> = terms.iter().map(|term| term.sql.sql(mark)).collect();
+            let terms: Vec<String> = terms.iter().map(|term| term.0.sql(mark)).collect();
             sql.push_str(&format!(" {word} BY {}", terms.join(", ")));
         }
     }
@@ -191,9 +183,24 @@ pub(crate) fn select_compiled(
     if is_row {
         let row: Type = syn::parse_quote!(#name);
         let text = spliced(&row, &[table], &available, &sql[..head], &sql[tail..]);
-        let statement = compiled(input, schema, &sql, text, Some(row), &idents)?;
-        let read = from_row_impl(input)?;
-        return Ok(quote! { #read #statement });
+        // its params are its row's binds, `?1`.. in the row's #[expr]s
+        let binds = sql_fields(input)?.split_off(named_fields(input)?.len());
+        let binds: Vec<_> = binds.iter().filter_map(|f| f.ident.as_ref()).collect();
+        let statement = compiled(input, schema, &sql, text, Some(row), &binds)?;
+        let (read, vis) = (from_row_impl(input)?, &input.vis);
+        return Ok(quote! {
+            #read #statement
+            impl #name {
+                /// Every row.
+                #[allow(dead_code)]
+                #vis fn every(
+                    conn: &::rusqlite::Connection,
+                ) -> ::rusqlite::Result<::std::vec::Vec<Self>> {
+                    let mut statement = conn.prepare_cached(<Self as DbStatement>::SQL)?;
+                    statement.query_map(Self::BOUND, |row| row.try_into())?.collect()
+                }
+            }
+        });
     }
     let Some(attr) = find_attr(&input.attrs, "row") else {
         return compiled(input, schema, &sql, quote! { #sql }, None, &idents);
@@ -205,25 +212,26 @@ pub(crate) fn select_compiled(
             return Err(syn::Error::new_spanned(tuple, why));
         }
         for (ty, term) in tuple.elems.iter().zip(&returned) {
-            if let Some(column) = &term.column {
+            if let Some(column) = &term.1 {
                 column.check_type(ty)?;
             }
         }
         return compiled(input, schema, &sql, quote! { #sql }, Some(row), &idents);
     }
-    refuse_attr(&input.attrs, "columns", "repeats the columns of #[row]")?;
+    refuse_attr(&input.attrs, &["columns"], "repeats the columns of #[row]")?;
     let text = spliced(&row, &[table], &available, &sql[..head], &sql[tail..]);
-    let why = "a #[row] binds no #[expr] values";
-    let text = quote! {{ const _: () = assert!(<#row>::BOUND.is_empty(), #why); #text }};
-    compiled(input, schema, &sql, text, Some(row), &idents)
+    compiled(input, schema, &sql, unbound(&row, text), Some(row), &idents)
 }
 
-// One of the things #[columns] returns or #[order_by] sorts by.
-pub(crate) struct Term {
-    pub(crate) sql: Written,
-    /// the column, unless it is an expression
-    pub(crate) column: Option<ColumnRef>,
+// `text`, a compile error if `row` binds values: they would take the statement's `?1`..
+pub(crate) fn unbound(row: &Type, text: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    let why = "a #[row] binds no #[expr] values";
+    quote! {{ const _: () = assert!(<#row>::BOUND.is_empty(), #why); #text }}
 }
+
+// One of the things #[columns] returns or #[order_by] sorts by: its SQL, and the
+// column unless it is an expression.
+pub(crate) type Term = (Written, Option<ColumnRef>);
 
 // The constant strings `parts`, joined while compiling.
 pub(crate) fn joined(parts: &[proc_macro2::TokenStream]) -> proc_macro2::TokenStream {
@@ -323,25 +331,22 @@ pub(crate) fn compiled(
         None => quote! { ::core::convert::Infallible },
     };
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let params = match fields {
-        [] => Vec::new(),
-        _ => sql_fields(input)?
-            .into_iter()
-            .filter(|f| fields.contains(&f.ident.as_ref().unwrap()))
-            .map(|f| {
-                let ident = &f.ident;
-                if let Some(value) = bound(f) {
-                    quote! { #value }
-                } else if is_vec(&f.ty) {
-                    quote! { Self::list(&self.#ident) }
-                } else if is_optional_vec(&f.ty) {
-                    quote! { self.#ident.as_ref().map(|list| Self::list(list)) }
-                } else {
-                    quote! { &self.#ident }
-                }
-            })
-            .collect(),
-    };
+    let params: Vec<_> = sql_fields(input)?
+        .into_iter()
+        .filter(|f| fields.contains(&f.ident.as_ref().unwrap()))
+        .map(|f| {
+            let ident = &f.ident;
+            if let Some(value) = bound(f) {
+                quote! { #value }
+            } else if is_vec(&f.ty) {
+                quote! { Self::list(&self.#ident) }
+            } else if is_optional_vec(&f.ty) {
+                quote! { self.#ident.as_ref().map(|list| Self::list(list)) }
+            } else {
+                quote! { &self.#ident }
+            }
+        })
+        .collect();
     Ok(quote! {
         #tracked
 

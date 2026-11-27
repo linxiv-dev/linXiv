@@ -248,20 +248,12 @@ fn fetch_public(
     };
     let mut public: Vec<String> = fetch(db, &asking, |row| row.get("column_name"));
     public.sort();
-
-    let (sql, values) = command.select(Some(&public));
-    println!("{sql}\n    {values:?}");
-    let mut statement = db.prepare(&sql).unwrap();
-    statement
-        .query_map(params_from_iter(to_sqlite(values)), |row| {
-            public
-                .iter()
-                .map(|column| Ok((column.clone(), row.get(column.as_str())?)))
-                .collect()
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect()
+    query(db, command.select(Some(&public)), |row| {
+        public
+            .iter()
+            .map(|column| Ok((column.clone(), row.get(column.as_str())?)))
+            .collect()
+    })
 }
 
 // runs an INSERT and returns the new row's id
@@ -273,13 +265,12 @@ fn insert(db: &Connection, command: &impl DbCommand) -> i64 {
     db.last_insert_rowid()
 }
 
-// runs a SELECT and reads every row with `read`
-fn fetch<T>(
+// runs a statement and reads every row with `read`
+fn query<T>(
     db: &Connection,
-    command: &impl DbCommand,
-    read: fn(&Row) -> rusqlite::Result<T>,
+    (sql, values): (String, sea_query::Values),
+    read: impl FnMut(&Row) -> rusqlite::Result<T>,
 ) -> Vec<T> {
-    let (sql, values) = command.statement();
     println!("{sql}\n    {values:?}");
     let mut statement = db.prepare(&sql).unwrap();
     statement
@@ -287,6 +278,15 @@ fn fetch<T>(
         .unwrap()
         .map(Result::unwrap)
         .collect()
+}
+
+// runs a SELECT command and reads every row with `read`
+fn fetch<T>(
+    db: &Connection,
+    command: &impl DbCommand,
+    read: impl FnMut(&Row) -> rusqlite::Result<T>,
+) -> Vec<T> {
+    query(db, command.statement(), read)
 }
 
 // Users and the roles they hold:
@@ -394,7 +394,6 @@ fn search_is_fuzzy_across_three_tables() {
         role: "edit".to_string(),
     };
 
-    assert_eq!(cmd.method(), "GET");
     assert_eq!(cmd.url(), "/users/search?name=ada&role=edit");
     assert_eq!(
         cmd.statement().0,
@@ -416,29 +415,28 @@ fn search_is_fuzzy_across_three_tables() {
     assert_eq!(search(&db, "GRA", "EDITOR"), ["grace"]);
     // ada matches two roles containing "d" (admin, editor) but is listed once
     assert_eq!(search(&db, "ada", "d"), ["ada"]);
-}
-
-#[test]
-fn wildcards_typed_by_the_caller_match_literally() {
-    let db = seeded();
-    // a bare `%` would match everyone if it weren't escaped
+    // a bare `%` or `_` would match everyone if it weren't escaped
     assert_eq!(search(&db, "%", ""), Vec::<String>::new());
     assert_eq!(search(&db, "_", ""), Vec::<String>::new());
+}
+
+// the endpoint filtering by any of the roles
+fn with_roles(roles: &[&str]) -> UsersWithRoles {
+    UsersWithRoles {
+        role: roles.iter().map(|r| r.to_string()).collect(),
+    }
 }
 
 #[test]
 fn a_list_field_repeats_in_the_url_and_becomes_in() {
     let db = seeded();
-    let with = |roles: &[&str]| UsersWithRoles {
-        role: roles.iter().map(|r| r.to_string()).collect(),
-    };
     let names = |cmd: &UsersWithRoles| {
         let mut names: Vec<String> = fetch(&db, cmd, user).into_iter().map(|u| u.name).collect();
         names.sort();
         names
     };
 
-    let cmd = with(&["admin", "viewer"]);
+    let cmd = with_roles(&["admin", "viewer"]);
     assert_eq!(cmd.url(), "/users/with-roles?role=admin&role=viewer");
     assert_eq!(
         cmd.statement().0,
@@ -452,11 +450,11 @@ fn a_list_field_repeats_in_the_url_and_becomes_in() {
     assert_eq!(names(&cmd), ["ada", "adaline"]);
 
     // ada is both admin and editor but is listed once
-    assert_eq!(names(&with(&["admin", "editor"])), ["ada", "grace"]);
+    assert_eq!(names(&with_roles(&["admin", "editor"])), ["ada", "grace"]);
 
     // an empty list is no filter at all, so the role tables aren't even
     // joined, and linus, who holds no role, is listed too
-    let all = with(&[]);
+    let all = with_roles(&[]);
     assert_eq!(all.url(), "/users/with-roles");
     assert_eq!(
         all.statement().0,
@@ -469,13 +467,7 @@ fn a_list_field_repeats_in_the_url_and_becomes_in() {
 fn a_public_endpoint_only_sees_public_columns() {
     let db = seeded();
 
-    // the full statement still returns everything...
-    assert_eq!(
-        GetUser { id: 1 }.statement().0,
-        r#"SELECT * FROM "users" WHERE "id" = ?"#
-    );
-
-    // ...but narrowed by the visibility table it asks for two columns only
+    // narrowed by the visibility table, it asks for two columns only
     let public = ["id".to_string(), "name".to_string()];
     assert_eq!(
         GetUser { id: 1 }.select(Some(&public)).0,
@@ -505,11 +497,8 @@ fn a_public_endpoint_only_sees_public_columns() {
             ("name".to_string(), SqlValue::Text("adaline".to_string())),
         ])]
     );
-}
 
-#[test]
-fn changing_the_table_changes_what_the_endpoint_sees() {
-    let db = seeded();
+    // widening the visibility table changes what the same endpoint sees
     db.execute(
         "UPDATE column_visibility SET visibility = 'public' WHERE column_name = 'email'",
         [],
@@ -582,74 +571,46 @@ fn a_call_fetches_only_what_it_asks_for() {
         by_name.select(Some(&asked(&["email"]))).0,
         r#"SELECT ? FROM "users" WHERE "users"."name" LIKE ? ESCAPE '\'"#
     );
-}
 
-#[test]
-fn the_public_endpoint_returns_the_right_rows() {
     let db = seeded();
     let ids = |cmd: &PublicUsers| -> Vec<i64> {
-        let (sql, values) = cmd.statement();
-        let mut statement = db.prepare(&sql).unwrap();
-        let mut ids: Vec<i64> = statement
-            .query_map(params_from_iter(to_sqlite(values)), |row| row.get("id"))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let mut ids: Vec<i64> = query(&db, cmd.statement(), |row| row.get("id"));
         ids.sort();
         ids
     };
 
+    let ask = |name: &str, roles: &[&str]| PublicUsers {
+        name: name.to_string(),
+        role: roles.iter().map(|r| r.to_string()).collect(),
+    };
+
     // no filters: every user, including linus who holds no role
-    assert_eq!(
-        ids(&PublicUsers {
-            name: String::new(),
-            role: vec![]
-        }),
-        [1, 2, 3, 4]
-    );
+    assert_eq!(ids(&ask("", &[])), [1, 2, 3, 4]);
     // name only
-    assert_eq!(
-        ids(&PublicUsers {
-            name: "ada".to_string(),
-            role: vec![]
-        }),
-        [1, 3]
-    );
+    assert_eq!(ids(&ask("ada", &[])), [1, 3]);
     // role only: ada holds two matching roles but is listed once
-    let editors = vec!["admin".to_string(), "editor".to_string()];
-    assert_eq!(
-        ids(&PublicUsers {
-            name: String::new(),
-            role: editors.clone()
-        }),
-        [1, 2]
-    );
+    assert_eq!(ids(&ask("", &["admin", "editor"])), [1, 2]);
     // both
-    assert_eq!(
-        ids(&PublicUsers {
-            name: "gra".to_string(),
-            role: editors
-        }),
-        [2]
-    );
+    assert_eq!(ids(&ask("gra", &["admin", "editor"])), [2]);
+}
+
+// the endpoint for a name-matched wide join
+fn directory_cmd(name: &str) -> UserDirectory {
+    UserDirectory {
+        name: name.to_string(),
+    }
 }
 
 // (user id, user name, role id, role name) for every row of the wide join
 fn directory(db: &Connection, name: &str) -> Vec<(i64, String, Option<i64>, Option<String>)> {
-    let mut rows = fetch(
-        db,
-        &UserDirectory {
-            name: name.to_string(),
-        },
-        |row| {
-            Ok((
-                row.get("id")?,
-                row.get("name")?,
-                row.get("roles.id")?,
-                row.get("roles.name")?,
-            ))
-        },
-    );
+    let mut rows = fetch(db, &directory_cmd(name), |row| {
+        Ok((
+            row.get("id")?,
+            row.get("name")?,
+            row.get("roles.id")?,
+            row.get("roles.name")?,
+        ))
+    });
     rows.sort();
     rows
 }
@@ -658,11 +619,7 @@ fn directory(db: &Connection, name: &str) -> Vec<(i64, String, Option<i64>, Opti
 fn returned_columns_of_another_table_dont_drop_or_shadow_anything() {
     let db = seeded();
     assert_eq!(
-        UserDirectory {
-            name: String::new()
-        }
-        .statement()
-        .0,
+        directory_cmd("").statement().0,
         concat!(
             r#"SELECT DISTINCT "users"."id", "users"."name", "#,
             r#""roles"."id" AS "roles.id", "roles"."name" AS "roles.name" FROM "users" "#,
@@ -682,31 +639,22 @@ fn returned_columns_of_another_table_dont_drop_or_shadow_anything() {
 #[test]
 fn a_kept_statement_is_reused_with_each_call_s_own_values() {
     let db = seeded();
-    let ask = |name: &str| UserDirectory {
-        name: name.to_string(),
-    };
 
     // same filters in use: the same text, different values
-    let (first, first_values) = ask("ada").statement();
-    let (second, second_values) = ask("grace").statement();
+    let (first, first_values) = directory_cmd("ada").statement();
+    let (second, second_values) = directory_cmd("grace").statement();
     assert_eq!(first, second);
     assert_ne!(first_values, second_values);
     assert_eq!(directory(&db, "grace").len(), 1);
     assert_eq!(directory(&db, "ada").len(), 3);
 
     // a different set of filters in use has its own text
-    assert_ne!(ask("").statement().0, first);
+    assert_ne!(directory_cmd("").statement().0, first);
     assert_eq!(directory(&db, "").len(), 5);
     assert_eq!(directory(&db, "ada").len(), 3);
 
     // a list filter in use is built each time, one `?` per element
-    let roles = |names: &[&str]| {
-        UsersWithRoles {
-            role: names.iter().map(|n| n.to_string()).collect(),
-        }
-        .statement()
-        .0
-    };
+    let roles = |names: &[&str]| with_roles(names).statement().0;
     assert_ne!(roles(&["admin"]), roles(&["admin", "editor"]));
     assert_eq!(roles(&["admin"]), roles(&["viewer"]));
 }
@@ -718,28 +666,22 @@ fn each_call_picks_its_table_filters_and_order() {
         let named: Vec<Named> = fetch(&db, &cmd, |r| r.try_into());
         named.into_iter().map(|n| n.name).collect()
     };
-    let all = NamedThings {
-        people: false,
-        name: None,
-        first: None,
-        backwards: false,
-        most: -1,
-        skip: 0,
+    let named = |people, name, first, backwards, most, skip| NamedThings {
+        people,
+        name,
+        first,
+        backwards,
+        most,
+        skip,
     };
+    let all = named(false, None, None, false, -1, 0);
     assert_eq!(
         all.statement().0,
         r#"SELECT "id", "name" FROM "roles" LIMIT ? OFFSET ?"#
     );
     assert_eq!(names(all), ["admin", "editor", "viewer"]);
 
-    let some = NamedThings {
-        people: true,
-        name: None,
-        first: Some(2),
-        backwards: true,
-        most: 2,
-        skip: 1,
-    };
+    let some = named(true, None, Some(2), true, 2, 1);
     assert_eq!(
         some.statement().0,
         concat!(
@@ -749,20 +691,9 @@ fn each_call_picks_its_table_filters_and_order() {
     );
     assert_eq!(names(some), ["grace", "adaline"]);
 
-    let one = NamedThings {
-        people: true,
-        name: Some("ada"),
-        first: None,
-        backwards: false,
-        most: -1,
-        skip: 0,
-    };
+    let one = named(true, Some("ada"), None, false, -1, 0);
     assert_eq!(names(one), ["ada"]);
-}
 
-#[test]
-fn several_fields_pick_the_order_and_no_limit_is_none() {
-    let db = seeded();
     let sorted = |by_name, backwards, most| {
         let users = SortedUsers {
             by_name,

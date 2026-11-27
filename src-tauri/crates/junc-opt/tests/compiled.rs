@@ -32,10 +32,6 @@ fn rows<S: DbStatement, T>(
         .collect()
 }
 
-fn sql<T: DbStatement>(_: &T) -> &'static str {
-    T::SQL
-}
-
 #[derive(Insert)]
 #[schema("tests/schema_dir")]
 #[table("owners")]
@@ -122,6 +118,17 @@ struct SaveOwner<'a> {
 struct CountOwner<'a> {
     id: i64,
     called: &'a str,
+}
+
+// and here adds a bound step, a value no field holds
+#[derive(Insert)]
+#[schema("tests/schema_dir")]
+#[table("owners")]
+#[on_conflict("id", "item_count = item_count + :step")]
+#[bind(step = 5)]
+struct BumpOwner<'a> {
+    id: i64,
+    name: &'a str,
 }
 
 // a thing for every owner but one, unless its id is taken
@@ -264,16 +271,23 @@ struct Nicknamed<'a> {
     name: Option<&'a [&'a str]>,
 }
 
+// one owner's item count, as the trigger keeps it
+fn count(db: &Connection, id: i64) -> i64 {
+    db.query_row("SELECT item_count FROM owners WHERE id = ?", [id], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
 fn seeded() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(include_str!("schema_dir/owners.sql"))
-        .unwrap();
-    db.execute_batch(include_str!("schema_dir/ITEMS.sql"))
-        .unwrap();
-    db.execute_batch(include_str!("schema_dir/0_count_trigger.sql"))
-        .unwrap();
-    db.execute_batch(include_str!("schema_dir/views/owned.sql"))
-        .unwrap();
+    db.execute_batch(concat!(
+        include_str!("schema_dir/owners.sql"),
+        include_str!("schema_dir/ITEMS.sql"),
+        include_str!("schema_dir/0_count_trigger.sql"),
+        include_str!("schema_dir/views/owned.sql"),
+    ))
+    .unwrap();
     let ada = NewOwner { name: "Ada" };
     db.execute(NewOwner::SQL, rusqlite::params_from_iter(ada.params()))
         .unwrap();
@@ -291,14 +305,11 @@ fn seeded() -> Connection {
 #[test]
 fn compiled_statements_are_fixed_text() {
     assert_eq!(
-        sql(&NewItem {
-            label: String::new(),
-            owner_id: None
-        }),
+        NewItem::SQL,
         r#"INSERT INTO "ITEMS" ("LABEL", "OWNER_ID") VALUES (?1, ?2)"#
     );
     assert_eq!(
-        sql(&OtherItems { hidden: "" }),
+        OtherItems::SQL,
         concat!(
             r#"SELECT DISTINCT "ITEMS"."LABEL", "owners"."name" AS "owners.name" FROM "ITEMS" "#,
             r#"LEFT JOIN "owners" ON "owners"."id" = "ITEMS"."OWNER_ID" "#,
@@ -306,9 +317,7 @@ fn compiled_statements_are_fixed_text() {
         )
     );
     assert_eq!(
-        sql(&ItemsOf {
-            owner: String::new()
-        }),
+        ItemsOf::SQL,
         concat!(
             r#"SELECT DISTINCT "ITEMS"."LABEL" FROM "ITEMS" "#,
             r#"INNER JOIN "owners" ON "owners"."id" = "ITEMS"."OWNER_ID" "#,
@@ -321,12 +330,7 @@ fn compiled_statements_are_fixed_text() {
 fn compiled_statements_run() {
     let db = seeded();
     // the trigger file loaded too: it counted Ada's two items
-    let count: i64 = db
-        .query_row("SELECT item_count FROM owners WHERE id = 1", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count(&db, 1), 2);
 
     // a returned-only join keeps the ownerless cup; "INK" hides "Ink"
     let others = rows(&db, &OtherItems { hidden: "INK" }, |r| {
@@ -352,6 +356,15 @@ fn compiled_statements_run() {
     );
     assert_eq!(labels, ["Ink", "pen"]);
 
+    // a byte field binds as a BLOB
+    let found = rows(&db, &Spelled { bytes: b"Ada" }, |r| r.get::<_, String>(0));
+    assert_eq!(found, ["Ada"]);
+
+    // a statement sees its own #[with] tables
+    let holders = |least| rows(&db, &Holders { least }, |r| r.get::<_, String>(0));
+    assert_eq!(holders(1), ["Ada"]);
+    assert_eq!(holders(2), [""; 0]);
+
     let holding = |part, most| -> Vec<<Holding as DbStatement>::Row> {
         rows(
             &db,
@@ -367,22 +380,6 @@ fn compiled_statements_run() {
     assert_eq!(holding("n", 9), [row("pen"), row("Ink")]);
     assert_eq!(holding("n", 1), [row("pen")]);
     assert_eq!(holding("cup", 9), []);
-}
-
-#[test]
-fn bytes_are_a_blob() {
-    let found = rows(&seeded(), &Spelled { bytes: b"Ada" }, |r| {
-        r.get::<_, String>(0)
-    });
-    assert_eq!(found, ["Ada"]);
-}
-
-#[test]
-fn a_statement_reads_its_own_tables() {
-    let db = seeded();
-    let holders = |least| rows(&db, &Holders { least }, |r| r.get::<_, String>(0));
-    assert_eq!(holders(1), ["Ada"]);
-    assert_eq!(holders(2), [""; 0]);
 }
 
 #[test]
@@ -428,6 +425,24 @@ fn lists_bind_whole_and_filter_by_each_value() {
         .query_row("SELECT name FROM owners", [], |r| r.get(0))
         .unwrap();
     assert_eq!(stored, r#"["Ada", "A"]"#);
+}
+
+#[test]
+fn an_upsert_binds_what_its_conflict_uses() {
+    let db = seeded();
+    let bump = BumpOwner { id: 9, name: "Zed" };
+    // the bind is no inserted column: id and name, then its own `?3`
+    assert!(
+        BumpOwner::SQL.contains("VALUES (?1, ?2) ON CONFLICT"),
+        "{}",
+        BumpOwner::SQL
+    );
+    assert_eq!(bump.params().len(), 3);
+    for _ in 0..2 {
+        db.execute(BumpOwner::SQL, rusqlite::params_from_iter(bump.params()))
+            .unwrap();
+    }
+    assert_eq!(count(&db, 9), 5);
 }
 
 #[test]

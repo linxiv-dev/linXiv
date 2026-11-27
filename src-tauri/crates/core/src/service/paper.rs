@@ -632,7 +632,7 @@ mod tests {
     use chrono::NaiveDate;
 
     fn categories(conn: &Connection) -> Vec<String> {
-        let rows = crate::storage::query::fetch::<crate::service::paper_ops::Category>(conn, []);
+        let rows = crate::service::paper_ops::Category::every(conn);
         rows.unwrap().into_iter().map(|c| c.category).collect()
     }
     use crate::test_support::{db, search};

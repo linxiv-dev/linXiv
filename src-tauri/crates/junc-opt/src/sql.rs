@@ -2,10 +2,10 @@ use quote::quote;
 use syn::{DeriveInput, Field, LitStr, Token, Type, parse::Result, punctuated::Punctuated};
 
 use crate::attrs::{
-    attrs_named, column_name, find_attr, has_attr, is_type, is_vec, named_fields, refuse_attr,
-    sql_fields, string_list_attr, table_name,
+    attrs_named, bound, column_name, find_attr, has_attr, is_type, is_vec, named_fields,
+    refuse_attr, sql_fields, string_list_attr, table_name,
 };
-use crate::compiled::{compiled, select_compiled, spliced};
+use crate::compiled::{compiled, select_compiled, spliced, unbound};
 use crate::schema::{Affinity, ColumnRef, JoinPlan, Schema, Step, quote_ident, quote_table};
 
 // ---------------------------------------------------------------------------
@@ -96,22 +96,20 @@ use crate::schema::{Affinity, ColumnRef, JoinPlan, Schema, Step, quote_ident, qu
 // ---------------------------------------------------------------------------
 // TODO: Increase speed by implementing compiled lookup table
 
+const COMPILED_ONLY: &str = "is for compiled statements; drop #[dynamic]";
+
 pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let name = &input.ident;
     let schema = Schema::load(input)?;
     if !has_attr(&input.attrs, "dynamic") {
         return select_compiled(input, &schema);
     }
-    let compiled_only = "is for compiled statements; drop #[dynamic]";
-    for word in ["order_by", "group_by", "limit", "with"] {
-        refuse_attr(&input.attrs, word, compiled_only)?;
-    }
+    let words = ["order_by", "group_by", "limit", "with", "bind"];
+    refuse_attr(&input.attrs, &words, COMPILED_ONLY)?;
     let fields = named_fields(input)?.into_iter();
     let fields: Vec<_> = fields.filter(|f| !has_attr(&f.attrs, "skip")).collect();
     for field in &fields {
-        for word in ["nocase", "not"] {
-            refuse_attr(&field.attrs, word, compiled_only)?;
-        }
+        refuse_attr(&field.attrs, &["nocase", "not"], COMPILED_ONLY)?;
     }
     let varying = per_call(&fields, "table")?;
     let mut tables = Vec::new();
@@ -121,19 +119,13 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     } {
         tables.push(schema.table(&lit.value(), &lit)?.name.clone());
     }
+    let table = tables[0].clone();
+    let at_table = LitStr::new(&table, name.span());
+    let info = schema.table(&table, &at_table)?;
     let from = match &varying {
         Some((field, arms)) => chosen(field, arms, &tables),
-        None => {
-            let table = &tables[0];
-            quote! { #table }
-        }
+        None => quote! { #table },
     };
-    let table = tables[0].clone();
-    let info = schema
-        .tables
-        .get(&table.to_lowercase())
-        .expect("found above");
-    let at_table = LitStr::new(&table, name.span());
 
     // `#[public]`: an endpoint anyone may call. It can't touch a private column.
     let public_endpoint = has_attr(&input.attrs, "public");
@@ -182,17 +174,17 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         None => None,
     };
 
-    // The filters, one per field.
-    struct Filter {
-        column: ColumnRef,
-        /// whether this call uses the filter at all; `None` means always
-        active: Option<proc_macro2::TokenStream>,
-        condition: proc_macro2::TokenStream,
-    }
+    // The filters, one per field: the column, whether this call uses it (`None`
+    // means always), and the condition.
+    type Filter = (
+        ColumnRef,
+        Option<proc_macro2::TokenStream>,
+        proc_macro2::TokenStream,
+    );
     let predicates = predicates(input, &fields)?;
-    let mut filters = Vec::new();
+    let mut filters: Vec<Filter> = Vec::new();
     for (index, field) in fields.iter().enumerate() {
-        if !filters_column(&fields, index, predicates.iter()) {
+        if !filters_column(&fields, index, predicates.iter())? {
             continue;
         }
         let ident = field.ident.as_ref().unwrap();
@@ -201,7 +193,7 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
             schema.column(table, &column_name(field)?)?;
         }
         if varying.is_some() {
-            refuse_attr(&field.attrs, "first_of", "needs one #[table]")?;
+            refuse_attr(&field.attrs, &["first_of"], "needs one #[table]")?;
         }
         let column = schema.column(&table, &column_name(field)?)?;
         let equals = equals(&schema, &column, field, "?")?;
@@ -278,11 +270,7 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
                 quote! { query.and_where(#condition); }
             })
         };
-        filters.push(Filter {
-            column,
-            active,
-            condition,
-        });
+        filters.push((column, active, condition));
     }
 
     // Joins written by hand with `#[join(...)]` are always applied, as given.
@@ -307,7 +295,7 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
         let mentioned: Vec<&ColumnRef> = returned
             .iter()
             .flatten()
-            .chain(filters.iter().map(|f| &f.column))
+            .chain(filters.iter().map(|f| &f.0))
             .collect();
         schema.join_plan(&table, &mentioned)?
     } else {
@@ -325,8 +313,8 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     };
 
     let filter_code = filters.iter().map(|filter| {
-        let (marks, condition) = (mark(&filter.column, true), &filter.condition);
-        match &filter.active {
+        let (marks, condition) = (mark(&filter.0, true), &filter.2);
+        match &filter.1 {
             Some(active) => quote! { if #active { #marks #condition } },
             None => quote! { #marks #condition },
         }
@@ -336,9 +324,11 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     available.extend(by_hand.iter().map(|(joined, ..)| joined.clone()));
     let row = match find_attr(&input.attrs, "row") {
         Some(attr) => {
-            for word in ["columns", "public"] {
-                refuse_attr(&input.attrs, word, "doesn't go with #[row]")?;
-            }
+            refuse_attr(
+                &input.attrs,
+                &["columns", "public"],
+                "doesn't go with #[row]",
+            )?;
             Some(attr.parse_args::<Type>()?)
         }
         None => None,
@@ -483,7 +473,7 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     // what to fetch: for a #[row], always its columns
     let fetched = match &row {
         Some(row) => {
-            let columns = spliced(row, &tables, &available, "", "");
+            let columns = unbound(row, spliced(row, &tables, &available, "", ""));
             quote! { query.expr(::sea_query::Expr::cust(#columns)); }
         }
         None => quote! {
@@ -510,10 +500,9 @@ pub(crate) fn select_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     };
     let build = quote! {
         let mut query = ::sea_query::Query::select();
-        // which of the possible joins this particular call needs
-        let mut needed = [false; #steps];
+        // which of the possible joins this particular call needs,
         // and which of those must match for a row to come back
-        let mut inner = [false; #steps];
+        let (mut needed, mut inner) = ([false; #steps], [false; #steps]);
         #fetched
         query.from(::sea_query::Alias::new(#from));
         #(#filter_code)*
@@ -728,15 +717,13 @@ pub(crate) fn named_sql(
 
 // a compile error, if a column is there more than once
 fn given_once(input: &DeriveInput, table: &str, columns: &[String]) -> Result<()> {
-    let same = |a: &String, b: &String| a.eq_ignore_ascii_case(b);
-    let mut earlier = columns.iter().enumerate();
-    match earlier.find(|(i, c)| columns[..*i].iter().any(|b| same(c, b))) {
-        Some((_, column)) => {
+    for (i, column) in columns.iter().enumerate() {
+        if columns[..i].iter().any(|b| b.eq_ignore_ascii_case(column)) {
             let why = format!("`{table}.{column}` is given a value twice");
-            Err(syn::Error::new_spanned(&input.ident, why))
+            return Err(syn::Error::new_spanned(&input.ident, why));
         }
-        None => Ok(()),
     }
+    Ok(())
 }
 
 // `(sql)` for each, with the placeholder `mark` gives each field
@@ -747,20 +734,25 @@ pub(crate) fn conditions(predicates: &[Written], mark: impl Fn(usize) -> String)
 
 // Whether the value of field `index` is compared with a column: what it is for
 // when no written SQL or other attribute uses it, and always when it names one.
+// A #[bind] no written SQL uses is an error: it has no column.
 pub(crate) fn filters_column<'a>(
     fields: &[&Field],
     index: usize,
     mut written: impl Iterator<Item = &'a Written>,
-) -> bool {
+) -> Result<bool> {
     let attrs = &fields[index].attrs;
     if has_attr(attrs, "first_of") {
-        return true;
+        return Ok(true);
     }
     let used = ["limit", "offset", "order_by", "table"]
         .iter()
         .any(|word| has_attr(attrs, word))
         || written.any(|sql| sql.fields.contains(&index));
-    !used || has_attr(attrs, "column")
+    if !used && has_attr(attrs, "bound") {
+        let why = "no written SQL uses this #[bind]";
+        return Err(syn::Error::new_spanned(&fields[index].ident, why));
+    }
+    Ok(!used || has_attr(attrs, "column"))
 }
 
 // LIMIT and OFFSET, where a field carries them: the word, the field's position
@@ -821,22 +813,30 @@ pub(crate) fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
     let fields: Vec<_> = fields.filter(|f| !has_attr(&f.attrs, "skip")).collect();
     let dynamic = has_attr(&input.attrs, "dynamic");
     if dynamic {
-        for word in ["row", "set", "from", "filter", "or_ignore", "on_conflict"] {
-            let why = "is for compiled statements; drop #[dynamic]";
-            refuse_attr(&input.attrs, word, why)?;
-        }
+        let words = ["row", "set", "from", "filter", "or_ignore", "on_conflict"];
+        refuse_attr(&input.attrs, &words, COMPILED_ONLY)?;
     }
 
     let predicates = predicates(input, &fields)?;
     let sets = named_sql(input, "set", &fields)?;
-    let mut idents = Vec::new();
-    let mut columns = Vec::new();
-    let mut values = Vec::new();
+    // #[on_conflict]'s target, then its assignments
+    let on_conflict = string_list_attr(input, "on_conflict")?;
+    let mut conflict = on_conflict.iter().flatten();
+    let target = conflict.next().map(LitStr::value);
+    let assigned: Vec<Written> = conflict
+        .map(|sql| Written::parse(sql, &fields))
+        .collect::<Result<_>>()?;
+    let idents: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
+    let (mut columns, mut values) = (Vec::new(), Vec::new());
     for (index, field) in fields.iter().enumerate() {
-        let ident = field.ident.as_ref().unwrap();
-        idents.push(ident);
+        // a field the assignments use is still inserted; a #[bind] they use is used
+        let bind_uses = bound(field)
+            .is_some()
+            .then_some(&assigned)
+            .into_iter()
+            .flatten();
         let written = sets.iter().map(|(_, sql)| sql).chain(&predicates);
-        if !filters_column(&fields, index, written) {
+        if !filters_column(&fields, index, written.chain(bind_uses))? {
             continue;
         }
         let column = schema.column(&table, &column_name(field)?)?;
@@ -867,7 +867,7 @@ pub(crate) fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
             let joins: String = joins.iter().map(join_sql).collect();
             source = Some(quote_table(&from) + &joins);
         }
-        None => refuse_attr(&input.attrs, "join", "needs #[from]")?,
+        None => refuse_attr(&input.attrs, &["join"], "needs #[from]")?,
     }
 
     given_once(input, &table, &columns)?;
@@ -929,12 +929,9 @@ pub(crate) fn insert_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStrea
             sql += &format!(" WHERE {}", conditions(&predicates, mark).join(" AND "));
         }
     }
-    if let Some(list) = string_list_attr(input, "on_conflict")? {
-        let mut list = list.iter();
-        let target = list.next().map(LitStr::value).unwrap_or_default();
-        let mut changes = list
-            .map(|sql| Ok(Written::parse(sql, &fields)?.sql(mark)))
-            .collect::<Result<Vec<String>>>()?;
+    if has_attr(&input.attrs, "on_conflict") {
+        let target = target.unwrap_or_default();
+        let mut changes: Vec<String> = assigned.iter().map(|sql| sql.sql(mark)).collect();
         if changes.is_empty() {
             let kept: Vec<&str> = target.split(',').map(str::trim).collect();
             let others = columns
@@ -972,7 +969,7 @@ fn compiled_change(
     let row: Type = attr.parse_args()?;
     let tables = [table];
     let text = spliced(&row, &tables, &tables, &format!("{sql} RETURNING "), "");
-    compiled(input, schema, sql, text, Some(row), fields)
+    compiled(input, schema, sql, unbound(&row, text), Some(row), fields)
 }
 
 // an Update, or a Delete
@@ -984,12 +981,13 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
     let fields = sql_fields(input)?;
     let dynamic = update && has_attr(&input.attrs, "dynamic");
     if dynamic {
-        for word in ["row", "set", "filter", "or_ignore"] {
-            let why = "is for compiled statements; drop #[dynamic]";
-            refuse_attr(&input.attrs, word, why)?;
-        }
+        refuse_attr(
+            &input.attrs,
+            &["row", "set", "filter", "or_ignore"],
+            COMPILED_ONLY,
+        )?;
         for field in &fields {
-            refuse_attr(&field.attrs, "first_of", "needs a compiled statement")?;
+            refuse_attr(&field.attrs, &["first_of"], "needs a compiled statement")?;
         }
     }
 
@@ -998,18 +996,15 @@ pub(crate) fn change_impl(input: &DeriveInput, update: bool) -> Result<proc_macr
         true => named_sql(input, "set", &fields)?,
         false => Vec::new(),
     };
-    let mut idents = Vec::new();
-    let mut columns = Vec::new();
-    let mut values = Vec::new();
-    let mut wheres = Vec::new();
-    let mut steps = Vec::new();
+    let idents: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
+    let (mut columns, mut values) = (Vec::new(), Vec::new());
+    let (mut wheres, mut steps) = (Vec::new(), Vec::new());
     for (index, field) in fields.iter().enumerate() {
         let ident = field.ident.as_ref().unwrap();
-        idents.push(ident);
         let first_of = has_attr(&field.attrs, "first_of");
         let key = update && (has_attr(&field.attrs, "key") || first_of);
         let written = sets.iter().map(|(_, sql)| sql).chain(&predicates);
-        if !key && !filters_column(&fields, index, written) {
+        if !key && !filters_column(&fields, index, written)? {
             continue;
         }
         let column = schema.column(&table, &column_name(field)?)?;

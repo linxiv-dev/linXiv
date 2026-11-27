@@ -9,14 +9,6 @@ trait ApiCommand {
     fn url(&self) -> String;
     fn headers(&self) -> Vec<(&'static str, String)>;
     fn body(&self) -> Option<String>;
-
-    // what the request would look like on the wire
-    fn describe(&self) -> String {
-        match self.body() {
-            Some(body) => format!("{} {}\n{}", self.method(), self.url(), body),
-            None => format!("{} {}", self.method(), self.url()),
-        }
-    }
 }
 
 // GET: the fields become the query string
@@ -50,27 +42,22 @@ struct CreateUser {
 }
 
 #[test]
-fn get_command() {
-    let cmd = ListUsers {
+fn commands_travel_by_method_url_and_body() {
+    let get = ListUsers {
         page: 2,
         role: "admin".to_string(),
     };
-    println!("{}", cmd.describe());
-    assert_eq!(cmd.method(), "GET");
-    assert_eq!(cmd.url(), "/users?page=2&role=admin");
-    assert_eq!(cmd.body(), None);
-}
+    assert_eq!(get.method(), "GET");
+    assert_eq!(get.url(), "/users?page=2&role=admin");
+    assert_eq!(get.body(), None);
 
-#[test]
-fn post_command() {
-    let cmd = CreateUser {
+    let post = CreateUser {
         name: "ada".to_string(),
         age: 36,
     };
-    println!("{}", cmd.describe());
-    assert_eq!(cmd.method(), "POST");
-    assert_eq!(cmd.url(), "/users");
-    assert_eq!(cmd.body(), Some("name=ada&age=36".to_string()));
+    assert_eq!(post.method(), "POST");
+    assert_eq!(post.url(), "/users");
+    assert_eq!(post.body(), Some("name=ada&age=36".to_string()));
 }
 
 struct Found;
@@ -107,10 +94,7 @@ fn every_part_is_encoded_for_its_place() {
     );
     assert_eq!(cmd.headers(), [("User-Agent", "me (a@b)".to_string())]);
     let _: <Works as ApiCommand>::Reply = Found;
-}
 
-#[test]
-fn what_is_absent_has_no_pair() {
     let cmd = Works {
         id: "a",
         path: "b",
@@ -133,6 +117,8 @@ struct Paper {
 #[test]
 fn fields_are_listed_by_name() {
     assert_eq!(Paper::FIELDS, ["type"]);
+    assert_eq!(Work::FIELDS, ["title", "by"]);
+    assert_eq!(Work::paths(), ["title", "by.name", "by.orcid"]);
 }
 
 #[derive(Fields)]
@@ -149,10 +135,4 @@ struct Work {
     #[nested]
     #[serde(rename = "by")]
     authors: Vec<Option<Author>>,
-}
-
-#[test]
-fn nested_fields_are_listed_by_their_path() {
-    assert_eq!(Work::FIELDS, ["title", "by"]);
-    assert_eq!(Work::paths(), ["title", "by.name", "by.orcid"]);
 }
