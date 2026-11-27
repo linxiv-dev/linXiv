@@ -12,4 +12,4 @@ pub use project::{build_shared_project, import_shared_project, merge_shared_proj
 pub use transport::{
     member_id_from_hex, member_id_hex, E2eeSyncOutcome, MemberId, ProjectInvite, Role,
 };
-pub use transport::{ShareNode, ShareTicket, ALPN};
+pub use transport::{ShareNode, ShareTicket};

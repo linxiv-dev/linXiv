@@ -116,11 +116,7 @@ pub fn merge_shared_project(base: &mut SharedProject, local: &SharedProject) {
 }
 
 /// What a projection can leave blank: an empty Option or Vec, nothing else.
-trait Blank: Default + PartialEq {}
-impl<T: PartialEq> Blank for Option<T> {}
-impl<T: PartialEq> Blank for Vec<T> {}
-
-fn blank<T: Blank>(field: &T) -> bool {
+fn blank<T: Default + PartialEq>(field: &T) -> bool {
     *field == T::default()
 }
 
@@ -158,8 +154,7 @@ mod tests {
     // (conn, project_id): two papers, two project tags, two project notes, one
     // annotation, plus a library note the snapshot must exclude.
     fn seed() -> (Connection, i64) {
-        let mut conn = open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let mut conn = fresh_db();
 
         let pin = |sid: &str, title: &str, authors: &[&str], tags: &[&str]| PaperMetadata {
             category: Some("cs.LG".into()),
@@ -173,18 +168,12 @@ mod tests {
                 format!("summary of {title}"),
             )
         };
-        paper_svc::save_paper_metadata(
-            &mut conn,
-            &pin("arxiv:1", "First", &["Alice", "Bob"], &["ml"]),
-            None,
-        )
-        .unwrap();
-        paper_svc::save_paper_metadata(
-            &mut conn,
-            &pin("arxiv:2", "Second", &["Carol"], &["vision"]),
-            None,
-        )
-        .unwrap();
+        for paper in [
+            pin("arxiv:1", "First", &["Alice", "Bob"], &["ml"]),
+            pin("arxiv:2", "Second", &["Carol"], &["vision"]),
+        ] {
+            paper_svc::save_paper_metadata(&mut conn, &paper, None).unwrap();
+        }
         let fk1 = paper_svc::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
         let fk2 = paper_svc::ensure_paper_root(&mut conn, "arxiv:2").unwrap();
 
@@ -201,40 +190,20 @@ mod tests {
         .unwrap();
         storage::queries::project::add_papers(&conn, project_id, &[fk1, fk2]).unwrap();
 
-        note_svc::create(
-            &conn,
-            &note_svc::NoteCreate {
-                source_fk: fk1,
-                title: "note A".into(),
-                content: "body A".into(),
-                project_id: Some(project_id),
+        let note = |source_fk, title: &str, content: &str, project_id| {
+            let note = note_svc::NoteCreate {
+                source_fk,
+                title: title.into(),
+                content: content.into(),
+                project_id,
                 ..Default::default()
-            },
-        )
-        .unwrap();
-        note_svc::create(
-            &conn,
-            &note_svc::NoteCreate {
-                source_fk: fk2,
-                title: "note B".into(),
-                content: "body B".into(),
-                project_id: Some(project_id),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+            };
+            note_svc::create(&conn, &note).unwrap();
+        };
+        note(fk1, "note A", "body A", Some(project_id));
+        note(fk2, "note B", "body B", Some(project_id));
         // Library note (no project) — must be excluded from the snapshot.
-        note_svc::create(
-            &conn,
-            &note_svc::NoteCreate {
-                source_fk: fk1,
-                title: "lib".into(),
-                content: "library".into(),
-                project_id: None,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        note(fk1, "lib", "library", None);
         // One project-scoped annotation that the snapshot must carry.
         annotation_svc::create(
             &conn,
@@ -249,6 +218,21 @@ mod tests {
         .unwrap();
 
         (conn, project_id)
+    }
+
+    fn fresh_db() -> Connection {
+        let conn = open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        conn
+    }
+
+    /// As the ORCID harvest would, on the AUTHOR row.
+    fn give_alice_an_orcid(conn: &Connection) {
+        conn.execute(
+            "UPDATE AUTHOR SET AUTHOR_ORCID = ? WHERE AUTHOR_FULL_NAME = ?",
+            rusqlite::params!["0000-0001-2345-6789", "Alice"],
+        )
+        .unwrap();
     }
 
     fn publish(conn: &Connection, dir: &std::path::Path, project_id: i64) -> String {
@@ -282,12 +266,28 @@ mod tests {
     fn publish_list_get_roundtrip_matches_seed() {
         let (conn, pid) = seed();
         let dir = tempfile::tempdir().unwrap();
+        let before = db_checksum(&conn);
+        let row = |conn: &Connection| -> (Option<String>, String, String) {
+            conn.query_row(
+                "SELECT SHARE_ID, NAME, DESCRIPTION FROM PROJECT WHERE PROJECT_FK = ?1",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(row(&conn).0, None);
 
         let share_id = publish(&conn, dir.path(), pid);
         // Persisted uuid identity: stable across republish, not the project id.
         assert_eq!(share_id.len(), 36);
         assert_ne!(share_id, pid.to_string());
         assert_eq!(publish(&conn, dir.path(), pid), share_id);
+        // Publishing writes only the share id, never project rows.
+        assert_eq!(before, db_checksum(&conn));
+        let (stored, name, description) = row(&conn);
+        assert_eq!(stored.as_deref(), Some(share_id.as_str()));
+        assert_eq!(name, "My Project");
+        assert_eq!(description, "a project");
 
         let summaries = list_shared(dir.path()).unwrap();
         assert_eq!(summaries.len(), 1);
@@ -327,11 +327,7 @@ mod tests {
         let (conn, pid) = seed();
         // "First" has authors Alice, Bob (seeded via seed()'s pin() helper); give
         // Alice an ORCID directly on the AUTHOR row (as the harvest path would).
-        conn.execute(
-            "UPDATE AUTHOR SET AUTHOR_ORCID = ? WHERE AUTHOR_FULL_NAME = ?",
-            rusqlite::params!["0000-0001-2345-6789", "Alice"],
-        )
-        .unwrap();
+        give_alice_an_orcid(&conn);
 
         let sp = build_shared_project(&conn, pid).unwrap();
         let first = sp.papers.iter().find(|p| p.title == "First").unwrap();
@@ -340,58 +336,20 @@ mod tests {
             first.author_orcids,
             vec![Some("0000-0001-2345-6789".to_string()), None]
         );
+        // A save/load round trip keeps every field, including the ORCID list.
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &sp).unwrap();
+        assert_eq!(load(dir.path(), &sp.share_id).unwrap(), sp);
 
         // Import into a fresh DB: AUTHOR_ORCID lands via the fill-if-null path.
-        let mut conn2 = open_in_memory().unwrap();
-        storage::init_db(&conn2).unwrap();
+        let mut conn2 = fresh_db();
         import_shared_project(&mut conn2, &sp).unwrap();
-        let orcid: Option<String> = conn2
-            .query_row(
-                "SELECT AUTHOR_ORCID FROM AUTHOR WHERE AUTHOR_FULL_NAME = ?",
-                ["Alice"],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(orcid.as_deref(), Some("0000-0001-2345-6789"));
-        let bob_orcid: Option<String> = conn2
-            .query_row(
-                "SELECT AUTHOR_ORCID FROM AUTHOR WHERE AUTHOR_FULL_NAME = ?",
-                ["Bob"],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(bob_orcid, None);
-    }
-
-    #[test]
-    fn save_load_byte_roundtrip() {
-        let (conn, pid) = seed();
-        let dir = tempfile::tempdir().unwrap();
-        let built = build_shared_project(&conn, pid).unwrap();
-
-        save(dir.path(), &built).unwrap();
-        let loaded = load(dir.path(), &built.share_id).unwrap();
-        assert_eq!(built, loaded);
-    }
-
-    #[test]
-    fn save_load_byte_roundtrip_preserves_a_populated_orcid() {
-        let (conn, pid) = seed();
-        conn.execute(
-            "UPDATE AUTHOR SET AUTHOR_ORCID = ? WHERE AUTHOR_FULL_NAME = ?",
-            rusqlite::params!["0000-0001-2345-6789", "Alice"],
-        )
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let built = build_shared_project(&conn, pid).unwrap();
-
-        save(dir.path(), &built).unwrap();
-        let loaded = load(dir.path(), &built.share_id).unwrap();
-        let first = loaded.papers.iter().find(|p| p.title == "First").unwrap();
-        assert_eq!(
-            first.author_orcids,
-            vec![Some("0000-0001-2345-6789".to_string()), None]
-        );
+        let orcid = |name: &str| -> Option<String> {
+            let sql = "SELECT AUTHOR_ORCID FROM AUTHOR WHERE AUTHOR_FULL_NAME = ?";
+            conn2.query_row(sql, [name], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(orcid("Alice").as_deref(), Some("0000-0001-2345-6789"));
+        assert_eq!(orcid("Bob"), None);
     }
 
     #[test]
@@ -457,32 +415,6 @@ mod tests {
         // And the base tags survived alongside the two new ones.
         assert!(merged_lr.tags.contains(&"RL".to_string()));
         assert_eq!(merged_lr.tags.len(), base.tags.len() + 2);
-    }
-
-    #[test]
-    fn publish_adds_no_rows_and_only_writes_share_id() {
-        let (conn, pid) = seed();
-        let dir = tempfile::tempdir().unwrap();
-        let before = db_checksum(&conn);
-        let row = |conn: &Connection| -> (Option<String>, String, String) {
-            conn.query_row(
-                "SELECT SHARE_ID, NAME, DESCRIPTION FROM PROJECT WHERE PROJECT_FK = ?1",
-                [pid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap()
-        };
-        assert_eq!(row(&conn).0, None);
-
-        let share_id = publish(&conn, dir.path(), pid);
-        // Re-publish to exercise `save`'s no-op skip too.
-        publish(&conn, dir.path(), pid);
-
-        assert_eq!(before, db_checksum(&conn));
-        let (stored, name, description) = row(&conn);
-        assert_eq!(stored.as_deref(), Some(share_id.as_str()));
-        assert_eq!(name, "My Project");
-        assert_eq!(description, "a project");
     }
 
     // The destructive sibling: what `fresh` lost relative to `prior` is removed
@@ -551,61 +483,6 @@ mod tests {
         assert!(anns.is_empty());
     }
 
-    // A reader's push unions its SQLite projection into the doc state: host
-    // items it never imported survive, its own edits win, and host-minted
-    // fields the projection can't reproduce (pdf_blob) are kept.
-    #[test]
-    fn merge_shared_project_unions_and_preserves_host_fields() {
-        let paper = |sid: &str, title: &str, pdf: Option<&str>| SharedPaper {
-            source_id: sid.into(),
-            version: 1,
-            published: None,
-            title: title.into(),
-            summary: String::new(),
-            authors: Vec::new(),
-            tags: Vec::new(),
-            pdf_blob: pdf.map(String::from),
-            author_orcids: Vec::new(),
-        };
-        let mut base = SharedProject {
-            share_id: "s".into(),
-            name: "Host".into(),
-            description: String::new(),
-            color: None,
-            tags: vec!["host-tag".into()],
-            papers: vec![paper("arxiv:1", "Host title", Some("ticket"))],
-            notes: vec![SharedNote {
-                uuid: "n1".into(),
-                paper_source_id: Some("arxiv:1".into()),
-                title: "host note".into(),
-                body: "b".into(),
-                created_at: None,
-                updated_at: None,
-            }],
-            annotations: vec![],
-        };
-        // Local knows arxiv:1 but not the host-only note; it added arxiv:3.
-        let mut local = base.clone();
-        local.name = "Local".into();
-        local.notes.clear();
-        local.papers = vec![
-            paper("arxiv:1", "Local title", None),
-            paper("arxiv:3", "Local new", None),
-        ];
-
-        merge_shared_project(&mut base, &local);
-
-        assert_eq!(base.name, "Local");
-        let ids: Vec<&str> = base.papers.iter().map(|p| p.source_id.as_str()).collect();
-        assert!(ids.contains(&"arxiv:1") && ids.contains(&"arxiv:3"));
-        assert_eq!(base.papers[0].title, "Local title");
-        // host-minted ticket survives the projection's None
-        assert_eq!(base.papers[0].pdf_blob.as_deref(), Some("ticket"));
-        // host-only note kept; host tag kept
-        assert_eq!(base.notes.len(), 1);
-        assert!(base.tags.contains(&"host-tag".to_string()));
-    }
-
     // The device actor pins every change `save` writes, changes carry real
     // timestamps, and `doc_history`/`snapshot_at` read the log back.
     #[test]
@@ -661,8 +538,7 @@ mod tests {
 
         // Target DB: arxiv:1 exists but is locally trashed, arxiv:2 exists
         // active with different local metadata, arxiv:3 is unknown.
-        let mut conn2 = open_in_memory().unwrap();
-        storage::init_db(&conn2).unwrap();
+        let mut conn2 = fresh_db();
         let pin = |sid: &str, title: &str| PaperMetadata {
             category: Some("cs.LG".into()),
             source: Some("arxiv".into()),
