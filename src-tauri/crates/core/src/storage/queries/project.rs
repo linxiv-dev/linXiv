@@ -260,8 +260,7 @@ pub fn hard_delete_project(conn: &mut Connection, project_fk: i64) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{self, db};
-    use crate::test_support::value;
+    use crate::test_support::{db, value};
 
     fn seed(conn: &Connection) {
         conn.execute_batch(
@@ -304,9 +303,8 @@ mod tests {
     }
 
     #[test]
-    fn get_project_loads_row_and_active_membership_in_order() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+    fn get_and_list_projects_load_active_memberships_in_order() {
+        let conn = db();
         seed(&conn);
 
         let p = ProjectById { project_fk: 1 }
@@ -327,17 +325,9 @@ mod tests {
             .row(&conn)
             .unwrap()
             .is_none());
-    }
-
-    #[test]
-    fn list_projects_honors_predicate() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed(&conn);
 
         let all = Projects::default().rows(&conn).unwrap();
         assert_eq!(all.len(), 2);
-
         let active = Projects {
             status: Some(Status::Active),
             ..Default::default()
@@ -351,8 +341,7 @@ mod tests {
 
     #[test]
     fn insert_update_membership_and_hard_delete() {
-        let mut conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let mut conn = db();
         conn.execute_batch(
             "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID, STATUS) VALUES
                  (10, 'arxiv:1', 'active'), (11, 'arxiv:2', 'active');
@@ -450,8 +439,7 @@ mod tests {
 
     #[test]
     fn remove_paper_from_all_projects_clears_membership_and_returns_fks() {
-        let mut conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let mut conn = db();
         conn.execute_batch(
             "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID, STATUS) VALUES
                  (10, 'arxiv:1', 'active'), (20, 'arxiv:2', 'active');
@@ -490,8 +478,7 @@ mod tests {
         use crate::storage::queries::reading_list::{set_reading_status, ReadingStatus};
         use crate::test_support::reading_status;
 
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let mut conn = db();
         seed_reading_list_project(&conn);
 
         add_papers(&conn, 1, &[10]).unwrap();
@@ -499,12 +486,7 @@ mod tests {
         assert_eq!(reading_status(&conn, 1, 10), "read");
 
         // removing the paper from the project cascades to drop its reading row.
-        RemovedMembers {
-            project_fks: &[1],
-            source_fks: &[10],
-        }
-        .execute(&conn)
-        .unwrap();
+        remove_paper_from_all_projects(&mut conn, 10).unwrap();
         assert_eq!(reading_status(&conn, 1, 10), "");
 
         // re-adding it starts fresh — the cascade left nothing to resurrect.
@@ -513,25 +495,8 @@ mod tests {
     }
 
     #[test]
-    fn remove_paper_from_all_projects_clears_reading_status() {
-        use crate::storage::queries::reading_list::{set_reading_status, ReadingStatus};
-        use crate::test_support::reading_status;
-
-        let mut conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed_reading_list_project(&conn);
-
-        add_papers(&conn, 1, &[10]).unwrap();
-        set_reading_status(&conn, 1, 10, ReadingStatus::Reading).unwrap();
-
-        remove_paper_from_all_projects(&mut conn, 10).unwrap();
-        assert_eq!(reading_status(&conn, 1, 10), "");
-    }
-
-    #[test]
     fn project_fks_by_source_fk_batches_any_status_in_insertion_order() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         conn.execute_batch(
             "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID, STATUS) VALUES
                  (10, 'arxiv:1', 'active'), (11, 'arxiv:2', 'active'), (12, 'arxiv:3', 'active');",
@@ -554,8 +519,7 @@ mod tests {
 
     #[test]
     fn ensure_share_id_idempotent_first_candidate_wins() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
 
         let id = insert_project(&conn, "P", None);
 

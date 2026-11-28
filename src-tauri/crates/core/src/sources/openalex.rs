@@ -13,18 +13,14 @@ use crate::models::{
 };
 use crate::sources::http::{self, ApiCommand};
 use crate::sources::reply::{Each, Lenient};
-use crate::sources::{ByDoi, Ctx, Required, Search, Sort, Source, SOURCES};
+use crate::sources::{words, ByDoi, Ctx, Required, Search, Sort, Source, SOURCES};
 
 const HOST: &str = "https://api.openalex.org";
 
 /// OpenAlex reads `| ! * ?` in `search` as query operators (HTTP 400 on free
 /// text); replace each with a space and collapse the resulting whitespace.
 fn sanitize_search_query(query: &str) -> String {
-    query
-        .split(|c: char| c.is_whitespace() || matches!(c, '|' | '!' | '*' | '?'))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    words(&query.replace(['|', '!', '*', '?'], " "))
 }
 
 /// `^W\d+$` — bare OpenAlex Work ID.
@@ -364,6 +360,11 @@ mod tests {
 
         let m = work_to_metadata(&work(json!({"id": "https://openalex.org/W9876543210"}))).unwrap();
         assert_eq!(m.source_id, "openalex:W9876543210");
+
+        // A DOI is kept as given and becomes the URL.
+        let m = work_to_metadata(&work(json!({"doi": "https://doi.org/10.1000/xyz"}))).unwrap();
+        assert_eq!(m.doi.as_deref(), Some("https://doi.org/10.1000/xyz"));
+        assert_eq!(m.url.as_deref(), Some("https://doi.org/10.1000/xyz"));
     }
 
     #[test]
@@ -377,12 +378,9 @@ mod tests {
         assert_eq!(m.authors, ["Alice", "Bob"]);
         let orcid = Some("0000-0002-1825-0097".to_string());
         assert_eq!(m.author_orcids, Some(vec![orcid, None]));
-    }
 
-    #[test]
-    fn no_authorships_means_no_orcids_list() {
-        let m = work_to_metadata(&work(json!({"authorships": []}))).unwrap();
-        assert_eq!(m.author_orcids, None);
+        let no_authors = work_to_metadata(&work(json!({"authorships": []}))).unwrap();
+        assert_eq!(no_authors.author_orcids, None);
     }
 
     #[test]
@@ -403,13 +401,6 @@ mod tests {
         let err = work_to_metadata(&work(json!({"id": ""}))).unwrap_err();
         assert!(matches!(err, CoreError::BadRequest(_)));
         assert!(err.to_string().contains("no valid ID"));
-    }
-
-    #[test]
-    fn doi_is_kept_and_is_the_url() {
-        let m = work_to_metadata(&work(json!({"doi": "https://doi.org/10.1000/xyz"}))).unwrap();
-        assert_eq!(m.doi.as_deref(), Some("https://doi.org/10.1000/xyz"));
-        assert_eq!(m.url.as_deref(), Some("https://doi.org/10.1000/xyz"));
     }
 
     // ── parse_search_results (skips malformed) ────────────────────────────
@@ -458,30 +449,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_404_is_not_found() {
-        let server = MockServer::start().await;
+    async fn missing_and_failing_calls_keep_their_error_kind() {
+        let missing = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/works/W3123456789"))
             .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
+            .mount(&missing)
             .await;
-
-        let err = fetch_by_id(http::mock(&server.uri(), ""), "W3123456789".into())
+        let err = fetch_by_id(http::mock(&missing.uri(), ""), "W3123456789".into())
             .await
             .expect_err("404 maps to NotFound");
         assert!(matches!(err, CoreError::NotFound(_)), "got {err}");
-    }
 
-    #[tokio::test]
-    async fn search_503_is_http_error() {
-        let server = MockServer::start().await;
+        let failing = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/works"))
             .respond_with(ResponseTemplate::new(503))
-            .mount(&server)
+            .mount(&failing)
             .await;
-
-        let err = search(http::mock(&server.uri(), ""), "x".into(), 5, &SORTS[0])
+        let err = search(http::mock(&failing.uri(), ""), "x".into(), 5, &SORTS[0])
             .await
             .expect_err("503 maps to Upstream");
         assert!(matches!(err, CoreError::Upstream(_)), "got {err}");

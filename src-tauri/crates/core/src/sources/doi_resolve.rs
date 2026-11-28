@@ -53,14 +53,16 @@ struct S2Author {
 /// Strip a leading `http(s)://(dx.)doi.org/` and surrounding whitespace.
 pub fn strip_doi_url(doi: &str) -> String {
     let t = doi.trim();
-    let Some(rest) = ["https://", "http://"]
-        .into_iter()
-        .find_map(|p| t.strip_prefix(p))
-    else {
-        return t.to_string();
-    };
-    let rest = rest.strip_prefix("dx.").unwrap_or(rest);
-    rest.strip_prefix("doi.org/").unwrap_or(rest).to_string()
+    [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+    ]
+    .iter()
+    .find_map(|p| t.strip_prefix(p))
+    .unwrap_or(t)
+    .to_string()
 }
 
 impl S2Paper {

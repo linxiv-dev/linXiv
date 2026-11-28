@@ -124,17 +124,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn overlay_appends_present_env_keys_in_order_after_settings() {
-        let mut base = Map::new();
-        base.insert("theme".into(), json!("dark"));
-        let env = [
-            ("CROSSREF_MAILTO", Some("a@b.c".to_string())),
-            ("OPENALEX_MAILTO", None),
-        ];
-        let merged = overlay_env(base, &env);
+    fn overlay_appends_or_updates_present_env_keys_in_place() {
+        let overlay = |base: &[(&str, &str)], env: &[(&str, Option<&str>)]| {
+            let base = base.iter().map(|(k, v)| (k.to_string(), json!(v)));
+            let env: Vec<(&str, Option<String>)> =
+                env.iter().map(|(k, v)| (*k, v.map(String::from))).collect();
+            serde_json::to_string(&Value::Object(overlay_env(base.collect(), &env))).unwrap()
+        };
+        // A new key is appended after the settings; a present one keeps its place.
         assert_eq!(
-            serde_json::to_string(&Value::Object(merged)).unwrap(),
+            overlay(&[("theme", "dark")], &[("CROSSREF_MAILTO", Some("a@b.c"))]),
             r#"{"theme":"dark","CROSSREF_MAILTO":"a@b.c"}"#
+        );
+        assert_eq!(
+            overlay(
+                &[("CROSSREF_MAILTO", "old"), ("theme", "dark")],
+                &[("CROSSREF_MAILTO", Some("new"))]
+            ),
+            r#"{"CROSSREF_MAILTO":"new","theme":"dark"}"#
         );
     }
 
@@ -181,22 +188,6 @@ mod tests {
         }
         assert!(allowed_env_key("CROSSREF_MAILTO"));
         assert!(!allowed_env_key("PATH"));
-    }
-
-    #[test]
-    fn overlay_present_key_updates_in_place_keeping_position() {
-        let mut base = Map::new();
-        base.insert("CROSSREF_MAILTO".into(), json!("old"));
-        base.insert("theme".into(), json!("dark"));
-        let env = [
-            ("CROSSREF_MAILTO", Some("new".to_string())),
-            ("OPENALEX_MAILTO", None),
-        ];
-        let merged = overlay_env(base, &env);
-        assert_eq!(
-            serde_json::to_string(&Value::Object(merged)).unwrap(),
-            r#"{"CROSSREF_MAILTO":"new","theme":"dark"}"#
-        );
     }
 
     #[test]

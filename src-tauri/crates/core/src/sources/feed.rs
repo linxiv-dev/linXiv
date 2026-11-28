@@ -4,8 +4,7 @@
 //! so it is guarded: http(s) only, hosts must resolve to public addresses
 //! (re-checked per redirect hop), a total timeout, and a streamed body cap.
 
-use std::path::Path;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -51,11 +50,9 @@ pub struct Feed {
 fn accented_base(chars: &[char], at: usize, allow_bare: bool) -> Option<(char, usize)> {
     if chars.get(at) == Some(&'{') {
         let close = chars[at + 1..].iter().position(|&c| c == '}')?;
-        let mut inner = chars[at + 1..at + 1 + close].iter();
-        let base = *inner.next()?;
-        if inner.next().is_some() {
-            return None; // more than one char inside the braces -- not a simple accent
-        }
+        let &[base] = &chars[at + 1..at + 1 + close] else {
+            return None; // empty or more than one char: not a simple accent
+        };
         return base.is_ascii_alphabetic().then_some((base, 2 + close));
     }
     if !allow_bare {
@@ -166,26 +163,19 @@ fn finalize(mut e: FeedEntry) -> FeedEntry {
     e
 }
 
-/// What a feed is read for, at any depth.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Node {
-    Title(String),
-    #[serde(alias = "entry")]
-    Item(Item),
-}
-
 #[derive(Deserialize)]
 struct Item {
     #[serde(rename = "$value", default)]
     parts: Vec<Part>,
 }
 
-/// An RSS or Atom element of an entry, in document order.
+/// An RSS or Atom element, in document order, at any depth.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Part {
     Title(String),
+    #[serde(alias = "entry")]
+    Item(Item),
     Link(Link),
     Guid(Guid),
     #[serde(alias = "summary")]
@@ -275,8 +265,8 @@ pub fn parse_feed(xml: &[u8]) -> Feed {
     for node in reply::elements(xml, &["item", "entry", "title"]) {
         match node.ok().and_then(|n| n.read().ok()) {
             // First title outside any item/entry: the channel/feed title.
-            Some(Node::Title(t)) if title.is_empty() => title = t,
-            Some(Node::Item(item)) => {
+            Some(Part::Title(t)) if title.is_empty() => title = t,
+            Some(Part::Item(item)) => {
                 let (mut e, mut link, mut guid) = Default::default();
                 item.fill(&mut e, &mut link, &mut guid);
                 // Explicit <link>/Atom @href wins; <guid isPermaLink> is the fallback.
@@ -496,29 +486,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_follows_redirect_and_parses() {
+    async fn fetch_follows_redirects_and_bounds_failures() {
         let server = MockServer::start().await;
         let final_url = format!("{}/feed.xml", server.uri());
-        Mock::given(method("GET"))
-            .and(path("/feed"))
-            .respond_with(ResponseTemplate::new(302).insert_header("location", final_url.as_str()))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/feed.xml"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(ARXIV_RSS))
-            .mount(&server)
-            .await;
-
+        for (at, reply) in [
+            (
+                "/feed",
+                ResponseTemplate::new(302).insert_header("location", final_url.as_str()),
+            ),
+            (
+                "/feed.xml",
+                ResponseTemplate::new(200).set_body_string(ARXIV_RSS),
+            ),
+        ] {
+            let mock = Mock::given(method("GET")).and(path(at));
+            mock.respond_with(reply).mount(&server).await;
+        }
         let feed = fetch_feed(&format!("{}/feed", server.uri()), &std::env::temp_dir())
             .await
             .unwrap();
         assert_eq!(feed.entries.len(), 2);
-    }
 
-    #[tokio::test]
-    async fn fetch_rejects_oversized_body_and_redirect_loop() {
-        let server = MockServer::start().await;
         let loop_url = format!("{}/loop", server.uri());
         let big = vec![b'x'; MAX_FEED_BYTES as usize + 1];
         for (at, reply) in [

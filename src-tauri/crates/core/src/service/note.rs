@@ -225,12 +225,23 @@ pub struct DeletedNote {
     pub deleted_note_id: i64,
 }
 
+/// Two paper roots and project 10, for the note and annotation tests.
+#[cfg(test)]
+pub(crate) fn setup() -> Connection {
+    let conn = crate::test_support::db();
+    conn.execute_batch(
+        "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1'), (2, 'arxiv:2');
+         INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (10, 'P');",
+    )
+    .unwrap();
+    conn
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::storage::query::DbCommand;
-    use crate::test_support::db;
 
     #[test]
     fn note_create_takes_no_resolved_ids_from_callers() {
@@ -268,21 +279,6 @@ mod tests {
         assert!(chrono::NaiveDateTime::parse_from_str(&time, "%Y-%m-%dT%H:%M:%S%.f").is_ok());
     }
 
-    fn setup() -> Connection {
-        let conn = db();
-        conn.execute(
-            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1'), (2, 'arxiv:2')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (10, 'P')",
-            [],
-        )
-        .unwrap();
-        conn
-    }
-
     /// A note on paper `source_fk` with body "c".
     fn add(conn: &Connection, source_fk: i64, title: &str, project_id: Option<i64>) -> NoteDetails {
         let content = "c".into();
@@ -297,20 +293,22 @@ mod tests {
         create(conn, &note).unwrap()
     }
 
+    /// A note on paper 1 in project 10 asking for `uuid`.
+    fn with_uuid(conn: &Connection, uuid: String) -> NoteDetails {
+        let uuid = Some(uuid);
+        let note = NoteCreate {
+            source_fk: 1,
+            project_id: Some(10),
+            uuid,
+            ..Default::default()
+        };
+        create(conn, &note).unwrap()
+    }
+
     #[test]
     fn create_get_update_delete_roundtrip() {
         let conn = setup();
-        let created = create(
-            &conn,
-            &NoteCreate {
-                source_fk: 1,
-                title: "t1".into(),
-                content: "body1".into(),
-                project_id: Some(10),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let created = add(&conn, 1, "t1", Some(10));
         let id = created.note_id;
         assert_eq!(created.title, "t1");
 
@@ -367,11 +365,7 @@ mod tests {
     #[test]
     fn update_requires_a_field() {
         let mut conn = setup();
-        let note = NoteCreate {
-            source_fk: 1,
-            ..Default::default()
-        };
-        let id = create(&conn, &note).unwrap().note_id;
+        let id = add(&conn, 1, "", None).note_id;
         let mut update = |note_id| {
             let (title, content) = (None, None);
             let update = NoteUpdate::run(NoteUpdate {
@@ -401,96 +395,34 @@ mod tests {
         assert_eq!(all.len(), 3);
     }
 
+    /// `uuid_taken` is the collision probe `create` feeds to
+    /// `models::resolve_uuid`: taken means the requested uuid is dropped.
     #[test]
     fn uuid_preserved_on_first_create_and_fallback_on_duplicate() {
         let conn = setup();
         let fixed_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert!(!uuid_taken(&conn, fixed_uuid).unwrap());
 
-        let id1 = create(
-            &conn,
-            &NoteCreate {
-                source_fk: 1,
-                title: "first".into(),
-                content: "x".into(),
-                project_id: Some(10),
-                uuid: Some(fixed_uuid.into()),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .note_id;
-
+        let id1 = with_uuid(&conn, fixed_uuid.into()).note_id;
         let got1 = NoteGet { note_id: id1 }.row(&conn).unwrap().unwrap();
         assert_eq!(got1.uuid, fixed_uuid);
-
-        let id2 = create(
-            &conn,
-            &NoteCreate {
-                source_fk: 1,
-                title: "second".into(),
-                content: "y".into(),
-                project_id: Some(10),
-                uuid: Some(fixed_uuid.into()),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .note_id;
-
-        let got2 = NoteGet { note_id: id2 }.row(&conn).unwrap().unwrap();
-        assert_ne!(got2.uuid, fixed_uuid);
-        assert!(!got2.uuid.is_empty());
-
-        // uppercase spelling of the stored uuid: collision detected on the
-        // normalized form, fresh-uuid fallback fires.
-        let id3 = create(
-            &conn,
-            &NoteCreate {
-                source_fk: 1,
-                title: "third".into(),
-                content: "z".into(),
-                project_id: Some(10),
-                uuid: Some(fixed_uuid.to_uppercase()),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .note_id;
-
-        let got3 = NoteGet { note_id: id3 }.row(&conn).unwrap().unwrap();
-        assert_ne!(got3.uuid.to_lowercase(), fixed_uuid);
-        assert!(!got3.uuid.is_empty());
-    }
-
-    /// `uuid_taken` is the collision probe `create` feeds to
-    /// `models::resolve_uuid` — taken => the caller drops the requested uuid.
-    #[test]
-    fn uuid_taken_reports_existing_note_uuids() {
-        let conn = setup();
-        let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        assert!(!uuid_taken(&conn, uuid).unwrap());
-
-        create(
-            &conn,
-            &NoteCreate {
-                source_fk: 1,
-                title: "t".into(),
-                content: "c".into(),
-                project_id: None,
-                uuid: Some(uuid.into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        assert!(uuid_taken(&conn, uuid).unwrap());
+        assert!(uuid_taken(&conn, fixed_uuid).unwrap());
         assert!(!uuid_taken(&conn, "11111111-2222-3333-4444-555555555555").unwrap());
         // Raw string compare, no normalization here: an uppercase spelling of a
         // stored uuid reads as free. `resolve_uuid` normalizes BEFORE probing,
         // which is what makes the collision check case-insensitive in practice.
-        assert!(!uuid_taken(&conn, &uuid.to_uppercase()).unwrap());
+        assert!(!uuid_taken(&conn, &fixed_uuid.to_uppercase()).unwrap());
         // Not a uuid at all -> just an absent row, not an error.
         assert!(!uuid_taken(&conn, "not-a-uuid").unwrap());
+
+        // A duplicate, and an uppercase spelling of the stored uuid (collision
+        // detected on the normalized form): both fall back to a fresh uuid.
+        for asked in [fixed_uuid.to_string(), fixed_uuid.to_uppercase()] {
+            let id = with_uuid(&conn, asked).note_id;
+            let got = NoteGet { note_id: id }.row(&conn).unwrap().unwrap();
+            assert_ne!(got.uuid.to_lowercase(), fixed_uuid);
+            assert!(!got.uuid.is_empty());
+        }
     }
 
     /// `note list` and `annotation list` are sibling commands: the same

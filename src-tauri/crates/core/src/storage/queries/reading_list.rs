@@ -143,32 +143,23 @@ mod tests {
     }
 
     #[test]
-    fn set_read_back_then_default_removes_row() {
+    fn set_status_upserts_and_unread_removes_the_row() {
         let conn = setup();
         // default is Unread with no row.
         assert_eq!(reading_status(&conn, 10, 1), "");
         assert_eq!(row_count(&conn), 0);
 
-        set_reading_status(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(reading_status(&conn, 10, 1), "read");
-        assert_eq!(row_count(&conn), 1);
-
-        // back to default → row gone.
-        set_reading_status(&conn, 10, 1, ReadingStatus::Unread).unwrap();
-        assert_eq!(reading_status(&conn, 10, 1), "");
-        assert_eq!(row_count(&conn), 0);
-    }
-
-    #[test]
-    fn set_reading_then_read_upserts_single_row() {
-        let conn = setup();
-        set_reading_status(&conn, 10, 1, ReadingStatus::Reading).unwrap();
-        assert_eq!(reading_status(&conn, 10, 1), "reading");
-        assert_eq!(row_count(&conn), 1);
-
-        set_reading_status(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(reading_status(&conn, 10, 1), "read");
-        assert_eq!(row_count(&conn), 1);
+        // Each set replaces the prior status; Unread goes back to no row.
+        for (status, want, rows) in [
+            (ReadingStatus::Read, "read", 1),
+            (ReadingStatus::Unread, "", 0),
+            (ReadingStatus::Reading, "reading", 1),
+            (ReadingStatus::Read, "read", 1),
+        ] {
+            set_reading_status(&conn, 10, 1, status).unwrap();
+            assert_eq!(reading_status(&conn, 10, 1), want);
+            assert_eq!(row_count(&conn), rows);
+        }
     }
 
     #[test]

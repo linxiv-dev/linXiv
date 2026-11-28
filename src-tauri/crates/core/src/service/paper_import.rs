@@ -127,10 +127,7 @@ pub type ResolvedPdf = (PaperMetadata, Option<(String, i64)>);
 /// rejected without paying for the network resolve + pdfium parse. `import_pdf`
 /// re-checks at commit (the project can vanish between the phases).
 pub fn precheck_project(conn: &Connection, project_id: Option<i64>) -> Result<()> {
-    match project_id {
-        Some(pid) => project::ensure_membership_writable(conn, pid),
-        None => Ok(()),
-    }
+    project_id.map_or(Ok(()), |pid| project::ensure_membership_writable(conn, pid))
 }
 
 /// Phase 1, with NO DB lock held: quota precheck plus the network metadata
@@ -383,9 +380,32 @@ mod tests {
         assert!(check_pdf_storage_quota(empty.path(), 101, 100).is_err());
     }
 
-    /// What the resolve phase would hand on.
-    fn resolver(m: PaperMetadata, external: Option<(String, i64)>) -> ResolvedPdf {
-        (m, external)
+    /// Imports a tiny upload with no quota, as if `sid` (v1) was resolved to
+    /// the external identity `ext` (v1), if any.
+    fn imp(
+        conn: &mut Connection,
+        dir: &Path,
+        project: Option<i64>,
+        sid: &str,
+        ext: Option<&str>,
+    ) -> Result<PaperImportResult> {
+        let ext = ext.map(|e| (e.to_string(), 1));
+        import_pdf(conn, dir, b"pdf", project, NO_LIMIT, (meta(sid, 1), ext))
+    }
+
+    fn no_root(conn: &Connection, source_id: &str) -> bool {
+        store::RootById { source_id }.row(conn).unwrap().is_none()
+    }
+
+    /// How many temp uploads are left in `dir`.
+    fn uploads(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("_upload_")
+            })
+            .count()
     }
 
     /// The guard rejects a bad project BEFORE the network phase; the regression
@@ -404,15 +424,7 @@ mod tests {
     fn happy_path_new_paper_writes_db_and_file() {
         let mut conn = db();
         let dir = tempdir().unwrap();
-        let res = import_pdf(
-            &mut conn,
-            dir.path(),
-            b"%PDF-1.4 fake",
-            None,
-            NO_LIMIT,
-            resolver(meta("local:abc", 1), None),
-        )
-        .unwrap();
+        let res = imp(&mut conn, dir.path(), None, "local:abc", None).unwrap();
 
         assert_eq!(res.source_id, "local:abc");
         assert_eq!(res.title, "Title of local:abc v1");
@@ -434,12 +446,7 @@ mod tests {
         );
         assert!(final_path.exists());
         // Temp upload cleaned up; only the canonical file remains.
-        let leftovers: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .filter(|n| n.to_string_lossy().starts_with("_upload_"))
-            .collect();
-        assert!(leftovers.is_empty());
+        assert_eq!(uploads(dir.path()), 0);
     }
 
     #[test]
@@ -456,7 +463,7 @@ mod tests {
             content,
             None,
             (seed.len() + content.len()) as u64, // total lands exactly at the limit — not over it
-            resolver(meta("local:small", 1), None),
+            (meta("local:small", 1), None),
         )
         .unwrap();
         assert_eq!(res.source_id, "local:small");
@@ -477,7 +484,7 @@ mod tests {
             content,
             None,
             (seed.len() + content.len() - 1) as u64, // one byte under what the total needs
-            resolver(meta("local:big", 1), None),
+            (meta("local:big", 1), None),
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::TooLarge(_)));
@@ -493,7 +500,7 @@ mod tests {
             content,
             None,
             (content.len() - 1) as u64,
-            resolver(meta("local:big", 1), None),
+            (meta("local:big", 1), None),
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::TooLarge(_)));
@@ -508,24 +515,18 @@ mod tests {
         paper::save_paper_metadata(&mut conn, &meta("arxiv:2204.0001", 1), None).unwrap();
 
         // Import a PDF whose local meta is local:xyz but external matches the arxiv root.
-        let res = import_pdf(
+        let res = imp(
             &mut conn,
             dir.path(),
-            b"pdf",
             None,
-            NO_LIMIT,
-            resolver(meta("local:xyz", 1), Some(("arxiv:2204.0001".into(), 1))),
+            "local:xyz",
+            Some("arxiv:2204.0001"),
         )
         .unwrap();
         // Adopted the arxiv identity, not the local one.
         assert_eq!(res.source_id, "arxiv:2204.0001");
         // No local:xyz root was created.
-        assert!(store::RootById {
-            source_id: "local:xyz"
-        }
-        .row(&conn)
-        .unwrap()
-        .is_none());
+        assert!(no_root(&conn, "local:xyz"));
         // The arxiv version now has a PDF on disk.
         assert!(dir.path().join("arxiv_2204.0001v1.pdf").exists());
     }
@@ -537,23 +538,17 @@ mod tests {
         let mut conn = db();
         let dir = tempdir().unwrap();
 
-        let res = import_pdf(
+        let res = imp(
             &mut conn,
             dir.path(),
-            b"pdf",
             None,
-            NO_LIMIT,
-            resolver(meta("local:xyz", 1), Some(("arxiv:2308.0001".into(), 1))),
+            "local:xyz",
+            Some("arxiv:2308.0001"),
         )
         .unwrap();
         // Keyed on the arxiv identity, no local:<sha> root minted.
         assert_eq!(res.source_id, "arxiv:2308.0001");
-        assert!(store::RootById {
-            source_id: "local:xyz"
-        }
-        .row(&conn)
-        .unwrap()
-        .is_none());
+        assert!(no_root(&conn, "local:xyz"));
 
         // Direct arXiv save of the same paper afterwards.
         paper::save_paper_metadata(&mut conn, &meta("arxiv:2308.0001", 1), None).unwrap();
@@ -571,13 +566,12 @@ mod tests {
         let canonical = dir.path().join("arxiv_keepv1.pdf");
         fs::write(&canonical, b"ORIGINAL").unwrap();
 
-        import_pdf(
+        imp(
             &mut conn,
             dir.path(),
-            b"NEW UPLOAD",
             None,
-            NO_LIMIT,
-            resolver(meta("arxiv:keep", 1), Some(("arxiv:keep".into(), 1))),
+            "arxiv:keep",
+            Some("arxiv:keep"),
         )
         .unwrap();
 
@@ -631,15 +625,7 @@ mod tests {
         let dir = tempdir().unwrap();
         block_final_path(dir.path(), "local_newv1.pdf");
 
-        let err = import_pdf(
-            &mut conn,
-            dir.path(),
-            b"pdf",
-            None,
-            NO_LIMIT,
-            resolver(meta("local:new", 1), None),
-        )
-        .unwrap_err();
+        let err = imp(&mut conn, dir.path(), None, "local:new", None).unwrap_err();
         assert!(matches!(err, CoreError::Internal(_)));
 
         // Brand-new root with NULL pdf_path → hard-deleted: paper + root gone.
@@ -648,74 +634,30 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(store::RootById {
-            source_id: "local:new"
-        }
-        .row(&conn)
-        .unwrap()
-        .is_none());
+        assert!(no_root(&conn, "local:new"));
         // Temp upload cleaned up.
-        let uploads = fs::read_dir(dir.path()).unwrap().filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("_upload_")
-        });
-        assert_eq!(uploads.count(), 0);
+        assert_eq!(uploads(dir.path()), 0);
     }
 
+    /// save_paper_metadata auto-restores a trashed root, external or
+    /// content-hash identity alike; a failed import must re-trash it.
     #[test]
     fn rollback_restored_deleted_root_re_soft_deletes() {
-        let mut conn = db();
-        let dir = tempdir().unwrap();
-        // No version, so pre_existing_version is false and the injected dir
-        // doesn't trip preserve-existing.
-        paper::ensure_paper_root(&mut conn, "arxiv:dead").unwrap();
-        store::soft_delete_paper(&mut conn, "arxiv:dead").unwrap();
-        assert!(store::is_paper_deleted(&conn, "arxiv:dead").unwrap());
+        for (sid, ext) in [("local:ignored", Some("arxiv:dead")), ("local:dead", None)] {
+            let mut conn = db();
+            let dir = tempdir().unwrap();
+            let dead = ext.unwrap_or(sid);
+            // No version, so pre_existing_version is false and the injected dir
+            // doesn't trip preserve-existing.
+            paper::ensure_paper_root(&mut conn, dead).unwrap();
+            store::soft_delete_paper(&mut conn, dead).unwrap();
+            assert!(store::is_paper_deleted(&conn, dead).unwrap());
+            block_final_path(dir.path(), &format!("{}v1.pdf", dead.replace(':', "_")));
 
-        block_final_path(dir.path(), "arxiv_deadv1.pdf");
-
-        let err = import_pdf(
-            &mut conn,
-            dir.path(),
-            b"pdf",
-            None,
-            NO_LIMIT,
-            resolver(meta("local:ignored", 1), Some(("arxiv:dead".into(), 1))),
-        )
-        .unwrap_err();
-        assert!(matches!(err, CoreError::Internal(_)));
-
-        // save_paper_metadata auto-restored the root; rollback re-trashed it.
-        assert!(store::is_paper_deleted(&conn, "arxiv:dead").unwrap());
-    }
-
-    #[test]
-    fn rollback_restored_deleted_local_root_re_soft_deletes() {
-        // Same, for a content-hash (external=None) identity: re-importing a
-        // trashed local paper auto-restores its root too, so a failed import
-        // must re-trash it.
-        let mut conn = db();
-        let dir = tempdir().unwrap();
-        paper::ensure_paper_root(&mut conn, "local:dead").unwrap();
-        store::soft_delete_paper(&mut conn, "local:dead").unwrap();
-
-        block_final_path(dir.path(), "local_deadv1.pdf");
-
-        let err = import_pdf(
-            &mut conn,
-            dir.path(),
-            b"pdf",
-            None,
-            NO_LIMIT,
-            resolver(meta("local:dead", 1), None),
-        )
-        .unwrap_err();
-        assert!(matches!(err, CoreError::Internal(_)));
-
-        assert!(store::is_paper_deleted(&conn, "local:dead").unwrap());
+            let err = imp(&mut conn, dir.path(), None, sid, ext).unwrap_err();
+            assert!(matches!(err, CoreError::Internal(_)), "{sid}");
+            assert!(store::is_paper_deleted(&conn, dead).unwrap(), "{sid}");
+        }
     }
 
     #[tokio::test]
@@ -746,15 +688,7 @@ mod tests {
         let dir = tempdir().unwrap();
 
         // Missing project → ProjectNotFound, before any import work.
-        let err = import_pdf(
-            &mut conn,
-            dir.path(),
-            b"pdf",
-            Some(999),
-            NO_LIMIT,
-            resolver(meta("local:p1", 1), None),
-        )
-        .unwrap_err();
+        let err = imp(&mut conn, dir.path(), Some(999), "local:p1", None).unwrap_err();
         assert!(matches!(err, CoreError::ProjectNotFound(_)));
         assert!(PaperList::default().rows(&conn).unwrap().is_empty());
 
@@ -765,15 +699,7 @@ mod tests {
         )
         .unwrap();
         let pid = conn.last_insert_rowid();
-        let err = import_pdf(
-            &mut conn,
-            dir.path(),
-            b"pdf",
-            Some(pid),
-            NO_LIMIT,
-            resolver(meta("local:p2", 1), None),
-        )
-        .unwrap_err();
+        let err = imp(&mut conn, dir.path(), Some(pid), "local:p2", None).unwrap_err();
         assert!(matches!(err, CoreError::ProjectDeleted(_)));
         assert!(PaperList::default().rows(&conn).unwrap().is_empty());
 
@@ -784,15 +710,7 @@ mod tests {
         )
         .unwrap();
         let pid = conn.last_insert_rowid();
-        let res = import_pdf(
-            &mut conn,
-            dir.path(),
-            b"pdf",
-            Some(pid),
-            NO_LIMIT,
-            resolver(meta("local:p3", 1), None),
-        )
-        .unwrap();
+        let res = imp(&mut conn, dir.path(), Some(pid), "local:p3", None).unwrap();
         let root = store::RootById {
             source_id: &res.source_id,
         }

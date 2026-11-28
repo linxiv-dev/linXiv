@@ -61,10 +61,10 @@ mod tests {
     use super::*;
     use crate::storage::{db::open_in_memory, init_db};
 
-    /// Pins the wire shape: exact keys, exact order (preserve_order surfaces
-    /// rely on it), empty DB values.
+    /// Pins the wire shape (exact keys and order, empty DB values), then the
+    /// SQL counts and LIMIT 10 recent list against a filled library.
     #[test]
-    fn stats_wire_shape() {
+    fn stats_wire_shape_counts_and_recent_ten() {
         let conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();
         let v = serde_json::to_value(stats(&conn).unwrap()).unwrap();
@@ -72,14 +72,6 @@ mod tests {
             serde_json::to_string(&v).unwrap(),
             r#"{"paper_count":0,"tag_count":0,"category_count":0,"pdf_count":0,"recent_papers":[]}"#
         );
-    }
-
-    /// The SQL counts and LIMIT 10 recent list match the old
-    /// whole-library-scan-then-truncate behavior.
-    #[test]
-    fn stats_counts_and_recent_ten() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
         for i in 0..12i64 {
             conn.execute(
                 "INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?1)",

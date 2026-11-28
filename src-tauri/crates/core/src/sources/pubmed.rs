@@ -230,8 +230,7 @@ impl Author {
     fn name_and_orcid(&self) -> Option<(String, Option<String>)> {
         let person = format!("{} {}", self.fore_name, self.last_name);
         let names = [&self.collective_name, &person].map(|n| words(n));
-        let mut orcids = self.identifier.iter().rev();
-        let orcid = orcids.find(|i| i.kind == "ORCID");
+        let orcid = self.identifier.iter().rev().find(|i| i.kind == "ORCID");
         Some((
             names.into_iter().find(|n| !n.is_empty())?,
             orcid.and_then(|i| normalize_orcid(&words(&i.text))),

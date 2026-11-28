@@ -104,38 +104,19 @@ pub fn set_for_paper(
 mod tests {
     use super::*;
     use crate::error::CoreError;
-    use crate::storage::db::open_in_memory;
-    use crate::storage::init_db;
-    use crate::test_support::reading_status;
+    use crate::test_support::{db, reading_status};
 
     fn setup() -> Connection {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        conn.execute(
-            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (10, 'RL')",
-            [],
-        )
-        .unwrap();
+        let conn = db();
         // The reserved tag is what makes project 10 a reading list.
-        conn.execute(
-            "INSERT INTO TAG (TAG_FK, TAG) VALUES (1, 'reading-list')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT_TO_TAG (PROJECT_FK, TAG_FK) VALUES (10, 1)",
-            [],
-        )
-        .unwrap();
         // PAPER_TO_READING's composite FK requires project membership to exist first.
-        conn.execute(
-            "INSERT INTO PROJECT_TO_PAPER (PROJECT_TO_PAPER_FK, PROJECT_FK, SOURCE_FK) VALUES (1, 10, 1)",
-            [],
+        conn.execute_batch(
+            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1');
+             INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (10, 'RL');
+             INSERT INTO TAG (TAG_FK, TAG) VALUES (1, 'reading-list');
+             INSERT INTO PROJECT_TO_TAG (PROJECT_FK, TAG_FK) VALUES (10, 1);
+             INSERT INTO PROJECT_TO_PAPER (PROJECT_TO_PAPER_FK, PROJECT_FK, SOURCE_FK)
+                 VALUES (1, 10, 1);",
         )
         .unwrap();
         conn
@@ -146,25 +127,11 @@ mod tests {
         let mut conn = setup();
         // A second reading list also holding the paper, plus a plain project
         // (holding it too) that must NOT receive a status row.
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (11, 'RL2')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT_TO_TAG (PROJECT_FK, TAG_FK) VALUES (11, 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (20, 'P')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT_TO_PAPER (PROJECT_TO_PAPER_FK, PROJECT_FK, SOURCE_FK) \
-             VALUES (2, 11, 1), (3, 20, 1)",
-            [],
+        conn.execute_batch(
+            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (11, 'RL2'), (20, 'P');
+             INSERT INTO PROJECT_TO_TAG (PROJECT_FK, TAG_FK) VALUES (11, 1);
+             INSERT INTO PROJECT_TO_PAPER (PROJECT_TO_PAPER_FK, PROJECT_FK, SOURCE_FK)
+                 VALUES (2, 11, 1), (3, 20, 1);",
         )
         .unwrap();
 
@@ -190,11 +157,7 @@ mod tests {
             2
         );
         assert_eq!(ReadingStatusList {}.rows(&conn).unwrap(), vec![]);
-    }
 
-    #[test]
-    fn set_for_paper_unknown_paper_and_unlisted_paper() {
-        let mut conn = setup();
         let err = set_for_paper(&mut conn, "ghost", ReadingStatus::Read).unwrap_err();
         assert!(matches!(err, CoreError::PaperNotFound(_)));
 

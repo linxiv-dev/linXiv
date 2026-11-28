@@ -309,12 +309,6 @@ impl OpTool {
     }
 }
 
-/// How many of `path`'s segments are literal, then which, from the left.
-fn specificity(path: &str) -> (usize, Vec<bool>) {
-    let literal: Vec<bool> = pattern(path).map(|s| !s.starts_with('{')).collect();
-    (literal.iter().filter(|l| **l).count(), literal)
-}
-
 fn matches(path: &str, segs: &[impl AsRef<str>]) -> bool {
     spans(path, segs).is_some_and(|mut spans| {
         spans.all(|(w, got)| match w.starts_with('{') {
@@ -394,7 +388,12 @@ pub fn find(method: &str, segs: &[impl AsRef<str>]) -> Option<Matched> {
     OPS.iter()
         .flat_map(|op| op.routes().map(move |route| (op, route)))
         .filter(|(_, (m, path))| [method, ANY].contains(m) && matches(path, segs))
-        .max_by_key(|(op, (m, path))| (*m == method, specificity(path), *path == op.path))
+        .max_by_key(|(op, (m, path))| {
+            // Literal segments beat params, the leftmost first.
+            let literal: Vec<bool> = pattern(path).map(|s| !s.starts_with('{')).collect();
+            let literals = literal.iter().filter(|l| **l).count();
+            (*m == method, literals, literal, *path == op.path)
+        })
         .map(|(op, (_, path))| Matched { op, path })
 }
 

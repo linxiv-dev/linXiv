@@ -186,10 +186,15 @@ fn document() -> OpenApi {
             responses,
             remote: op.remote,
         };
+        // ANY has no method key of its own; it is the one that carries a body.
+        let key = match method {
+            ANY => "post".into(),
+            _ => method.to_lowercase(),
+        };
         paths
             .entry(template.clone())
             .or_default()
-            .insert(listed(method), operation);
+            .insert(key, operation);
     }
 
     let mut schemas = inputs.take_definitions(true);
@@ -292,14 +297,6 @@ fn split_input(
         content: content(Value::Object(body)),
     };
     (template, params, Some(request_body))
-}
-
-/// The document's key for a method; it has none for [`ANY`], so that is the one with a body.
-fn listed(method: &str) -> String {
-    match method {
-        ANY => "post".into(),
-        _ => method.to_lowercase(),
-    }
 }
 
 fn param(name: &str, location: &'static str, required: bool, schema: Option<Value>) -> Parameter {

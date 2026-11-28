@@ -1,8 +1,7 @@
 //! arXiv provider: the Atom feeds of export.arxiv.org, normalized into
 //! `models::PaperMetadata`. Plan §5.4.
 
-use std::path::Path;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use chrono::NaiveDate;
 use junc_opt::GET;
@@ -55,10 +54,9 @@ fn old_style(sid: &str) -> bool {
 
 /// `sid` without the regex's trailing `(v\d+)?`; `None` if a `v` has no digits after it.
 fn unversioned(sid: &str) -> Option<&str> {
-    match sid.split_once('v') {
-        Some((head, v)) => (!v.is_empty() && digits(v)).then_some(head),
-        None => Some(sid),
-    }
+    sid.split_once('v').map_or(Some(sid), |(head, v)| {
+        (!v.is_empty() && digits(v)).then_some(head)
+    })
 }
 
 fn digits(s: &str) -> bool {
@@ -86,10 +84,9 @@ fn match_scanned(b: &[u8]) -> Option<usize> {
 /// Split `".../abs/2204.12985v4"` -> `("arxiv:2204.12985", 4)`; old-style
 /// `hep-th/9901001v1` too. A trailing `v<digits>` is the version (default 1).
 fn parse_arxiv_id(entry_id: &str) -> (String, i64) {
-    let raw = entry_id
-        .rsplit_once("/abs/")
-        .or_else(|| entry_id.rsplit_once("/pdf/"))
-        .or_else(|| entry_id.rsplit_once('/'))
+    let raw = ["/abs/", "/pdf/", "/"]
+        .into_iter()
+        .find_map(|at| entry_id.rsplit_once(at))
         .map_or(entry_id, |(_, id)| id);
     let (bare, version) = split_version(raw);
     (format!("{ARXIV_ID_PREFIX}{bare}"), version)
@@ -192,10 +189,7 @@ fn parse_atom(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
             }
         }
     }
-    match last_err {
-        Some(e) if out.is_empty() => Err(e),
-        _ => Ok(out),
-    }
+    last_err.filter(|_| out.is_empty()).map_or(Ok(out), Err)
 }
 
 // ---------------------------------------------------------------------------
@@ -368,18 +362,10 @@ fn doi_id(rest: &str) -> Option<String> {
     }
 
     // old-style: [A-Za-z-]+/\d+
-    let cat = b
-        .iter()
-        .take_while(|&&c| c.is_ascii_alphabetic() || c == b'-')
-        .count();
-    if cat == 0 || b.get(cat) != Some(&b'/') {
-        return None;
-    }
-    let digits = leading_digits(&b[cat + 1..]);
-    if digits == 0 {
-        return None;
-    }
-    Some(rest[..cat + 1 + digits].to_string())
+    let (cat, tail) = rest.split_once('/')?;
+    let cat_ok = !cat.is_empty() && cat.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-');
+    let digits = leading_digits(tail.as_bytes());
+    (cat_ok && digits > 0).then(|| rest[..cat.len() + 1 + digits].to_string())
 }
 
 /// Per arXiv's guidance, a 429 whose body says "Rate exceeded" means the API is

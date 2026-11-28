@@ -133,12 +133,11 @@ mod tests {
     use super::super::testutil::meta;
     use super::super::*;
     use crate::storage::query::DbStatement;
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::test_support::db;
 
     #[test]
     fn pdf_setters_and_mark_pdf_saved() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:p", 1), None).unwrap();
 
         HasPdf {

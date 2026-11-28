@@ -20,19 +20,18 @@ use crate::storage::{db::Now, query::DbStatement};
 /// `preview_import` over an already-decoded manifest (no DB, no zip).
 pub fn preview_from_manifest(manifest: &Manifest) -> ImportPreview {
     // Archives predating the summary counts store 0; fall back to the array length.
+    let count = |summary: usize, list: usize| {
+        if summary > 0 {
+            summary
+        } else {
+            list
+        }
+    };
     ImportPreview {
         project_name: manifest.project.name.clone(),
         description: manifest.project.description.clone(),
-        paper_count: if manifest.summary.paper_count > 0 {
-            manifest.summary.paper_count
-        } else {
-            manifest.papers.len()
-        },
-        note_count: if manifest.summary.note_count > 0 {
-            manifest.summary.note_count
-        } else {
-            manifest.notes.len()
-        },
+        paper_count: count(manifest.summary.paper_count, manifest.papers.len()),
+        note_count: count(manifest.summary.note_count, manifest.notes.len()),
         // The annotations array is the ground truth at preview time.
         annotation_count: manifest.annotations.len(),
         has_pdfs: manifest.summary.has_pdfs,

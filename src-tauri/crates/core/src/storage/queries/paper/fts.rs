@@ -106,14 +106,13 @@ mod tests {
     use super::super::testutil::{count, meta};
     use super::super::*;
     use super::DbStatement;
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::test_support::db;
     use crate::test_support::value;
     use rusqlite::{params, Connection};
 
     #[test]
     fn set_full_text_updates_meta_and_fts() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:ft", 1), None).unwrap();
 
         let has_text = HasFullText {
@@ -154,8 +153,7 @@ mod tests {
     /// the STATUS gate from `paper_index_text.sql` and this goes red.
     #[test]
     fn raw_full_text_writes_cannot_desync_the_index() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:raw", 1), None).unwrap();
         let matches = |conn: &Connection, body: &str| {
             count(
@@ -231,8 +229,7 @@ mod tests {
     /// whose row no longer exists.
     #[test]
     fn deleting_a_meta_row_drops_only_its_own_fts_row() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         let matches = |conn: &Connection, body: &str| {
             count(
                 conn,
@@ -274,8 +271,7 @@ mod tests {
     /// with a body, and permanently absent from search.
     #[test]
     fn readding_a_trashed_paper_returns_it_to_search() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         let indexed = |conn: &Connection| {
             count(
                 conn,

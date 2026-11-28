@@ -3,8 +3,7 @@
 
 use chrono::NaiveDate;
 use junc_opt::GET;
-use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 
 use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
@@ -259,6 +258,11 @@ mod tests {
         assert_eq!(m.published, NaiveDate::from_ymd_opt(2023, 6, 15).unwrap());
         assert!(!m.summary.contains('<'));
         assert_eq!(m.summary, "Clean text here");
+
+        // The requested DOI wins over the message's own.
+        let m = parse_work(&work(), "10.9999/test");
+        assert_eq!(m.source_id, "doi:10.9999/test");
+        assert_eq!(m.doi, Some("10.9999/test".into()));
     }
 
     #[test]
@@ -275,12 +279,9 @@ mod tests {
         assert_eq!(m.authors, ["Einstein", "Jane Doe"]);
         let orcid = Some("0000-0002-1825-0097".to_string());
         assert_eq!(m.author_orcids, Some(vec![None, orcid]));
-    }
 
-    #[test]
-    fn no_authors_means_no_orcids_list() {
-        let msg = serde_json::json!({"title": ["t"], "author": []});
-        assert_eq!(parse_work(&msg, "10.1/x").author_orcids, None);
+        let no_authors = serde_json::json!({"title": ["t"], "author": []});
+        assert_eq!(parse_work(&no_authors, "10.1/x").author_orcids, None);
     }
 
     #[test]
@@ -306,14 +307,6 @@ mod tests {
         assert_eq!(m.summary, "");
         assert_eq!(m.category, None);
         assert_eq!(m.url, Some("https://doi.org/10.5678/abc".into()));
-    }
-
-    #[test]
-    fn passed_doi_overrides_message_doi() {
-        // message DOI is 10.1000/xyz; the by-DOI fetch passes the requested one.
-        let m = parse_work(&work(), "10.9999/test");
-        assert_eq!(m.source_id, "doi:10.9999/test");
-        assert_eq!(m.doi, Some("10.9999/test".into()));
     }
 
     // ---- response-body parsers (the None/skip gates the fetch wrappers rely on) ----

@@ -725,7 +725,7 @@ fn diff_hunks(from: &str, to: &str) -> Result<Vec<DiffHunk>> {
 mod tests {
     use super::*;
     use crate::models::PaperMetadata;
-    use crate::storage;
+    use crate::test_support::meta;
     use serde_json::json;
 
     #[test]
@@ -757,12 +757,10 @@ mod tests {
         let dir = std::env::temp_dir();
         let host = Host::new(Db::held(conn), dir.clone(), dir);
         // An arXiv paper with no /pdf/ URL has no tarball to fetch, so it is off the work list.
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:nopdf", "version": 1, "title": "T", "authors": ["Alice"],
-            "published": "2024-01-01", "summary": "s", "category": "cs.LG",
-            "url": "http://arxiv.org/abs/2v1", "source": "arxiv",
-        }))
-        .unwrap();
+        let meta = PaperMetadata {
+            url: Some("http://arxiv.org/abs/2v1".into()),
+            ..meta("arxiv:nopdf", 1)
+        };
         host.db
             .with(|conn| paper::save_paper_metadata(conn, &meta, None))
             .unwrap();
@@ -779,13 +777,7 @@ mod tests {
     #[test]
     fn deleting_a_trashed_paper_names_the_id_as_given() {
         let mut conn = crate::test_support::db();
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:2204.12985", "version": 1, "title": "T", "authors": ["A"],
-            "published": "2024-01-01", "summary": "s", "category": "cs.LG",
-            "url": "http://arxiv.org/abs/2204.12985v1", "source": "arxiv",
-        }))
-        .unwrap();
-        paper::save_paper_metadata(&mut conn, &meta, None).unwrap();
+        paper::save_paper_metadata(&mut conn, &meta("arxiv:2204.12985", 1), None).unwrap();
         let mut delete = |id: &str| {
             PaperDelete::run(PaperDelete {
                 source_id: id.into(),
@@ -815,18 +807,10 @@ mod tests {
     #[test]
     fn list_emits_paper_details_wire_shape() {
         let mut conn = crate::test_support::db();
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:1234.5678",
-            "version": 1,
-            "title": "T",
-            "authors": ["Ada Lovelace", "Alan Turing"],
-            "published": "2024-01-01",
-            "summary": "s",
-            "category": "cs.LG",
-            "categories": ["cs.LG", "stat.ML"],
-            "source": "arxiv",
-        }))
-        .unwrap();
+        let meta = PaperMetadata {
+            authors: vec!["Ada Lovelace".into(), "Alan Turing".into()],
+            ..meta("arxiv:1234.5678", 1)
+        };
         paper::save_paper_metadata(&mut conn, &meta, None).unwrap();
         paper::set_full_text(&mut conn, "arxiv:1234.5678", 1, "tex body").unwrap();
 
@@ -868,34 +852,15 @@ mod tests {
         assert_eq!(row["downloaded_source"], json!(true));
     }
 
-    /// Seed a temp-dir library with a full-text paper; the hit comes back.
+    /// Seed a library with a full-text paper; the hit comes back.
     #[test]
     fn local_search_finds_a_full_text_hit() {
-        let dir =
-            std::env::temp_dir().join(format!("linxiv-core-local-search-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut conn = storage::open(&dir.join("papers.db")).unwrap();
-        storage::init_db(&conn).unwrap();
-
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:1234.5678",
-            "version": 1,
-            "title": "T",
-            "authors": ["Ada Lovelace"],
-            "published": "2024-01-01",
-            "summary": "s",
-            "category": "cs.LG",
-            "source": "arxiv",
-        }))
-        .unwrap();
-        paper::save_paper_metadata(&mut conn, &meta, None).unwrap();
+        let mut conn = crate::test_support::db();
+        paper::save_paper_metadata(&mut conn, &meta("arxiv:1234.5678", 1), None).unwrap();
         paper::set_full_text(&mut conn, "arxiv:1234.5678", 1, "the rare word zymurgy").unwrap();
 
         let hits = crate::test_support::search(&conn, "zymurgy").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "arxiv:1234.5678");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

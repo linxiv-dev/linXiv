@@ -182,31 +182,18 @@ pub fn read_file(vault_root: &Path, relpath: &str) -> Result<FsResult> {
         return Err(CoreError::NotFound(relpath.to_string()));
     }
     let raw = std::fs::read(&target)?;
-    match ext_is_text(relpath) {
-        Some(true) => {
-            // utf-8, else latin-1 (each byte -> U+00xx); save round-trips to utf-8.
-            let text = String::from_utf8(raw)
-                .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
-            Ok(FsResult::ReadFile {
-                data: text,
-                binary: false,
-            })
-        }
-        Some(false) => Ok(FsResult::ReadFile {
-            data: BASE64.encode(&raw),
-            binary: true,
-        }),
-        None => match String::from_utf8(raw) {
-            Ok(text) => Ok(FsResult::ReadFile {
-                data: text,
-                binary: false,
-            }),
-            Err(e) => Ok(FsResult::ReadFile {
-                data: BASE64.encode(&e.into_bytes()),
-                binary: true,
-            }),
+    let (data, binary) = match ext_is_text(relpath) {
+        Some(false) => (BASE64.encode(&raw), true),
+        text => match String::from_utf8(raw) {
+            Ok(data) => (data, false),
+            // Text: latin-1 fallback (each byte -> U+00xx); save round-trips to utf-8.
+            Err(e) if text.is_some() => {
+                (e.into_bytes().iter().map(|&b| b as char).collect(), false)
+            }
+            Err(e) => (BASE64.encode(e.into_bytes()), true),
         },
-    }
+    };
+    Ok(FsResult::ReadFile { data, binary })
 }
 
 /// Write a file, creating parent dirs. `data` is base64 when `binary`, else raw
@@ -316,7 +303,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn safe_path_resolves_relative_and_empty() {
+    fn safe_path_resolves_relative_and_rejects_traversal() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         assert_eq!(safe_path(root, "").unwrap(), root);
@@ -329,12 +316,6 @@ mod tests {
             safe_path(root, "./a//b.tex").unwrap(),
             root.join("a").join("b.tex")
         );
-    }
-
-    #[test]
-    fn safe_path_rejects_absolute_and_traversal() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
         for bad in ["/etc/passwd", "../escape", "a/../../etc", "a/b/../../../x"] {
             assert!(safe_path(root, bad).is_err(), "should reject {bad}");
         }
@@ -385,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn write_text_creates_parent_dirs() {
+    fn write_text_creates_parent_dirs_and_an_empty_file() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         write_file(
@@ -399,22 +380,10 @@ mod tests {
             std::fs::read_to_string(root.join("deep/nested/main.tex")).unwrap(),
             "\\documentclass{article}"
         );
-    }
-
-    #[test]
-    fn write_empty_makes_zero_length_file() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
         write_file(root, "empty.tex", "", false).unwrap();
         assert_eq!(std::fs::metadata(root.join("empty.tex")).unwrap().len(), 0);
-    }
-
-    #[test]
-    fn write_and_remove_reject_vault_root() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
+        // The vault root itself is not a file target.
         assert!(write_file(root, "", "x", false).is_err());
-        assert!(remove_entry(root, "", false).is_err());
     }
 
     #[test]
@@ -498,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_nonrecursive_fails_on_nonempty_dir() {
+    fn remove_entry_refusals_and_files() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("d")).unwrap();
@@ -506,16 +475,13 @@ mod tests {
         assert!(remove_entry(root, "d", false).is_err());
         remove_entry(root, "d", true).unwrap(); // recursive succeeds
         assert!(!root.join("d").exists());
-    }
 
-    #[test]
-    fn remove_missing_errors_file_removes() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
         assert!(remove_entry(root, "gone.tex", false).is_err());
         std::fs::write(root.join("here.tex"), "x").unwrap();
         remove_entry(root, "here.tex", false).unwrap();
         assert!(!root.join("here.tex").exists());
+        // The vault root itself cannot be removed.
+        assert!(remove_entry(root, "", false).is_err());
     }
 
     #[test]

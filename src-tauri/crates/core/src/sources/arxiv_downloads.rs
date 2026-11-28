@@ -13,8 +13,7 @@ use flate2::read::GzDecoder;
 use tar::Archive;
 
 use crate::error::{CoreError, Result};
-use crate::sources::download::MAX_PDF_BYTES;
-use crate::sources::{arxiv, http, Ctx};
+use crate::sources::{arxiv, download::MAX_PDF_BYTES, http, Ctx};
 
 // ---------------------------------------------------------------------------
 // URL / filename helpers
@@ -108,12 +107,9 @@ pub fn default_filename(id_or_url: &str, extension: &str) -> String {
 /// `\%` (escaped percent) is preserved.
 fn strip_line_comment(line: &str) -> &str {
     let b = line.as_bytes();
-    for i in 0..b.len() {
-        if b[i] == b'%' && (i == 0 || b[i - 1] != b'\\') {
-            return &line[..i];
-        }
-    }
-    line
+    line.match_indices('%')
+        .find(|&(i, _)| i == 0 || b[i - 1] != b'\\')
+        .map_or(line, |(i, _)| &line[..i])
 }
 
 /// The boilerplate commands removed wholesale (`\cmd{...}`). The required `{`
@@ -133,26 +129,24 @@ const TEX_COMMANDS: &[&str] = &[
 /// Remove `\<cmd>{...}` for each command in `TEX_COMMANDS`, the `{...}` running
 /// to the first `}`. A `\cmd` not followed by `{` is left untouched.
 fn strip_commands(s: &str) -> String {
-    let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    'outer: while i < b.len() {
-        if b[i] == b'\\' {
-            for cmd in TEX_COMMANDS {
-                let start = i + 1;
-                let end = start + cmd.len();
-                if end < b.len() && b[end] == b'{' && &s[start..end] == *cmd {
-                    if let Some(rel) = s[end + 1..].find('}') {
-                        i = end + 1 + rel + 1; // skip the whole `\cmd{...}`
-                        continue 'outer;
-                    }
-                }
+    let mut rest = s;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let removed = TEX_COMMANDS.iter().find_map(|cmd| {
+            let body = tail.strip_prefix(cmd)?.strip_prefix('{')?;
+            Some(cmd.len() + 3 + body.find('}')?)
+        });
+        match removed {
+            Some(len) => rest = &rest[at + len..],
+            None => {
+                out.push('\\');
+                rest = tail;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
+    out.push_str(rest);
     out
 }
 
@@ -213,9 +207,6 @@ fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result
         tex.push((name, bytes));
     }
 
-    if tex.is_empty() {
-        return Ok(String::new());
-    }
     tex.sort_by_key(|(name, _)| name.matches('/').count()); // stable: root first
 
     // Comment-strip each member straight into one pre-sized buffer, separators
@@ -315,20 +306,18 @@ mod tests {
     // -- default_filename ---------------------------------------------------
 
     #[test]
-    fn default_filename_stem_and_extension() {
-        assert_eq!(
-            default_filename("http://arxiv.org/abs/2204.12985v4", "pdf"),
-            "2204.12985v4.pdf"
-        );
+    fn default_filename_takes_the_tail_and_sanitizes_it() {
+        for (id, ext, want) in [
+            (
+                "http://arxiv.org/abs/2204.12985v4",
+                "pdf",
+                "2204.12985v4.pdf",
+            ),
+            ("http://arxiv.org/abs/bad id:here", "pdf", "bad_id_here.pdf"),
+        ] {
+            assert_eq!(default_filename(id, ext), want, "{id}");
+        }
         assert!(default_filename("x/2204.12985v4", "tar.gz").ends_with(".tar.gz"));
-    }
-
-    #[test]
-    fn default_filename_sanitizes_unsafe_chars() {
-        let out = default_filename("http://arxiv.org/abs/bad id:here", "pdf");
-        assert!(!out.contains(' '));
-        assert!(!out.contains(':'));
-        assert_eq!(out, "bad_id_here.pdf");
     }
 
     #[test]
@@ -386,37 +375,43 @@ mod tests {
     }
 
     #[test]
-    fn strips_comment_keeps_next_line() {
-        let out = strip("some text % this is a comment\nnext line");
-        assert!(!out.contains("this is a comment"));
-        assert!(out.contains("next line"));
-    }
-
-    #[test]
-    fn preserves_escaped_percent() {
-        assert!(strip(r"50\% of the time").contains(r"50\%"));
-    }
-
-    #[test]
-    fn removes_boilerplate_commands() {
-        assert!(!strip(r"\usepackage{amsmath} some text").contains(r"\usepackage"));
-        assert!(strip(r"\usepackage{amsmath} some text").contains("some text"));
-        assert!(!strip(r"\documentclass{article} rest").contains(r"\documentclass"));
-        assert!(!strip(r"See \cite{smith2020} for details.").contains(r"\cite"));
-        assert!(!strip(r"\label{fig:main} caption").contains(r"\label"));
-        assert!(!strip(r"Figure \ref{fig:main} shows").contains(r"\ref"));
-        assert!(!strip(r"\input{sections/intro} rest").contains(r"\input"));
-        assert!(!strip(r"\include{appendix} content").contains(r"\include"));
-        let bib = strip(r"\bibliographystyle{plain}\bibliography{refs}");
-        assert!(!bib.contains(r"\bibliographystyle"));
-        assert!(!bib.contains(r"\bibliography"));
-    }
-
-    #[test]
-    fn keeps_surrounding_prose() {
-        let out = strip(r"See \cite{smith2020} for details.");
-        assert!(out.contains("See"));
-        assert!(out.contains("for details."));
+    fn strips_tex_noise_and_keeps_the_prose() {
+        for (tex, gone, kept) in [
+            (
+                "some text % this is a comment\nnext line",
+                &["this is a comment"][..],
+                &["next line"][..],
+            ),
+            (r"50\% of the time", &[], &[r"50\%"]),
+            (
+                r"\usepackage{amsmath} some text",
+                &[r"\usepackage"],
+                &["some text"],
+            ),
+            (r"\documentclass{article} rest", &[r"\documentclass"], &[]),
+            (
+                r"See \cite{smith2020} for details.",
+                &[r"\cite"],
+                &["See", "for details."],
+            ),
+            (r"\label{fig:main} caption", &[r"\label"], &[]),
+            (r"Figure \ref{fig:main} shows", &[r"\ref"], &[]),
+            (r"\input{sections/intro} rest", &[r"\input"], &[]),
+            (r"\include{appendix} content", &[r"\include"], &[]),
+            (
+                r"\bibliographystyle{plain}\bibliography{refs}",
+                &[r"\bibliographystyle", r"\bibliography"],
+                &[],
+            ),
+        ] {
+            let out = strip(tex);
+            for gone in gone {
+                assert!(!out.contains(gone), "{tex:?} kept {gone:?}: {out:?}");
+            }
+            for kept in kept {
+                assert!(out.contains(kept), "{tex:?} lost {kept:?}: {out:?}");
+            }
+        }
         let prose = "This is a normal paragraph about deep learning.";
         assert_eq!(strip(prose), prose);
     }
@@ -435,57 +430,32 @@ mod tests {
     // -- extract_source -----------------------------------------------------
 
     #[test]
-    fn extract_returns_tex_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(
-            dir.path(),
-            "src.tar.gz",
-            &[("main.tex", "Hello world in TeX.")],
-        );
-        assert!(extract_source(&p).contains("Hello world in TeX."));
-    }
-
-    #[test]
-    fn extract_strips_comments() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(
-            dir.path(),
-            "src.tar.gz",
-            &[("main.tex", "content % inline comment\nnext line")],
-        );
-        let out = extract_source(&p);
-        assert!(!out.contains("inline comment"));
-        assert!(out.contains("next line"));
-    }
-
-    #[test]
-    fn extract_root_before_nested_and_concatenates() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(
-            dir.path(),
-            "src.tar.gz",
-            &[("subdir/section.tex", "NESTED"), ("main.tex", "ROOT")],
-        );
-        let out = extract_source(&p);
-        assert_eq!(out, "ROOT\n\nNESTED");
-    }
-
-    #[test]
-    fn extract_member_boundary_comment_does_not_eat_next_member() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(
-            dir.path(),
-            "src.tar.gz",
-            &[("main.tex", "ROOT % trailing"), ("z.tex", "NEXT")],
-        );
-        assert_eq!(extract_source(&p), "ROOT \n\nNEXT");
+    fn extract_orders_members_without_crossing_a_comment() {
+        for (files, want) in [
+            (
+                [("subdir/section.tex", "NESTED"), ("main.tex", "ROOT")],
+                "ROOT\n\nNESTED",
+            ),
+            (
+                [("main.tex", "ROOT % trailing"), ("z.tex", "NEXT")],
+                "ROOT \n\nNEXT",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = write_tarball(dir.path(), "src.tar.gz", &files);
+            assert_eq!(extract_source(&p), want);
+        }
     }
 
     #[test]
     fn extract_empty_when_no_tex() {
         let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(dir.path(), "src.tar.gz", &[("readme.txt", "no tex here")]);
-        assert_eq!(extract_source(&p), "");
+        let no_tex = write_tarball(dir.path(), "src.tar.gz", &[("readme.txt", "no tex here")]);
+        assert_eq!(extract_source(&no_tex), "");
+        // A corrupt archive degrades the same way.
+        let bad = dir.path().join("bad.tar.gz");
+        std::fs::write(&bad, b"this is not a tarball").unwrap();
+        assert_eq!(extract_source(&bad), "");
     }
 
     // Both ceilings are exercised through `extract_capped` at kilobyte scale.
@@ -532,13 +502,5 @@ mod tests {
             err.to_string().contains("tar entry"),
             "expected the capped reader to cut the tar walk short, got {err}"
         );
-    }
-
-    #[test]
-    fn extract_empty_for_corrupt_tar() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("bad.tar.gz");
-        std::fs::write(&p, b"this is not a tarball").unwrap();
-        assert_eq!(extract_source(&p), "");
     }
 }

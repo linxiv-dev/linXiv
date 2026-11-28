@@ -342,10 +342,8 @@ mod tests {
         conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t (v) VALUES ('hi');")
             .unwrap();
 
-        let dir = std::env::temp_dir().join(format!("linxiv-backup-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("snapshot.db");
-        let _ = std::fs::remove_file(&dest); // VACUUM INTO refuses an existing file
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("snapshot.db");
 
         let info = backup(&conn, &dest).unwrap();
         assert_eq!(info.path, dest);
@@ -358,23 +356,18 @@ mod tests {
         assert_eq!(v, "hi");
 
         // restore rejects a non-DB file.
-        let junk = dir.join("junk.db");
+        let junk = dir.path().join("junk.db");
         std::fs::write(&junk, b"not a database").unwrap();
         assert!(restore(&junk, &dest).is_err());
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     // Two restores in a row must not destroy the library the first one replaced:
     // the second snapshot goes to a fresh slot rather than over the first.
     #[test]
     fn repeated_restore_keeps_every_pre_restore_snapshot() {
-        let dir = std::env::temp_dir().join(format!("linxiv-prerestore-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let live = dir.join("papers.db");
-        let donor = dir.join("donor.db");
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("papers.db");
+        let donor = dir.path().join("donor.db");
         make_linxiv_like_db(&live);
         make_linxiv_like_db(&donor);
         // Mark the original so we can prove it survives both restores.
@@ -386,8 +379,8 @@ mod tests {
         restore(&donor, &live).unwrap();
         restore(&donor, &live).unwrap();
 
-        let first = dir.join("papers.pre-restore");
-        let second = dir.join("papers.pre-restore.1");
+        let first = dir.path().join("papers.pre-restore");
+        let second = dir.path().join("papers.pre-restore.1");
         assert!(first.exists() && second.exists(), "both snapshots kept");
         let n: i64 = Connection::open(&first)
             .unwrap()
@@ -396,8 +389,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(n, 1, "the original library is still recoverable");
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A file-based SQLite DB with a `PAPER` table, the minimal shape `restore`
@@ -414,14 +405,12 @@ mod tests {
     /// fresh copy, and only the newest `PRE_MIGRATION_KEEP` survive.
     #[test]
     fn pre_migration_backup_prunes_to_the_cap_keeping_newest() {
-        let dir = std::env::temp_dir().join(format!("linxiv-premig-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("papers.db");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("papers.db");
         make_linxiv_like_db(&db_path);
         let conn = crate::storage::db::open(&db_path).unwrap();
 
-        let backups = dir.join("backups");
+        let backups = dir.path().join("backups");
         std::fs::create_dir_all(&backups).unwrap();
         for i in 0..PRE_MIGRATION_KEEP {
             let p = backups.join(format!("papers-pre-0.0.{i}-20200101-00000{i}.db"));
@@ -451,157 +440,112 @@ mod tests {
             backups.join("unrelated.txt").exists(),
             "prune only touches papers-pre-*.db"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An empty file and a missing path both fail validation without touching `dest`.
     #[test]
-    fn restore_rejects_empty_file() {
-        let dir =
-            std::env::temp_dir().join(format!("linxiv-backup-test-empty-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("dest.db");
+    fn restore_rejects_empty_or_missing_source_and_leaves_dest_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest.db");
         std::fs::write(&dest, b"original contents").unwrap();
-
-        let empty = dir.join("empty.db");
+        let empty = dir.path().join("empty.db");
         std::fs::write(&empty, b"").unwrap();
+        let missing = dir.path().join("does-not-exist.db");
 
-        assert!(restore(&empty, &dest).is_err());
-        assert_eq!(std::fs::read(&dest).unwrap(), b"original contents");
-
-        std::fs::remove_dir_all(&dir).ok();
+        for src in [&empty, &missing] {
+            assert!(restore(src, &dest).is_err());
+            assert_eq!(std::fs::read(&dest).unwrap(), b"original contents");
+        }
     }
 
+    /// The DB being replaced is snapshotted first, and its stale sidecars dropped.
     #[test]
-    fn restore_writes_pre_restore_snapshot_of_prior_db() {
-        let dir = std::env::temp_dir().join(format!(
-            "linxiv-backup-test-prerestore-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("dest.db");
+    fn restore_snapshots_the_prior_db_and_drops_stale_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest.db");
         std::fs::write(&dest, b"prior contents").unwrap();
+        for suffix in SIDECARS {
+            std::fs::write(sidecar(&dest, suffix), b"stale").unwrap();
+        }
 
-        let src = dir.join("src.db");
+        let src = dir.path().join("src.db");
         make_linxiv_like_db(&src);
 
         restore(&src, &dest).unwrap();
 
         let pre_restore = dest.with_extension("pre-restore");
         assert_eq!(std::fs::read(&pre_restore).unwrap(), b"prior contents");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn restore_removes_stale_sidecar_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "linxiv-backup-test-sidecars-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("dest.db");
-        std::fs::write(&dest, b"prior contents").unwrap();
-        for suffix in SIDECARS {
-            std::fs::write(sidecar(&dest, suffix), b"stale").unwrap();
-        }
-
-        let src = dir.join("src.db");
-        make_linxiv_like_db(&src);
-
-        restore(&src, &dest).unwrap();
-
         for suffix in SIDECARS {
             assert!(!sidecar(&dest, suffix).exists());
         }
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn backup_refuses_to_overwrite_existing_dest_with_clear_error() {
         let conn = crate::storage::open_in_memory().unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("linxiv-backup-test-exists-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("snapshot.db");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("snapshot.db");
         std::fs::write(&dest, b"already here").unwrap();
 
         let err = backup(&conn, &dest).unwrap_err();
         assert!(matches!(err, CoreError::BadRequest(_)));
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A live handle — an idle WAL connection or an active rollback
+    /// transaction — blocks the swap and succeeds once released.
     #[test]
-    fn restore_refuses_while_wal_handle_open_then_succeeds_after_close() {
-        let dir = std::env::temp_dir().join(format!(
-            "linxiv-backup-test-wal-guard-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("dest.db");
-        // A WAL-mode DB: any open handle (even idle) blocks leaving WAL mode.
-        let live = Connection::open(&dest).unwrap();
-        live.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
-            .unwrap();
-        live.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t (v) VALUES ('old');")
-            .unwrap();
+    fn restore_refuses_while_a_handle_holds_the_db_then_succeeds() {
+        for rollback in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("dest.db");
+            if rollback {
+                make_linxiv_like_db(&dest);
+            }
+            let live = Connection::open(&dest).unwrap();
+            if rollback {
+                live.execute_batch("BEGIN IMMEDIATE;").unwrap(); // holds RESERVED
+            } else {
+                // Any open handle, even idle, blocks leaving WAL mode.
+                live.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
+                    .unwrap();
+                live.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t (v) VALUES ('old');")
+                    .unwrap();
+            }
 
-        let src = dir.join("src.db");
-        make_linxiv_like_db(&src);
+            let src = dir.path().join("src.db");
+            make_linxiv_like_db(&src);
 
-        let err = restore(&src, &dest).unwrap_err();
-        assert!(matches!(err, CoreError::Conflict(_)), "got: {err:?}");
-        // Live handle still works
-        let v: String = value(&live, "SELECT v FROM t");
-        assert_eq!(v, "old");
+            let err = restore(&src, &dest).unwrap_err();
+            assert!(matches!(err, CoreError::Conflict(_)), "got: {err:?}");
+            if rollback {
+                live.execute_batch("COMMIT;").unwrap();
+            } else {
+                // The refused restore left the live handle working.
+                let v: String = value(&live, "SELECT v FROM t");
+                assert_eq!(v, "old");
+            }
 
-        drop(live);
-        restore(&src, &dest).unwrap();
-        let restored = Connection::open(&dest).unwrap();
-        let n: i64 = value(&restored, "SELECT count(*) FROM PAPER");
-        assert_eq!(n, 1);
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn restore_refuses_during_active_rollback_transaction() {
-        let dir = std::env::temp_dir().join(format!(
-            "linxiv-backup-test-txn-guard-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("dest.db");
-        make_linxiv_like_db(&dest);
-        let live = Connection::open(&dest).unwrap();
-        live.execute_batch("BEGIN IMMEDIATE;").unwrap(); // holds RESERVED
-
-        let src = dir.join("src.db");
-        make_linxiv_like_db(&src);
-
-        let err = restore(&src, &dest).unwrap_err();
-        assert!(matches!(err, CoreError::Conflict(_)), "got: {err:?}");
-
-        live.execute_batch("COMMIT;").unwrap();
-        drop(live);
-        restore(&src, &dest).unwrap();
-
-        std::fs::remove_dir_all(&dir).ok();
+            drop(live);
+            restore(&src, &dest).unwrap();
+            assert_eq!(
+                value::<i64>(
+                    &Connection::open(&dest).unwrap(),
+                    "SELECT count(*) FROM PAPER"
+                ),
+                1
+            );
+        }
     }
 
     #[test]
     fn restore_over_corrupted_existing_db_succeeds() {
-        let dir =
-            std::env::temp_dir().join(format!("linxiv-backup-test-corrupt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         // Corrupted "DB": valid-looking size, garbage bytes — the live-connection
         // probe errors non-busy on it and must not block the restore.
-        let dest = dir.join("dest.db");
+        let dest = dir.path().join("dest.db");
         std::fs::write(&dest, vec![0xAB; 4096]).unwrap();
 
-        let src = dir.join("src.db");
+        let src = dir.path().join("src.db");
         make_linxiv_like_db(&src);
 
         restore(&src, &dest).unwrap();
@@ -613,23 +557,6 @@ mod tests {
             std::fs::read(dest.with_extension("pre-restore")).unwrap(),
             vec![0xAB; 4096]
         );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn restore_rejects_missing_src_and_leaves_dest_untouched() {
-        let dir =
-            std::env::temp_dir().join(format!("linxiv-backup-test-missing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("dest.db");
-        std::fs::write(&dest, b"original contents").unwrap();
-
-        let missing = dir.join("does-not-exist.db");
-        assert!(restore(&missing, &dest).is_err());
-        assert_eq!(std::fs::read(&dest).unwrap(), b"original contents");
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The whole point of `holders` is naming a process that is not us, so the
@@ -637,9 +564,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn holders_names_another_process_with_the_db_open() {
-        let dir = std::env::temp_dir().join(format!("linxiv-holders-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("papers.db");
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("papers.db");
         std::fs::write(&db, b"not really a db, /proc does not care").unwrap();
 
         let mut child = std::process::Command::new("sh")
@@ -662,7 +588,6 @@ mod tests {
             .unwrap_or_default();
         child.kill().ok();
         child.wait().ok();
-        std::fs::remove_dir_all(&dir).ok();
 
         assert_eq!(found.len(), 1, "expected exactly the child: {found:?}");
         assert!(

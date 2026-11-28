@@ -141,7 +141,7 @@ pub struct AnnotationDelete {
 mod tests {
     use super::*;
 
-    use crate::test_support::db;
+    use crate::service::note::setup;
 
     fn get(conn: &Connection, annotation_id: i64) -> Result<Option<AnnotationDetails>> {
         AnnotationGet { annotation_id }.row(conn)
@@ -149,36 +149,23 @@ mod tests {
 
     const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
 
-    fn setup() -> Connection {
-        let conn = db();
-        conn.execute(
-            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (10, 'P')",
-            [],
-        )
-        .unwrap();
-        conn
+    /// An annotation on root 1 in project 10.
+    fn make(conn: &Connection, comment: &str, uuid: Option<&str>) -> i64 {
+        let a = AnnotationCreate {
+            source_fk: 1,
+            anchor: ANCHOR.into(),
+            comment: comment.into(),
+            project_id: Some(10),
+            uuid: uuid.map(Into::into),
+            ..Default::default()
+        };
+        create(conn, &a).unwrap().annotation_id
     }
 
     #[test]
     fn create_get_update_delete_roundtrip() {
         let conn = setup();
-        let id = create(
-            &conn,
-            &AnnotationCreate {
-                source_fk: 1,
-                anchor: ANCHOR.into(),
-                comment: String::new(),
-                project_id: Some(10),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .annotation_id;
+        let id = make(&conn, "", None);
 
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.comment, "");
@@ -197,75 +184,28 @@ mod tests {
         assert!(get(&conn, id).unwrap().is_none());
     }
 
+    /// `uuid_taken` is the collision probe `create` feeds to
+    /// `models::resolve_uuid`: taken means the requested uuid is dropped.
     #[test]
     fn uuid_preserved_on_first_create_and_fallback_on_duplicate() {
         let conn = setup();
         let fixed_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert!(!uuid_taken(&conn, fixed_uuid).unwrap());
 
-        let id1 = create(
-            &conn,
-            &AnnotationCreate {
-                source_fk: 1,
-                anchor: ANCHOR.into(),
-                comment: "first".into(),
-                project_id: Some(10),
-                uuid: Some(fixed_uuid.into()),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .annotation_id;
-
-        let got1 = get(&conn, id1).unwrap().unwrap();
-        assert_eq!(got1.uuid, fixed_uuid);
-
-        let id2 = create(
-            &conn,
-            &AnnotationCreate {
-                source_fk: 1,
-                anchor: ANCHOR.into(),
-                comment: "second".into(),
-                project_id: Some(10),
-                uuid: Some(fixed_uuid.into()),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .annotation_id;
-
-        let got2 = get(&conn, id2).unwrap().unwrap();
-        assert_ne!(got2.uuid, fixed_uuid);
-        assert!(!got2.uuid.is_empty());
-    }
-
-    /// `uuid_taken` is the collision probe `create` feeds to
-    /// `models::resolve_uuid` — taken => the caller drops the requested uuid.
-    #[test]
-    fn uuid_taken_reports_existing_annotation_uuids() {
-        let conn = setup();
-        let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        assert!(!uuid_taken(&conn, uuid).unwrap());
-
-        create(
-            &conn,
-            &AnnotationCreate {
-                source_fk: 1,
-                anchor: ANCHOR.into(),
-                comment: String::new(),
-                project_id: None,
-                uuid: Some(uuid.into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        assert!(uuid_taken(&conn, uuid).unwrap());
+        let id1 = make(&conn, "first", Some(fixed_uuid));
+        assert_eq!(get(&conn, id1).unwrap().unwrap().uuid, fixed_uuid);
+        assert!(uuid_taken(&conn, fixed_uuid).unwrap());
         assert!(!uuid_taken(&conn, "11111111-2222-3333-4444-555555555555").unwrap());
         // Raw string compare, no normalization here: an uppercase spelling of a
         // stored uuid reads as free. `resolve_uuid` normalizes BEFORE probing,
         // which is what makes the collision check case-insensitive in practice.
-        assert!(!uuid_taken(&conn, &uuid.to_uppercase()).unwrap());
+        assert!(!uuid_taken(&conn, &fixed_uuid.to_uppercase()).unwrap());
         // Not a uuid at all -> just an absent row, not an error.
         assert!(!uuid_taken(&conn, "not-a-uuid").unwrap());
+
+        let id2 = make(&conn, "second", Some(fixed_uuid));
+        let got2 = get(&conn, id2).unwrap().unwrap();
+        assert_ne!(got2.uuid, fixed_uuid);
+        assert!(!got2.uuid.is_empty());
     }
 }

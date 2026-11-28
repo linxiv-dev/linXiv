@@ -215,21 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn arxiv_host_with_bad_path_is_unrecognized_not_direct_pdf() {
-        // Never fall through to the generic downloader for arXiv hosts.
-        assert_eq!(
-            recognize("https://arxiv.org/list/cs.LG/recent"),
-            Unrecognized
-        );
-        assert_eq!(
-            recognize("https://arxiv.org/pdf/not-an-id.pdf"),
-            Unrecognized
-        );
-        assert_eq!(recognize("https://arxiv.org/abs/"), Unrecognized);
-        assert_eq!(recognize("https://arxiv.org"), Unrecognized);
-    }
-
-    #[test]
     fn doi_urls_strip_to_the_doi() {
         assert_eq!(recognize("https://doi.org/10.1000/xyz"), doi("10.1000/xyz"));
         assert_eq!(
@@ -393,6 +378,11 @@ mod tests {
             "10.no-slash",                          // DOI prefix without a suffix
             "https://evilarxiv.org/abs/2204.12985", // host spoof
             "https://arxiv.org.evil.com/abs/2204.12985",
+            // A bad arXiv path must not fall through to the direct-PDF branch.
+            "https://arxiv.org/list/cs.LG/recent",
+            "https://arxiv.org/pdf/not-an-id.pdf",
+            "https://arxiv.org/abs/",
+            "https://arxiv.org",
         ] {
             assert_eq!(recognize(s), Unrecognized, "{s:?}");
         }

@@ -268,18 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_label_is_the_stored_casing_or_the_queried_one() {
-        let conn = seeded();
-        let of = |label: &str| {
-            let label = label.into();
-            detail(&conn, &TagGet { label }).unwrap().label
-        };
-        assert_eq!(of("neural"), "Neural");
-        assert_eq!(of("nope"), "nope");
-    }
-
-    #[test]
-    fn list_all_tags_ordered() {
+    fn labels_list_ordered_and_detail_uses_stored_casing() {
         let conn = seeded();
         assert_eq!(
             TagLabel::every(&conn)
@@ -289,6 +278,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Neural", "RL", "Vision"]
         );
+        let of = |label: &str| {
+            let label = label.into();
+            detail(&conn, &TagGet { label }).unwrap().label
+        };
+        assert_eq!(of("neural"), "Neural");
+        assert_eq!(of("nope"), "nope");
     }
 
     #[test]

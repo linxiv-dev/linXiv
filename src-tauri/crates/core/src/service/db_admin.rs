@@ -174,16 +174,6 @@ impl Db {
     }
 }
 
-/// `path` with its parent canonicalized, filename kept — so a destination that does
-/// not exist yet still compares against the live DB.
-fn canon_or_raw(path: &Path) -> PathBuf {
-    path.parent()
-        .and_then(|p| p.canonicalize().ok())
-        .zip(path.file_name())
-        .map(|(canon_parent, fname)| canon_parent.join(fname))
-        .unwrap_or_else(|| path.to_path_buf())
-}
-
 /// Refuse a backup/restore path that is relative, non-UTF-8, or resolves to the live
 /// database file itself. `field`/`role` name the offending input in the message.
 /// `Validation` → 422, `BadRequest` → 400 (`CoreError::http_status`).
@@ -194,6 +184,15 @@ pub fn reject_live_db(path: &Path, field: &str, role: &str) -> Result<()> {
     if path.to_str().is_none() {
         return Err(CoreError::Validation(format!("{field} is not valid UTF-8")));
     }
+    // Parent canonicalized, filename kept, so a destination that does not exist
+    // yet still compares against the live DB.
+    let canon_or_raw = |path: &Path| {
+        path.parent()
+            .and_then(|p| p.canonicalize().ok())
+            .zip(path.file_name())
+            .map(|(canon_parent, fname)| canon_parent.join(fname))
+            .unwrap_or_else(|| path.to_path_buf())
+    };
     let (a, b) = (canon_or_raw(path), canon_or_raw(&config::db_path()));
     // Case-insensitive on Windows/macOS builds — the fs is not probed.
     let same = if cfg!(windows) || cfg!(target_os = "macos") {

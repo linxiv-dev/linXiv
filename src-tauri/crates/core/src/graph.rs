@@ -264,8 +264,8 @@ mod tests {
     use crate::service::paper::{self, PaperRef};
     use crate::service::paper_merge::merge_papers;
     use crate::service::paper_ops::{PaperKey, PaperMerge};
-    use crate::storage;
-    use crate::storage::db::{self, list_from_sql};
+    use crate::storage::db::list_from_sql;
+    use crate::test_support::db as conn;
 
     /// Papers + authors + tags. Zero means no active paper — never "filtered down to nothing".
     fn node_count(v: &GraphView) -> usize {
@@ -343,12 +343,6 @@ mod tests {
         sfk
     }
 
-    fn conn() -> Connection {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        conn
-    }
-
     /// How many `source -> target` edges the payload carries.
     fn edge_count(v: &GraphView, source: &str, target: &str) -> usize {
         v.edges
@@ -398,32 +392,30 @@ mod tests {
         assert_eq!(edge_count(&v, &paper.id, "tag::ml"), 1);
     }
 
+    /// The TAG table's spelling wins; a tag it hides (the reading-list marker)
+    /// keeps the paper's own casing.
     #[test]
-    fn tag_label_follows_the_tag_table_not_the_papers_casing() {
-        let conn = conn();
-        // The TAG table holds "ML"; this paper's own metadata spells it "ml ".
-        conn.execute("INSERT INTO TAG (TAG) VALUES ('ML')", [])
-            .unwrap();
-        seed_paper(&conn, "arxiv:1", "[]", r#"["ml "]"#);
+    fn tag_label_prefers_the_tag_table_spelling() {
+        // (pre-created TAG label, paper tags, key, display label)
+        let cases = [
+            (Some("ML"), r#"["ml "]"#, "ml", "ML"),
+            (None, r#"["Reading-List"]"#, "reading-list", "Reading-List"),
+        ];
+        for (pre, tags, key, label) in cases {
+            let conn = conn();
+            if let Some(pre) = pre {
+                conn.execute("INSERT INTO TAG (TAG) VALUES (?)", [pre])
+                    .unwrap();
+            }
+            seed_paper(&conn, "arxiv:1", "[]", tags);
 
-        let v = graph_view(&conn, false).unwrap();
-        assert_eq!(v.tags.len(), 1);
-        assert_eq!(v.tags[0].key, "ml");
-        // Canvas chip and filter dropdown now agree — both read TAG.TAG.
-        assert_eq!(v.tags[0].label, "ML");
-        assert_eq!(v.papers[0].tags, ["ML"]);
-        assert_eq!(v.papers[0].tag_keys, ["ml"]);
-    }
-
-    #[test]
-    fn tag_the_tag_table_cannot_answer_for_keeps_the_papers_spelling() {
-        let conn = conn();
-        // `TagLabel` filters the reading-list marker out, so no
-        // canonical spelling comes back for it.
-        seed_paper(&conn, "arxiv:1", "[]", r#"["Reading-List"]"#);
-        let v = graph_view(&conn, false).unwrap();
-        assert_eq!(v.tags[0].label, "Reading-List");
-        assert_eq!(v.tags[0].key, "reading-list");
+            let v = graph_view(&conn, false).unwrap();
+            assert_eq!(v.tags.len(), 1);
+            assert_eq!(v.tags[0].key, key);
+            assert_eq!(v.tags[0].label, label);
+            assert_eq!(v.papers[0].tag_keys, [key]);
+            assert_eq!(v.papers[0].tags, [label]);
+        }
     }
 
     #[test]
@@ -450,36 +442,26 @@ mod tests {
         assert_eq!(v.papers[1].published.as_deref(), Some("2024-05-06"));
     }
 
+    /// One author, whether their spelling varies across papers or is repeated
+    /// on one paper, makes one node and one edge per paper.
     #[test]
-    fn author_spelled_differently_across_papers_is_one_node() {
+    fn author_variants_collapse_to_one_node_and_one_edge_per_paper() {
         let conn = conn();
-        // Same person, two spellings — PAPER_META.AUTHORS is a free-text cache, and
-        // the AUTHOR row it reconciles against is matched COLLATE NOCASE.
         let a = seed_paper(&conn, "arxiv:1", r#"["Ada Lovelace"]"#, "[]");
         let b = seed_paper(&conn, "arxiv:2", r#"["ada lovelace"]"#, "[]");
+        let c = seed_paper(&conn, "arxiv:3", r#"["Ada Lovelace","ada lovelace"]"#, "[]");
 
         let v = graph_view(&conn, false).unwrap();
         assert_eq!(v.authors.len(), 1, "one person, one node: {:?}", v.authors);
         let id = author_id(&conn, "Ada Lovelace");
         assert_eq!(v.authors[0].id, id);
-        assert_eq!(v.authors[0].paper_count, 2);
-        assert_eq!(edge_count(&v, &a.to_string(), &id), 1);
-        assert_eq!(edge_count(&v, &b.to_string(), &id), 1);
-    }
-
-    #[test]
-    fn author_listed_twice_on_one_paper_yields_one_edge() {
-        let conn = conn();
-        let authors = r#"["Ada Lovelace","ada lovelace"]"#;
-        let sfk = seed_paper(&conn, "arxiv:1", authors, "[]");
-
-        let v = graph_view(&conn, false).unwrap();
-        assert_eq!(v.authors.len(), 1);
-        let id = author_id(&conn, "Ada Lovelace");
-        assert_eq!(edge_count(&v, &sfk.to_string(), &id), 1);
-        assert_eq!(v.authors[0].paper_count, 1);
-        // …and one entry in the index the Author filter reads.
-        assert_eq!(v.papers[0].author_keys, ["ada lovelace"]);
+        assert_eq!(v.authors[0].paper_count, 3);
+        for sfk in [a, b, c] {
+            assert_eq!(edge_count(&v, &sfk.to_string(), &id), 1);
+        }
+        // The repeated author still leaves one entry for the Author filter.
+        let triple = v.papers.iter().find(|p| p.source_fk == c).unwrap();
+        assert_eq!(triple.author_keys, ["ada lovelace"]);
     }
 
     #[test]

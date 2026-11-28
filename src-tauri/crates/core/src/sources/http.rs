@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use percent_encoding::percent_decode_str;
-use reqwest::header::LOCATION;
-use reqwest::Url;
+use reqwest::{header::LOCATION, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -44,11 +43,9 @@ fn polite_user_agent(mailto: &str) -> String {
         .chars()
         .filter(|&c| (' '..='~').contains(&c))
         .collect();
-    let addr = addr.trim();
-    if addr.is_empty() {
-        POLITE_USER_AGENT.to_string()
-    } else {
-        format!("{POLITE_USER_AGENT} (mailto:{addr})")
+    match addr.trim() {
+        "" => POLITE_USER_AGENT.to_string(),
+        addr => format!("{POLITE_USER_AGENT} (mailto:{addr})"),
     }
 }
 
@@ -56,16 +53,16 @@ fn polite_user_agent(mailto: &str) -> String {
 /// else the policy's own. `None` when the caller sent a User-Agent (reqwest
 /// appends, so a second one would duplicate the header).
 fn source_ua(mailto: &str, own: &str, headers: &[(&str, &str)]) -> Option<String> {
-    let caller_has_ua = headers
+    if headers
         .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
-    if caller_has_ua {
-        None
-    } else if mailto.trim().is_empty() {
-        Some(own.to_string())
-    } else {
-        Some(polite_user_agent(mailto))
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+    {
+        return None;
     }
+    Some(match mailto.trim() {
+        "" => own.to_string(),
+        _ => polite_user_agent(mailto),
+    })
 }
 
 /// Shared async client (UA + timeouts), cheap to clone. Redirects are disabled at the
@@ -676,43 +673,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guarded_follows_same_host_redirect() {
+    async fn guarded_follows_only_allowed_redirects() {
         let server = MockServer::start().await;
         let final_url = format!("{}/final", server.uri());
-        mount(
-            &server,
-            "/start",
-            ResponseTemplate::new(302).insert_header("location", final_url.as_str()),
-        )
-        .await;
         mount(
             &server,
             "/final",
             ResponseTemplate::new(200).set_body_string("ok"),
         )
         .await;
-
-        let resp = get_guarded(&format!("{}/start", server.uri()), &["127.0.0.1"])
-            .await
-            .expect("same-host redirect should be followed");
-        assert_eq!(resp.status(), 200);
-        assert_eq!(resp.text().await.unwrap(), "ok");
-    }
-
-    #[tokio::test]
-    async fn guarded_rejects_offsite_redirect() {
-        let server = MockServer::start().await;
-        mount(
-            &server,
-            "/start",
-            ResponseTemplate::new(302).insert_header("location", "http://evil.example.com/x"),
-        )
-        .await;
-
-        let err = get_guarded(&format!("{}/start", server.uri()), &["127.0.0.1"])
-            .await
-            .expect_err("redirect to a disallowed host must be rejected");
-        assert_eq!(err.http_status(), 400, "got {err}");
+        for (at, location, followed) in [
+            ("/start", final_url.as_str(), true),
+            ("/evil", "http://evil.example.com/x", false),
+        ] {
+            mount(
+                &server,
+                at,
+                ResponseTemplate::new(302).insert_header("location", location),
+            )
+            .await;
+            let got = get_guarded(&format!("{}{at}", server.uri()), &["127.0.0.1"]).await;
+            if followed {
+                let resp = got.expect("same-host redirect should be followed");
+                assert_eq!(resp.status(), 200);
+                assert_eq!(resp.text().await.unwrap(), "ok");
+            } else {
+                let err = got.expect_err("a disallowed host must be rejected");
+                assert_eq!(err.http_status(), 400, "got {err}");
+            }
+        }
     }
 
     #[tokio::test]

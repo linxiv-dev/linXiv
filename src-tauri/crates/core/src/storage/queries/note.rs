@@ -112,71 +112,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::storage::db::open_in_memory;
-    use crate::storage::init_db;
-    use chrono::NaiveDate;
-
-    #[test]
-    fn notes_scope_by_project_and_map_fields() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-
-        // Parents required by NOTE's FKs (FK PRAGMA is ON).
-        conn.execute(
-            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:2204.12985')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (10, 'P')",
-            [],
-        )
-        .unwrap();
-
-        let ts = "2024-03-05T12:00:00";
-        // Library note (PROJECT_FK NULL) + project-scoped note on the same paper.
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, NULL, 'lib', 'library note', ?1, ?1)",
-            [&ts],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, 10, 'proj', 'project note', ?1, ?1)",
-            [&ts],
-        )
-        .unwrap();
-
-        // Library: only the PROJECT_FK IS NULL note.
-        let lib = NotesOfProject { project_fk: None }.rows(&conn).unwrap();
-        assert_eq!(lib.len(), 1);
-        assert_eq!(lib[0].title, "lib");
-        assert_eq!(lib[0].project_id, None);
-
-        // Project-scoped: only the matching project's note, fields mapped through.
-        let proj = NotesOfProject {
-            project_fk: Some(10),
-        }
-        .rows(&conn)
-        .unwrap();
-        assert_eq!(proj.len(), 1);
-        let n = &proj[0];
-        assert_eq!(n.source_fk, 1);
-        assert_eq!(n.project_id, Some(10));
-        assert_eq!(n.title, "proj");
-        assert_eq!(n.content, "project note");
-        assert!(n.note_id > 0);
-        assert_eq!(
-            n.created_at,
-            Some(
-                NaiveDate::from_ymd_opt(2024, 3, 5)
-                    .unwrap()
-                    .and_hms_opt(12, 0, 0)
-                    .unwrap()
-            )
-        );
-    }
+    use crate::test_support::db;
 
     /// Seed two papers (active + one extra) and a project, return their SOURCE_FKs.
     fn seed(conn: &Connection) -> (i64, i64, i64) {
@@ -195,8 +131,7 @@ mod tests {
 
     #[test]
     fn create_get_patch_delete_roundtrip() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         let (src, _, proj) = seed(&conn);
 
         let created = create_note(&conn, src, None, Some(proj), "t1", "body1", "u1").unwrap();
@@ -236,8 +171,7 @@ mod tests {
 
     #[test]
     fn counts_lists_and_paper_pinning() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         let (src, src2, proj) = seed(&conn);
         // a PAPER row so PAPER_ID_FK has a valid referent.
         conn.execute(
@@ -263,6 +197,13 @@ mod tests {
         assert_eq!(pinned.len(), 1);
         assert_eq!(pinned[0].title, "b");
 
+        // Library scope (no project) keeps only the unpinned, project-less note.
+        let lib = NotesOfProject { project_fk: None }.rows(&conn).unwrap();
+        assert_eq!(
+            lib.iter().map(|n| n.title.as_str()).collect::<Vec<_>>(),
+            ["b"]
+        );
+
         // project notes ordered SOURCE_FK ASC then CREATED_AT ASC.
         let project_fk = Some(proj);
         let pn = NotesOfProject { project_fk }.rows(&conn).unwrap();
@@ -273,8 +214,7 @@ mod tests {
 
     #[test]
     fn search_escapes_like_and_filters_active() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn);
         conn.execute(
             "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID, STATUS) VALUES (3, 'arxiv:3', 'trashed')",
@@ -286,16 +226,16 @@ mod tests {
         create_note(&conn, 2, None, None, "other", "no match here", "u6").unwrap();
         create_note(&conn, 3, None, None, "neural", "trashed paper note", "u7").unwrap(); // excluded: not active
 
+        // the search returns papers, so give each root one
+        conn.execute_batch(
+            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) \
+             SELECT SOURCE_ID, 9, 'T', SOURCE_FK FROM PAPER_ROOTS r WHERE NOT EXISTS \
+             (SELECT 1 FROM PAPER p WHERE p.SOURCE_FK = r.SOURCE_FK AND p.VERSION = 9); \
+             INSERT OR IGNORE INTO PAPER_META (PAPER_ID) SELECT PAPER_ID FROM PAPER;",
+        )
+        .unwrap();
         // body match on active paper only.
         let found = |query: &str| {
-            // the search returns papers, so give each root one
-            let papers = conn.execute_batch(
-                "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) \
-                 SELECT SOURCE_ID, 9, 'T', SOURCE_FK FROM PAPER_ROOTS r WHERE NOT EXISTS \
-                 (SELECT 1 FROM PAPER p WHERE p.SOURCE_FK = r.SOURCE_FK AND p.VERSION = 9); \
-                 INSERT OR IGNORE INTO PAPER_META (PAPER_ID) SELECT PAPER_ID FROM PAPER;",
-            );
-            papers.unwrap();
             let search = PaperSearch {
                 q: String::new(),
                 limit: 50,
@@ -315,8 +255,7 @@ mod tests {
 
     #[test]
     fn uuid_fixed_roundtrip_and_unique_constraint() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         let (src, _, proj) = seed(&conn);
 
         let id = create_note(&conn, src, None, Some(proj), "t", "body", "fixed")

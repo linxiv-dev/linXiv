@@ -527,36 +527,30 @@ mod tests {
             [],
         )
         .unwrap();
-        let ed = build_content("Draft A", "main.tex", "");
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, NULL, 'Draft A', ?1, '2024-01-01 10:00:00', '2024-01-01 10:00:00')",
-            [&ed],
-        )
-        .unwrap();
-        let ed2 = build_content("Draft B", "main.tex", "");
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, 5, 'Draft B', ?1, '2024-02-02 10:00:00', '2024-02-02 10:00:00')",
-            [&ed2],
-        )
-        .unwrap();
-        // Plain note, not an editor project — must be skipped.
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, NULL, 'plain', 'just an annotation', '2024-03-03 10:00:00', '2024-03-03 10:00:00')",
-            [],
-        )
-        .unwrap();
-        // Mentions the flag in its body but has no frontmatter — the SQL prefilter
-        // matches it, so this pins that parse_frontmatter still excludes it.
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, NULL, 'impostor', 'talking about linxiv-editor-vault: true in prose', \
-             '2024-04-04 10:00:00', '2024-04-04 10:00:00')",
-            [],
-        )
-        .unwrap();
+        let note = |title: &str, project_id: Option<i64>, body: &str, at: &str| {
+            conn.execute(
+                "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
+                 VALUES (1, ?1, ?2, ?3, ?4, ?4)",
+                rusqlite::params![project_id, title, body, at],
+            )
+            .unwrap();
+        };
+        // The last two are not editor projects: a plain note, and one that only
+        // mentions the flag in prose (the SQL prefilter matches it, so
+        // parse_frontmatter must still exclude it).
+        let (draft_a, draft_b) = (
+            build_content("Draft A", "main.tex", ""),
+            build_content("Draft B", "main.tex", ""),
+        );
+        let impostor = "talking about linxiv-editor-vault: true in prose";
+        for (title, project_id, body, at) in [
+            ("Draft A", None, draft_a.as_str(), "2024-01-01 10:00:00"),
+            ("Draft B", Some(5), draft_b.as_str(), "2024-02-02 10:00:00"),
+            ("plain", None, "just an annotation", "2024-03-03 10:00:00"),
+            ("impostor", None, impostor, "2024-04-04 10:00:00"),
+        ] {
+            note(title, project_id, body, at);
+        }
     }
 
     #[test]
@@ -655,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn create_rejects_unsafe_main_before_touching_db() {
+    fn create_rejects_bad_input_and_scaffold_failure() {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
         let err =
@@ -664,19 +658,13 @@ mod tests {
         assert!(matches!(err, CoreError::BadRequest(_)));
         // No note was created (validation happens before any insert).
         assert!(all_notes(&conn).unwrap().is_empty());
-    }
 
-    #[test]
-    fn create_rolls_back_note_when_scaffold_fails() {
-        let mut conn = db();
-        // vault_dir is a regular FILE, so the vault scaffold fails -> rollback.
+        // vault_dir is a regular FILE, so the scaffold fails and rolls back.
         let tmp = tempfile::tempdir().unwrap();
         let bogus = tmp.path().join("not_a_dir");
         std::fs::write(&bogus, b"x").unwrap();
-
         let err = create_project(&mut conn, &bogus, &draft("X", "main.tex")).unwrap_err();
         assert!(matches!(err, CoreError::Internal(_)));
-        // The note was deleted on the scaffold failure.
         assert!(all_notes(&conn).unwrap().is_empty());
     }
 

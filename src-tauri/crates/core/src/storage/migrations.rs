@@ -818,60 +818,67 @@ mod tests {
                 .map(|(u,)| u.unwrap_or_else(|| panic!("{table}.{col} left NULL")))
                 .collect();
             assert_eq!(uuids.len(), 2);
+            assert!(
+                uuids.iter().all(|u| u.len() == 36),
+                "{table}.{col} uuid v4 string form"
+            );
             assert_ne!(
                 uuids[0], uuids[1],
                 "{table}.{col} backfill must be distinct"
             );
         }
-    }
 
-    /// A pre-migration-6 DB can hold duplicate (PROJECT_FK, SOURCE_FK) rows.
-    /// init_db must dedup then create the unique index — never brick the app
-    /// with `UNIQUE constraint failed`.
-    #[test]
-    fn legacy_db_with_duplicate_memberships_boots_and_dedups() {
-        let conn = crate::storage::db::open_in_memory().unwrap();
-        // Legacy PROJECT_TO_PAPER shape (no unique index yet; FK clauses omitted —
-        // irrelevant to the dedup under test, and their referents don't exist yet).
-        conn.execute_batch(
-            "CREATE TABLE PROJECT_TO_PAPER(
-                 PROJECT_TO_PAPER_FK INTEGER NOT NULL,
-                 PROJECT_FK  INTEGER NOT NULL,
-                 SOURCE_FK   INTEGER NOT NULL,
-                 CREATED_AT  TIMESTAMP NOT NULL DEFAULT (datetime('now')),
-                 UPDATED_AT  TIMESTAMP NOT NULL DEFAULT (datetime('now')),
-                 PRIMARY KEY (PROJECT_TO_PAPER_FK)
-             );
-             INSERT INTO PROJECT_TO_PAPER (PROJECT_TO_PAPER_FK, PROJECT_FK, SOURCE_FK)
-                 VALUES (1, 7, 42), (2, 7, 42), (3, 7, 43);",
-        )
-        .unwrap();
-
+        // Rerunning never re-mints a backfilled uuid.
+        let before =
+            rows::<(Option<String>,)>(&conn, "SELECT NOTE_UUID FROM NOTE ORDER BY NOTE_SK");
         crate::storage::init_db(&conn).unwrap();
-
-        assert!(has_index(&conn, "idx_project_to_paper_unique"));
-        // The duplicate collapsed onto the lowest FK; the distinct row survived.
-        let sql = "SELECT PROJECT_TO_PAPER_FK FROM PROJECT_TO_PAPER ORDER BY 1";
-        assert_eq!(rows::<(i64,)>(&conn, sql), [(1,), (3,)]);
+        let after = rows::<(Option<String>,)>(&conn, "SELECT NOTE_UUID FROM NOTE ORDER BY NOTE_SK");
+        assert_eq!(before, after);
     }
 
+    /// A legacy link table can hold duplicate (PROJECT_FK, child) rows; init_db
+    /// dedups then creates the unique index — never brick the app with
+    /// `UNIQUE constraint failed`.
     #[test]
-    fn uuid_backfill_fills_pre_existing_rows() {
-        let conn = crate::storage::db::open_in_memory().unwrap();
-        schema::apply_tables(&conn).unwrap();
-        conn.execute_batch(
-            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1');
-             INSERT INTO NOTE (NOTE_SK, SOURCE_FK, TITLE, NOTE) VALUES (1, 1, 't', 'c');",
-        )
-        .unwrap();
+    fn legacy_duplicate_link_rows_boot_and_dedup() {
+        // (table, primary key, child column, unique index) — FK clauses omitted:
+        // their referents don't exist yet, and dedup is what is under test.
+        let cases = [
+            (
+                "PROJECT_TO_PAPER",
+                "PROJECT_TO_PAPER_FK",
+                "SOURCE_FK",
+                "idx_project_to_paper_unique",
+            ),
+            (
+                "PROJECT_TO_TAG",
+                "PROJECT_TO_TAG_FK",
+                "TAG_FK",
+                "idx_project_to_tag_unique",
+            ),
+        ];
+        for (table, fk, child, index) in cases {
+            let conn = crate::storage::db::open_in_memory().unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE {table}(
+                     {fk} INTEGER NOT NULL PRIMARY KEY,
+                     PROJECT_FK INTEGER NOT NULL,
+                     {child} INTEGER NOT NULL,
+                     CREATED_AT TIMESTAMP NOT NULL DEFAULT (datetime('now')),
+                     UPDATED_AT TIMESTAMP NOT NULL DEFAULT (datetime('now'))
+                 );
+                 INSERT INTO {table} ({fk}, PROJECT_FK, {child})
+                     VALUES (1, 7, 42), (2, 7, 42), (3, 7, 43);"
+            ))
+            .unwrap();
 
-        run_migrations(&conn).unwrap();
+            crate::storage::init_db(&conn).unwrap();
 
-        let sql = "SELECT NOTE_UUID FROM NOTE WHERE NOTE_SK = 1";
-        let u = value::<Option<String>>(&conn, sql).expect("backfilled");
-        assert_eq!(u.len(), 36, "uuid v4 string form");
-        run_migrations(&conn).unwrap();
-        assert_eq!(value::<Option<String>>(&conn, sql), Some(u));
+            assert!(has_index(&conn, index));
+            // The duplicate collapsed onto the lowest FK; the distinct row survived.
+            let sql = format!("SELECT {fk} FROM {table} ORDER BY 1");
+            assert_eq!(rows::<(i64,)>(&conn, &sql), [(1,), (3,)]);
+        }
     }
 
     /// The NOTE rebuild keeps every row: a valid pin survives, a cross-lineage
@@ -1183,31 +1190,6 @@ mod tests {
         assert_eq!(src_key, "2");
         assert!(reason.contains("TAG_FK 1"), "{reason}");
         assert!(payload.contains("\"TAG\":\"ml\""), "{payload}");
-    }
-
-    /// Duplicate (PROJECT_FK, TAG_FK) rows independent of any tag-label remap,
-    /// mirroring the PROJECT_TO_PAPER dedup test but for PROJECT_TO_TAG.
-    #[test]
-    fn project_to_tag_unique_index_dedups_legacy_duplicates() {
-        let conn = crate::storage::db::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE PROJECT_TO_TAG(
-                 PROJECT_TO_TAG_FK INTEGER NOT NULL PRIMARY KEY,
-                 PROJECT_FK INTEGER NOT NULL,
-                 TAG_FK     INTEGER NOT NULL,
-                 CREATED_AT TIMESTAMP NOT NULL DEFAULT (datetime('now')),
-                 UPDATED_AT TIMESTAMP NOT NULL DEFAULT (datetime('now'))
-             );
-             INSERT INTO PROJECT_TO_TAG (PROJECT_TO_TAG_FK, PROJECT_FK, TAG_FK)
-                 VALUES (1, 7, 42), (2, 7, 42), (3, 7, 43);",
-        )
-        .unwrap();
-
-        crate::storage::init_db(&conn).unwrap();
-
-        assert!(has_index(&conn, "idx_project_to_tag_unique"));
-        let sql = "SELECT PROJECT_TO_TAG_FK FROM PROJECT_TO_TAG ORDER BY 1";
-        assert_eq!(rows::<(i64,)>(&conn, sql), [(1,), (3,)]);
     }
 
     /// `idx_author_full_name` is non-unique (two people can share a name); what

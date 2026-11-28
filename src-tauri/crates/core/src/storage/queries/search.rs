@@ -89,8 +89,7 @@ fn push_term(out: &mut Vec<String>, term: &str, prefix: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{self, db};
-    use crate::test_support::{search_full_text, value};
+    use crate::test_support::{db, search_full_text, value};
     use chrono::NaiveDate;
     use rusqlite::Connection;
 
@@ -126,13 +125,12 @@ mod tests {
     }
 
     #[test]
-    fn matches_on_tex_source_and_maps_fields() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+    fn matches_tex_source_versions_and_maps_fields() {
+        let conn = db();
         seed(
             &conn,
             "arxiv:2204.12985",
-            "the manifold hypothesis in latent space",
+            "the manifold hypothesis and vanished kelpie dynamics",
         );
         seed(
             &conn,
@@ -140,6 +138,7 @@ mod tests {
             "unrelated quantum chromodynamics",
         );
 
+        // v1's fields map through, and an absent term finds nothing.
         let hits = search_full_text(&conn, "manifold", 20).unwrap();
         assert_eq!(hits.len(), 1);
         let p = &hits[0];
@@ -150,27 +149,15 @@ mod tests {
         assert_eq!(p.authors, vec!["Ada".to_string()]);
         assert_eq!(p.tags, vec!["ml".to_string()]);
         assert!(p.has_pdf);
-
         assert_eq!(
             search_full_text(&conn, "nonexistentterm", 20)
                 .unwrap()
                 .len(),
             0
         );
-    }
 
-    /// Per-version indexing's user-visible delta: a term only in an OLDER
-    /// version's body still surfaces the paper, hydrated as its latest version
-    /// — exactly how notes-branch hits already behave.
-    #[test]
-    fn old_version_only_match_surfaces_the_paper_as_latest() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed(
-            &conn,
-            "arxiv:2204.12985",
-            "the vanished appendix on kelpie dynamics",
-        );
+        // A v2 body: a term only in v1 still surfaces the paper, hydrated as
+        // its latest version; a term both versions share yields one row.
         conn.execute_batch(
             "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, CATEGORY, HAS_PDF, SOURCE_FK)
              SELECT SOURCE_ID, 2, 'A Title', CATEGORY, HAS_PDF, SOURCE_FK
@@ -180,14 +167,10 @@ mod tests {
              FROM PAPER WHERE SOURCE_ID = 'arxiv:2204.12985' AND VERSION = 2;",
         )
         .unwrap();
-
-        // Only v1's body has the term; the hit hydrates as the latest version.
         let hits = search_full_text(&conn, "kelpie", 20).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "arxiv:2204.12985");
         assert_eq!(hits[0].version, 2);
-
-        // A term both versions share still yields one result, not two.
         let hits = search_full_text(&conn, "version OR dynamics", 20).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -196,8 +179,7 @@ mod tests {
     /// many matching version bodies must not crowd another paper out of the cap.
     #[test]
     fn many_version_paper_does_not_crowd_out_another_within_limit() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:1", "ocelot ocelot ocelot");
         seed(
             &conn,
@@ -228,8 +210,7 @@ mod tests {
     // A root without a version can't be listed, so it must not take a listed one's place.
     #[test]
     fn a_root_without_a_version_does_not_spend_the_limit() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:1", "one kelpie among many other words");
         conn.execute_batch(
             "INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:bare'); \
@@ -243,17 +224,19 @@ mod tests {
         assert_eq!(hits[0].source_id, "arxiv:1");
     }
 
+    /// A note-only term is found through notes_fts; a term the paper and its
+    /// note both carry still yields the paper once.
     #[test]
-    fn matches_on_note_content() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed(&conn, "arxiv:2204.12985", "some tex source");
-
-        // A note whose distinctive term appears in no paper's full text; the
-        // notes_fts AFTER-INSERT trigger indexes it, so the FTS path finds it.
+    fn matches_note_content_and_dedupes_a_paper_in_both_indexes() {
+        let conn = db();
+        seed(
+            &conn,
+            "arxiv:2204.12985",
+            "the manifold hypothesis in latent space",
+        );
         conn.execute(
             "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
-             SELECT SOURCE_FK, 'n', 'zephyranthes reminder' \
+             SELECT SOURCE_FK, 'n', 'manifold zephyranthes reminder' \
              FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
             ["arxiv:2204.12985"],
         )
@@ -262,24 +245,6 @@ mod tests {
         let hits = search_full_text(&conn, "zephyranthes", 20).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "arxiv:2204.12985");
-    }
-
-    #[test]
-    fn dedupes_paper_matched_in_both_indexes() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed(
-            &conn,
-            "arxiv:2204.12985",
-            "the manifold hypothesis in latent space",
-        );
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
-             SELECT SOURCE_FK, 'n', 'manifold reading notes' \
-             FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
-            ["arxiv:2204.12985"],
-        )
-        .unwrap();
 
         let hits = search_full_text(&conn, "manifold", 20).unwrap();
         assert_eq!(hits.len(), 1);
@@ -291,8 +256,7 @@ mod tests {
     /// search silently returned nothing for terms all over a TeX corpus.
     #[test]
     fn punctuation_in_a_query_searches_instead_of_raising() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(
             &conn,
             "arxiv:2204.12985",
@@ -325,8 +289,7 @@ mod tests {
     /// empty one raises), so it returns no results rather than erroring.
     #[test]
     fn a_query_with_nothing_to_search_returns_no_results() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:2204.12985", "the manifold hypothesis");
 
         for q in ["", "   ", "-", "%%%", "AND", "OR OR"] {
@@ -343,8 +306,7 @@ mod tests {
     #[test]
     fn a_broken_fts_index_is_an_error_not_an_empty_result() {
         for table in ["papers_fts", "notes_fts"] {
-            let conn = db::open_in_memory().unwrap();
-            storage::init_db(&conn).unwrap();
+            let conn = db();
             conn.execute_batch(&format!("DROP TABLE {table};")).unwrap();
             assert!(
                 search_full_text(&conn, "manifold", 20).is_err(),
@@ -358,8 +320,7 @@ mod tests {
     /// still finds the paper.
     #[test]
     fn column_filter_syntax_is_searched_as_text() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(
             &conn,
             "arxiv:2204.12985",
@@ -377,8 +338,7 @@ mod tests {
     /// Quoted phrases stay phrases, so word order still narrows a search.
     #[test]
     fn quoted_phrase_requires_adjacency() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(
             &conn,
             "arxiv:2204.12985",
@@ -409,8 +369,7 @@ mod tests {
     /// pin the invariant at the source: run MATCH directly and unwrap.
     #[test]
     fn every_match_expr_output_parses_as_fts5() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
 
         // Every character FTS5 gives meaning to, plus the ones that broke it.
         let atoms = [
@@ -493,8 +452,7 @@ mod tests {
     /// the cap counts distinct papers, and bm25 order decides who survives it.
     #[test]
     fn limit_keeps_the_best_scored_papers() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:1", "walrus walrus walrus");
         seed(
             &conn,
@@ -519,8 +477,7 @@ mod tests {
     /// many matching notes must not crowd another matching paper out of the cap.
     #[test]
     fn many_note_paper_does_not_crowd_out_another_within_limit() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:1", "some tex source");
         seed(&conn, "arxiv:2", "other tex source");
         for (sid, n) in [("arxiv:1", 3), ("arxiv:2", 1)] {
@@ -546,8 +503,7 @@ mod tests {
 
     #[test]
     fn notes_fts_stays_in_sync_on_update_and_delete() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:2204.12985", "some tex source");
 
         conn.execute(
