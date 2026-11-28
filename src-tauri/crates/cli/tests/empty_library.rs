@@ -1,8 +1,9 @@
 //! The JSON weblx reads from the leaves that answer on an empty library.
 
-use std::process::Command;
-
 use serde_json::{json, Value};
+
+mod common;
+use common::run as cli;
 
 #[test]
 fn empty_library_json_has_the_keys_weblx_reads() {
@@ -10,11 +11,7 @@ fn empty_library_json_has_the_keys_weblx_reads() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let run = |call: &str| -> Value {
-        let out = Command::new(env!("CARGO_BIN_EXE_linxiv-cli"))
-            .args(call.split(' '))
-            .env("LINXIV_DATA_DIR", &dir)
-            .output()
-            .unwrap();
+        let out = cli(&dir, &call.split(' ').collect::<Vec<_>>());
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "`{call}`: {err}");
         serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("`{call}`: {e}"))

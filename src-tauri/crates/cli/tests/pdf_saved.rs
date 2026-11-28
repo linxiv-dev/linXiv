@@ -1,27 +1,12 @@
 //! Subprocess integration tests for `pdf list` / `pdf delete` via the real clap
 //! dispatch. Files live in the managed pdf dir, so `files::delete_pdf`'s path-escape guard accepts them.
 
-use std::process::Command;
-
-use linxiv_core::models::PaperMetadata;
 use linxiv_core::service::paper as svc_paper;
 use linxiv_core::storage;
 use linxiv_core::storage::query::DbStatement;
 
-fn arxiv_meta(source_id: &str, version: i64) -> PaperMetadata {
-    serde_json::from_value(serde_json::json!({
-        "source_id": source_id,
-        "version": version,
-        "title": "T",
-        "authors": ["Alice"],
-        "published": "2024-01-01",
-        "summary": "s",
-        "category": "cs.LG",
-        "url": "http://arxiv.org/pdf/1v1",
-        "source": "arxiv",
-    }))
-    .unwrap()
-}
+mod common;
+use common::{arxiv_meta, run};
 
 #[test]
 fn pdf_list_then_delete_via_cli_dispatch() {
@@ -36,8 +21,12 @@ fn pdf_list_then_delete_via_cli_dispatch() {
 
     // Two versions of one paper, both with a file on disk.
     for version in [1, 2] {
-        svc_paper::save_paper_metadata(&mut conn, &arxiv_meta("arxiv:saved", version), None)
-            .unwrap();
+        svc_paper::save_paper_metadata(
+            &mut conn,
+            &arxiv_meta("arxiv:saved", version, "http://arxiv.org/pdf/1v1"),
+            None,
+        )
+        .unwrap();
         let file = pdf_dir.join(svc_paper::pdf_on_disk_name("arxiv:saved", version));
         std::fs::write(&file, vec![b'x'; 100 * version as usize]).unwrap();
         svc_paper::HasPdf {
@@ -50,17 +39,8 @@ fn pdf_list_then_delete_via_cli_dispatch() {
     }
     drop(conn);
 
-    let bin = env!("CARGO_BIN_EXE_linxiv-cli");
-    let run = |args: &[&str]| {
-        Command::new(bin)
-            .env("LINXIV_DATA_DIR", &dir)
-            .args(args)
-            .output()
-            .expect("failed to run linxiv")
-    };
-
     // list reports the latest version only, with its on-disk size.
-    let output = run(&["pdf", "list"]);
+    let output = run(&dir, &["pdf", "list"]);
     assert!(output.status.success(), "stderr: {:?}", output.stderr);
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("expected valid JSON");
@@ -71,7 +51,7 @@ fn pdf_list_then_delete_via_cli_dispatch() {
     assert_eq!(pdfs[0]["size_bytes"], 200);
 
     // delete drops every version's file, not just the latest.
-    let output = run(&["pdf", "delete", "arxiv:saved"]);
+    let output = run(&dir, &["pdf", "delete", "arxiv:saved"]);
     assert!(output.status.success(), "stderr: {:?}", output.stderr);
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("expected valid JSON");
@@ -82,16 +62,16 @@ fn pdf_list_then_delete_via_cli_dispatch() {
             .exists());
     }
 
-    let output = run(&["pdf", "list"]);
+    let output = run(&dir, &["pdf", "list"]);
     let json: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("expected valid JSON");
     assert_eq!(json["pdfs"].as_array().unwrap().len(), 0);
 
     // The paper row itself survives the PDF deletion.
-    let output = run(&["paper", "get", "arxiv:saved"]);
+    let output = run(&dir, &["paper", "get", "arxiv:saved"]);
     assert!(output.status.success(), "stderr: {:?}", output.stderr);
 
-    let output = run(&["pdf", "delete", "arxiv:missing"]);
+    let output = run(&dir, &["pdf", "delete", "arxiv:missing"]);
     assert!(!output.status.success());
 
     let _ = std::fs::remove_dir_all(&dir);
