@@ -12,8 +12,8 @@ use crate::error::{CoreError, Result};
 use crate::models::{date_of, parse_date, strip_namespace, strip_provider_prefix, PaperMetadata};
 use crate::sources::http::{self, ApiCommand};
 use crate::sources::{
-    arxiv_downloads, reply, Block, Ctx, DoiIssuer, FullText, HostPolicy, Ids, Pdfs, QuerySyntax,
-    QueryWord, Search, Sort, Source, Versions, SOURCES,
+    arxiv_downloads, host_of, reply, words, Block, Ctx, DoiIssuer, FullText, HostPolicy, Ids, Pdfs,
+    QuerySyntax, QueryWord, Search, Sort, Source, Versions, SOURCES,
 };
 use tracing::warn;
 
@@ -119,16 +119,8 @@ pub fn parse_arxiv_id(entry_id: &str) -> (String, i64) {
         entry_id.rsplit('/').next().unwrap_or(entry_id)
     };
 
-    if let Some(vpos) = raw.rfind('v') {
-        let (base, vpart) = raw.split_at(vpos);
-        let digits = &vpart[1..];
-        if !base.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(v) = digits.parse::<i64>() {
-                return (arxiv_source_id(base), v);
-            }
-        }
-    }
-    (arxiv_source_id(raw), 1)
+    let (bare, version) = split_version(raw);
+    (arxiv_source_id(&bare), version)
 }
 
 // ---------------------------------------------------------------------------
@@ -203,10 +195,9 @@ fn finalize(b: Entry) -> Result<PaperMetadata> {
         journal_ref: b.journal_ref,
         comment: b.comment,
         url: pdf,
-        source: Some("arxiv".to_string()),
         ..PaperMetadata::new(
             source_id,
-            b.title.split_whitespace().collect::<Vec<_>>().join(" "),
+            words(&b.title),
             b.author.into_iter().flat_map(|a| a.name).collect(),
             day(&b.published)?,
             b.summary,
@@ -243,11 +234,13 @@ pub fn parse_atom(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
 /// Most ids one `id_list` query takes.
 const MAX_ID_LIST: usize = 100;
 
+/// The API, at the polite mirror.
+const API: &str = "https://export.arxiv.org";
 /// Its hosts; subdomains count, and a refused link's error prints the list.
-pub(super) const HOSTS: &[&str] = &["arxiv.org", "ar5iv.labs.arxiv.org", "export.arxiv.org"];
+pub(super) const HOSTS: &[&str] = &["arxiv.org", "ar5iv.labs.arxiv.org", host_of(API)];
 
 #[derive(GET, Default)]
-#[endpoint(GET "/api/query", host = "https://export.arxiv.org")]
+#[endpoint(GET "/api/query", host = API)]
 struct Query {
     search_query: Option<String>,
     id_list: Option<String>,
@@ -274,9 +267,7 @@ static ARXIV: Source = Source {
     // TeX source, whose URL is the PDF link with `/pdf/` swapped for `/src/`.
     full_text: Some(FullText {
         url_marker: arxiv_downloads::PDF_MARKER,
-        fetch: |cx, url| {
-            Box::pin(async move { arxiv_downloads::fetch_source_text(&url, &cx.data_dir).await })
-        },
+        fetch: |cx, url| Box::pin(arxiv_downloads::fetch_source_text(cx, url)),
     }),
     doi_issuer: Some(DoiIssuer {
         prefix: "10.48550/arXiv.",
@@ -298,7 +289,7 @@ static ARXIV: Source = Source {
     pdfs: Some(Pdfs {
         hosts: HOSTS,
         link: |id, version| format!("https://arxiv.org/pdf/{id}v{version}"),
-        get: |url| Box::pin(async move { arxiv_downloads::get_pdf(&url).await }),
+        get: |url| Box::pin(arxiv_downloads::get_pdf(url)),
     }),
     host_policy: Some(POLICY),
     ..Source::new(
@@ -313,7 +304,7 @@ static ARXIV: Source = Source {
 
 const POLICY: HostPolicy = HostPolicy {
     // The polite mirror.
-    mirror: Some("export.arxiv.org"),
+    mirror: Some(host_of(API)),
     user_agent: http::USER_AGENT,
     rate_limited: |_, body| rate_limited(body),
     // A 403 is a deliberate block on this client's User-Agent; retrying deepens it.
@@ -362,11 +353,12 @@ fn id_of_bib_key(key: &str) -> Option<String> {
 
 /// `"2204.12985v3"` -> `("2204.12985", 3)`; no suffix -> v1.
 fn split_version(id: &str) -> (String, i64) {
-    match id.rsplit_once('v') {
-        Some((r, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => {
-            (r.to_string(), v.parse().unwrap_or(1))
-        }
-        _ => (id.to_string(), 1),
+    let digits = |v: &str| v.bytes().all(|b| b.is_ascii_digit());
+    let split = id.rsplit_once('v');
+    let split = split.filter(|(bare, v)| !bare.is_empty() && digits(v));
+    match split.and_then(|(bare, v)| Some((bare, v.parse().ok()?))) {
+        Some((bare, version)) => (bare.to_string(), version),
+        None => (id.to_string(), 1),
     }
 }
 
@@ -476,13 +468,6 @@ const SYNTAX: QuerySyntax = QuerySyntax {
     ],
 };
 
-/// (sortBy, sortOrder) for the public sort keys.
-fn sort_params(sort: &str) -> Result<(&'static str, &'static str)> {
-    Sort::find(SORTS, sort)
-        .map(|s| (s.by, s.order))
-        .ok_or_else(|| CoreError::Validation(format!("unknown sort {sort:?}")))
-}
-
 /// Paced GET at arXiv's hosts.
 pub(super) async fn get(url: &str, data_dir: &Path) -> Result<reqwest::Response> {
     http::source_get(&POLICY, url, &[], data_dir).await
@@ -499,15 +484,14 @@ pub async fn search(
     cx: Ctx,
     search_query: String,
     max_results: u32,
-    sort: String,
+    sort: &'static Sort,
 ) -> Result<Vec<PaperMetadata>> {
-    let (sort_by, sort_order) = sort_params(&sort)?;
     let request = Query {
         search_query: Some(search_query),
         start: Some(0),
         max_results: Some(max_results as usize),
-        sort_by: Some(sort_by),
-        sort_order: Some(sort_order),
+        sort_by: Some(sort.by),
+        sort_order: Some(sort.order),
         ..Default::default()
     };
     query(request, cx).await
@@ -724,12 +708,6 @@ mod tests {
         assert_eq!(p2.authors, vec!["Bob Jones", "Charlie Brown"]);
         assert_eq!(p2.summary, "Second summary text.");
         assert_eq!(p2.category.as_deref(), Some("cs.AI"));
-    }
-
-    #[test]
-    fn sort_params_rejects_unknown_sort() {
-        assert!(sort_params("relevance").is_ok());
-        assert!(sort_params("bogus").is_err());
     }
 
     #[test]

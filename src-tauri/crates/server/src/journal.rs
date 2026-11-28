@@ -12,9 +12,9 @@ pub use linxiv_core::service::history::journal_dir;
 use linxiv_core::service::history::{build_library_snapshot, project_doc_id};
 use linxiv_core::service::project as project_svc;
 use linxiv_core::storage::query::DbCommand;
-use linxiv_share::{build_project_snapshot, save, save_as, SharedProject};
+use linxiv_share::{build_project_snapshot, doc_ids, doc_path, save, save_as, SharedProject};
 
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
 static NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -25,7 +25,7 @@ pub fn nudge() {
 
 /// Sleep until the next journal pass is due: a debounced nudge, or the
 /// interval (same cadence constants as share sync).
-pub async fn next_due() {
+async fn next_due() {
     crate::share_sync::next_sync_due_on(
         &NUDGE,
         crate::share_sync::INTERVAL_SYNC_PERIOD,
@@ -35,18 +35,15 @@ pub async fn next_due() {
 }
 
 /// Journal loop: one pass now, then on every nudge (debounced) or interval
-/// tick. Spawned UNCONDITIONALLY by every front door — history/undo must work
+/// tick. Spawned UNCONDITIONALLY by every front door: history/undo must work
 /// with p2p unbound, unlike the share-sync loop, which gates on the node.
-/// (The Tauri app spawns its own twin over managed state.)
-pub fn spawn_journal_loop(state: std::sync::Arc<AppState>) {
-    tokio::spawn(async move {
-        loop {
-            let _g = PASS_LOCK.lock().await;
-            write_all(&state, &journal_dir());
-            drop(_g);
-            next_due().await;
-        }
-    });
+pub async fn run(host: Host) {
+    loop {
+        let _g = PASS_LOCK.lock().await;
+        write_all(&host, &journal_dir());
+        drop(_g);
+        next_due().await;
+    }
 }
 
 /// Serializes journal passes: the background loop and every remote-write
@@ -62,12 +59,7 @@ static PASS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// ponytail: PASS_LOCK covers journal passes only — a share-sync import or
 /// feed poll committing mid-request is attributed to the member; lock those
 /// writers too if that precision ever matters.
-pub async fn attribute_remote_write<F, Fut, T>(
-    state: &AppState,
-    dir: &Path,
-    actor_hex: &str,
-    f: F,
-) -> T
+pub async fn attribute_remote_write<F, Fut, T>(state: &Host, dir: &Path, actor_hex: &str, f: F) -> T
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
@@ -77,7 +69,7 @@ where
     // Drop guard, not a tail call: if the request future is cancelled at an
     // await after committing to SQLite, the attribution pass must still run
     // or the background loop later claims the delta under the node's actor.
-    struct Attribute<'a>(&'a AppState, &'a Path, &'a str);
+    struct Attribute<'a>(&'a Host, &'a Path, &'a str);
     impl Drop for Attribute<'_> {
         fn drop(&mut self) {
             write_all_as(self.0, self.1, Some(self.2));
@@ -94,13 +86,13 @@ where
 // ponytail: full snapshot rebuild + reconcile per pass, and docs grow forever
 // (no compaction); upgrade to dirty-tracking + a compaction policy if large
 // libraries make the debounced pass noticeable.
-pub fn write_all(state: &AppState, dir: &Path) {
+pub fn write_all(state: &Host, dir: &Path) {
     write_all_as(state, dir, None);
 }
 
 /// `write_all` with an optional actor override for every commit this pass
 /// produces (None = this device's actor).
-fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
+fn write_all_as(state: &Host, dir: &Path, actor_hex: Option<&str>) {
     let persist = |sp: &SharedProject| match actor_hex {
         Some(a) => save_as(dir, sp, a),
         None => save(dir, sp),
@@ -125,18 +117,10 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
     // PROJECT_FK rowids after a hard delete, and a reused fk must not inherit
     // the purged project's history. Trashed projects keep their docs.
     let live: std::collections::HashSet<i64> = projects.iter().map(|p| p.id).collect();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let stale = name
-                .to_str()
-                .and_then(|n| n.strip_prefix('p'))
-                .and_then(|n| n.strip_suffix(".automerge"))
-                .and_then(|n| n.parse::<i64>().ok())
-                .is_some_and(|fk| !live.contains(&fk));
-            if stale {
-                let _ = std::fs::remove_file(e.path());
-            }
+    for id in doc_ids(dir) {
+        let fk = id.strip_prefix('p').and_then(|n| n.parse().ok());
+        if fk.is_some_and(|fk| !live.contains(&fk)) {
+            let _ = std::fs::remove_file(doc_path(dir, &id));
         }
     }
     let res = state
@@ -151,7 +135,8 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use linxiv_core::models::{PaperIn, ProjectIn};
+    use linxiv_core::models::{PaperMetadata, ProjectIn};
+    use linxiv_core::service::db_admin::Db;
     use linxiv_core::service::history::{restore_library, restore_project, LIBRARY_DOC};
     use linxiv_core::service::{note as note_svc, paper as paper_svc};
     use linxiv_core::storage::{self, query::DbStatement};
@@ -159,24 +144,22 @@ mod tests {
     use tempfile::TempDir;
 
     /// Seeded state: two papers, a project holding both, one project note.
-    fn seeded() -> (AppState, i64) {
+    fn seeded() -> (Host, i64) {
         let mut conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        let pin = |sid: &str, title: &str| PaperIn {
-            title: title.into(),
-            published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-            source_id: Some(sid.into()),
-            version: None,
-            authors: Some(vec!["A".into()]),
-            summary: Some("s".into()),
+        let pin = |sid: &str, title: &str| PaperMetadata {
             category: Some("cs.LG".into()),
-            doi: None,
-            url: None,
-            tags: None,
             source: Some("arxiv".into()),
+            ..PaperMetadata::new(
+                sid,
+                title,
+                vec!["A".into()],
+                NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                "s",
+            )
         };
-        paper_svc::upsert(&mut conn, &pin("arxiv:1", "First"), None).unwrap();
-        paper_svc::upsert(&mut conn, &pin("arxiv:2", "Second"), None).unwrap();
+        paper_svc::save_paper_metadata(&mut conn, &pin("arxiv:1", "First"), None).unwrap();
+        paper_svc::save_paper_metadata(&mut conn, &pin("arxiv:2", "Second"), None).unwrap();
         let fk1 = paper_svc::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
         let fk2 = paper_svc::ensure_paper_root(&mut conn, "arxiv:2").unwrap();
         let pid = project_svc::create(
@@ -186,10 +169,10 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec!["keep".into()],
-                source_fks: vec![fk1, fk2],
             },
         )
         .unwrap();
+        storage::queries::project::add_papers(&conn, pid, &[fk1, fk2]).unwrap();
         note_svc::create(
             &conn,
             &note_svc::NoteCreate {
@@ -201,7 +184,7 @@ mod tests {
             },
         )
         .unwrap();
-        let state = AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir());
+        let state = Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
         (state, pid)
     }
 
@@ -326,20 +309,17 @@ mod tests {
         let member = "ab".repeat(32);
         attribute_remote_write(&state, dir.path(), &member, || async {
             state.db.with(|c| {
-                paper_svc::upsert(
+                paper_svc::save_paper_metadata(
                     c,
-                    &PaperIn {
-                        title: "Remote".into(),
-                        published: NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
-                        source_id: Some("arxiv:9".into()),
-                        version: None,
-                        authors: None,
-                        summary: None,
-                        category: None,
-                        doi: None,
-                        url: None,
-                        tags: None,
+                    &PaperMetadata {
                         source: Some("arxiv".into()),
+                        ..PaperMetadata::new(
+                            "arxiv:9",
+                            "Remote",
+                            vec![],
+                            NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
+                            "",
+                        )
                     },
                     None,
                 )
@@ -371,20 +351,17 @@ mod tests {
         // Trash one paper, add a new one.
         state.db.with(|c| {
             paper_svc::delete(c, &paper_svc::PaperRef::source("arxiv:1".to_string())).unwrap();
-            paper_svc::upsert(
+            paper_svc::save_paper_metadata(
                 c,
-                &PaperIn {
-                    title: "Third".into(),
-                    published: NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
-                    source_id: Some("arxiv:3".into()),
-                    version: None,
-                    authors: None,
-                    summary: None,
-                    category: None,
-                    doi: None,
-                    url: None,
-                    tags: None,
+                &PaperMetadata {
                     source: Some("arxiv".into()),
+                    ..PaperMetadata::new(
+                        "arxiv:3",
+                        "Third",
+                        vec![],
+                        NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
+                        "",
+                    )
                 },
                 None,
             )

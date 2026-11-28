@@ -6,9 +6,8 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::storage::db::{
-    date_from_sql, list_from_sql, list_to_sql, timestamp_from_sql, transaction,
-};
+use crate::models::Status;
+use crate::storage::db::{date_from_sql, list_from_sql, timestamp_from_sql, transaction};
 use crate::storage::query::DbStatement;
 
 use super::fts::{refresh_fts, UnindexedLineage};
@@ -17,16 +16,17 @@ use super::roots::{DeletedRoot, NewStatus, RootStatus};
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
 #[columns("SOURCE_ID")]
-#[filter("SOURCE_ID IN (SELECT value FROM json_each(:source_ids)) AND STATUS = 'deleted'")]
-struct DeletedIds {
-    source_ids: String,
+#[filter("STATUS = 'deleted'")]
+struct DeletedIds<'a> {
+    #[column("SOURCE_ID")]
+    source_ids: &'a [String],
 }
 
 #[derive(Select)]
 #[table("deleted_papers")]
 #[row(DeletedPaperDetails)]
 #[order_by("deleted_at DESC")]
-struct DeletedPapers;
+pub struct DeletedPapers;
 
 /// Latest-version PDF_PATH for a paper.
 #[derive(Select)]
@@ -46,7 +46,7 @@ pub fn soft_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Optio
     transaction(conn, |tx| {
         let path = LatestPdf { source_id }.scalar(tx)?.flatten();
         UnindexedLineage { source_id }.execute(tx)?;
-        let status = "deleted";
+        let status = Status::Deleted;
         NewStatus { source_id, status }.execute(tx)?;
         Ok(path)
     })
@@ -57,7 +57,7 @@ pub fn soft_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Optio
 pub fn restore_paper(conn: &mut Connection, source_id: &str) -> Result<Option<String>> {
     transaction(conn, |tx| {
         let path = LatestPdf { source_id }.scalar(tx)?.flatten();
-        let status = "active";
+        let status = Status::Active;
         NewStatus { source_id, status }.execute(tx)?;
         refresh_fts(tx, source_id)?;
         Ok(path)
@@ -81,7 +81,7 @@ pub fn hard_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Optio
 /// True if a PAPER_ROOTS row exists with STATUS='deleted'.
 pub fn is_paper_deleted(conn: &Connection, source_id: &str) -> Result<bool> {
     let root = RootStatus { source_id }.row(conn)?;
-    Ok(root.is_some_and(|(_, status)| status == "deleted"))
+    Ok(root.is_some_and(|(_, status)| status == Status::Deleted))
 }
 
 /// Which of `source_ids` are soft-deleted — the batched sibling of
@@ -91,7 +91,6 @@ pub fn deleted_source_ids(
     conn: &Connection,
     source_ids: &[String],
 ) -> Result<std::collections::HashSet<String>> {
-    let source_ids = list_to_sql(source_ids);
     let found = DeletedIds { source_ids }.scalars(conn)?;
     Ok(found.into_iter().collect())
 }
@@ -115,15 +114,12 @@ pub struct DeletedPaperDetails {
     pub project_fks: Vec<i64>,
 }
 
-/// All soft-deleted papers, newest-deleted first.
-pub fn list_deleted_papers(conn: &Connection) -> Result<Vec<DeletedPaperDetails>> {
-    DeletedPapers.rows(conn)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::testutil::{count, meta};
     use super::super::*;
+    use crate::models::Status;
+    use crate::storage::query::DbStatement;
     use crate::storage::{db::open_in_memory, init_db};
 
     #[test]
@@ -149,10 +145,10 @@ mod tests {
             ),
             0
         );
-        assert_eq!(list_deleted_papers(&conn).unwrap().len(), 1);
+        assert_eq!(DeletedPapers.rows(&conn).unwrap().len(), 1);
         assert_eq!(
             get_paper_root(&conn, "arxiv:d").unwrap().unwrap().status,
-            "deleted"
+            Status::Deleted
         );
 
         // Restore: active again, both versions' FTS rows rebuilt from stored

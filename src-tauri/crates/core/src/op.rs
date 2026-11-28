@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use ts_rs::TS;
 
+use crate::config;
 use crate::error::{CoreError, Result};
 use crate::service::db_admin::Db;
 
@@ -32,20 +33,12 @@ pub static STATES: [(&'static str, fn(&Host) -> bool)];
 
 /// The method of a route that serves every method. Its op has path params only and reads the
 /// rest of its [`Request`] itself: a door does not parse the body.
+// For /mcp, an op by the owner's wish: rmcp answers every method (mcp_answers_every_method_itself).
 pub const ANY: &str = "ANY";
 
-/// Header names and values, in order.
-pub type Headers = Vec<(String, Vec<u8>)>;
-
-/// The HTTP request an op answers, for what its fields don't hold. Never the Authorization.
-#[derive(Default)]
-pub struct Request {
-    pub method: String,
-    pub uri: String,
-    pub headers: Headers,
-    /// Empty unless the route is [`ANY`].
-    pub body: Vec<u8>,
-}
+/// The HTTP request an op answers, for what its fields don't hold. Never the Authorization,
+/// and no body unless the route is [`ANY`].
+pub type Request = http::Request<bytes::Bytes>;
 
 op_state!(Request);
 
@@ -109,14 +102,20 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn new(db: Arc<Db>, pdf_dir: PathBuf, vault_dir: PathBuf) -> Self {
+    pub fn new(db: impl Into<Arc<Db>>, pdf_dir: PathBuf, vault_dir: PathBuf) -> Self {
         Self {
-            db,
+            db: db.into(),
             pdf_dir,
             vault_dir,
             remote: false,
             states: HashMap::new(),
         }
+    }
+
+    /// A host on the user's data directory, created first; `db` then opens its database.
+    pub fn open(db: impl FnOnce() -> Result<Db>) -> Result<Self> {
+        config::init_data_dir()?;
+        Ok(Self::new(db()?, config::pdf_dir(), config::vault_dir()))
     }
 
     /// The same host called from another machine.
@@ -401,10 +400,14 @@ pub fn find(method: &str, segs: &[&str]) -> Option<Matched> {
 /// A route, CLI leaf or MCP tool that two ops of this binary claim, so one is hidden. For tests.
 pub fn claimed_twice() -> Option<String> {
     let mut seen = HashSet::new();
+    let routes = || OPS.iter().flat_map(OpEntry::routes);
+    let any = routes().filter(|(method, _)| *method == ANY);
+    let any: HashSet<String> = any.map(|(_, path)| shape(path)).collect();
     let mut names = OPS.iter().flat_map(|op| {
-        let routes = op.routes().map(|(method, path)| {
-            let segs = pattern(path).map(|s| if s.starts_with('{') { "{}" } else { s });
-            format!("{method} {}", segs.collect::<Vec<_>>().join("/"))
+        // a path served under every method is claimed under each
+        let routes = op.routes().map(|(method, path)| match shape(path) {
+            shape if any.contains(&shape) => format!("{ANY} {shape}"),
+            shape => format!("{method} {shape}"),
         });
         let leaves = std::iter::once(vec![op.noun, op.verb])
             .chain(op.aliases.iter().map(|a| a.to_vec()))
@@ -413,6 +416,18 @@ pub fn claimed_twice() -> Option<String> {
         names.chain(op.tools().map(|t| format!("mcp {}", t.name)))
     });
     names.find(|name| !seen.insert(name.clone()))
+}
+
+/// The name in a `{name}` or `{name..}` segment.
+pub(crate) fn param_name(seg: &str) -> Option<&str> {
+    let name = seg.strip_prefix('{')?.strip_suffix('}')?;
+    Some(name.trim_end_matches(".."))
+}
+
+/// `path` with its params unnamed: what two routes may not share.
+pub(crate) fn shape(path: &str) -> String {
+    let segs = pattern(path).map(|s| param_name(s).map_or(s, |_| "{}"));
+    segs.collect::<Vec<_>>().join("/")
 }
 
 fn pattern(path: &str) -> impl Iterator<Item = &str> {
@@ -597,12 +612,12 @@ pub mod input {
         serde_urlencoded::from_str(query).map_err(|e| CoreError::Validation(e.to_string()))
     }
 
-    /// The JSON body as `T`; no body reads as `{}`.
     /// No fields: an [`ANY`] route's op has none.
     pub fn none<T: DeserializeOwned>(_: &str, _: Option<&Value>) -> Result<T> {
         body("", None)
     }
 
+    /// The JSON body as `T`; no body reads as `{}`.
     pub fn body<T: DeserializeOwned>(_: &str, body: Option<&Value>) -> Result<T> {
         match body {
             Some(v) => T::deserialize(v),
@@ -688,20 +703,15 @@ impl FileIn {
 #[derive(JsonSchema, TS)]
 #[schemars(inline, with = "String", extend("format" = BINARY))]
 #[ts(type = "never")]
-pub struct FileOut {
-    pub status: u16,
-    pub headers: Headers,
-    pub bytes: Vec<u8>,
-}
+pub struct FileOut(pub http::Response<Vec<u8>>);
 
 impl FileOut {
     /// A 200 of this content type.
-    pub fn new(content_type: &str, bytes: impl Into<Vec<u8>>) -> Self {
-        Self {
-            status: 200,
-            headers: vec![("content-type".into(), content_type.into())],
-            bytes: bytes.into(),
-        }
+    pub fn new(content_type: &'static str, bytes: impl Into<Vec<u8>>) -> Self {
+        let mut file = http::Response::new(bytes.into());
+        let kind = http::HeaderValue::from_static(content_type);
+        file.headers_mut().insert(http::header::CONTENT_TYPE, kind);
+        Self(file)
     }
 }
 
@@ -727,11 +737,7 @@ pub fn path_param<T: std::str::FromStr>(path: &str, segs: &[&str], name: &str) -
     let want: Vec<&str> = pattern(path).collect();
     let raw = spans(&want, segs.len())
         .and_then(|spans| {
-            let i = want.iter().position(|w| {
-                w.strip_prefix('{')
-                    .and_then(|w| w.strip_suffix('}'))
-                    .is_some_and(|w| w.trim_end_matches("..") == name)
-            })?;
+            let i = want.iter().position(|w| param_name(w) == Some(name))?;
             let (a, b) = spans[i];
             Some(segs[a..b].join("/"))
         })
@@ -783,17 +789,26 @@ macro_rules! op_run {
             $crate::storage::query::DbStatement::execute(p, conn).map(|_| $reply)
         }
     };
-    ($ty:ident, $p:path, [], row($noun:literal, $param:ident)) => {
-        |conn: &$crate::op::Connection, p: &$p| {
-            $crate::storage::query::DbStatement::row(p, conn)?
-                .ok_or_else(|| $crate::op::not_found($noun, &p.$param))
+    ($ty:ident, $p:path, [], done { $reply:expr } |$a:ident| { $missing:expr }) => {
+        |conn: &$crate::op::Connection, $a: &$p| {
+            match $crate::storage::query::DbStatement::execute($a, conn)? {
+                0 => Err($missing),
+                _ => Ok($reply),
+            }
         }
     };
-    ($ty:ident, $p:path, [], row) => {
-        |conn: &$crate::op::Connection, p: &$p| {
-            $crate::storage::query::DbStatement::row(p, conn)?
-                .ok_or_else(|| $crate::error::CoreError::Internal("no row came back".into()))
+    ($ty:ident, $p:path, [], row |$a:ident| { $missing:expr }) => {
+        |conn: &$crate::op::Connection, $a: &$p| {
+            $crate::storage::query::DbStatement::row($a, conn)?.ok_or_else(|| $missing)
         }
+    };
+    ($ty:ident, $p:path, [], row($noun:literal, $param:ident)) => {
+        $crate::op_run!($ty, $p, [], row |p| { $crate::op::not_found($noun, &p.$param) })
+    };
+    ($ty:ident, $p:path, [], row) => {
+        $crate::op_run!($ty, $p, [], row |p| {
+            $crate::error::CoreError::Internal("no row came back".into())
+        })
     };
 }
 

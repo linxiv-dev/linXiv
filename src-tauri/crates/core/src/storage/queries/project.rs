@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use junc_opt::{Delete, Insert, Select, Update};
-use rusqlite::{Connection, Transaction};
+use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::{ProjectDetails, Status};
-use crate::storage::db::{list_to_sql, transaction, Now};
+use crate::storage::db::{transaction, Now};
 use crate::storage::query::{DbCommand, DbStatement};
 
 /// Multi-project filter (any combination of fields).
@@ -27,13 +27,20 @@ struct ProjectById {
 }
 
 #[derive(Select)]
+#[table("PROJECT")]
+#[columns("STATUS")]
+struct StatusOf {
+    project_fk: i64,
+}
+
+#[derive(Select)]
 #[table("PROJECT_TO_PAPER")]
 #[columns("SOURCE_FK", "PROJECT_FK")]
 #[row((i64, i64))]
-#[filter("SOURCE_FK IN (SELECT value FROM json_each(:source_fks))")]
 #[order_by("PROJECT_TO_PAPER_FK")]
-struct Memberships {
-    source_fks: String,
+struct Memberships<'a> {
+    #[column("SOURCE_FK")]
+    source_fks: &'a [i64],
 }
 
 #[derive(Select)]
@@ -54,7 +61,7 @@ struct LiveSharing<'a> {
 /// A row for an existing project only.
 #[derive(Select)]
 #[table("project_lists")]
-#[columns("json_array_length(source_ids)")]
+#[columns("paper_count")]
 struct ActivePapers {
     project_fk: i64,
 }
@@ -69,13 +76,6 @@ pub struct NewProject<'a> {
     pub description: &'a str,
     pub color: Option<i32>,
     pub now: Now,
-}
-
-#[derive(Select)]
-#[table("PROJECT_TO_PAPER")]
-#[columns("SOURCE_FK")]
-struct Members {
-    project_fk: i64,
 }
 
 #[derive(Insert)]
@@ -106,26 +106,36 @@ struct ReleasedShareId<'a> {
     trashed: bool,
 }
 
+/// `None` keeps a column; `status` is a new one.
 #[derive(Update)]
 #[table("PROJECT")]
+#[set("NAME", "COALESCE(:name, NAME)")]
+#[set("DESCRIPTION", "COALESCE(:description, DESCRIPTION)")]
+#[set("COLOR", "CASE WHEN :recolored THEN :color ELSE COLOR END")]
+#[set("STATUS", "COALESCE(:status, STATUS)")]
+#[set(
+    "ARCHIVED_AT",
+    "CASE WHEN :status IS NULL THEN ARCHIVED_AT WHEN :status != 'active' THEN :now END"
+)]
+#[set("UPDATED_AT", ":now")]
 pub struct ChangedProject<'a> {
     #[key]
     pub project_fk: i64,
-    pub name: &'a str,
-    pub description: &'a str,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub recolored: bool,
     pub color: Option<i32>,
-    pub status: Status,
-    pub updated_at: Now,
-    pub archived_at: Option<String>,
+    pub status: Option<Status>,
+    pub now: Now,
 }
 
 #[derive(Delete)]
 #[table("PROJECT_TO_PAPER")]
-#[filter("PROJECT_FK IN (SELECT value FROM json_each(:project_fks))")]
-#[filter("SOURCE_FK IN (SELECT value FROM json_each(:source_fks))")]
-pub(super) struct RemovedMembers {
-    pub project_fks: String,
-    pub source_fks: String,
+pub(super) struct RemovedMembers<'a> {
+    #[column("PROJECT_FK")]
+    pub project_fks: &'a [i64],
+    #[column("SOURCE_FK")]
+    pub source_fks: &'a [i64],
 }
 
 #[derive(Delete)]
@@ -214,11 +224,9 @@ fn grouped(pairs: Vec<(i64, i64)>) -> HashMap<i64, Vec<i64>> {
     by_key
 }
 
-/// Bare existence probe, any status (mirrors `get_project`'s unfiltered row
-/// lookup) — the narrow form for guard sites that discard the row.
-pub fn project_exists(conn: &Connection, project_fk: i64) -> Result<bool> {
-    let row = ShareIdOf { project_fk }.scalar::<Option<String>>(conn)?;
-    Ok(row.is_some())
+/// `None` when the project is absent.
+pub fn project_status(conn: &Connection, project_fk: i64) -> Result<Option<Status>> {
+    StatusOf { project_fk }.scalar(conn)
 }
 
 /// How many active papers a project has, `None` when it is absent.
@@ -233,23 +241,6 @@ pub fn get_project(conn: &Connection, project_fk: i64) -> Result<Option<ProjectD
 }
 
 // ── Writes ────────────────────────────────────────────────────────────────────
-
-/// Full membership replace, diffed against current rows so a retained paper's
-/// PAPER_TO_READING cascade never fires (not a blanket delete-then-reinsert).
-pub fn save_source_fks(tx: &Transaction, project_fk: i64, source_fks: &[i64]) -> Result<()> {
-    let existing = Members { project_fk }.scalars::<i64>(tx)?;
-    let existing: std::collections::HashSet<i64> = existing.into_iter().collect();
-    let incoming: std::collections::HashSet<i64> = source_fks.iter().copied().collect();
-
-    let to_remove: Vec<i64> = existing.difference(&incoming).copied().collect();
-    remove_papers(tx, project_fk, &to_remove)?;
-    let to_add: Vec<i64> = source_fks
-        .iter()
-        .copied()
-        .filter(|s| !existing.contains(s))
-        .collect();
-    add_papers(tx, project_fk, &to_add)
-}
 
 /// Incremental add — INSERT OR IGNORE per row (idx_project_to_paper_unique makes
 /// dupes a no-op).
@@ -267,23 +258,11 @@ pub fn add_papers(conn: &Connection, project_fk: i64, source_fks: &[i64]) -> Res
 /// Incremental remove.
 pub fn remove_papers(conn: &Connection, project_fk: i64, source_fks: &[i64]) -> Result<()> {
     RemovedMembers {
-        project_fks: list_to_sql(&[project_fk]),
-        source_fks: list_to_sql(source_fks),
+        project_fks: &[project_fk],
+        source_fks,
     }
     .execute(conn)?;
     Ok(())
-}
-
-/// Set membership to exactly `source_fks` (dedup), atomically. Order is only
-/// honored for newly-added papers; reordering existing members is a no-op.
-pub fn replace_papers(conn: &mut Connection, project_fk: i64, source_fks: &[i64]) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
-    let deduped: Vec<i64> = source_fks
-        .iter()
-        .copied()
-        .filter(|s| seen.insert(*s))
-        .collect();
-    transaction(conn, |tx| save_source_fks(tx, project_fk, &deduped))
 }
 
 /// PROJECT_FKs of every project containing this paper — any status, unfiltered.
@@ -301,7 +280,6 @@ pub fn project_fks_by_source_fk(
     conn: &Connection,
     source_fks: &[i64],
 ) -> Result<HashMap<i64, Vec<i64>>> {
-    let source_fks = list_to_sql(source_fks);
     Ok(grouped(Memberships { source_fks }.rows(conn)?))
 }
 
@@ -311,8 +289,8 @@ pub fn remove_paper_from_all_projects(conn: &mut Connection, source_fk: i64) -> 
     transaction(conn, |tx| {
         let fks = get_paper_project_fks(tx, source_fk)?;
         RemovedMembers {
-            project_fks: list_to_sql(&fks),
-            source_fks: list_to_sql(&[source_fk]),
+            project_fks: &fks,
+            source_fks: &[source_fk],
         }
         .execute(tx)?;
         Ok(fks)
@@ -367,12 +345,12 @@ mod tests {
     fn update_project(conn: &Connection, project_fk: i64, name: &str, status: Status) -> bool {
         let project = ChangedProject {
             project_fk,
-            name,
-            description: "d2",
+            name: Some(name),
+            description: Some("d2"),
+            recolored: true,
             color: None,
-            status,
-            updated_at: Now,
-            archived_at: None,
+            status: Some(status),
+            now: Now,
         };
         project.execute(conn).unwrap() > 0
     }
@@ -439,14 +417,7 @@ mod tests {
             "insert stamps both timestamps to now"
         );
 
-        // membership via add/replace.
         add_papers(&conn, id, &[10, 11]).unwrap();
-        assert_eq!(
-            get_project(&conn, id).unwrap().unwrap().source_fks,
-            vec![10, 11]
-        );
-        // same set as existing {10, 11} (dedup applies) — reorder is a no-op.
-        replace_papers(&mut conn, id, &[11, 11, 10]).unwrap();
         assert_eq!(
             get_project(&conn, id).unwrap().unwrap().source_fks,
             vec![10, 11]
@@ -557,9 +528,8 @@ mod tests {
 
     #[test]
     fn remove_papers_clears_reading_status_and_readd_does_not_resurrect_it() {
-        use crate::storage::queries::reading_list::{
-            get_reading_status, set_reading_status, ReadingStatus,
-        };
+        use crate::storage::queries::reading_list::{set_reading_status, ReadingStatus};
+        use crate::test_support::reading_status;
 
         let conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
@@ -567,31 +537,21 @@ mod tests {
 
         add_papers(&conn, 1, &[10]).unwrap();
         set_reading_status(&conn, 1, 10, ReadingStatus::Read).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 1, 10).unwrap(),
-            ReadingStatus::Read
-        );
+        assert_eq!(reading_status(&conn, 1, 10), "read");
 
         // removing the paper from the project cascades to drop its reading row.
         remove_papers(&conn, 1, &[10]).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 1, 10).unwrap(),
-            ReadingStatus::Unread
-        );
+        assert_eq!(reading_status(&conn, 1, 10), "");
 
         // re-adding it starts fresh — the cascade left nothing to resurrect.
         add_papers(&conn, 1, &[10]).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 1, 10).unwrap(),
-            ReadingStatus::Unread
-        );
+        assert_eq!(reading_status(&conn, 1, 10), "");
     }
 
     #[test]
     fn remove_paper_from_all_projects_clears_reading_status() {
-        use crate::storage::queries::reading_list::{
-            get_reading_status, set_reading_status, ReadingStatus,
-        };
+        use crate::storage::queries::reading_list::{set_reading_status, ReadingStatus};
+        use crate::test_support::reading_status;
 
         let mut conn = db::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
@@ -601,90 +561,7 @@ mod tests {
         set_reading_status(&conn, 1, 10, ReadingStatus::Reading).unwrap();
 
         remove_paper_from_all_projects(&mut conn, 10).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 1, 10).unwrap(),
-            ReadingStatus::Unread
-        );
-    }
-
-    /// A retained paper must keep its row (and reading status) — CASCADE fires
-    /// per-statement, so even a same-set reinsert would otherwise wipe it.
-    #[test]
-    fn replace_papers_retains_untouched_papers_reading_status() {
-        use crate::storage::queries::reading_list::{
-            get_reading_status, set_reading_status, ReadingStatus,
-        };
-
-        let mut conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed_reading_list_project(&conn);
-
-        add_papers(&conn, 1, &[10]).unwrap();
-        set_reading_status(&conn, 1, 10, ReadingStatus::Read).unwrap();
-
-        // paper 10 stays in the list — nothing "removed" from the caller's POV.
-        replace_papers(&mut conn, 1, &[10]).unwrap();
-
-        assert_eq!(get_paper_project_fks(&conn, 10).unwrap(), vec![1]);
-        assert_eq!(
-            get_reading_status(&conn, 1, 10).unwrap(),
-            ReadingStatus::Read
-        );
-    }
-
-    #[test]
-    fn save_source_fks_partial_removal_only_touches_removed_paper() {
-        use crate::storage::queries::reading_list::{
-            get_reading_status, set_reading_status, ReadingStatus,
-        };
-
-        let mut conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        conn.execute_batch(
-            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID, STATUS) VALUES
-                 (10, 'arxiv:1', 'active'), (11, 'arxiv:2', 'active'), (12, 'arxiv:3', 'active');
-             INSERT INTO PROJECT (PROJECT_FK, NAME, IS_READING_LIST, STATUS, CREATED_AT, UPDATED_AT) VALUES
-                 (1, 'RL', 1, 'active', '2024-01-01T00:00:00', '2024-01-01T00:00:00');",
-        )
-        .unwrap();
-
-        add_papers(&conn, 1, &[10, 11]).unwrap();
-        set_reading_status(&conn, 1, 10, ReadingStatus::Read).unwrap();
-        set_reading_status(&conn, 1, 11, ReadingStatus::Reading).unwrap();
-
-        // no-op save (same set): reading status for both survives.
-        replace_papers(&mut conn, 1, &[10, 11]).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 1, 10).unwrap(),
-            ReadingStatus::Read
-        );
-        assert_eq!(
-            get_reading_status(&conn, 1, 11).unwrap(),
-            ReadingStatus::Reading
-        );
-
-        // partial removal: 11 drops out, 12 is new, 10 stays untouched.
-        replace_papers(&mut conn, 1, &[10, 12]).unwrap();
-        assert_eq!(
-            get_project(&conn, 1).unwrap().unwrap().source_fks,
-            vec![10, 12]
-        );
-        // 10 kept its row and reading status — not wiped by an incidental reinsert.
-        assert_eq!(
-            get_reading_status(&conn, 1, 10).unwrap(),
-            ReadingStatus::Read
-        );
-        // 11 was genuinely removed: membership gone and its reading row cascaded away.
-        assert!(get_paper_project_fks(&conn, 11).unwrap().is_empty());
-        assert_eq!(
-            get_reading_status(&conn, 1, 11).unwrap(),
-            ReadingStatus::Unread
-        );
-        // 12 is new, starts unread.
-        assert_eq!(
-            get_reading_status(&conn, 1, 12).unwrap(),
-            ReadingStatus::Unread
-        );
+        assert_eq!(reading_status(&conn, 1, 10), "");
     }
 
     #[test]

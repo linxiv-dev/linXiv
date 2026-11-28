@@ -12,11 +12,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use junc_opt::GET;
 use linxiv_core::config::{self, UserSettings};
 use linxiv_core::service::paper::pdf_on_disk_name;
+use linxiv_core::service::pdf_ops::GetPdf;
 use linxiv_core::sources::http::ApiCommand;
-use linxiv_p2p::{api, ApiClientError, ByteLane, Connection, Endpoint, EndpointAddr, NodeAddress};
+use linxiv_p2p::{api, ApiClientError, Connection, Endpoint, EndpointAddr, NodeAddress};
 
 use crate::remote_query::{ApiEnvelope, RemoteError};
 use crate::route::share::ShareState;
@@ -44,15 +44,10 @@ fn client_err(e: ApiClientError) -> RemoteError {
 
 // ── backend registry (persisted in user settings) ───────────────────────────
 
-fn parse_backends(v: Option<&Value>) -> Vec<Backend> {
-    v.and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default()
-}
-
 #[tauri::command]
 pub fn remote_backends_list() -> Result<Vec<Backend>, RemoteError> {
     let settings = UserSettings::load().map_err(|e| RemoteError::transport(e.to_string()))?;
-    Ok(parse_backends(settings.get(SETTINGS_KEY)))
+    Ok(settings.read(SETTINGS_KEY).unwrap_or_default())
 }
 
 fn save_backends(list: &[Backend]) -> Result<(), RemoteError> {
@@ -134,7 +129,7 @@ fn is_slug(id: &str) -> bool {
 
 // ── connection cache + request core ─────────────────────────────────────────
 
-/// Managed beside `AppState`/`ShareState`: one cached connection per backend
+/// Managed beside `Host`/`ShareState`: one cached connection per backend
 /// id. Streams are per-request, so concurrent requests share a connection.
 #[derive(Default)]
 pub struct RemoteState {
@@ -173,9 +168,28 @@ async fn conn_for(
     Ok(c)
 }
 
-/// One JSON round trip against a backend, reconnecting once on failure.
+/// `ask` a backend, reconnecting once on failure.
 // ponytail: the blind retry can duplicate a non-idempotent write whose
 // response was lost; make writes idempotent server-side if that ever bites.
+async fn ask_remote<T, Fut>(
+    ep: &Endpoint,
+    remote: &RemoteState,
+    backend_id: &str,
+    addr: EndpointAddr,
+    ask: impl Fn(Connection) -> Fut,
+) -> Result<T, RemoteError>
+where
+    Fut: std::future::Future<Output = Result<T, ApiClientError>>,
+{
+    let conn = conn_for(ep, remote, backend_id, addr.clone(), false).await?;
+    if let Ok(reply) = ask(conn).await {
+        return Ok(reply);
+    }
+    let conn = conn_for(ep, remote, backend_id, addr, true).await?;
+    ask(conn).await.map_err(client_err)
+}
+
+/// One JSON round trip against a backend.
 pub async fn request_remote(
     ep: &Endpoint,
     remote: &RemoteState,
@@ -183,34 +197,8 @@ pub async fn request_remote(
     addr: EndpointAddr,
     req: &Value,
 ) -> Result<Value, RemoteError> {
-    let conn = conn_for(ep, remote, backend_id, addr.clone(), false).await?;
-    let env = match api::request(&conn, req).await {
-        Ok(env) => env,
-        Err(_) => {
-            let conn = conn_for(ep, remote, backend_id, addr, true).await?;
-            api::request(&conn, req).await.map_err(client_err)?
-        }
-    };
-    unwrap_envelope(env)
-}
-
-/// Byte-lane round trip with the same reconnect-once policy (GET-only, safe
-/// to retry).
-async fn request_bytes_remote(
-    ep: &Endpoint,
-    remote: &RemoteState,
-    backend_id: &str,
-    addr: EndpointAddr,
-    req: &Value,
-) -> Result<(Value, ByteLane), RemoteError> {
-    let conn = conn_for(ep, remote, backend_id, addr.clone(), false).await?;
-    match api::request_bytes(&conn, req).await {
-        Ok(r) => Ok(r),
-        Err(_) => {
-            let conn = conn_for(ep, remote, backend_id, addr, true).await?;
-            api::request_bytes(&conn, req).await.map_err(client_err)
-        }
-    }
+    let ask = |conn| async move { api::request(&conn, req).await };
+    unwrap_envelope(ask_remote(ep, remote, backend_id, addr, ask).await?)
 }
 
 /// Split the node's envelope: 2xx yields `body`, anything else the typed
@@ -266,14 +254,6 @@ pub async fn api_remote(
 
 // ── remote PDFs (byte lane + local cache) ───────────────────────────────────
 
-/// A paper's PDF, its latest without a version.
-#[derive(GET)]
-#[endpoint(GET "/api/papers/{source_id}/pdf")]
-struct GetPdf<'a> {
-    source_id: &'a str,
-    version: Option<u32>,
-}
-
 /// Byte-lane read deadline: the header's eta doubled plus slack, so a hung node
 /// can't pin the UI forever; a missing or absurd eta gets a flat 10 min.
 fn read_deadline(header: &Value) -> std::time::Duration {
@@ -307,8 +287,7 @@ pub async fn fetch_remote_pdf(
     // ponytail: "latest" (no version) caches as v0 and never revalidates;
     // pass an explicit version to pin, or delete the cache file to refresh.
     let name = pdf_on_disk_name(source_id, version.map(i64::from).unwrap_or(0));
-    let dir = cache_root.join(backend_id);
-    let path = dir.join(name);
+    let path = cache_root.join(backend_id).join(name);
     if path.is_file() {
         return Ok(path);
     }
@@ -319,7 +298,11 @@ pub async fn fetch_remote_pdf(
         body: None,
     })
     .map_err(|e| RemoteError::transport(e.to_string()))?;
-    let (header, lane) = request_bytes_remote(ep, remote, backend_id, addr, &req).await?;
+    let ask = |conn| {
+        let req = &req;
+        async move { api::request_bytes(&conn, req).await }
+    };
+    let (header, lane) = ask_remote(ep, remote, backend_id, addr, ask).await?;
     let deadline = read_deadline(&header);
     // An answered error ships a bare envelope and an empty lane.
     unwrap_envelope(header)?;
@@ -327,14 +310,7 @@ pub async fn fetch_remote_pdf(
         .await
         .map_err(|_| RemoteError::transport("timed out reading pdf from the node"))?
         .map_err(|e| RemoteError::transport(e.to_string()))?;
-    std::fs::create_dir_all(&dir).map_err(|e| RemoteError::transport(e.to_string()))?;
-    // Sibling tmp + rename (same pattern as save_members); pid + counter keeps
-    // concurrent fetches of the same paper from clobbering each other's tmp.
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, &path))
+    linxiv_core::service::files::replace(&path, &bytes)
         .map_err(|e| RemoteError::transport(format!("caching pdf: {e}")))?;
     Ok(path)
 }
@@ -399,10 +375,10 @@ mod tests {
             },
         ];
         let v = serde_json::to_value(&list).unwrap();
-        assert_eq!(parse_backends(Some(&v)), list);
-        // Missing/corrupt key degrades to an empty registry.
-        assert_eq!(parse_backends(None), vec![]);
-        assert_eq!(parse_backends(Some(&json!("junk"))), vec![]);
+        assert_eq!(serde_json::from_value::<Vec<Backend>>(v).unwrap(), list);
+        // A missing key is an empty registry; config tests a corrupt one.
+        let none: Option<Vec<Backend>> = UserSettings::default().read(SETTINGS_KEY);
+        assert_eq!(none, None);
         // Ids fill the smallest hole.
         assert_eq!(new_id(&list), "b3");
         assert_eq!(new_id(&list[1..]), "b1");
@@ -490,25 +466,22 @@ mod tests {
 mod proto_tests {
     use super::*;
     use crate::remote_query::{build_api_proto, Member, Role};
-    use crate::state::AppState;
     use iroh::{endpoint::presets, protocol::Router};
     use linxiv_core::models::PaperMetadata;
+    use linxiv_core::op::Host;
+    use linxiv_core::service::db_admin::Db;
     use linxiv_core::service::paper as svc_paper;
     use serde_json::json;
 
-    fn state(pdf_dir: &Path) -> Arc<AppState> {
+    fn state(pdf_dir: &Path) -> Host {
         let conn = linxiv_core::storage::open_in_memory().unwrap();
         linxiv_core::storage::init_db(&conn).unwrap();
-        Arc::new(AppState::from_parts(
-            conn,
-            pdf_dir.to_path_buf(),
-            std::env::temp_dir(),
-        ))
+        Host::new(Db::held(conn), pdf_dir.to_path_buf(), std::env::temp_dir())
     }
 
     /// Lean twin of `remote_query::proto_tests::serve` (theirs is
     /// `#[cfg(test)]`): the real handler behind an injected member list.
-    async fn serve(state: Arc<AppState>, members: Vec<Member>) -> (Router, EndpointAddr) {
+    async fn serve(state: Host, members: Vec<Member>) -> (Router, EndpointAddr) {
         let proto = build_api_proto(
             state,
             Arc::new(move |peer: &str| {

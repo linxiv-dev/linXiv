@@ -7,7 +7,7 @@ use rusqlite::{Connection, Transaction};
 use crate::error::{CoreError, Result};
 use crate::models::PaperMetadata;
 use crate::service::author::AuthorLinkPaper;
-use crate::storage::db::{date_to_sql, list_from_sql, list_to_sql, transaction};
+use crate::storage::db::{date_to_sql, list_from_sql, transaction};
 use crate::storage::queries::author::{create_author, fill_orcid_if_null};
 use crate::storage::queries::tag::{tag_fk_for_label, NewTags};
 use crate::storage::query::DbStatement;
@@ -63,14 +63,14 @@ struct NewMeta<'a> {
     url: Option<&'a str>,
     published: &'a str,
     updated: Option<&'a str>,
-    categories: Option<&'a str>,
+    categories: Option<&'a [String]>,
     doi: Option<&'a str>,
     journal_ref: Option<&'a str>,
     comment: Option<&'a str>,
     summary: &'a str,
     provider: &'a str,
-    authors: &'a str,
-    tags: Option<&'a str>,
+    authors: &'a [String],
+    tags: Option<&'a [String]>,
 }
 
 #[derive(Default, FromRow)]
@@ -121,11 +121,11 @@ struct ClearedAuthors {
 /// Those of `author_fks` that are bare names without a paper.
 #[derive(Delete)]
 #[table("AUTHOR")]
-#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:author_fks))")]
 #[filter("AUTHOR_ORCID IS NULL AND AUTHOR_FIRST IS NULL AND AUTHOR_LAST IS NULL")]
 #[filter("NOT EXISTS (SELECT 1 FROM PAPER_TO_AUTHOR WHERE AUTHOR_FK = AUTHOR.AUTHOR_FK)")]
-struct Orphans {
-    author_fks: String,
+struct Orphans<'a> {
+    #[column("AUTHOR_FK")]
+    author_fks: &'a [i64],
 }
 
 #[derive(Delete)]
@@ -174,12 +174,12 @@ struct RepairedVersion<'a> {
 struct RepairedMeta<'a> {
     #[key]
     paper_id: i64,
-    authors: String,
+    authors: &'a [String],
     published: String,
     doi: Option<&'a str>,
     url: Option<&'a str>,
     summary: &'a str,
-    tags: Option<String>,
+    tags: Option<&'a [String]>,
 }
 
 /// The tags of the latest version, `None` without an active one.
@@ -230,28 +230,17 @@ fn sync_paper_authors(
         }
     }
     if !old_fks.is_empty() {
-        let author_fks = list_to_sql(&old_fks);
-        Orphans { author_fks }.execute(tx)?;
+        Orphans {
+            author_fks: &old_fks,
+        }
+        .execute(tx)?;
     }
     Ok(())
 }
 
-/// Relational half of dual tag storage: replaces the PAPER_TO_TAG rows
-/// (PAPER_ID + composite (SOURCE_ID, VERSION)) for this paper.
-pub(super) fn sync_paper_tags(
-    tx: &Transaction,
-    paper_id: i64,
-    source_id: &str,
-    version: i64,
-    tags: Option<&[String]>,
-) -> Result<()> {
-    sync_paper_tags_for_versions(tx, &[(paper_id, version)], source_id, tags)
-}
-
-/// Multi-version form of `sync_paper_tags`: same replacement for every
-/// (PAPER_ID, VERSION) row of one source_id, resolving each tag label's TAG_FK
-/// once instead of once per version.
-fn sync_paper_tags_for_versions(
+/// Relational half of dual tag storage: replaces the PAPER_TO_TAG rows of every
+/// (PAPER_ID, VERSION) of one source_id, resolving each tag label's TAG_FK once.
+fn sync_paper_tags(
     tx: &Transaction,
     rows: &[(i64, i64)],
     source_id: &str,
@@ -294,11 +283,11 @@ pub(super) fn store_tags(
 ) -> Result<()> {
     let paper_ids: Vec<i64> = rows.iter().map(|(paper_id, _)| *paper_id).collect();
     NewTags {
-        paper_ids: list_to_sql(&paper_ids),
-        tags: list_to_sql(tags),
+        paper_ids: &paper_ids,
+        tags,
     }
     .execute(tx)?;
-    sync_paper_tags_for_versions(tx, rows, source_id, Some(tags))
+    sync_paper_tags(tx, rows, source_id, Some(tags))
 }
 
 /// Union of the paper's own tags and the extra tags, deduped. `None`/empty
@@ -348,25 +337,19 @@ pub(crate) fn write_paper_version_in_tx(
         url: meta.url.as_deref(),
         published: &date_to_sql(meta.published),
         updated: meta.updated.map(date_to_sql).as_deref(),
-        categories: meta.categories.as_deref().map(list_to_sql).as_deref(),
+        categories: meta.categories.as_deref(),
         doi: meta.doi.as_deref(),
         journal_ref: meta.journal_ref.as_deref(),
         comment: meta.comment.as_deref(),
         summary: &meta.summary,
         provider: meta.source.as_deref().unwrap_or_default(),
-        authors: &list_to_sql(&meta.authors),
-        tags: merged_tags.as_deref().map(list_to_sql).as_deref(),
+        authors: &meta.authors,
+        tags: merged_tags.as_deref(),
     }
     .execute(tx)?;
     sync_paper_authors(tx, paper_id, &meta.authors, meta.author_orcids.as_deref())?;
-    sync_paper_tags(
-        tx,
-        paper_id,
-        &meta.source_id,
-        meta.version,
-        merged_tags.as_deref(),
-    )?;
-    Ok(())
+    let rows = [(paper_id, meta.version)];
+    sync_paper_tags(tx, &rows, &meta.source_id, merged_tags.as_deref())
 }
 
 /// Persist one paper version atomically (PAPER + PAPER_META + PAPER_ROOTS +
@@ -490,16 +473,16 @@ pub fn repair_paper(
         .execute(tx)?;
         RepairedMeta {
             paper_id: pid,
-            authors: list_to_sql(&meta.authors),
+            authors: &meta.authors,
             published: date_to_sql(meta.published),
             doi: meta.doi.as_deref(),
             url: meta.url.as_deref(),
             summary: &meta.summary,
-            tags: meta.tags.as_deref().map(list_to_sql),
+            tags: meta.tags.as_deref(),
         }
         .execute(tx)?;
         sync_paper_authors(tx, pid, &meta.authors, meta.author_orcids.as_deref())?;
-        sync_paper_tags(tx, pid, new_id, ver, meta.tags.as_deref())?;
+        sync_paper_tags(tx, &[(pid, ver)], new_id, meta.tags.as_deref())?;
         // `actor` = Some: leave a PAPER_REPAIRS trail row (None = import replay).
         if let Some(actor) = actor {
             NewRepair {

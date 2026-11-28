@@ -9,10 +9,9 @@ pub mod queries;
 pub mod query;
 pub mod schema;
 
-pub use backup::{backup, restore, validate_backup_source};
+pub use backup::{restore, validate_backup_source};
 pub use db::{open, open_in_memory};
 pub use import_merge::{import_merge, ImportReport};
-pub use queries::*;
 
 use std::fs::File;
 

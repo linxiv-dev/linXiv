@@ -4,16 +4,16 @@ use linxiv_core::service::paper as svc_paper;
 use serde_json::json;
 
 use crate::route::testutil::{req, state};
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
 /// Notes attach to a paper already in the library, so tests seed its root.
-fn seed_paper(st: &AppState, source_id: &str) {
+fn seed_paper(st: &Host, source_id: &str) {
     st.db
         .with(|conn| svc_paper::ensure_paper_root(conn, source_id))
         .unwrap();
 }
 
-async fn create(st: &AppState) {
+async fn create(st: &Host) {
     req(
         st,
         "POST",

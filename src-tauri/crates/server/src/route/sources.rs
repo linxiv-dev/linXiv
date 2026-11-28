@@ -3,16 +3,9 @@
 use serde_json::{json, Value};
 
 use linxiv_core::models::{PaperMetadata, SearchResultOut};
-use linxiv_core::storage;
 
+use super::testutil::state;
 use crate::route::{route, ApiError, ApiRequest};
-use crate::state::AppState;
-
-fn state() -> AppState {
-    let conn = storage::open_in_memory().unwrap();
-    storage::init_db(&conn).unwrap();
-    AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
-}
 
 async fn req(method: &str, path: &str, body: Option<Value>) -> Result<Value, ApiError> {
     let req = ApiRequest {
@@ -76,6 +69,7 @@ async fn bad_search_input_is_422_before_any_network() {
         "/api/crossref/search?query=abc&max_results=0",
         // `citations` is not an arxiv sort.
         "/api/sources/arxiv/search?query=abc&sort=citations",
+        "/api/crossref/search?query=abc&sort=lastUpdated",
         "/api/sources/nowhere/search?query=abc",
     ] {
         let err = req("GET", path, None).await.unwrap_err();

@@ -2,7 +2,7 @@
 //! redirect re-check per hop, content-type + size cap, atomic tmp→dest rename.
 //! Plan §5.4. DI: the caller passes the managed dest path — nothing reads config.
 
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use reqwest::header::{CONTENT_TYPE, LOCATION};
@@ -12,7 +12,7 @@ use crate::error::{CoreError, Result};
 use crate::sources::http;
 
 /// Fixed SSRF/memory ceiling on one download.
-const MAX_PDF_BYTES: u64 = 200 * 1024 * 1024;
+pub(super) const MAX_PDF_BYTES: u64 = 200 * 1024 * 1024;
 /// An empty/absent Content-Type is allowed; only a present type outside this list is rejected.
 const ALLOWED_CONTENT_TYPES: &[&str] = &["application/pdf", "application/octet-stream"];
 const MAX_REDIRECTS: u32 = 10;
@@ -136,25 +136,10 @@ async fn fetch_to_dest(
 /// be public (any private/loopback/etc → reject).
 // DNS-rebind between check and connect is a known residual gap.
 fn host_is_public(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
+    let Ok(addrs) = url.socket_addrs(|| None) else {
         return false;
     };
-    // host_str keeps brackets on IPv6 literals ("[::1]"); strip them before parsing.
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return is_public_addr(ip);
-    }
-    match (host, 0u16).to_socket_addrs() {
-        Ok(addrs) => {
-            let mut addrs = addrs.peekable();
-            // no addresses == unresolved == unsafe
-            addrs.peek().is_some() && addrs.all(|a| is_public_addr(a.ip()))
-        }
-        Err(_) => false,
-    }
+    !addrs.is_empty() && addrs.iter().all(|a| is_public_addr(a.ip()))
 }
 
 /// SECURITY CORE: rejects every private, loopback, link-local, multicast and reserved

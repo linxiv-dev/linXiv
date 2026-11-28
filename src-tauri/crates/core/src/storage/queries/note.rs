@@ -3,7 +3,6 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::models::NoteDetails;
-use crate::storage::db::list_to_sql;
 use crate::storage::query::DbStatement;
 
 #[derive(Delete)]
@@ -16,9 +15,9 @@ struct DeletedNote {
 #[table("NOTE")]
 #[columns("NOTE_UUID", "NOTE_SK")]
 #[row((String, i64))]
-#[filter("NOTE_UUID IN (SELECT value FROM json_each(:uuids))")]
-struct IdsOfUuids {
-    uuids: String,
+struct IdsOfUuids<'a> {
+    #[column("NOTE_UUID")]
+    uuids: &'a [String],
 }
 
 /// `instr`, not LIKE: NOTE has BLOB affinity, and instr searches blob and text
@@ -35,12 +34,14 @@ struct NotesContaining<'a> {
 }
 
 /// Selects a project's notes or annotations by paper, or (None) the library's
-/// own by age.
+/// own by age; `in PAPER_ROOTS` leaves out those whose paper is gone.
 macro_rules! of_project {
+    ($name:ident in PAPER_ROOTS, $($attrs:tt)*) => {
+        of_project!($name, #[filter("SOURCE_FK IN (SELECT r.SOURCE_FK FROM PAPER_ROOTS r)")] $($attrs)*);
+    };
     ($name:ident, $(#[$($attr:tt)*])*) => {
         #[derive(Select)]
         #[filter("PROJECT_FK IS :project_fk")]
-        #[filter("SOURCE_FK IN (SELECT r.SOURCE_FK FROM PAPER_ROOTS r)")]
         #[order_by("CASE WHEN :project_fk IS NOT NULL THEN SOURCE_FK END", "CREATED_AT")]
         $(#[$($attr)*])*
         pub struct $name {
@@ -76,7 +77,6 @@ pub fn ids_by_uuid(
     conn: &Connection,
     uuids: &[String],
 ) -> Result<std::collections::HashMap<String, i64>> {
-    let uuids = list_to_sql(uuids);
     Ok(IdsOfUuids { uuids }.rows(conn)?.into_iter().collect())
 }
 
@@ -341,7 +341,7 @@ mod tests {
                 q: String::new(),
                 limit: 50,
                 fts: match_expr(""),
-                pattern: Some(like_pattern(query)),
+                pattern: like_pattern(query),
             };
             let papers = search.rows(&conn).unwrap();
             papers.into_iter().map(|p| p.source_fk).collect::<Vec<_>>()

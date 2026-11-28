@@ -17,7 +17,7 @@ use linxiv_share::{
 
 use crate::route::share::ShareState;
 use crate::route::{path_i64, to_value, ApiError, ReqCtx};
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
 /// How long a `wait` sync is held open before answering "nothing changed".
 const POLL: Duration = Duration::from_secs(25);
@@ -218,11 +218,11 @@ impl From<LiveState> for LiveSynced {
 // The whole contract is `load` and `store` on plain text. `bridge` does the
 // merging, so a new kind (a file, a LaTeX source) is one arm in each.
 
-fn load(state: &AppState, source: &LiveSource) -> Result<String, ApiError> {
+fn load(state: &Host, source: &LiveSource) -> Result<String, ApiError> {
     match source.kind.as_str() {
         "note" => {
             let id = path_i64(&source.key)?;
-            let note = state.with_conn(|conn| svc_note::get_required(conn, id))?;
+            let note = state.db.with(|conn| svc_note::get_required(conn, id))?;
             Ok(note.content)
         }
         kind => Err(ApiError::new(
@@ -232,7 +232,7 @@ fn load(state: &AppState, source: &LiveSource) -> Result<String, ApiError> {
     }
 }
 
-fn store(state: &AppState, source: &LiveSource, text: &str) -> Result<(), ApiError> {
+fn store(state: &Host, source: &LiveSource, text: &str) -> Result<(), ApiError> {
     match source.kind.as_str() {
         "note" => {
             let note_id = path_i64(&source.key)?;
@@ -242,7 +242,8 @@ fn store(state: &AppState, source: &LiveSource, text: &str) -> Result<(), ApiErr
                 content: Some(text.to_string()),
             };
             state
-                .with_conn(|conn| svc_note::update(conn, &update))?
+                .db
+                .with(|conn| svc_note::update(conn, &update))?
                 .ok_or_else(|| svc_note::not_found(note_id))?;
             Ok(())
         }
@@ -288,7 +289,7 @@ pub(crate) type Bridged = Mutex<HashMap<String, Instant>>;
 /// agreed on, then the merged text is written back. So an outside change to
 /// the source and live typing both survive. `false` when the doc is unbound.
 fn bridge(
-    state: &AppState,
+    state: &Host,
     share: &ShareState,
     node: &ShareNode,
     id: &str,
@@ -448,9 +449,32 @@ async fn node(share: &ShareState) -> Result<Arc<ShareNode>, ApiError> {
         .ok_or_else(|| ApiError::new(503, "share transport not initialized"))
 }
 
+/// The live arms for a built request. `share::dispatch_live` reaches it with the
+/// `ShareState` looked up on the host; the tests below call it directly.
+pub(crate) async fn dispatch_request(
+    host: &Host,
+    share: &ShareState,
+    req: &crate::route::ApiRequest,
+) -> Result<Value, ApiError> {
+    let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    let segs = crate::route::split_segments(raw_path);
+    let query = crate::route::parse_query(raw_query);
+    let s: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let ctx = ReqCtx {
+        method: req.method.as_str(),
+        segs: &s,
+        query: &query,
+        body: req.body.as_ref(),
+    };
+    match dispatch(host, share, &ctx).await {
+        Some(res) => res,
+        None => Err(ApiError::not_routed()),
+    }
+}
+
 /// Match a `/api/share/live/*` request; `None` = no arm.
 pub(crate) async fn dispatch(
-    state: &AppState,
+    state: &Host,
     share: &ShareState,
     ctx: &ReqCtx<'_>,
 ) -> Option<Result<Value, ApiError>> {
@@ -499,7 +523,7 @@ async fn list(share: &ShareState) -> Result<Value, ApiError> {
 /// `POST /api/share/live` — start hosting a new live doc, blank, from
 /// `text`, or mirroring a `source` (which then wins over `text`). With
 /// `share_id` it is end-to-end encrypted for that e2ee share's members.
-async fn host(state: &AppState, share: &ShareState, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
+async fn host(state: &Host, share: &ShareState, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
     let body: LiveHostBody = ctx.parse_body()?;
     let node = node(share).await?;
     if let Some(source) = &body.source {
@@ -536,7 +560,7 @@ async fn host(state: &AppState, share: &ShareState, ctx: &ReqCtx<'_>) -> Result<
 
 /// `POST /api/share/live/{id}/store` — reconcile the doc with its source now
 /// instead of on the next sync. For an editor about to close.
-async fn store_now(state: &AppState, share: &ShareState, id: &str) -> Result<Value, ApiError> {
+async fn store_now(state: &Host, share: &ShareState, id: &str) -> Result<Value, ApiError> {
     let node = node(share).await?;
     node.live_state(id)?;
     let bound = bridge(state, share, &node, id, true)?;
@@ -580,7 +604,7 @@ async fn ticket(share: &ShareState, id: &str, ctx: &ReqCtx<'_>) -> Result<Value,
 /// `POST /api/share/live/{id}/sync` — the editor's one call: post text typed
 /// on `base` and get the merged doc back, or `wait` for a peer's edit.
 async fn sync(
-    state: &AppState,
+    state: &Host,
     share: &ShareState,
     id: &str,
     ctx: &ReqCtx<'_>,
@@ -637,14 +661,13 @@ async fn close(share: &ShareState, id: &str) -> Result<Value, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route::share::dispatch as share_dispatch;
     use crate::route::testutil::{req, state};
     use crate::route::ApiRequest;
     use linxiv_core::service::paper as svc_paper;
     use serde_json::json;
 
     async fn live(
-        st: &AppState,
+        st: &Host,
         share: &ShareState,
         method: &str,
         path: &str,
@@ -655,10 +678,10 @@ mod tests {
             path: format!("/api/share/live{path}"),
             body,
         };
-        share_dispatch(st, share, &|| {}, req).await
+        dispatch_request(st, share, &req).await
     }
 
-    async fn note_content(st: &AppState, note: i64) -> String {
+    async fn note_content(st: &Host, note: i64) -> String {
         let got = req(st, "GET", &format!("/api/notes/{note}"), None)
             .await
             .unwrap();

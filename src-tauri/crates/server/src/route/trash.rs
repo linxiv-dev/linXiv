@@ -8,16 +8,16 @@ use linxiv_core::service::project_ops::ProjectDelete;
 use linxiv_core::storage::{db::Now, query::DbStatement};
 
 use crate::route::ApiError;
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
 use crate::route::testutil::state;
 use serde_json::json;
 
-async fn req(st: &AppState, method: &str, path: &str) -> Result<Value, ApiError> {
+async fn req(st: &Host, method: &str, path: &str) -> Result<Value, ApiError> {
     crate::route::testutil::req(st, method, path, None).await
 }
 
-async fn force(st: &AppState, path: &str) -> Result<Value, ApiError> {
+async fn force(st: &Host, path: &str) -> Result<Value, ApiError> {
     let body = Some(json!({ "force": true }));
     crate::route::testutil::req(st, "DELETE", path, body).await
 }
@@ -47,7 +47,7 @@ async fn hard_delete_unknown_source_is_404() {
 use linxiv_core::models::{ProjectIn, Status};
 
 /// Create a project then soft-delete it (trash), returning its id.
-fn trashed_project(st: &AppState) -> i64 {
+fn trashed_project(st: &Host) -> i64 {
     st.db.with(|conn| {
         let id = svc_project::create(
             conn,
@@ -56,7 +56,6 @@ fn trashed_project(st: &AppState) -> i64 {
                 description: String::new(),
                 color: None,
                 tags: vec![],
-                source_fks: vec![],
             },
         )
         .unwrap();
@@ -70,7 +69,7 @@ fn trashed_project(st: &AppState) -> i64 {
     })
 }
 
-fn get_status(st: &AppState, id: i64) -> Option<Status> {
+fn get_status(st: &Host, id: i64) -> Option<Status> {
     st.db
         .with(|conn| svc_project::get(conn, id).unwrap())
         .map(|d| d.status)
@@ -113,7 +112,6 @@ async fn active_project_is_rejected_by_both_trash_endpoints() {
                 description: String::new(),
                 color: None,
                 tags: vec![],
-                source_fks: vec![],
             },
         )
         .unwrap()
@@ -143,7 +141,6 @@ async fn force_skips_the_trash_guard() {
                 description: String::new(),
                 color: None,
                 tags: vec![],
-                source_fks: vec![],
             },
         )
         .unwrap()

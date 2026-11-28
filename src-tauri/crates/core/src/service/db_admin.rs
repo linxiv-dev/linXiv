@@ -20,7 +20,7 @@ use crate::config;
 use crate::error::{CoreError, Result};
 use crate::op::{register_op, Host, Op};
 use crate::storage;
-pub use crate::storage::backup::{backup, restore, validate_backup_source};
+pub use crate::storage::backup::{backup, validate_backup_source};
 use crate::storage::backup::{list_pre_migration_backups, BackupInfo};
 pub use crate::storage::import_merge::import_merge;
 

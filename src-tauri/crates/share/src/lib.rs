@@ -10,8 +10,7 @@ pub use linxiv_p2p::CustomRelay;
 pub use project::{build_shared_project, import_shared_project, merge_shared_project};
 #[cfg(feature = "sync-beelay")]
 pub use transport::{
-    doc_admin_marker, doc_member_meta, doc_presence, member_id_from_hex, member_id_hex,
-    E2eeSyncOutcome, MemberId, ProjectInvite, Role,
+    member_id_from_hex, member_id_hex, E2eeSyncOutcome, MemberId, ProjectInvite, Role,
 };
 #[cfg(feature = "sync-beelay")]
 pub use transport::{e2ee_dir, e2ee_received_dir, member_id_from_hex, member_id_hex};

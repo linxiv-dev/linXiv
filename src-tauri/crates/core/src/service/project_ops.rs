@@ -93,7 +93,6 @@ pub fn create(conn: &mut Connection, p: &ProjectCreate) -> Result<ProjectOut> {
         description: p.description.trim().to_string(),
         color: parse_color(p.color_hex.as_deref().unwrap_or(""))?,
         tags: p.project_tags.clone(),
-        source_fks: Vec::new(),
     };
     let id = svc::create(conn, &pin)?;
     out(conn, id)
@@ -142,6 +141,27 @@ pub fn update(conn: &mut Connection, p: &ProjectUpdate) -> Result<ProjectOut> {
     out(conn, p.project_id)
 }
 
+/// What moving a project to a status shares.
+macro_rules! project_status {
+    ($name:ident, $status:tt, $archived_at:tt, $(#[$($attr:tt)*])*) => {
+        $(#[$($attr)*])*
+        #[table("PROJECT")]
+        #[set("STATUS", $status)]
+        #[set("UPDATED_AT", ":now")]
+        #[set("ARCHIVED_AT", $archived_at)]
+        pub struct $name {
+            /// Numeric project id.
+            #[key]
+            #[column("PROJECT_FK")]
+            pub project_id: i64,
+            #[arg(skip)]
+            #[serde(skip)]
+            pub now: Now,
+        }
+    };
+}
+pub(crate) use project_status;
+
 /// [`ProjectDelete`] reply.
 #[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
 #[table("PROJECT")]
@@ -154,24 +174,16 @@ pub struct DeletedProject {
     pub deleted: i64,
 }
 
-/// Soft-delete a project (moves it to the trash).
-#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
-#[op(DELETE "/api/projects/{project_id}", remote = Write,
-     alias(mcp = delete_project))]
-#[table("PROJECT")]
-#[row(DeletedProject)]
-#[set("STATUS", "'deleted'")]
-#[set("UPDATED_AT", ":now")]
-#[set("ARCHIVED_AT", ":now")]
-pub struct ProjectDelete {
-    /// Numeric project id.
-    #[key]
-    #[column("PROJECT_FK")]
-    pub project_id: i64,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub now: Now,
-}
+project_status!(
+    ProjectDelete,
+    "'deleted'",
+    ":now",
+    /// Soft-delete a project (moves it to the trash).
+    #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+    #[op(DELETE "/api/projects/{project_id}", remote = Write,
+         alias(mcp = delete_project))]
+    #[row(DeletedProject)]
+);
 
 /// [`ProjectArchive`] reply.
 #[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
@@ -181,43 +193,27 @@ pub struct ArchivedProject {
     pub archived_project_id: i64,
 }
 
-/// Archive a project (read-only, still listed).
-#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/archive", verb = archive, remote = Write,
-     alias(mcp = archive_project))]
-#[table("PROJECT")]
-#[row(ArchivedProject)]
-#[set("STATUS", "'archived'")]
-#[set("UPDATED_AT", ":now")]
-#[set("ARCHIVED_AT", ":now")]
-pub struct ProjectArchive {
-    /// Numeric project id.
-    #[key]
-    #[column("PROJECT_FK")]
-    pub project_id: i64,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub now: Now,
-}
+project_status!(
+    ProjectArchive,
+    "'archived'",
+    ":now",
+    /// Archive a project (read-only, still listed).
+    #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+    #[op(POST "/api/projects/{project_id}/archive", verb = archive, remote = Write,
+         alias(mcp = archive_project))]
+    #[row(ArchivedProject)]
+);
 
-/// Restore an archived or deleted project to active.
-#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/projects/{project_id}/restore", verb = restore, remote = Write,
-     alias(mcp = restore_project))]
-#[table("PROJECT")]
-#[row(RestoredProject)]
-#[set("STATUS", "'active'")]
-#[set("UPDATED_AT", ":now")]
-#[set("ARCHIVED_AT", "NULL")]
-pub struct ProjectRestore {
-    /// Numeric project id.
-    #[key]
-    #[column("PROJECT_FK")]
-    pub project_id: i64,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub now: Now,
-}
+project_status!(
+    ProjectRestore,
+    "'active'",
+    "NULL",
+    /// Restore an archived or deleted project to active.
+    #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+    #[op(POST "/api/projects/{project_id}/restore", verb = restore, remote = Write,
+         alias(mcp = restore_project))]
+    #[row(RestoredProject)]
+);
 
 /// Add a paper to a project.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
@@ -312,7 +308,7 @@ pub struct ProjectTags {
 /// List a project's tags.
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/projects/{project_id}/tags", noun = tag, verb = list_project,
-     run = p.row(conn)?.ok_or(CoreError::ProjectNotFound(p.project_id)),
+     missing = CoreError::ProjectNotFound(p.project_id),
      remote = Read, alias(mcp = get_project_tags))]
 #[table("project_lists")]
 #[row(ProjectTags)]

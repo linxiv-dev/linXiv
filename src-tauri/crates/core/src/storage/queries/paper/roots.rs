@@ -7,7 +7,8 @@ use rusqlite::{Connection, Transaction};
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::storage::db::{list_to_sql, timestamp_from_sql, transaction};
+use crate::models::Status;
+use crate::storage::db::{timestamp_from_sql, transaction};
 use crate::storage::query::DbStatement;
 
 use super::fts::refresh_fts;
@@ -16,18 +17,19 @@ use super::fts::refresh_fts;
 #[table("PAPER_ROOTS")]
 #[columns("SOURCE_ID", "SOURCE_FK")]
 #[row((String, i64))]
-#[filter("SOURCE_ID IN (SELECT value FROM json_each(:source_ids))")]
-struct FksOfIds {
-    source_ids: String,
+struct FksOfIds<'a> {
+    #[column("SOURCE_ID")]
+    source_ids: &'a [&'a str],
 }
 
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
 #[columns("SOURCE_ID", "SOURCE_FK")]
 #[row((String, i64))]
-#[filter("SOURCE_ID IN (SELECT value FROM json_each(:source_ids)) AND DELETED_AT IS NULL")]
-struct ActiveFksOfIds {
-    source_ids: String,
+#[filter("DELETED_AT IS NULL")]
+struct ActiveFksOfIds<'a> {
+    #[column("SOURCE_ID")]
+    source_ids: &'a [String],
 }
 
 #[derive(Select)]
@@ -47,7 +49,7 @@ struct NewRoot<'a> {
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
 #[columns("SOURCE_FK", "STATUS")]
-#[row((i64, String))]
+#[row((i64, Status))]
 pub(super) struct RootStatus<'a> {
     pub source_id: &'a str,
 }
@@ -55,7 +57,7 @@ pub(super) struct RootStatus<'a> {
 #[derive(Select)]
 #[table("PAPER_ROOTS")]
 #[columns("SOURCE_ID", "STATUS")]
-#[row((String, String))]
+#[row((String, Status))]
 pub(super) struct RootByFk {
     pub source_fk: i64,
 }
@@ -69,7 +71,7 @@ pub(super) struct NewStatus<'a> {
     #[key]
     pub source_id: &'a str,
     #[column("STATUS")]
-    pub status: &'a str,
+    pub status: Status,
 }
 
 #[derive(Delete)]
@@ -84,8 +86,8 @@ pub(super) fn ensure_paper_root_row(tx: &Transaction, source_id: &str) -> Result
     NewRoot { source_id }.execute(tx)?;
     let root = RootStatus { source_id }.row(tx)?;
     let (fk, status) = root.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if status == "deleted" {
-        let status = "active";
+    if status == Status::Deleted {
+        let status = Status::Active;
         NewStatus { source_id, status }.execute(tx)?;
         // Soft delete drops the FTS row but keeps FULL_TEXT, and STATUS lives on
         // PAPER_ROOTS — no PAPER_META write happens here, so no trigger fires.
@@ -114,7 +116,6 @@ pub fn source_fks_by_id(
     conn: &Connection,
     source_ids: &[&str],
 ) -> Result<std::collections::HashMap<String, i64>> {
-    let source_ids = list_to_sql(source_ids);
     Ok(FksOfIds { source_ids }.rows(conn)?.into_iter().collect())
 }
 
@@ -125,7 +126,7 @@ pub fn source_fks_by_id(
 pub struct PaperRoot {
     pub source_fk: i64,
     pub source_id: String,
-    pub status: String,
+    pub status: Status,
     #[from_sql(timestamp_from_sql)]
     pub deleted_at: Option<NaiveDateTime>,
     #[from_sql(timestamp_from_sql)]
@@ -140,7 +141,6 @@ pub fn active_source_fks(
     conn: &Connection,
     source_ids: &[String],
 ) -> Result<std::collections::HashMap<String, i64>> {
-    let source_ids = list_to_sql(source_ids);
     let found = ActiveFksOfIds { source_ids }.rows(conn)?;
     Ok(found.into_iter().collect())
 }

@@ -8,15 +8,15 @@ use linxiv_core::service::paper as svc_paper;
 
 use super::testutil::{req as send, state};
 use super::ApiError;
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
-async fn get(st: &AppState, path: &str) -> Result<Value, ApiError> {
+async fn get(st: &Host, path: &str) -> Result<Value, ApiError> {
     send(st, "GET", path, None).await
 }
 
 /// One active paper `p1` written through the real writer, so the PAPER_META row
 /// `latest_papers` inner-joins is present. Built via serde (no chrono dep here).
-fn seed_paper(st: &AppState) {
+fn seed_paper(st: &Host) {
     let meta: PaperMetadata = serde_json::from_value(json!({
         "source_id": "p1",
         "version": 1,
@@ -203,7 +203,6 @@ async fn detail_lists_only_active_projects_with_the_label_nocase() {
                 description: String::new(),
                 color: None,
                 tags,
-                source_fks: vec![],
             },
         )
         .unwrap()

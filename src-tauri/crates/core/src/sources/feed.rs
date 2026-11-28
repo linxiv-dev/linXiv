@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{CoreError, Result};
-use crate::recognize::{recognize, RecognizedInput};
+use crate::recognize;
 use crate::sources::{self, http, reply};
 
 /// Body ceiling — arXiv daily feeds run ~1 MB; anything bigger is not a feed.
@@ -153,7 +153,7 @@ fn decode_latex_accents(s: &str) -> String {
 }
 
 fn finalize(mut e: FeedEntry) -> FeedEntry {
-    e.title = e.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    e.title = sources::words(&e.title);
     e.summary = sources::all()
         .iter()
         .fold(e.summary.trim(), |text, s| (s.feed_summary)(text))
@@ -166,10 +166,7 @@ fn finalize(mut e: FeedEntry) -> FeedEntry {
             e.link = String::new();
         }
     }
-    let found = match recognize(&e.link) {
-        RecognizedInput::SourceId(found) => Some(found.stored()),
-        _ => None,
-    };
+    let found = recognize::source_id(&e.link).map(|found| found.stored());
     (e.source_id, e.version) = found.unzip();
     e.arxiv_id = e.source_id.as_deref().and_then(arxiv_alias);
     e
@@ -299,11 +296,10 @@ pub fn parse_feed(xml: &[u8]) -> Result<Feed> {
 }
 
 /// Reject anything but http(s) — this endpoint fetches arbitrary user URLs.
-fn assert_scheme_http(url: &str) -> Result<()> {
-    let parsed =
-        Url::parse(url).map_err(|e| CoreError::BadRequest(format!("invalid url {url:?}: {e}")))?;
+fn assert_scheme_http(url: &str) -> Result<Url> {
+    let parsed = http::parse_url(url)?;
     match parsed.scheme() {
-        "http" | "https" => Ok(()),
+        "http" | "https" => Ok(parsed),
         s => Err(CoreError::BadRequest(format!(
             "unsupported scheme {s:?} — only http(s) feed URLs are allowed"
         ))),
@@ -317,31 +313,22 @@ fn assert_scheme_http(url: &str) -> Result<()> {
 /// ponytail: first-cut — resolution here and reqwest's connect are separate
 /// lookups, so DNS-rebinding can slip through; pinning needs a custom resolver.
 async fn assert_feed_url(url: &str) -> Result<()> {
-    assert_scheme_http(url)?;
+    let parsed = assert_scheme_http(url)?;
     // Tests fetch from a loopback wiremock — this crate's own under cfg(test),
     // downstream crates' via the allow-private-feeds dev-only feature. The
     // reject step stays covered by `non_public_addrs_rejected`.
     if cfg!(any(test, feature = "allow-private-feeds")) {
         return Ok(());
     }
-    let parsed = Url::parse(url).expect("checked by assert_scheme_http");
     let host = parsed.host_str().expect("http(s) URLs always carry a host");
-    // host_str keeps brackets on IPv6 literals ("[::1]"); strip them before
-    // parsing. IP-literal hosts are judged directly, no DNS.
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    let addrs: Vec<IpAddr> = if let Ok(ip) = bare.parse::<IpAddr>() {
-        vec![ip]
-    } else {
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        tokio::net::lookup_host((bare, port))
-            .await
-            .map_err(|e| CoreError::Upstream(format!("resolve feed host for {url:?}: {e}")))?
-            .map(|a| a.ip())
-            .collect()
-    };
+    // host_str keeps brackets on IPv6 literals ("[::1]"). An IP literal resolves to itself.
+    let bare = host.trim_matches(['[', ']']);
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addrs: Vec<IpAddr> = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|e| CoreError::Upstream(format!("resolve feed host for {url:?}: {e}")))?
+        .map(|a| a.ip())
+        .collect();
     reject_non_public(&addrs)
 }
 

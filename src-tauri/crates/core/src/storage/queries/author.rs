@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
 use crate::models::{AuthorPaperPreview, BasicAuthorDetails};
-use crate::storage::db::{self, list_from_sql, list_to_sql};
+use crate::storage::db::{self, list_from_sql};
 use crate::storage::query::DbStatement;
 
 #[derive(Select)]
@@ -19,23 +19,14 @@ struct AuthorById {
 }
 
 #[derive(Select)]
-#[table("AUTHOR")]
-#[row(BasicAuthorDetails)]
-#[order_by("PAPER_TO_AUTHOR.AUTHOR_INDEX")]
-struct AuthorsOfPaper {
-    #[column("PAPER_TO_AUTHOR.PAPER_ID")]
-    paper_id: i64,
-}
-
-#[derive(Select)]
 #[table("PAPER_TO_AUTHOR")]
 #[columns("PAPER_ID", "AUTHOR_INDEX", "AUTHOR.AUTHOR_ORCID")]
 #[row((i64, Option<i64>, Option<String>))]
 #[join("AUTHOR", "AUTHOR.AUTHOR_FK", "PAPER_TO_AUTHOR.AUTHOR_FK")]
-#[filter("PAPER_ID IN (SELECT value FROM json_each(:paper_ids))")]
 #[order_by("PAPER_ID", "AUTHOR_INDEX IS NULL", "AUTHOR_INDEX")]
-struct OrcidsOfPapers {
-    paper_ids: String,
+struct OrcidsOfPapers<'a> {
+    #[column("PAPER_ID")]
+    paper_ids: &'a [i64],
 }
 
 #[derive(Select)]
@@ -46,8 +37,8 @@ struct OrcidsOfPapers {
      JOIN PAPER_TO_AUTHOR pta ON pta.PAPER_ID = p.PAPER_ID WHERE pta.AUTHOR_FK = :author_fk)"
 )]
 #[order_by("title IS NULL", "title")]
-struct PapersOfAuthor {
-    author_fk: i64,
+pub struct PapersOfAuthor {
+    pub author_fk: i64,
 }
 
 #[derive(Select)]
@@ -57,8 +48,8 @@ struct PapersOfAuthor {
     "AUTHOR_FK != :author_fk AND AUTHOR_ORCID = \
      (SELECT own.AUTHOR_ORCID FROM AUTHOR own WHERE own.AUTHOR_FK = :author_fk)"
 )]
-struct SharingOrcid {
-    author_fk: i64,
+pub struct SharingOrcid {
+    pub author_fk: i64,
 }
 
 #[derive(Select)]
@@ -70,8 +61,8 @@ struct SharingOrcid {
      COLLATE NOCASE"
 )]
 #[order_by("AUTHOR_FK")]
-struct SharingName {
-    author_fk: i64,
+pub struct SharingName {
+    pub author_fk: i64,
 }
 
 #[derive(Select)]
@@ -87,9 +78,9 @@ struct OrcidCandidates;
 #[table("AUTHOR")]
 #[columns("AUTHOR_FK", "AUTHOR_FULL_NAME")]
 #[row((i64, Option<String>))]
-#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:author_fks))")]
 struct NamesOfAuthors<'a> {
-    author_fks: &'a str,
+    #[column("AUTHOR_FK")]
+    author_fks: &'a [i64],
 }
 
 #[derive(FromRow)]
@@ -108,7 +99,7 @@ struct PaperAuthors {
      WHERE AUTHOR_FK IN (SELECT value FROM json_each(:author_fks)))"
 )]
 struct MetaOfAuthors<'a> {
-    author_fks: &'a str,
+    author_fks: &'a [i64],
 }
 
 #[derive(Select)]
@@ -139,37 +130,38 @@ struct FoundOrcid<'a> {
 
 #[derive(Delete)]
 #[table("AUTHOR")]
-#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:author_fks))")]
 struct DeletedAuthors<'a> {
-    author_fks: &'a str,
+    #[column("AUTHOR_FK")]
+    author_fks: &'a [i64],
 }
 
 #[derive(Update)]
 #[table("PAPER_META")]
-struct NewAuthors {
+struct NewAuthors<'a> {
     #[key]
     paper_id: i64,
-    authors: String,
+    authors: &'a [String],
 }
 
 /// All but the first of a paper's links to any of these authors.
 #[derive(Delete)]
 #[table("PAPER_TO_AUTHOR")]
-#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:author_fks))")]
 #[filter(
     "PTA_FK NOT IN (SELECT MIN(PTA_FK) FROM PAPER_TO_AUTHOR \
      WHERE AUTHOR_FK IN (SELECT value FROM json_each(:author_fks)) GROUP BY PAPER_ID)"
 )]
 struct DoubleLinks {
-    author_fks: String,
+    #[column("AUTHOR_FK")]
+    author_fks: Vec<i64>,
 }
 
 #[derive(Update)]
 #[table("PAPER_TO_AUTHOR")]
-#[filter("AUTHOR_FK IN (SELECT value FROM json_each(:dups))")]
 struct Repointed<'a> {
     author_fk: i64,
-    dups: &'a str,
+    #[key]
+    #[column("AUTHOR_FK")]
+    dups: &'a [i64],
 }
 
 // ── reads ─────────────────────────────────────────────────────────────────
@@ -179,14 +171,8 @@ pub fn get_author(conn: &Connection, author_fk: i64) -> Result<Option<BasicAutho
     AuthorById { author_fk }.row(conn)
 }
 
-/// Authors of one paper, ordered by their stored AUTHOR_INDEX.
-pub fn get_paper_authors(conn: &Connection, paper_id: i64) -> Result<Vec<BasicAuthorDetails>> {
-    AuthorsOfPaper { paper_id }.rows(conn)
-}
-
 /// Each paper's author ORCIDs, index-aligned with the authors list, keyed by
-/// PAPER_ID — the batched sibling of `get_paper_authors`. ORCIDs are placed
-/// at their stored AUTHOR_INDEX: a repeated author only keeps its first link
+/// PAPER_ID. ORCIDs are placed at their stored AUTHOR_INDEX: a repeated author only keeps its first link
 /// row (the unique link index), so the repeat's position reads `None` — the
 /// first occurrence already carries that author's ORCID. Link-less papers
 /// are absent.
@@ -196,7 +182,6 @@ pub fn paper_author_orcids(
 ) -> Result<std::collections::HashMap<i64, Vec<Option<String>>>> {
     let mut by_paper: std::collections::HashMap<i64, Vec<Option<String>>> =
         std::collections::HashMap::new();
-    let paper_ids = list_to_sql(paper_ids);
     for (pid, idx, orcid) in (OrcidsOfPapers { paper_ids }).rows(conn)? {
         let v = by_paper.entry(pid).or_default();
         match idx {
@@ -217,31 +202,10 @@ pub fn paper_author_orcids(
     Ok(by_paper)
 }
 
-/// Latest-version active papers linked
-/// to an author, resolved via PAPER_ROOTS so a stale PAPER_TO_AUTHOR version does
-/// not hide a newer version. Ordered by title with NULLs last.
-pub fn get_paper_previews(conn: &Connection, author_fk: i64) -> Result<Vec<AuthorPaperPreview>> {
-    PapersOfAuthor { author_fk }.rows(conn)
-}
-
 /// Distinct paper roots linked to this author, regardless of paper status.
 pub fn count_paper_links(conn: &Connection, author_fk: i64) -> Result<i64> {
     let count = LinkedPapers { author_fk };
     Ok(count.scalar(conn)?.unwrap_or(0))
-}
-
-/// Other authors sharing `author_id`'s ORCID — a same-ORCID match is a near-certain
-/// duplicate. Empty if the author has no ORCID (NULL never equals NULL in SQL).
-pub fn orcid_merge_candidates(
-    conn: &Connection,
-    author_fk: i64,
-) -> Result<Vec<BasicAuthorDetails>> {
-    SharingOrcid { author_fk }.rows(conn)
-}
-
-/// Authors of the same full name (case-insensitive), except `author_fk` itself.
-pub fn name_merge_candidates(conn: &Connection, author_fk: i64) -> Result<Vec<BasicAuthorDetails>> {
-    SharingName { author_fk }.rows(conn)
 }
 
 /// An ORCID-less author linked to a DOI-bearing paper, for `service::orcid_backfill`.
@@ -324,7 +288,7 @@ pub fn merge_authors(
         if dups.is_empty() {
             return Ok(Vec::new());
         }
-        let author_fks = &list_to_sql(&dups);
+        let author_fks = &dups[..];
         let existing = NamesOfAuthors { author_fks }.rows(tx)?;
         let dup_names_lower: HashSet<String> = existing
             .iter()
@@ -357,7 +321,7 @@ pub fn merge_authors(
             }
             NewAuthors {
                 paper_id: meta.paper_id,
-                authors: list_to_sql(&merged),
+                authors: &merged,
             }
             .execute(tx)?;
         }
@@ -366,7 +330,7 @@ pub fn merge_authors(
         // rows on the same pair, so keep the lowest PTA_FK per paper across
         // canonical + dups and drop the rest first.
         DoubleLinks {
-            author_fks: list_to_sql(&[&dups[..], &[canonical_id]].concat()),
+            author_fks: [author_fks, &[canonical_id]].concat(),
         }
         .execute(tx)?;
         Repointed {
@@ -487,12 +451,15 @@ mod tests {
         init_db(&conn).unwrap();
         let (_, bob, alice) = seed(&conn);
         let twin = create_author(&conn, "BOB stone", None, None, None).unwrap();
-        let found = name_merge_candidates(&conn, bob).unwrap();
+        let found = (SharingName { author_fk: bob }).rows(&conn).unwrap();
         assert_eq!(
             found.iter().map(|a| a.author_id).collect::<Vec<_>>(),
             [twin]
         );
-        assert!(name_merge_candidates(&conn, alice).unwrap().is_empty());
+        assert!((SharingName { author_fk: alice })
+            .rows(&conn)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -501,13 +468,7 @@ mod tests {
         init_db(&conn).unwrap();
         let (pid, a1, a2) = seed(&conn);
 
-        // get_paper_authors ordered by AUTHOR_INDEX -> Bob(0) then Alice(1).
-        let pa = get_paper_authors(&conn, pid).unwrap();
-        assert_eq!(pa.len(), 2);
-        assert_eq!(pa[0].full_name.as_deref(), Some("Bob Stone"));
-        assert_eq!(pa[1].full_name.as_deref(), Some("Alice Cole"));
-
-        // paper_author_orcids: same AUTHOR_INDEX order, keyed by paper; an id
+        // paper_author_orcids: in AUTHOR_INDEX order, keyed by paper; an id
         // with no link rows is absent.
         let orcids = paper_author_orcids(&conn, &[pid, 9_999]).unwrap();
         assert_eq!(orcids.len(), 1);
@@ -527,7 +488,7 @@ mod tests {
         assert_eq!(dup[&pid], vec![None, None, Some("0000-1".to_string())]);
 
         // previews: the one active latest paper.
-        let prev = get_paper_previews(&conn, a1).unwrap();
+        let prev = (PapersOfAuthor { author_fk: a1 }).rows(&conn).unwrap();
         assert_eq!(prev.len(), 1);
         assert_eq!(prev[0].source_id, "arxiv:1");
         assert_eq!(prev[0].version, 1);
@@ -592,7 +553,9 @@ mod tests {
         assert!(!unlink_author_from_paper(&conn, a1, 99_999).unwrap()); // unknown paper → false
         assert!(unlink_author_from_paper(&conn, a1, pid_v2).unwrap()); // any version's id works
         assert_eq!(count_paper_links(&conn, a1).unwrap(), 0);
-        assert_eq!(get_paper_authors(&conn, pid).unwrap().len(), 1); // only Alice left
+        let left = "SELECT COUNT(*) FROM PAPER_TO_AUTHOR WHERE PAPER_ID = ?";
+        let left: i64 = conn.query_row(left, [pid], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1); // only Alice
 
         delete_author(&conn, a1).unwrap();
         assert!(get_author(&conn, a1).unwrap().is_none());
@@ -658,10 +621,13 @@ mod tests {
         let twin = create_author(&conn, "A. Cole", None, None, Some("0000-1")).unwrap();
 
         // Alice's twin shares her ORCID -> candidate; Bob has none -> no candidates.
-        let candidates = orcid_merge_candidates(&conn, alice).unwrap();
+        let candidates = (SharingOrcid { author_fk: alice }).rows(&conn).unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].author_id, twin);
-        assert!(orcid_merge_candidates(&conn, bob).unwrap().is_empty());
+        assert!((SharingOrcid { author_fk: bob })
+            .rows(&conn)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

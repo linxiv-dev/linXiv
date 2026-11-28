@@ -37,6 +37,7 @@ linxiv-p2p = { path = "../p2p" }
 # Ephemeral-doc text diffs (full-text-diff route) + the empty placeholder doc
 # an offline join leaves behind; same version linxiv-share builds against.
 automerge = "0.11.0"
+hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 # TS derives on the route request structs + the ts_bindings generator (moved
 # here from core: it sees every crate's wire types).
@@ -47,8 +48,6 @@ schemars = "1.2"
 # preserve_order: response envelopes are pinned key-for-key (see route/mod.rs).
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
-# Stderr logs for core's `tracing` events (import failures etc.); RUST_LOG filters.
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # HTTP front doors: the dev-server shim and the headless bin.
 axum = "0.8"
 # Downcast target for an over-limit body read (413 in `http.rs`); axum's own dep.
@@ -57,7 +56,6 @@ http-body-util = "0.1"
 tower-http = { version = "0.6", features = ["compression-gzip"] }
 # Pinned to core's version so the Connection type unifies to one crate instance.
 rusqlite = "0.40"
-anyhow = "1"
 # Date parse/format parity with core's NaiveDate fields in router arms.
 chrono = "0.4"
 # File-upload routes carry bytes as base64 in the JSON `api` body (the webview

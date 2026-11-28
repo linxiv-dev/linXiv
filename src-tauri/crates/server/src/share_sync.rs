@@ -15,7 +15,7 @@ use linxiv_core::op::Host;
 use linxiv_core::service::paper as paper_svc;
 use linxiv_core::service::project as project_svc;
 use linxiv_share::{
-    apply_removals, build_project_snapshot, build_shared_project, doc_path, e2ee_dir,
+    apply_removals, build_project_snapshot, build_shared_project, doc_ids, doc_path, e2ee_dir,
     e2ee_received_dir, import_shared_project, load, received_dir, save, valid_share_id, ShareNode,
     ShareTicket, SharedProject,
 };
@@ -166,9 +166,9 @@ pub fn import_received(host: &Host, share_dir: &Path, share_id: &str) -> Result<
     if !valid_share_id(share_id) {
         return Err(CoreError::NotFound(format!("share {share_id:?} not found")));
     }
-    let sp = match ShareNode::received(share_dir, share_id) {
+    let sp = match load(&received_dir(share_dir), share_id) {
         Err(linxiv_share::ShareError::NotFound(_)) => {
-            ShareNode::e2ee_received(share_dir, share_id)?
+            load(&e2ee_received_dir(share_dir), share_id)?
         }
         other => other?,
     };
@@ -532,7 +532,7 @@ pub async fn sync_share(
         let applied_dir = applied_dir(&received_dir(&dir));
         let prior = load(&applied_dir, share_id)
             .ok()
-            .or_else(|| ShareNode::received(&dir, share_id).ok());
+            .or_else(|| load(&received_dir(&dir), share_id).ok());
         tokio::time::timeout(
             crate::route::share::SHARE_NET_TIMEOUT,
             node.fetch(&ticket, &dir),
@@ -542,7 +542,7 @@ pub async fn sync_share(
         if let Some(fk) = project_of(host, share_id)? {
             import_received(host, &dir, share_id)?;
             if let Some(prior) = prior {
-                let fresh = ShareNode::received(&dir, share_id)?;
+                let fresh = load(&received_dir(&dir), share_id)?;
                 propagate_removals(host, share_id, &prior, &fresh, fk)?;
             }
             advance_applied(&received_dir(&dir), share_id);
@@ -612,7 +612,7 @@ pub async fn sync_share(
         // the pre-sync mirror (same rationale as the plain reader leg).
         let prior = load(&applied_dir(&e2ee_received_dir(&dir)), share_id)
             .ok()
-            .or_else(|| ShareNode::e2ee_received(&dir, share_id).ok());
+            .or_else(|| load(&e2ee_received_dir(&dir), share_id).ok());
         // This device's live role gates the push: editors/admins union their
         // SQLite edits into the doc so sync_e2ee's flush uploads them; viewers
         // keep the host→SQLite-only pull (the host serves viewer writes from a
@@ -642,7 +642,7 @@ pub async fn sync_share(
         // nothing to import — and a manual retry needs told that, or it reads
         // as a silent success that changed nothing.
         let mut pending = false;
-        match ShareNode::e2ee_received(&dir, share_id) {
+        match load(&e2ee_received_dir(&dir), share_id) {
             Ok(sp) => {
                 if let Some(fk) = linked {
                     host.db
@@ -706,27 +706,6 @@ pub async fn sync_share(
     }
 
     Err(CoreError::NotFound(format!("share {share_id:?} not found")))
-}
-
-/// Share ids with a doc file directly under `dir` (published or received set,
-/// depending on which dir is passed).
-pub fn doc_ids(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("automerge") {
-                return None;
-            }
-            p.file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| valid_share_id(s))
-                .map(String::from)
-        })
-        .collect()
 }
 
 /// Every share id with a doc in any role, once (sync_share errors on a same-id doc in both dirs).
@@ -855,13 +834,13 @@ pub(crate) async fn next_sync_due_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
+    use linxiv_core::service::db_admin::Db;
     use serde_json::json;
     use std::fs;
 
     /// The reply as its JSON.
     async fn sync_share(
-        state: &AppState,
+        state: &Host,
         share: &ShareState,
         id: &str,
     ) -> Result<serde_json::Value, CoreError> {
@@ -891,10 +870,10 @@ mod tests {
     use linxiv_core::storage;
     use tempfile::TempDir;
 
-    fn mem_state() -> AppState {
+    fn mem_state() -> Host {
         let conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
+        Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir())
     }
 
     const SID: &str = "test_share_id";
@@ -980,7 +959,7 @@ mod tests {
         });
         let fk = import_shared_project(&mut conn, &sp).unwrap();
         save(tmp.path(), &sp).unwrap();
-        let state = AppState::from_parts(conn, pdf_dir.path().into(), std::env::temp_dir());
+        let state = Host::new(Db::held(conn), pdf_dir.path().into(), std::env::temp_dir());
         let now = || mirrored(&state, tmp.path()).unwrap().0;
         let start = now();
         assert_eq!(start.len(), 1);
@@ -1171,7 +1150,7 @@ mod tests {
             slow(node_b.accept_invite(&invite)).await.unwrap().share_id,
             E2EE_SID
         );
-        let mirror = ShareNode::e2ee_received(b_dir.path(), E2EE_SID).unwrap();
+        let mirror = load(&e2ee_received_dir(b_dir.path()), E2EE_SID).unwrap();
         state_b
             .db
             .with(|c| import_shared_project(c, &mirror))
@@ -1267,7 +1246,11 @@ mod tests {
             author_orcids: vec![],
         });
         import_shared_project(&mut conn, &sp).unwrap();
-        let state = AppState::from_parts(conn, pdf_dir.path().to_path_buf(), std::env::temp_dir());
+        let state = Host::new(
+            Db::held(conn),
+            pdf_dir.path().to_path_buf(),
+            std::env::temp_dir(),
+        );
         std::fs::write(
             pdf_dir
                 .path()
@@ -1328,7 +1311,7 @@ mod tests {
             slow(node_b.accept_invite(&invite)).await.unwrap().share_id,
             E2EE_SID
         );
-        let mirror = ShareNode::e2ee_received(b_dir.path(), E2EE_SID).unwrap();
+        let mirror = load(&e2ee_received_dir(b_dir.path()), E2EE_SID).unwrap();
         state_b
             .db
             .with(|c| import_shared_project(c, &mirror))

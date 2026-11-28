@@ -7,11 +7,8 @@ mod weblx_calls_tests;
 
 use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use linxiv_core::config;
-use std::sync::Arc;
-
 use linxiv_core::op::{Host, OpEntry, Reply, OPS};
-use linxiv_core::service::db_admin;
+use linxiv_core::service::db_admin::Db;
 use linxiv_core::service::paper_import::PDF_META_SUBCOMMAND;
 
 #[derive(Parser)]
@@ -105,12 +102,7 @@ fn op_leaf(m: &ArgMatches) -> Option<(&'static OpEntry, &ArgMatches)> {
 /// What an op runs on. The DB opens (and migrates) on first use, so `restore`
 /// can replace a library too broken to open.
 fn op_host() -> linxiv_core::error::Result<Host> {
-    config::init_data_dir()?;
-    Ok(Host::new(
-        Arc::new(db_admin::Db::deferred()),
-        config::pdf_dir(),
-        config::vault_dir(),
-    ))
+    Host::open(|| Ok(Db::deferred()))
 }
 
 #[tokio::main]
@@ -221,13 +213,13 @@ mod tests {
         run(&["linxiv", "backup", dest.to_str().unwrap()])
             .await
             .unwrap();
-        std::fs::write(config::db_path(), b"not a database").unwrap();
+        std::fs::write(linxiv_core::config::db_path(), b"not a database").unwrap();
         let out = run(&["linxiv", "restore", dest.to_str().unwrap()])
             .await
             .and_then(Reply::json)
             .unwrap();
         assert_eq!(out["ok"], serde_json::json!(true));
-        let conn = rusqlite::Connection::open(config::db_path()).unwrap();
+        let conn = rusqlite::Connection::open(linxiv_core::config::db_path()).unwrap();
         let n: i64 = conn
             .query_row("SELECT count(*) FROM PAPER", [], |r| r.get(0))
             .unwrap();

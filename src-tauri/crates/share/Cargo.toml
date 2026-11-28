@@ -23,8 +23,8 @@ rusqlite = "0.40"
 # CRDT engine, as core pins it.
 automerge = "0.11.0"
 autosurgeon = "0.13.0"
-serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
+hex = "0.4"
 # Presence heartbeats are stamped with the wall clock.
 chrono = "0.4"
 # Async runtime: transport.rs's refresh() calls spawn_blocking in production code.

@@ -17,7 +17,11 @@ fn time_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
     Ok(timestamp_from_sql(v)?.map(|t| t.to_string()))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Reconcile, Hydrate)]
+// Serializes, with its papers and notes, as a received mirror's reply.
+/// One received mirror's full subgraph.
+#[derive(Debug, Clone, Default, PartialEq, Reconcile, Hydrate, Serialize, JsonSchema, TS)]
+#[schemars(rename = "ReceivedDetail")]
+#[ts(rename = "ReceivedDetail")]
 pub struct SharedProject {
     pub share_id: String,
     pub name: String,
@@ -26,69 +30,61 @@ pub struct SharedProject {
     pub tags: Vec<String>,
     pub papers: Vec<SharedPaper>,
     pub notes: Vec<SharedNote>,
+    #[serde(skip)]
     pub annotations: Vec<SharedAnnotation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate)]
+fn is_some<S: serde::Serializer>(v: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_bool(v.is_some())
+}
+
+/// A paper of a received share: display fields, and whether its PDF was shared.
+#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, Serialize, JsonSchema, TS)]
+#[schemars(rename = "ReceivedPaper")]
+#[ts(rename = "ReceivedPaper")]
 pub struct SharedPaper {
-    /// Stable identity within a project; `#[key]` so autosurgeon merges
-    /// list edits by paper, not by position.
+    // Stable identity within a project; `#[key]` so autosurgeon merges
+    // list edits by paper, not by position.
     #[key]
     pub source_id: String,
     pub version: i64,
+    #[serde(skip)]
     pub published: Option<String>,
     pub title: String,
     pub summary: String,
     pub authors: Vec<String>,
     pub tags: Vec<String>,
-    /// Blob ticket for the paper's PDF, minted by an e2ee hoster
-    /// (`ShareNode::store_pdf_blob`).
+    // Blob ticket for the paper's PDF, minted by an e2ee hoster
+    // (`ShareNode::store_pdf_blob`); the reply says only that there is one.
     #[autosurgeon(missing = "Default::default")]
+    #[serde(rename = "has_pdf", serialize_with = "is_some")]
+    #[schemars(with = "bool")]
+    #[ts(as = "bool")]
     pub pdf_blob: Option<String>,
     /// Index-aligned with `authors`; absent in pre-upgrade docs.
     #[autosurgeon(missing = "Default::default")]
+    #[serde(skip)]
     pub author_orcids: Vec<Option<String>>,
 }
 
-/// A paper of a received share: display fields, and whether its PDF was shared.
-#[derive(Debug, Serialize, JsonSchema, TS)]
-pub struct ReceivedPaper {
-    pub source_id: String,
-    pub version: i64,
-    pub title: String,
-    pub summary: String,
-    pub authors: Vec<String>,
-    pub tags: Vec<String>,
-    pub has_pdf: bool,
-}
+of_project!(SharedNotes in PAPER_ROOTS, #[table("NOTE")] #[row(SharedNote)]);
 
-impl From<SharedPaper> for ReceivedPaper {
-    fn from(p: SharedPaper) -> Self {
-        Self {
-            source_id: p.source_id,
-            version: p.version,
-            title: p.title,
-            summary: p.summary,
-            authors: p.authors,
-            tags: p.tags,
-            has_pdf: p.pdf_blob.is_some(),
-        }
-    }
-}
-
-of_project!(SharedNotes, #[table("NOTE")] #[row(SharedNote)]);
-
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, FromRow)]
+/// One note of a received mirror; `id` is the CRDT note uuid.
+#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, FromRow, Serialize, JsonSchema, TS)]
 #[table("NOTE")]
+#[schemars(rename = "ReceivedNote")]
+#[ts(rename = "ReceivedNote")]
 pub struct SharedNote {
-    /// Stable canonical identity (NOTE.NOTE_UUID); `#[key]` so autosurgeon merges
-    /// list edits by note, not by position.
+    // Stable canonical identity (NOTE.NOTE_UUID); `#[key]` so autosurgeon merges
+    // list edits by note, not by position.
     #[key]
+    #[serde(rename = "id")]
     #[column("NOTE_UUID")]
     #[from_sql(or_default)]
     pub uuid: String,
     /// Paper the note hangs off; absent in pre-upgrade docs.
     #[autosurgeon(missing = "Default::default")]
+    #[serde(skip)]
     #[expr("(SELECT r.SOURCE_ID FROM PAPER_ROOTS r WHERE r.SOURCE_FK = NOTE.SOURCE_FK)")]
     pub paper_source_id: Option<String>,
     #[from_sql(or_default)]
@@ -102,7 +98,7 @@ pub struct SharedNote {
     pub updated_at: Option<String>,
 }
 
-of_project!(SharedAnnotations, #[table("ANNOTATION")] #[row(SharedAnnotation)]);
+of_project!(SharedAnnotations in PAPER_ROOTS, #[table("ANNOTATION")] #[row(SharedAnnotation)]);
 
 /// PDF highlight annotation projected into the snapshot. `anchor` is the opaque
 /// highlight-geometry JSON; `comment` is the written comment ("" = highlight-only).
@@ -128,7 +124,7 @@ pub struct SharedAnnotation {
 /// so every admin-tier device can list and manage the full membership. Names
 /// here are visible to all members. Bearer secrets (invite strings) never go
 /// in the doc — they stay in the inviting device's local sidecar.
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, Serialize, serde::Deserialize)]
 pub struct MemberMeta {
     /// Keyhive member id, lowercase hex; CRDT list key.
     #[key]
@@ -146,7 +142,7 @@ pub struct MemberMeta {
 /// e2ee doc. Written by the member itself: `last_seen` on every sync pass,
 /// `reading` only when the member opted in. Viewer-role writes are served
 /// from a scratch core by the host and never land (write-enforcement §2.4).
-#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Reconcile, Hydrate, Serialize, serde::Deserialize)]
 pub struct PresenceMeta {
     /// Keyhive member id, lowercase hex; CRDT list key.
     #[key]
@@ -190,7 +186,7 @@ mod tests {
             author_orcids: vec![None],
         };
         assert_eq!(
-            serde_json::to_string(&ReceivedPaper::from(p)).unwrap(),
+            serde_json::to_string(&p).unwrap(),
             r#"{"source_id":"arxiv:2401.00001","version":2,"title":"T","summary":"S","authors":["A"],"tags":["t"],"has_pdf":true}"#
         );
     }

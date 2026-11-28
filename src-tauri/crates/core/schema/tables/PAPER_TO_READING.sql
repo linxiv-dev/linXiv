@@ -7,8 +7,7 @@
 -- so status can't outlive membership and silently resurrect on re-add. That needs
 -- PROJECT_TO_PAPER(PROJECT_FK, SOURCE_FK) uniquely indexed by DML time (see that
 -- file), and needs the removal to be a genuine delete, not a blanket
--- delete+reinsert of unchanged rows (that would cascade-clear this table too;
--- see save_source_fks).
+-- delete+reinsert of unchanged rows (that would cascade-clear this table too).
 CREATE TABLE IF NOT EXISTS PAPER_TO_READING(
     PROJECT_FK  INTEGER NOT NULL,
     SOURCE_FK   INTEGER NOT NULL,

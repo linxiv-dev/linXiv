@@ -1,16 +1,10 @@
 //! The feed ops (`linxiv_core::service::feed`) through `route()`.
 
+use super::testutil::state;
 use crate::route::{route, ApiRequest};
-use crate::state::AppState;
+use linxiv_core::op::Host;
 use linxiv_core::service::feed;
-use linxiv_core::storage;
 use linxiv_core::storage::queries::rss;
-
-fn state() -> AppState {
-    let conn = storage::open_in_memory().unwrap();
-    storage::init_db(&conn).unwrap();
-    AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
-}
 
 async fn get(path: &str) -> Result<serde_json::Value, crate::route::ApiError> {
     get_in(&state(), path).await
@@ -18,7 +12,7 @@ async fn get(path: &str) -> Result<serde_json::Value, crate::route::ApiError> {
 
 /// Like `get`, but against a caller-supplied state, so the DB cache can be
 /// pre-seeded and observed across the call.
-async fn get_in(state: &AppState, path: &str) -> Result<serde_json::Value, crate::route::ApiError> {
+async fn get_in(state: &Host, path: &str) -> Result<serde_json::Value, crate::route::ApiError> {
     route(
         state,
         ApiRequest {
@@ -31,7 +25,7 @@ async fn get_in(state: &AppState, path: &str) -> Result<serde_json::Value, crate
 }
 
 async fn post(
-    state: &AppState,
+    state: &Host,
     path: &str,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, crate::route::ApiError> {
@@ -229,8 +223,8 @@ async fn empty_upstream_fetch_does_not_clobber_previously_cached_entries() {
         .with(|conn| {
             rss::merge_cache_entries(
                 conn,
-                &feed_url,
                 &[rss::CacheEntry {
+                    feed_url: feed_url.clone(),
                     dedup_key: "arxiv:9999.00001v1".into(),
                     source_id: Some("arxiv:9999.00001".into()),
                     entry_json:
@@ -283,8 +277,8 @@ async fn successive_fetches_accumulate_additively() {
         .with(|conn| {
             rss::merge_cache_entries(
                 conn,
-                &feed_url,
                 &[rss::CacheEntry {
+                    feed_url: feed_url.clone(),
                     dedup_key: "arxiv:1111.00001v1".into(),
                     source_id: Some("arxiv:1111.00001".into()),
                     entry_json: r#"{"title":"Day One Paper","arxiv_id":"1111.00001","version":1}"#
@@ -356,7 +350,7 @@ async fn run_fn_persists_entries_for_the_poll_loop() {
 
     let st = state();
     let url = feed_url.clone();
-    let page = feed::get(st.host(), feed::FeedGet { url }).await.unwrap();
+    let page = feed::get(st.clone(), feed::FeedGet { url }).await.unwrap();
     assert_eq!(page.title, "Poll Feed");
     let page = st
         .db

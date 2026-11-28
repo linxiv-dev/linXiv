@@ -103,6 +103,8 @@ fn meta(source_id: &str, version: i64, title: &str, tags: &[&str]) -> PaperMetad
 
 fn paper_entry(source_id: &str, version: i64, title: &str, tags: &[&str]) -> PaperEntry {
     PaperEntry {
+        paper_id: 0,
+        pdf_path: None,
         source_id: source_id.into(),
         version,
         title: title.into(),
@@ -157,10 +159,10 @@ fn build_and_commit_round_trip_annotations() {
             description: "d".into(),
             color: None,
             tags: vec![],
-            source_fks: vec![fk1],
         },
     )
     .unwrap();
+    crate::storage::queries::project::add_papers(&conn, pid, &[fk1]).unwrap();
     annotation::create(
         &conn,
         &annotation::AnnotationCreate {
@@ -218,10 +220,10 @@ fn build_manifest_round_trips_project_papers_notes_and_pdfs() {
             description: "d".into(),
             color: Some(0x00ff00),
             tags: vec!["t".into()],
-            source_fks: vec![fk1, fk2],
         },
     )
     .unwrap();
+    crate::storage::queries::project::add_papers(&conn, pid, &[fk1, fk2]).unwrap();
 
     // A note pinned to arxiv:1 v1.
     let pid_v1 = paper::get(
@@ -573,10 +575,10 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
             description: "d".into(),
             color: Some(0x00ff00),
             tags: vec!["t".into()],
-            source_fks: vec![fk1],
         },
     )
     .unwrap();
+    crate::storage::queries::project::add_papers(&conn, pid, &[fk1]).unwrap();
     let pv1 = paper::get(
         &conn,
         &paper::PaperRef::Source {
@@ -676,10 +678,10 @@ fn build_and_commit_round_trip_author_orcids() {
             description: "d".into(),
             color: None,
             tags: vec![],
-            source_fks: vec![fk1],
         },
     )
     .unwrap();
+    crate::storage::queries::project::add_papers(&conn, pid, &[fk1]).unwrap();
 
     let (manifest, _) = build_manifest(&conn, pid, false, tmp.path()).unwrap();
     assert_eq!(manifest.papers.len(), 1);

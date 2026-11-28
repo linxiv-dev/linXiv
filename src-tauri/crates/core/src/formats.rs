@@ -13,7 +13,7 @@ use crate::models::{
     date_of, date_unknown, doi_source_id, local_source_id, parse_partial_date,
     strip_provider_prefix, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
 };
-use crate::recognize::{recognize, RecognizedInput};
+use crate::recognize;
 use crate::sources::{self, FoundId};
 
 /// `repr()`-style quoting for `!r` error-message parity: single quotes,
@@ -222,10 +222,7 @@ fn identity(entry: &biblatex::Entry, key: &str, doi: Option<&str>) -> (String, i
     let named: Vec<FoundId> = eprint
         .into_iter()
         .chain(field(entry, "url"))
-        .filter_map(|s| match recognize(&s) {
-            RecognizedInput::SourceId(id) => Some(id),
-            _ => None,
-        })
+        .filter_map(|s| recognize::source_id(&s))
         .collect();
     // The eprint or url still has the version, which the key lost.
     let own = sources::of_id(key).and_then(|s| match named.iter().find(|n| n.source == s) {
@@ -314,7 +311,6 @@ mod tests {
             has_pdf: false,
             pdf_path: None,
             source: None,
-            full_text: None,
             downloaded_source: false,
             source_fk: 1,
         }

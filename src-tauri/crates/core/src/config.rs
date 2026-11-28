@@ -3,6 +3,7 @@
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use directories::BaseDirs;
 use serde::de::DeserializeOwned;
@@ -73,53 +74,46 @@ pub(crate) fn mailto_setting(key: &str) -> String {
 
 /// User settings: bundled defaults overlaid by the user's overrides (shallow merge).
 /// Only the overrides are persisted, never the defaults.
+#[derive(Default)]
 pub struct UserSettings {
-    defaults: &'static Map<String, Value>,
     overrides: Map<String, Value>,
 }
 
 /// The bundled defaults, parsed once per process (settings reads are hot: feed polls,
 /// uploads, the full-text worker). Expect is safe: the JSON is compiled in.
-fn bundled_defaults() -> &'static Map<String, Value> {
-    static DEFAULTS: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
-    DEFAULTS.get_or_init(|| {
-        parse_obj(BUNDLED_DEFAULTS).expect("bundled default_settings.json is a JSON object")
-    })
-}
+static DEFAULTS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
+    serde_json::from_str(BUNDLED_DEFAULTS).expect("bundled default_settings.json is a JSON object")
+});
 
 impl UserSettings {
     /// Load overrides from `data_dir()/user_settings.json` over the bundled defaults.
     /// A missing user file yields no overrides (pure defaults).
     pub fn load() -> Result<Self> {
-        let defaults = bundled_defaults();
         let path = data_dir().join(USER_SETTINGS_FILE);
         let overrides = match std::fs::read_to_string(&path) {
-            Ok(s) => parse_obj(&s)?,
+            Ok(s) => serde_json::from_str(&s)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self {
-            defaults,
-            overrides,
-        })
+        Ok(Self { overrides })
     }
 
-    /// Override value if set, else the bundled default. `None` if the key exists nowhere.
-    pub fn get(&self, key: &str) -> Option<&Value> {
-        self.overrides.get(key).or_else(|| self.defaults.get(key))
-    }
-
-    /// `get`, as a `T`; `None` when it is of another type.
+    /// The override as a `T`, else the bundled default as one; `None` if neither is.
     pub fn read<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        T::deserialize(self.get(key)?).ok()
+        self.read_if(key, |_| true)
+    }
+
+    /// `read` of the first that passes `ok`.
+    fn read_if<T: DeserializeOwned>(&self, key: &str, ok: impl Fn(&T) -> bool) -> Option<T> {
+        let values = [self.overrides.get(key), DEFAULTS.get(key)];
+        let typed = values.into_iter().flatten();
+        typed.filter_map(|v| T::deserialize(v).ok()).find(ok)
     }
 
     /// The effective settings: defaults with overrides layered on top.
     pub fn all(&self) -> Map<String, Value> {
-        let mut merged = (*self.defaults).clone();
-        for (k, v) in &self.overrides {
-            merged.insert(k.clone(), v.clone());
-        }
+        let mut merged = DEFAULTS.clone();
+        merged.extend(self.overrides.clone());
         merged
     }
 
@@ -164,29 +158,25 @@ impl UserSettings {
     }
 
     /// `pdf_save_limit_mb` as bytes — the TOTAL cap across all managed PDFs, checked by
-    /// every new-PDF write path. Non-positive or non-integer falls back to 1024 MiB, so
+    /// every new-PDF write path. Non-positive or non-integer falls back to the default, so
     /// a hand-edited settings file can't disable the cap.
     pub fn pdf_save_limit_bytes(&self) -> u64 {
-        let mb = self
-            .read("pdf_save_limit_mb")
-            .filter(|&v: &i64| v > 0)
-            .unwrap_or(1024) as u64;
-        mb.saturating_mul(1024 * 1024)
+        let mb = self.read_if("pdf_save_limit_mb", |&v: &i64| v > 0);
+        (mb.unwrap_or_default() as u64).saturating_mul(1024 * 1024)
     }
 
     /// Days `RSS_CACHE_ENTRY` rows are kept; also floors `rss::prune_dismissed`'s VER and
-    /// DOI cutoffs, so a dismissal outlives the entry it hides. Defaults to 30.
+    /// DOI cutoffs, so a dismissal outlives the entry it hides.
     pub fn rss_cache_retention_days(&self) -> i64 {
-        self.read("rss_cache_retention_days")
-            .filter(|&v| v > 0)
-            .unwrap_or(30)
+        self.read_if("rss_cache_retention_days", |&v| v > 0)
+            .unwrap_or_default()
     }
 
     /// Whether `resolve_from_extracted` may make its one lookup to confirm a text-scanned
-    /// arXiv id/DOI as dedupe identity. Does not gate enrichment. Defaults true.
+    /// arXiv id/DOI as dedupe identity. Does not gate enrichment.
     pub fn pdf_import_verify_identity_enabled(&self) -> bool {
         self.read("pdf_import_verify_identity_enabled")
-            .unwrap_or(true)
+            .unwrap_or_default()
     }
 }
 
@@ -252,10 +242,6 @@ pub fn redact_secrets(
     settings
 }
 
-fn parse_obj(s: &str) -> Result<Map<String, Value>> {
-    Ok(serde_json::from_str(s)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,11 +273,12 @@ mod tests {
 
         // Defaults present; no user file yet.
         let s = UserSettings::load().unwrap();
-        assert_eq!(s.get("pdf_save_limit_mb").unwrap().as_i64().unwrap(), 1024);
-        assert!(s.get("tex_rendering_enabled").unwrap().as_bool().unwrap());
+        assert_eq!(s.read("pdf_save_limit_mb"), Some(1024));
+        assert!(UserSettings::default().pdf_save_limit_bytes() > 0);
+        assert_eq!(s.read("tex_rendering_enabled"), Some(true));
         assert_eq!(s.rss_cache_retention_days(), 30);
         assert!(s.pdf_import_verify_identity_enabled());
-        assert!(s.get("nope").is_none());
+        assert!(s.read::<Value>("nope").is_none());
 
         // Override + save persists ONLY the override, then reloads merged.
         let mut s = s;
@@ -319,7 +306,7 @@ mod tests {
             .pdf_import_verify_identity_enabled());
 
         let s = UserSettings::load().unwrap();
-        assert_eq!(s.get("pdf_save_limit_mb").unwrap().as_i64().unwrap(), 42);
+        assert_eq!(s.read("pdf_save_limit_mb"), Some(42));
         // Untouched default still resolves through the merge.
         assert!(s.all()["tex_rendering_enabled"].as_bool().unwrap());
 
@@ -356,8 +343,8 @@ mod tests {
             Err(CoreError::BadRequest(_))
         ));
         assert_eq!(
-            UserSettings::load().unwrap().get("ANTHROPIC_API_KEY"),
-            Some(&Value::from("sk-ant"))
+            UserSettings::load().unwrap().read("ANTHROPIC_API_KEY"),
+            Some(Value::from("sk-ant"))
         );
 
         let _ = std::fs::remove_dir_all(&scratch);

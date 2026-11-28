@@ -7,12 +7,12 @@ use chrono::Utc;
 use rusqlite::Connection;
 
 use super::dto::{
-    AnnotationEntries, ArchivePdfName, Manifest, NoteEntries, PaperEntry, ProjectEntry, Summary,
-    FORMAT_VERSION,
+    AnnotationEntries, ArchivePdfName, Manifest, NoteEntries, PaperEntries, PaperEntry,
+    ProjectEntry, Summary, FORMAT_VERSION,
 };
 use crate::error::{CoreError, Result};
-use crate::models::{color_to_hex, PaperDetails};
-use crate::service::{author, paper, project};
+use crate::models::color_to_hex;
+use crate::service::{author, project};
 use crate::storage::query::DbStatement;
 
 /// Build the in-memory manifest for a project plus the list of
@@ -27,15 +27,15 @@ pub fn build_manifest(
 ) -> Result<(Manifest, Vec<(String, PathBuf)>)> {
     let details = project::get_required(conn, project_fk)?;
 
-    let papers = paper::get_by_source_fks(conn, &details.source_fks)?;
+    let source_fks = &details.source_fks[..];
+    let mut papers = PaperEntries { source_fks }.rows(conn)?;
 
     // Batched author lookup — one query for all papers instead of one each.
     let paper_ids: Vec<i64> = papers.iter().map(|p| p.paper_id).collect();
     let mut orcids = author::paper_author_orcids(conn, &paper_ids)?;
-    let paper_entries: Vec<PaperEntry> = papers
-        .iter()
-        .map(|p| PaperEntry::from_details(p, orcids.remove(&p.paper_id).unwrap_or_default()))
-        .collect();
+    for p in &mut papers {
+        p.author_orcids = orcids.remove(&p.paper_id).unwrap_or_default();
+    }
     let project_fk = Some(project_fk);
     let note_entries = NoteEntries { project_fk }.rows(conn)?;
     let annotation_entries = AnnotationEntries { project_fk }.rows(conn)?;
@@ -51,7 +51,7 @@ pub fn build_manifest(
         format_version: FORMAT_VERSION,
         exported_at: Some(Utc::now().to_rfc3339()),
         summary: Summary {
-            paper_count: paper_entries.len(),
+            paper_count: papers.len(),
             note_count: note_entries.len(),
             annotation_count: annotation_entries.len(),
             has_pdfs: !pdf_files.is_empty(),
@@ -63,7 +63,7 @@ pub fn build_manifest(
             tags: details.project_tags,
             share_id: details.share_id,
         },
-        papers: paper_entries,
+        papers,
         notes: note_entries,
         annotations: annotation_entries,
     };
@@ -71,7 +71,7 @@ pub fn build_manifest(
 }
 
 /// archive_name -> local path; only files that actually exist on disk.
-fn collect_pdf_files(papers: &[PaperDetails], pdf_dir: &Path) -> Vec<(String, PathBuf)> {
+fn collect_pdf_files(papers: &[PaperEntry], pdf_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut pdf_files: Vec<(String, PathBuf)> = Vec::new();
     for p in papers {
         let Some(stored) = &p.pdf_path else { continue };

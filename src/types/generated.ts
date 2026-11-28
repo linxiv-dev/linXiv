@@ -950,7 +950,7 @@ export type MemberRole = "admin" | "co-admin" | "editor" | "viewer";
 export type MemberRow = {
   member_id: string,
   name: string | null,
-  role: "admin" | "co-admin" | "editor" | "viewer",
+  role: MemberRole,
   invited_at: string,
   revoked: boolean,
   verified: boolean,
@@ -971,7 +971,7 @@ export type MembersListing = {
   /**
    * This device's admin-tier standing; member routes require admin-tier.
    */
-  self_role?: "admin" | "co-admin",
+  self_role?: MemberRole,
 };
 
 export type MergeCandidates = {
@@ -2048,7 +2048,7 @@ export type RevokedReceipt = {
 
 export type RoleChanged = {
   member_id: string,
-  role: string,
+  role: MemberRole,
 };
 
 export type SavedPdf = {
@@ -2428,7 +2428,7 @@ export type SummaryRow = {
   e2ee?: boolean,
   member_count?: number,
   pending?: boolean,
-  role?: "admin" | "co-admin" | "editor" | "viewer",
+  role?: MemberRole,
 };
 
 export type SyncDirection = "two_way" | "shared_to_local" | "local_to_shared";

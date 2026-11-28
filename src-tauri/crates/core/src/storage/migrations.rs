@@ -17,49 +17,120 @@ use crate::storage::queries::tag::{DeletedTag, UntaggedPapers, UntaggedProjects}
 use crate::storage::query::DbStatement;
 use crate::storage::schema::Definition;
 
+/// A file of `sql/migrations`.
+macro_rules! sql {
+    ($file:literal) => {
+        include_str!(concat!("../../sql/migrations/", $file, ".sql"))
+    };
+}
+
+/// The DDL of a table added after the initial schema: created here (not TABLE_DDL) to reach
+/// existing DBs. `CREATE TABLE IF NOT EXISTS` keeps it idempotent.
+macro_rules! table {
+    ($name:literal) => {
+        include_str!(concat!("../../schema/tables/", $name, ".sql"))
+    };
+}
+
 /// Run all idempotent post-schema migrations in order. Call between
 /// `apply_tables` and `apply_views` (views select columns these add); see
 /// `super::init_db`, which runs `dedup_project_to_paper` before apply_tables.
 pub fn run_migrations(conn: &Connection) -> Result<()> {
-    paper_roots_soft_delete(conn)?;
-    paper_meta_provider(conn)?;
-    search_state_sort_json(conn)?;
+    add_column(conn, "PAPER_ROOTS", "STATUS", sql!("01_paper_roots_status"))?;
+    add_column(
+        conn,
+        "PAPER_ROOTS",
+        "DELETED_AT",
+        sql!("01_paper_roots_deleted_at"),
+    )?;
+    add_column(
+        conn,
+        "PAPER_META",
+        "PROVIDER",
+        sql!("02_paper_meta_provider"),
+    )?;
+    add_column(
+        conn,
+        "SEARCH_STATE",
+        "SORT_JSON",
+        sql!("03_search_state_sort_json"),
+    )?;
     tag_label_unique_index(conn)?;
     project_to_tag_unique_index(conn)?;
-    project_to_paper_unique_index(conn)?;
-    author_full_name_index(conn)?;
-    annotation_table(conn)?;
-    version_check_table(conn)?;
+    // The unique index whose duplicates `dedup_project_to_paper` (run BEFORE apply_tables)
+    // already cleared. Kept out of PROJECT_TO_PAPER.sql, which runs pre-dedup; MUST precede
+    // `paper_to_reading_cascade_fk`'s parent-key INSERT.
+    conn.execute_batch(sql!("06_project_to_paper_unique_index"))?;
+    conn.execute_batch(sql!("07_author_full_name_index"))?;
+    conn.execute_batch(table!("ANNOTATION"))?;
+    conn.execute_batch(table!("VERSION_CHECK"))?;
     UnindexedNotes.execute(conn)?;
-    project_reading_list_flag(conn)?;
+    add_column(
+        conn,
+        "PROJECT",
+        "IS_READING_LIST",
+        sql!("11_project_reading_list_flag"),
+    )?;
     paper_to_reading_cascade_fk(conn)?;
-    project_share_id(conn)?;
-    note_uuid(conn)?;
-    annotation_uuid(conn)?;
-    rss_feed_tables(conn)?;
-    rss_cache_entry_table(conn)?;
-    paper_sort_indexes(conn)?;
-    link_table_indexes(conn)?;
-    paper_source_fk_index(conn)?;
+    add_column(
+        conn,
+        "PROJECT",
+        "SHARE_ID",
+        sql!("13_project_share_id_column"),
+    )?;
+    conn.execute_batch(sql!("13_project_share_id_unique_index"))?;
+    add_column(conn, "NOTE", "NOTE_UUID", sql!("14_note_uuid_column"))?;
+    backfill_uuid_column(conn, "NOTE", "NOTE_UUID")?;
+    conn.execute_batch(sql!("14_note_uuid_unique_index"))?;
+    add_column(
+        conn,
+        "ANNOTATION",
+        "ANNOTATION_UUID",
+        sql!("15_annotation_uuid_column"),
+    )?;
+    backfill_uuid_column(conn, "ANNOTATION", "ANNOTATION_UUID")?;
+    conn.execute_batch(sql!("15_annotation_uuid_unique_index"))?;
+    // RSS_PAPER's FK needs RSS_PAPER_ROOTS to already exist.
+    conn.execute_batch(table!("RSS_PAPER_ROOTS"))?;
+    conn.execute_batch(table!("RSS_PAPER"))?;
+    conn.execute_batch(table!("RSS_FILTER_RULE"))?;
+    conn.execute_batch(table!("RSS_CACHE_ENTRY"))?;
+    // The `PaperSort` orderings. Live here (not TABLE_DDL, which runs before the
+    // column-adding migrations); guarded on PUBLISHED existing: skipping
+    // speed-only indexes on a stripped legacy DB is the harmless branch.
+    if has_column(conn, "PAPER_META", "PUBLISHED")? {
+        conn.execute_batch(sql!("18_paper_sort_indexes"))?;
+    }
+    conn.execute_batch(sql!("19_link_table_indexes"))?;
+    // Also retires 18's old single-column index, whose name this once collided with.
+    conn.execute_batch(sql!("20_paper_source_fk_index"))?;
     paper_to_author_unique(conn)?;
-    integrity_quarantine_table(conn)?;
-    paper_repairs_table(conn)?;
+    conn.execute_batch(table!("INTEGRITY_QUARANTINE"))?;
+    conn.execute_batch(table!("PAPER_REPAIRS"))?;
     schema_migration_events_table(conn)?;
     papers_fts_per_version(conn)?;
-    note_lineage_fk(conn)?;
-    Ok(())
+    note_lineage_fk(conn)
+}
+
+/// One row per version transition `init_db` runs: from/target version, status,
+/// path of the pre-migration copy. Also called FIRST in `init_db` (before any
+/// other DDL) so a failing legacy upgrade still gets its row.
+pub fn schema_migration_events_table(conn: &Connection) -> Result<()> {
+    Ok(conn.execute_batch(table!("SCHEMA_MIGRATION_EVENTS"))?)
 }
 
 // ── guards ────────────────────────────────────────────────────────────────
 
-/// Column-present check via `PRAGMA table_info` (col 1 = name). Table names are
-/// hardcoded constants below — PRAGMA cannot bind them, so format! is safe here.
 fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let names: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(names.iter().any(|n| n.eq_ignore_ascii_case(col)))
+    Ok(conn.column_exists(None, table, col)?)
+}
+
+/// Run `sql`, which adds `table.col`, unless the column is there.
+fn add_column(conn: &Connection, table: &str, col: &str, sql: &str) -> Result<()> {
+    if !has_column(conn, table, col)? {
+        conn.execute_batch(sql)?;
+    }
+    Ok(())
 }
 
 fn index_exists(conn: &Connection, name: &str) -> Result<bool> {
@@ -70,67 +141,18 @@ fn index_exists(conn: &Connection, name: &str) -> Result<bool> {
     Ok(index.row(conn)?.is_some())
 }
 
-/// Whether PAPER_TO_READING already has a FK referencing PROJECT_TO_PAPER
-/// (column 2 of `PRAGMA foreign_key_list` is the referenced table name).
+/// Whether `table.col` is in a foreign key to `to`.
+fn has_foreign_key(conn: &Connection, table: &str, col: &str, to: &str) -> Result<bool> {
+    let mut keys = conn.prepare(
+        "SELECT 1 FROM pragma_foreign_key_list(?1) \
+         WHERE \"from\" = ?2 COLLATE NOCASE AND \"table\" = ?3 COLLATE NOCASE",
+    )?;
+    Ok(keys.exists([table, col, to])?)
+}
+
+/// Whether PAPER_TO_READING already has a FK referencing PROJECT_TO_PAPER.
 fn paper_to_reading_has_cascade_fk(conn: &Connection) -> Result<bool> {
-    Ok(conn
-        .prepare("PRAGMA foreign_key_list(PAPER_TO_READING)")?
-        .query_map([], |r| r.get::<_, String>(2))?
-        .collect::<rusqlite::Result<Vec<String>>>()?
-        .iter()
-        .any(|t| t.eq_ignore_ascii_case("PROJECT_TO_PAPER")))
-}
-
-/// Whether NOTE already carries the composite same-lineage FK: only that FK
-/// contributes a foreign_key_list row referencing PAPER from SOURCE_FK
-/// (cols 2/3 = referenced table, from-column).
-fn note_has_lineage_fk(conn: &Connection) -> Result<bool> {
-    Ok(conn
-        .prepare("PRAGMA foreign_key_list(NOTE)")?
-        .query_map([], |r| r.try_into())?
-        .collect::<rusqlite::Result<Vec<(i64, i64, String, String)>>>()?
-        .iter()
-        .any(|(_, _, table, from)| {
-            table.eq_ignore_ascii_case("PAPER") && from.eq_ignore_ascii_case("SOURCE_FK")
-        }))
-}
-
-// ── 1. PAPER_ROOTS soft-delete columns ──────────────────────────────────────
-
-fn paper_roots_soft_delete(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "PAPER_ROOTS", "STATUS")? {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/01_paper_roots_status.sql"
-        ))?;
-    }
-    if !has_column(conn, "PAPER_ROOTS", "DELETED_AT")? {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/01_paper_roots_deleted_at.sql"
-        ))?;
-    }
-    Ok(())
-}
-
-// ── 2. PAPER_META.PROVIDER ───────────────────────────────────────────────────
-
-fn paper_meta_provider(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "PAPER_META", "PROVIDER")? {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/02_paper_meta_provider.sql"
-        ))?;
-    }
-    Ok(())
-}
-
-// ── 3. SEARCH_STATE.SORT_JSON ────────────────────────────────────────────────
-
-fn search_state_sort_json(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "SEARCH_STATE", "SORT_JSON")? {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/03_search_state_sort_json.sql"
-        ))?;
-    }
-    Ok(())
+    has_foreign_key(conn, "PAPER_TO_READING", "PROJECT_FK", "PROJECT_TO_PAPER")
 }
 
 // ── 4. TAG case-insensitive unique label ─────────────────────────────────────
@@ -212,7 +234,7 @@ fn tag_label_unique_index(conn: &Connection) -> Result<()> {
         let canonical = canonical[&t.to_lowercase()];
         if canonical != tag_fk {
             if !remapped {
-                integrity_quarantine_table(conn)?;
+                conn.execute_batch(table!("INTEGRITY_QUARANTINE"))?;
             }
             remapped = true;
             QuarantinedTag { tag_fk, canonical }.execute(conn)?;
@@ -228,9 +250,7 @@ fn tag_label_unique_index(conn: &Connection) -> Result<()> {
     if remapped {
         DoublePaperTags.execute(conn)?;
     }
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/04_tag_label_unique_index.sql"
-    ))?;
+    conn.execute_batch(sql!("04_tag_label_unique_index"))?;
     Ok(())
 }
 
@@ -249,23 +269,11 @@ fn project_to_tag_unique_index(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     DoubleProjectTags.execute(conn)?;
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/05_project_to_tag_unique_index.sql"
-    ))?;
+    conn.execute_batch(sql!("05_project_to_tag_unique_index"))?;
     Ok(())
 }
 
 // ── 6. PROJECT_TO_PAPER unique (PROJECT_FK, SOURCE_FK) ───────────────────────
-
-/// Creates the unique index whose duplicates `dedup_project_to_paper` (run
-/// BEFORE apply_tables) already cleared. Kept out of PROJECT_TO_PAPER.sql, which
-/// runs pre-dedup; MUST precede `paper_to_reading_cascade_fk`'s parent-key INSERT.
-fn project_to_paper_unique_index(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/06_project_to_paper_unique_index.sql"
-    ))?;
-    Ok(())
-}
 
 #[derive(Delete)]
 #[table("PROJECT_TO_PAPER")]
@@ -292,35 +300,6 @@ pub fn dedup_project_to_paper(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-// ── 7. AUTHOR_FULL_NAME case-insensitive index (non-unique) ──────────────────
-
-fn author_full_name_index(conn: &Connection) -> Result<()> {
-    // CREATE INDEX IF NOT EXISTS is itself idempotent — no separate guard needed.
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/07_author_full_name_index.sql"
-    ))?;
-    Ok(())
-}
-
-// ── 8. ANNOTATION table (PDF highlights) ─────────────────────────────────────
-
-/// Added after the initial schema, so created here (not TABLE_DDL) to reach
-/// existing DBs; `CREATE TABLE IF NOT EXISTS` keeps it idempotent. Its FK
-/// referents come from apply_tables, which runs first.
-fn annotation_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../schema/tables/ANNOTATION.sql"))?;
-    Ok(())
-}
-
-// ── 9. VERSION_CHECK table (arXiv new-version monitoring) ──────────────────────
-
-/// Per-root poll bookkeeping for the version monitor: LAST_CHECKED_AT drives the
-/// stalest-first rotation, NEW_VERSION holds an un-acknowledged discovery.
-fn version_check_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../schema/tables/VERSION_CHECK.sql"))?;
-    Ok(())
-}
-
 // ── 10. Backfill notes_fts for notes that predate the FTS table ────────────────
 
 /// The notes_fts triggers only index NOTE rows written after the table existed;
@@ -332,19 +311,6 @@ fn version_check_table(conn: &Connection) -> Result<()> {
 #[set("note", "CAST(NOTE AS TEXT)")]
 #[filter("NOTE_SK NOT IN (SELECT rowid FROM notes_fts)")]
 struct UnindexedNotes;
-
-// ── 11. PROJECT.IS_READING_LIST flag ─────────────────────────────────────────
-
-/// Marks a project as a reading list (0 = normal project, 1 = reading list).
-/// Per-paper reading status for such projects lives sparsely in PAPER_TO_READING.
-fn project_reading_list_flag(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "PROJECT", "IS_READING_LIST")? {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/11_project_reading_list_flag.sql"
-        ))?;
-    }
-    Ok(())
-}
 
 // ── 12. PAPER_TO_READING → PROJECT_TO_PAPER composite cascade FK ────────────
 
@@ -381,48 +347,25 @@ struct KeptStatuses;
 /// Rebuilds PAPER_TO_READING with a composite `ON DELETE CASCADE` FK to
 /// PROJECT_TO_PAPER so reading status drops with project membership (SQLite has
 /// no ADD CONSTRAINT; fresh installs get it from TABLE_DDL, guard no-ops). MUST
-/// follow `project_to_paper_unique_index`; the JOIN drops pre-existing orphans.
+/// follow 06; the JOIN drops pre-existing orphans.
 fn paper_to_reading_cascade_fk(conn: &Connection) -> Result<()> {
     if paper_to_reading_has_cascade_fk(conn)? {
         return Ok(());
     }
     // The rebuild quarantines its orphan drops; the table must already exist.
-    integrity_quarantine_table(conn)?;
+    conn.execute_batch(table!("INTEGRITY_QUARANTINE"))?;
     let tx = conn.unchecked_transaction()?;
     QuarantinedStatuses.execute(&tx)?;
-    tx.execute_batch(include_str!(
-        "../../sql/migrations/12_paper_to_reading_new.sql"
-    ))?;
+    tx.execute_batch(sql!("12_paper_to_reading_new"))?;
     KeptStatuses.execute(&tx)?;
-    tx.execute_batch(include_str!(
-        "../../sql/migrations/12_paper_to_reading_cascade_fk.sql"
-    ))?;
+    tx.execute_batch(sql!("12_paper_to_reading_cascade_fk"))?;
     Ok(tx.commit()?)
 }
 
-// ── 13. PROJECT.SHARE_ID (persisted share identity, uuid v4) ─────────────────
+// ── 14, 15. NOTE_UUID and ANNOTATION_UUID (stable identities) ───────────────
 
-/// Set lazily by `ensure_share_id`/`adopt_share_id`, never at creation.
-fn project_share_id(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "PROJECT", "SHARE_ID")? {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/13_project_share_id_column.sql"
-        ))?;
-    }
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/13_project_share_id_unique_index.sql"
-    ))?;
-    Ok(())
-}
-
-/// Backfill every NULL `col` with a fresh uuid v4, then run `unique_index`.
-/// Runs on every startup.
-fn backfill_uuid_column(
-    conn: &Connection,
-    table: &str,
-    col: &str,
-    unique_index: &str,
-) -> Result<()> {
+/// Backfill every NULL `col` with a fresh uuid v4. Runs on every startup.
+fn backfill_uuid_column(conn: &Connection, table: &str, col: &str) -> Result<()> {
     let ids: Vec<i64> = conn
         .prepare(&format!("SELECT rowid FROM {table} WHERE {col} IS NULL"))?
         .query_map([], |r| r.get(0))?
@@ -432,97 +375,7 @@ fn backfill_uuid_column(
     for id in ids {
         stmt.execute(rusqlite::params![uuid::Uuid::new_v4().to_string(), id])?;
     }
-    tx.commit()?;
-    conn.execute_batch(unique_index)?;
-    Ok(())
-}
-
-// ── 14. NOTE.NOTE_UUID (stable note identity) ────────────────────────────────
-
-fn note_uuid(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "NOTE", "NOTE_UUID")? {
-        conn.execute_batch(include_str!("../../sql/migrations/14_note_uuid_column.sql"))?;
-    }
-    backfill_uuid_column(
-        conn,
-        "NOTE",
-        "NOTE_UUID",
-        include_str!("../../sql/migrations/14_note_uuid_unique_index.sql"),
-    )
-}
-
-// ── 15. ANNOTATION.ANNOTATION_UUID (stable annotation identity) ──────────────
-
-/// ANNOTATION itself is created by `annotation_table` (runs earlier);
-/// the guard adds the column to DBs created before it existed.
-fn annotation_uuid(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "ANNOTATION", "ANNOTATION_UUID")? {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/15_annotation_uuid_column.sql"
-        ))?;
-    }
-    backfill_uuid_column(
-        conn,
-        "ANNOTATION",
-        "ANNOTATION_UUID",
-        include_str!("../../sql/migrations/15_annotation_uuid_unique_index.sql"),
-    )
-}
-
-// ── 16. RSS feed tables (persisted home-feed items, dismiss state, filter rules) ──
-
-/// Added after the initial schema, so created here like ANNOTATION. Order matters:
-/// RSS_PAPER's FK needs RSS_PAPER_ROOTS to already exist.
-fn rss_feed_tables(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../schema/tables/RSS_PAPER_ROOTS.sql"))?;
-    conn.execute_batch(include_str!("../../schema/tables/RSS_PAPER.sql"))?;
-    conn.execute_batch(include_str!("../../schema/tables/RSS_FILTER_RULE.sql"))?;
-    Ok(())
-}
-
-// ── 17. RSS_CACHE_ENTRY table (persisted per-URL feed entries, replaces the
-//        old in-memory last-response cache) ─────────────────────────────────
-
-/// Added after the initial schema, same pattern as `rss_feed_tables` above.
-fn rss_cache_entry_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../schema/tables/RSS_CACHE_ENTRY.sql"))?;
-    Ok(())
-}
-
-// ── 18. Library sort indexes (PAPER.TITLE/SOURCE_FK, PAPER_META.PUBLISHED) ──
-
-/// The `PaperSort` orderings. Live here (not TABLE_DDL, which runs before the
-/// column-adding migrations); guarded on PUBLISHED existing — skipping
-/// speed-only indexes on a stripped legacy DB is the harmless branch.
-fn paper_sort_indexes(conn: &Connection) -> Result<()> {
-    if has_column(conn, "PAPER_META", "PUBLISHED")? {
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/18_paper_sort_indexes.sql"
-        ))?;
-    }
-    Ok(())
-}
-
-// ── 19. Link-table lookup indexes (PAPER_TO_AUTHOR, PAPER_TO_TAG, NOTE, …) ──
-
-/// Purely-for-speed indexes on the link tables' lookup columns (see the SQL file);
-/// original-schema columns, so CREATE INDEX IF NOT EXISTS is the only guard needed.
-fn link_table_indexes(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/19_link_table_indexes.sql"
-    ))?;
-    Ok(())
-}
-
-// ── 20. PAPER(SOURCE_FK, VERSION) lookup index ──────────────────────────────
-
-/// PAPER (SOURCE_FK, VERSION) speed index; also retires 18's old
-/// single-column index, whose name this once collided with.
-fn paper_source_fk_index(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!(
-        "../../sql/migrations/20_paper_source_fk_index.sql"
-    ))?;
-    Ok(())
+    Ok(tx.commit()?)
 }
 
 // ── 21. PAPER_TO_AUTHOR (PAPER_ID, AUTHOR_FK) unique index ──────────────────
@@ -539,39 +392,8 @@ struct DoubleAuthors;
 fn paper_to_author_unique(conn: &Connection) -> Result<()> {
     if !index_exists(conn, "idx_paper_to_author_unique")? {
         DoubleAuthors.execute(conn)?;
-        conn.execute_batch(include_str!(
-            "../../sql/migrations/21_paper_to_author_unique.sql"
-        ))?;
+        conn.execute_batch(sql!("21_paper_to_author_unique"))?;
     }
-    Ok(())
-}
-
-// ── 22. INTEGRITY_QUARANTINE table (rows destructive migrations drop) ───────
-
-/// Also the shared create-if-missing guard `tag_label_unique_index` and
-/// `paper_to_reading_cascade_fk` call before quarantining: on a legacy upgrade
-/// they run before this reaches the end of `run_migrations`.
-fn integrity_quarantine_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../schema/tables/INTEGRITY_QUARANTINE.sql"))?;
-    Ok(())
-}
-
-// ── 23. PAPER_REPAIRS table (repair/merge identity trail) ───────────────────
-
-fn paper_repairs_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!("../../schema/tables/PAPER_REPAIRS.sql"))?;
-    Ok(())
-}
-
-// ── 24. SCHEMA_MIGRATION_EVENTS table (migration audit log) ─────────────────
-
-/// One row per version transition `init_db` runs: from/target version, status,
-/// path of the pre-migration copy. Also called FIRST in `init_db` (before any
-/// other DDL) so a failing legacy upgrade still gets its row.
-pub fn schema_migration_events_table(conn: &Connection) -> Result<()> {
-    conn.execute_batch(include_str!(
-        "../../schema/tables/SCHEMA_MIGRATION_EVENTS.sql"
-    ))?;
     Ok(())
 }
 
@@ -604,9 +426,7 @@ fn papers_fts_per_version(conn: &Connection) -> Result<()> {
     match table.scalar::<String>(conn)? {
         Some(sql) if !sql.contains("version") => {
             let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(include_str!(
-                "../../sql/migrations/25_papers_fts_per_version.sql"
-            ))?;
+            tx.execute_batch(sql!("25_papers_fts_per_version"))?;
             IndexedVersions.execute(&tx)?;
             Ok(tx.commit()?)
         }
@@ -633,21 +453,20 @@ struct KeptNotes;
 
 /// Rebuild NOTE with a deferred composite (SOURCE_FK, PAPER_ID_FK) FK to PAPER
 /// so a version pin from another lineage is DDL-refused (SQLite cannot ADD a
-/// FK; fresh installs get it from TABLE_DDL). MUST follow `note_uuid` — the
+/// FK; fresh installs get it from TABLE_DDL). MUST follow 14 — the
 /// copy carries NOTE_UUID. Re-runs notes_fts.sql after: the rebuild drops the
 /// NOTE triggers, and apply_tables already ran this open.
 fn note_lineage_fk(conn: &Connection) -> Result<()> {
-    if note_has_lineage_fk(conn)? {
+    // Only the composite FK references PAPER from SOURCE_FK.
+    if has_foreign_key(conn, "NOTE", "SOURCE_FK", "PAPER")? {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(include_str!("../../sql/migrations/26_note_new.sql"))?;
+    tx.execute_batch(sql!("26_note_new"))?;
     KeptNotes.execute(&tx)?;
-    tx.execute_batch(include_str!(
-        "../../sql/migrations/26_note_composite_lineage_fk.sql"
-    ))?;
+    tx.execute_batch(sql!("26_note_composite_lineage_fk"))?;
     tx.commit()?;
-    Ok(conn.execute_batch(include_str!("../../schema/tables/notes_fts.sql"))?)
+    Ok(conn.execute_batch(table!("notes_fts"))?)
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::StatusCode,
+    http::{header::CONTENT_DISPOSITION, HeaderValue, StatusCode},
     response::Response,
     routing::any,
     Router,
@@ -27,7 +27,6 @@ use base64::Engine;
 use clap::Args;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tracing_subscriber::EnvFilter;
 use ts_rs::TS;
 
 use linxiv_core::error::{CoreError, Result};
@@ -41,8 +40,7 @@ use linxiv_server::remote_query::{
 };
 use linxiv_server::route::share::ShareState;
 use linxiv_server::route::{reply, share};
-use linxiv_server::state::AppState;
-use linxiv_server::{full_text_worker, journal, p2p_config, share_sync};
+use linxiv_server::{full_text_worker, journal, open_host, p2p_config, share_sync};
 
 /// Static admin page. Secretless, so served without auth; its calls carry the token
 /// from sessionStorage.
@@ -51,20 +49,20 @@ const ADMIN_HTML: &str = include_str!("../headless_admin.html");
 #[derive(Clone)]
 struct Ctx {
     /// Its host has the [`ShareState`], the [`Node`] and the [`Mcp`].
-    state: AppState,
+    state: Host,
     /// Bearer token; `None` only on loopback. `GET /admin` is exempt.
     token: Option<Arc<str>>,
 }
 
 impl Ctx {
     fn new(
-        library: AppState,
+        library: Host,
         share: Arc<ShareState>,
         node: Arc<Node>,
         token: Option<Arc<str>>,
     ) -> Self {
         let state = library.with(share).with(node);
-        let mcp = linxiv_mcp::http::service(state.host(), share_sync::nudge_write);
+        let mcp = linxiv_mcp::http::service(state.clone(), share_sync::nudge_write);
         Self {
             state: state.with(Arc::new(Mcp(mcp))),
             token,
@@ -129,19 +127,14 @@ fn seed_relay_from_env() {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    linxiv_server::init_tracing();
     let data_dir = linxiv_core::config::init_data_dir().expect("init data dir");
     eprintln!("linxiv headless: data dir {}", data_dir.display());
     seed_relay_from_env();
     let node = Arc::new(Node::new(data_dir.join("relay_access_log.jsonl")));
     // For the loops and the API installed on the share node: without the share state, which
     // holds that API and so would hold itself.
-    let library = AppState::new().expect("init app state");
+    let library = open_host().expect("init app state");
     // Keychain access is sync (and absent in containers, where the
     // LINXIV_P2P_PASSPHRASE fallback applies) — keep it off the async runtime.
     let dek = tokio::task::spawn_blocking(p2p_config::p2p_dek)
@@ -171,14 +164,13 @@ async fn main() {
 
     let ctx = Ctx::new(library.clone(), share.clone(), node.clone(), token);
     if node_bound && share.mark_sync_started() {
-        tokio::spawn(share_sync::interval_sync(library.host(), share.clone()));
+        tokio::spawn(share_sync::interval_sync(library.clone(), share.clone()));
     }
-    let library = Arc::new(library);
     // Unconditional: history/undo must journal even with the p2p node unbound.
-    journal::spawn_journal_loop(library.clone());
+    tokio::spawn(journal::run(library.clone()));
     install_remote_query(library.clone(), &share, node).await;
     // Idles until `full_text_worker_enabled` is switched on, same as the app.
-    full_text_worker::spawn_headless(library.clone());
+    tokio::spawn(full_text_worker::run_supervised(library.clone()));
     spawn_feed_poll(library);
     // An always-on node on a laptop/desktop must not suspend out from under
     // its peers.
@@ -304,7 +296,7 @@ fn check_auth(ctx: &Ctx, req: &Request) -> Option<Response> {
 /// Remote Query Mode: serve `linxiv-api/1` on the share node's endpoint.
 /// Registered through `install_api` so a relay-reconnect rebind re-applies
 /// the handler; refused knocks log with `source: "api"`.
-async fn install_remote_query(state: Arc<AppState>, share: &ShareState, node: Arc<Node>) {
+async fn install_remote_query(state: Host, share: &ShareState, node: Arc<Node>) {
     let log = node.clone();
     let knock: linxiv_p2p::KnockLogFn = Arc::new(move |peer: &str| {
         log.relay.lock().unwrap().push(Some(peer), false, "api");
@@ -341,7 +333,7 @@ fn feed_poll_period(minutes: Option<i64>) -> Duration {
         .unwrap_or(FEED_POLL_DEFAULT)
 }
 
-fn spawn_feed_poll(state: Arc<AppState>) {
+fn spawn_feed_poll(state: Host) {
     tokio::spawn(async move {
         loop {
             let mut period = FEED_POLL_DEFAULT;
@@ -352,7 +344,7 @@ fn spawn_feed_poll(state: Arc<AppState>) {
                     let url = Some(url.trim().to_string()).filter(|u| !u.is_empty());
                     if let Some(url) = url {
                         let p = feed::FeedGet { url: url.clone() };
-                        if let Err(e) = feed::get(state.host(), p).await {
+                        if let Err(e) = feed::get(state.clone(), p).await {
                             eprintln!("feed poll {url}: {e}");
                         }
                     }
@@ -390,6 +382,13 @@ struct RelayLogEntry {
     endpoint_id: Option<String>,
     allowed: bool,
     source: String,
+}
+
+fn open_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path)
 }
 
 /// Recent relay decisions plus refused api knocks (`source`: "relay" vs
@@ -431,10 +430,7 @@ impl RelayLog {
             }
             entries.push_back(e);
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        let mut file = open_append(&path)
             .map_err(|e| eprintln!("warning: access log {} unwritable: {e}", path.display()))
             .ok();
         // A crash mid-write leaves a torn final line; terminate it so the
@@ -471,12 +467,7 @@ impl RelayLog {
             // A failed rename would regrow the same file forever; dropping
             // the handle keeps disk bounded and the warning one-time.
             self.file = std::fs::rename(&self.path, self.path.with_extension("jsonl.1"))
-                .and_then(|()| {
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&self.path)
-                })
+                .and_then(|()| open_append(&self.path))
                 .map_err(|e| {
                     eprintln!(
                         "warning: access log {} rotation failed; disk logging off: {e}",
@@ -512,7 +503,7 @@ struct RelayAccess {}
 // text/plain `true`/`false`, never JSON: the relay string-matches the body.
 async fn relay_access(host: Host, _: RelayAccess) -> Result<FileOut> {
     let (node, req) = (host.state::<Node>()?, host.state::<op::Request>()?);
-    let headers = http::header_map(&req.headers);
+    let headers = req.headers();
     let id = headers
         .get("x-iroh-nodeid")
         .or_else(|| headers.get("x-iroh-endpoint-id"))
@@ -544,20 +535,15 @@ struct McpCall {}
 // rmcp's own statuses and headers. The service is stateless and replies in JSON, so its body ends.
 async fn mcp(host: Host, _: McpCall) -> Result<FileOut> {
     let (service, req) = (host.state::<Mcp>()?, host.state::<op::Request>()?);
-    let call = Request::builder().method(&*req.method).uri(&*req.uri);
-    let mut call = call
-        .body(Body::from(req.body.clone()))
-        .map_err(|e| CoreError::Internal(e.to_string()))?;
-    *call.headers_mut() = http::header_map(&req.headers);
-    let (parts, body) = service.0.handle(call).await.into_parts();
-    let bytes = axum::body::to_bytes(Body::new(body), usize::MAX)
+    let (parts, body) = service
+        .0
+        .handle(op::Request::clone(&req).map(Body::from))
+        .await
+        .into_parts();
+    let bytes = axum::body::to_bytes(Body::new(body), MAX_BODY)
         .await
         .map_err(|e| CoreError::Internal(e.to_string()))?;
-    Ok(FileOut {
-        status: parts.status.as_u16(),
-        headers: http::op_headers(&parts.headers),
-        bytes: bytes.into(),
-    })
+    Ok(FileOut(Response::from_parts(parts, bytes.into())))
 }
 
 /// The whole Member List, after a change to it.
@@ -750,14 +736,8 @@ struct ActorList {}
 // this route noticeable.
 async fn actors(host: Host, _: ActorList) -> Result<ActorsList> {
     let share = host.state::<ShareState>()?;
-    let share_dir = share.share_dir();
-    let dirs = [
-        journal::journal_dir(),
-        share_dir.to_path_buf(),
-        linxiv_share::received_dir(share_dir),
-        linxiv_share::e2ee_dir(share_dir),
-        linxiv_share::e2ee_received_dir(share_dir),
-    ];
+    let mut dirs = vec![journal::journal_dir()];
+    dirs.extend(linxiv_share::doc_dirs(share.share_dir()));
     Ok(ActorsList {
         actors: scan_actors(&dirs),
     })
@@ -766,28 +746,26 @@ async fn actors(host: Host, _: ActorList) -> Result<ActorsList> {
 /// Per-actor change count and newest change time across every doc in `dirs`,
 /// newest first. Unreadable docs are skipped, not fatal to the whole table.
 fn scan_actors(dirs: &[std::path::PathBuf]) -> Vec<ActorRow> {
-    let mut acc: std::collections::HashMap<String, (u64, i64)> = std::collections::HashMap::new();
+    let mut acc = std::collections::HashMap::<String, ActorRow>::new();
     for dir in dirs {
-        for id in share_sync::doc_ids(dir) {
+        for id in linxiv_share::doc_ids(dir) {
             let Ok(history) = linxiv_share::doc_history(dir, &id) else {
                 continue;
             };
             for c in history {
-                let e = acc.entry(c.actor).or_insert((0, i64::MIN));
-                e.0 += 1;
-                e.1 = e.1.max(c.time);
+                let row = acc.entry(c.actor.clone()).or_insert(ActorRow {
+                    actor: c.actor,
+                    changes: 0,
+                    last_time: i64::MIN,
+                });
+                row.changes += 1;
+                row.last_time = row.last_time.max(c.time);
             }
         }
     }
-    let mut rows: Vec<_> = acc.into_iter().collect();
-    rows.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(&b.0)));
-    rows.into_iter()
-        .map(|(actor, (changes, last_time))| ActorRow {
-            actor,
-            changes,
-            last_time,
-        })
-        .collect()
+    let mut rows: Vec<_> = acc.into_values().collect();
+    rows.sort_by(|a, b| (b.last_time, &a.actor).cmp(&(a.last_time, &b.actor)));
+    rows
 }
 
 #[derive(Serialize, JsonSchema, TS)]
@@ -878,8 +856,8 @@ async fn db_backup(host: Host, _: DbBackup) -> Result<FileOut> {
     .map_err(|e| CoreError::Internal(format!("backup task: {e}")))??;
     let saved = format!("attachment; filename=\"{}\"", backup_filename());
     let mut file = FileOut::new("application/octet-stream", bytes);
-    file.headers
-        .push(("content-disposition".into(), saved.into()));
+    let saved = HeaderValue::try_from(saved).map_err(|e| CoreError::Internal(e.to_string()))?;
+    file.0.headers_mut().insert(CONTENT_DISPOSITION, saved);
     Ok(file)
 }
 
@@ -1007,6 +985,7 @@ async fn status(host: Host, _: NodeStatus) -> Result<StatusResponse> {
 #[cfg(test)]
 mod tests {
     use super::latest_synced_at;
+    use linxiv_core::service::db_admin::Db;
     use serde_json::json;
 
     /// The ops behind the admin page.
@@ -1230,15 +1209,11 @@ mod tests {
     }
 
     /// An in-memory library with the schema and one paper per id — the DI
-    /// shape `AppState::from_parts` exists for.
-    fn library(source_ids: &[&str]) -> super::Arc<super::AppState> {
+    /// shape `Host::from_parts` exists for.
+    fn library(source_ids: &[&str]) -> super::Host {
         let conn = linxiv_core::storage::open_in_memory().unwrap();
         linxiv_core::storage::init_db(&conn).unwrap();
-        let st = super::Arc::new(super::AppState::from_parts(
-            conn,
-            std::env::temp_dir(),
-            std::env::temp_dir(),
-        ));
+        let st = super::Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
         for sid in source_ids {
             // Synthetic PaperMetadata via serde, like route/uploads.rs's tests.
             let meta = serde_json::from_value(json!({
@@ -1260,7 +1235,7 @@ mod tests {
     /// A `Ctx` over an empty in-memory library, its files under `dir`.
     fn ctx(dir: &std::path::Path, token: Option<&str>) -> super::Ctx {
         super::Ctx::new(
-            library(&[]).as_ref().clone(),
+            library(&[]),
             super::Arc::new(super::ShareState::new(dir)),
             super::Arc::new(super::Node::new(dir.join("relay.jsonl"))),
             token.map(Into::into),
@@ -1410,14 +1385,14 @@ mod tests {
         }
     }
 
-    fn paper_count(st: &super::AppState) -> i64 {
+    fn paper_count(st: &super::Host) -> i64 {
         st.db
             .with(|c| c.query_row("SELECT count(*) FROM PAPER", [], |r| r.get(0)))
             .unwrap()
     }
 
     async fn import(
-        st: &super::AppState,
+        st: &super::Host,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, linxiv_server::route::ApiError> {
         let req = linxiv_server::route::ApiRequest {

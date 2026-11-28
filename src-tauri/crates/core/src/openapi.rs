@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use ts_rs::TS;
 
 use crate::error::Detail;
-use crate::op::{register_op, FileOut, Op, OpEntry, Remote, ANY, BINARY, OPS};
+use crate::op::{param_name, register_op, shape, FileOut, Op, OpEntry, Remote, ANY, BINARY, OPS};
 
 /// This API as an OpenAPI 3.1 document.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
@@ -253,9 +253,8 @@ fn split_input(
     let mut template = String::new();
     let mut params = Vec::new();
     for seg in path.split('/').filter(|s| !s.is_empty()) {
-        let name = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}'));
         // a `{name..}` param is one percent-encoded value here
-        let seg = match name.map(|n| n.trim_end_matches("..")) {
+        let seg = match param_name(seg) {
             Some(name) => {
                 params.push(param(name, "path", true, props.remove(name)));
                 format!("{{{name}}}")
@@ -305,15 +304,6 @@ fn listed(method: &str) -> String {
         ANY => "post".into(),
         _ => method.to_lowercase(),
     }
-}
-
-/// A path with its params blanked: `/api/tags/{}`.
-fn shape(path: &str) -> String {
-    let segs: Vec<&str> = path
-        .split('/')
-        .map(|s| if s.starts_with('{') { "{}" } else { s })
-        .collect();
-    segs.join("/")
 }
 
 fn param(name: &str, location: &'static str, required: bool, schema: Option<Value>) -> Parameter {

@@ -162,7 +162,9 @@ pub(crate) async fn search_title(title: &str, limit: u32, env: &Env) -> Vec<Pape
         let Some(search) = &source.search else {
             continue;
         };
-        let sort = search.sorts.first().map_or("", |s| s.value).to_string();
+        let Some(sort) = search.sorts.first() else {
+            continue;
+        };
         let hits = (search.run)(env.ctx(source), title.into(), limit, sort).await;
         found.extend(hits.unwrap_or_default());
     }

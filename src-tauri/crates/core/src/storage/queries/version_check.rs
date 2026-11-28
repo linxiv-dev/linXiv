@@ -7,7 +7,6 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::storage::db::list_to_sql;
 use crate::storage::query::DbStatement;
 
 pub const MAX_VERSION_CHECK_BATCH: i64 = 100;
@@ -16,7 +15,6 @@ pub const MAX_VERSION_CHECK_BATCH: i64 = 100;
 #[derive(Debug, Clone, FromRow)]
 #[table("PAPER_ROOTS")]
 pub struct Candidate {
-    pub source_fk: i64,
     pub source_id: String,
     #[expr("(SELECT MAX(VERSION) FROM PAPER WHERE PAPER.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)")]
     pub known_version: i64,
@@ -49,8 +47,8 @@ pub struct NewVersion {
     "(SELECT LAST_CHECKED_AT FROM VERSION_CHECK v WHERE v.SOURCE_FK = PAPER_ROOTS.SOURCE_FK)",
     "SOURCE_FK"
 )]
-struct StaleRoots {
-    prefixes: String,
+struct StaleRoots<'a> {
+    prefixes: &'a [&'a str],
     #[limit]
     limit: i64,
 }
@@ -77,7 +75,7 @@ pub fn stale_candidates(
     prefixes: &[&str],
 ) -> Result<Vec<Candidate>> {
     StaleRoots {
-        prefixes: list_to_sql(prefixes),
+        prefixes,
         limit: limit.clamp(1, MAX_VERSION_CHECK_BATCH),
     }
     .rows(conn)
@@ -214,8 +212,8 @@ mod tests {
 
         let recent = seed_root(&conn, "arxiv:recent", &[1]);
         let old = seed_root(&conn, "arxiv:old", &[1]);
-        let fresh_a = seed_root(&conn, "arxiv:fresh-a", &[1]);
-        let fresh_b = seed_root(&conn, "arxiv:fresh-b", &[1]);
+        seed_root(&conn, "arxiv:fresh-a", &[1]);
+        seed_root(&conn, "arxiv:fresh-b", &[1]);
 
         // datetime('now') has second resolution, so pin the timestamps explicitly
         // rather than relying on two record_check calls landing apart.
@@ -231,12 +229,15 @@ mod tests {
             .unwrap();
         }
 
-        let got: Vec<i64> = stale_candidates(&conn, MAX_VERSION_CHECK_BATCH, &["arxiv:"])
+        let got: Vec<String> = stale_candidates(&conn, MAX_VERSION_CHECK_BATCH, &["arxiv:"])
             .unwrap()
             .into_iter()
-            .map(|c| c.source_fk)
+            .map(|c| c.source_id)
             .collect();
-        assert_eq!(got, vec![fresh_a, fresh_b, old, recent]);
+        assert_eq!(
+            got,
+            ["fresh-a", "fresh-b", "old", "recent"].map(|id| format!("arxiv:{id}"))
+        );
     }
 
     /// `limit` is clamped into `1..=MAX_VERSION_CHECK_BATCH` — a caller passing 0

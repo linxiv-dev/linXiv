@@ -15,7 +15,7 @@ use crate::op::{register_op, FileIn, Host, Op};
 use crate::recognize::recognize;
 use crate::service::export_import::{self, ImportPreview, ImportedProject, OnConflict};
 use crate::service::paper::{self, pdf_on_disk_name, PaperRef};
-use crate::service::paper_import::{self, PaperImportResult};
+use crate::service::paper_import::{self, BibtexImportReceipt, PaperImportResult};
 use crate::service::{files, project};
 
 /// The per-upload ceiling, under the user's total-storage cap.
@@ -126,7 +126,7 @@ async fn import_pdf_url(host: Host, p: PdfImportUrl) -> Result<PaperImportResult
     }
     // Fail fast: a bad project is refused before any fetch.
     host.db
-        .with(|c| paper_import::precheck_import_pdf(c, p.project_id))?;
+        .with(|c| paper_import::precheck_project(c, p.project_id))?;
     let max_pdf_bytes = config::UserSettings::load()?.pdf_save_limit_bytes();
     let remaining = max_pdf_bytes.saturating_sub(files::pdf_storage_bytes(&host.pdf_dir));
     // A fresh path: the downloader skips a file that already exists.
@@ -150,7 +150,7 @@ async fn import_pdf_bytes(
     project_id: Option<i64>,
 ) -> Result<PaperImportResult> {
     host.db
-        .with(|c| paper_import::precheck_import_pdf(c, project_id))?;
+        .with(|c| paper_import::precheck_project(c, project_id))?;
     let max_pdf_bytes = config::UserSettings::load()?.pdf_save_limit_bytes();
     let resolved = paper_import::resolve_import_pdf(
         &host.pdf_dir,
@@ -161,7 +161,7 @@ async fn import_pdf_bytes(
     .await?;
     let pdf_dir = host.pdf_dir.clone();
     host.blocking(move |conn| {
-        paper_import::commit_import_pdf(
+        paper_import::import_pdf(
             conn,
             &pdf_dir,
             &content,
@@ -185,11 +185,8 @@ pub struct PaperRecognize {
 /// Import papers from a BibTeX file.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/papers/import/bibtex", noun = bibtex, verb = import, run = {
-         let text = String::from_utf8_lossy(&p.file.read(&host)?).into_owned();
-         host.blocking(move |c| paper_import::import_bibtex(c, &text, p.project_id)).await
-     },
-     remote = Write)]
+#[op(POST "/api/papers/import/bibtex", noun = bibtex, verb = import,
+     run = import_text(host, p.file, p.project_id, formats::bibtex_import).await, remote = Write)]
 pub struct BibtexImport {
     #[command(flatten)]
     #[serde(flatten)]
@@ -204,11 +201,8 @@ pub struct BibtexImport {
 /// Import papers from a Zotero CSL JSON export.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
-#[op(POST "/api/papers/import/zotero", noun = zotero, verb = import, run = {
-         let text = String::from_utf8_lossy(&p.file.read(&host)?).into_owned();
-         host.blocking(move |c| paper_import::import_zotero(c, &text, p.project_id)).await
-     },
-     remote = Write)]
+#[op(POST "/api/papers/import/zotero", noun = zotero, verb = import,
+     run = import_text(host, p.file, p.project_id, crate::zotero::csl_import).await, remote = Write)]
 pub struct ZoteroImport {
     #[command(flatten)]
     #[serde(flatten)]
@@ -218,6 +212,17 @@ pub struct ZoteroImport {
     #[arg(long)]
     #[serde(default)]
     pub project_id: Option<i64>,
+}
+
+async fn import_text(
+    host: Host,
+    file: FileIn,
+    project_id: Option<i64>,
+    parse: paper_import::Parse,
+) -> Result<BibtexImportReceipt> {
+    let text = String::from_utf8_lossy(&file.read(&host)?).into_owned();
+    host.blocking(move |c| paper_import::import_papers(c, &text, project_id, parse))
+        .await
 }
 
 /// [`ProjectImport`] reply: the preview, or the imported project.

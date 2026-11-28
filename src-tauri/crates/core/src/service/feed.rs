@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, NaiveDateTime, Timelike};
 use clap::Args;
 use junc_opt::{Delete, Insert, Select};
 use rusqlite::Connection;
@@ -23,9 +23,10 @@ use crate::config;
 use crate::error::{CoreError, Result};
 use crate::models::{parse_time, OkReceipt};
 use crate::op::{register_op, Host, Op};
+use crate::service::paper_ops::PaperSaved;
 use crate::sources::reply::{Each, Lenient};
 use crate::sources::{feed as src_feed, pdf_link, stored_id};
-use crate::storage::queries::{paper, rss};
+use crate::storage::queries::rss;
 use crate::storage::query::DbStatement;
 
 pub use crate::storage::queries::rss::{prune_dismissed, FilterAction, FilterField, FilterRule};
@@ -145,10 +146,7 @@ impl FeedRuleCreate {
 /// Delete a feed auto-filter rule by id.
 #[derive(Op, Delete, Args, Deserialize, JsonSchema, TS)]
 #[op(DELETE "/api/feed/rules/{rule_id}", noun = feed_rule, remote = Write,
-     run = match p.execute(conn)? {
-         0 => Err(CoreError::NotFound("no such rule".into())),
-         _ => Ok(OkReceipt { ok: true }),
-     },
+     reply = OkReceipt { ok: true }, missing = CoreError::NotFound("no such rule".into()),
      alias(feed, rules, delete), alias(mcp = delete_feed_rule))]
 #[table("RSS_FILTER_RULE")]
 pub struct FeedRuleDelete {
@@ -189,9 +187,8 @@ pub fn record_fetched(url: &str, title: &str) {
 
 /// Retention window from user settings; unreadable settings fall back to the default.
 pub fn retention_days() -> i64 {
-    crate::config::UserSettings::load()
-        .map(|s| s.rss_cache_retention_days())
-        .unwrap_or(30)
+    let settings = crate::config::UserSettings::load();
+    settings.unwrap_or_default().rss_cache_retention_days()
 }
 
 /// A fetched feed reduced to what the cache window persists.
@@ -256,14 +253,14 @@ fn parse_published(s: &str) -> Option<NaiveDateTime> {
     DateTime::parse_from_rfc2822(s)
         .map(|t| t.to_utc())
         .or_else(|_| parse_time(s))
-        .map(|t| t.naive_utc())
         .ok()
+        .and_then(|t| t.naive_utc().with_nanosecond(0))
 }
 
 /// Build the DB row for a freshly-fetched entry. Dedup key is the
 /// stored `id+version` when present (so v2 doesn't overwrite v1), else link, else
 /// title. `None` if the entry has none of those to key by.
-fn to_cache_entry(entry: &src_feed::FeedEntry) -> Option<rss::CacheEntry> {
+fn to_cache_entry(url: &str, entry: &src_feed::FeedEntry) -> Option<rss::CacheEntry> {
     let entry_json = serde_json::to_string(entry).ok()?;
     let source_id = entry.source_id.clone();
     let dedup_key = match (&source_id, entry.version) {
@@ -273,6 +270,7 @@ fn to_cache_entry(entry: &src_feed::FeedEntry) -> Option<rss::CacheEntry> {
         _ => return None,
     };
     Some(rss::CacheEntry {
+        feed_url: url.into(),
         dedup_key,
         source_id,
         entry_json,
@@ -320,7 +318,11 @@ pub async fn fetch(url: &str, data_dir: &Path) -> Result<FetchedFeed> {
         "[linxiv] feed: fetched {url} ({} entries)",
         feed.entries.len()
     );
-    let entries = feed.entries.iter().filter_map(to_cache_entry).collect();
+    let entries = feed
+        .entries
+        .iter()
+        .filter_map(|e| to_cache_entry(url, e))
+        .collect();
     Ok(FetchedFeed {
         title: feed.title,
         entries,
@@ -335,7 +337,7 @@ pub fn apply_fetch(
     fresh: &[rss::CacheEntry],
     retention_days: i64,
 ) -> Result<()> {
-    rss::merge_cache_entries(conn, url, fresh)?;
+    rss::merge_cache_entries(conn, fresh)?;
     rss::prune_cache_entries(conn, url, retention_days)?;
     Ok(())
 }
@@ -418,15 +420,16 @@ fn annotate_and_filter(conn: &mut Connection, entries: &mut Vec<Value>) -> Vec<S
         .into_iter()
         .filter_map(|e| e.source_id.0)
         .collect();
-    let stored: std::collections::HashSet<String> =
-        match paper::existing_source_ids(&tx, &source_ids) {
-            Ok(ids) => ids.into_iter().collect(),
-            Err(e) => {
-                eprintln!("[linxiv] feed saved-check failed: {e}");
-                Default::default()
-            }
-        };
-    let saved = source_ids
+    let asked = PaperSaved { source_ids };
+    let stored: std::collections::HashSet<String> = match asked.scalars(&tx) {
+        Ok(ids) => ids.into_iter().collect(),
+        Err(e) => {
+            eprintln!("[linxiv] feed saved-check failed: {e}");
+            Default::default()
+        }
+    };
+    let saved = asked
+        .source_ids
         .into_iter()
         .filter(|id| stored.contains(id))
         .collect();
@@ -491,12 +494,14 @@ mod tests {
             url,
             &[
                 rss::CacheEntry {
+                    feed_url: url.into(),
                     dedup_key: "arxiv:1111.00001v1".into(),
                     source_id: Some("arxiv:1111.00001".into()),
                     entry_json: r#"{"title":"Keep","arxiv_id":"1111.00001","version":1}"#.into(),
                     published_at: None,
                 },
                 rss::CacheEntry {
+                    feed_url: url.into(),
                     dedup_key: "arxiv:2222.00002v1".into(),
                     source_id: Some("arxiv:2222.00002".into()),
                     entry_json: r#"{"title":"Drop","arxiv_id":"2222.00002","version":1}"#.into(),
@@ -556,6 +561,7 @@ mod tests {
         .unwrap();
 
         let entry = |id: &str, key: &str| rss::CacheEntry {
+            feed_url: url.into(),
             dedup_key: key.into(),
             source_id: Some(format!("arxiv:{id}")),
             entry_json: format!(r#"{{"title":"T","arxiv_id":"{id}","version":1}}"#),

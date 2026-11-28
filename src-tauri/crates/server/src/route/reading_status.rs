@@ -3,11 +3,11 @@
 use serde_json::json;
 
 use crate::route::testutil::{req, state};
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
 /// Seed a paper root plus a tagged reading-list project through the public
 /// routes where possible (paper roots have no route, so that row is direct).
-async fn seed_list_with_paper(st: &AppState) -> i64 {
+async fn seed_list_with_paper(st: &Host) -> i64 {
     st.db.with(|conn| {
         conn.execute(
             "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1')",

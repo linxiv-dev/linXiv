@@ -38,26 +38,27 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
             "share import: truncating oversized collections to {MAX_SHARED_ITEMS} items"
         );
     }
+    let tags = sp.tags.iter().take(MAX_SHARED_ITEMS);
+    let shared = ProjectIn {
+        name: truncate_text(&sp.name),
+        description: truncate_text(&sp.description),
+        color: sp.color.and_then(|c| i32::try_from(c).ok()),
+        tags: tags.map(|t| truncate_text(t)).collect(),
+    };
     let project_fk = match project_svc::find_by_share_id(conn, &sp.share_id)? {
         Some(fk) => {
             let existing = project_svc::get(conn, fk)?.ok_or(CoreError::ProjectNotFound(fk))?;
             // Union so remote tag removals stay local-only (additive rule).
             let mut tags = existing.project_tags.clone();
-            for t in sp.tags.iter().take(MAX_SHARED_ITEMS) {
-                let truncated = truncate_text(t);
-                if !tags.contains(&truncated) {
-                    tags.push(truncated);
+            for t in shared.tags {
+                if !tags.contains(&t) {
+                    tags.push(t);
                 }
             }
-            let new_name = truncate_text(&sp.name);
-            let new_desc = truncate_text(&sp.description);
             // None = ProjectUpdateIn's "no change": absent, out-of-range, or same.
-            let color = sp
-                .color
-                .and_then(|c| i32::try_from(c).ok())
-                .filter(|c| Some(*c) != existing.color);
-            if new_name != existing.name
-                || new_desc != existing.description
+            let color = shared.color.filter(|c| Some(*c) != existing.color);
+            if shared.name != existing.name
+                || shared.description != existing.description
                 || color.is_some()
                 || tags != existing.project_tags
             {
@@ -65,8 +66,8 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
                     conn,
                     &ProjectUpdateIn {
                         project_fk: fk,
-                        name: Some(new_name),
-                        description: Some(new_desc),
+                        name: Some(shared.name),
+                        description: Some(shared.description),
                         color: color.map(Some),
                         project_tags: Some(tags),
                         status: None,
@@ -76,21 +77,7 @@ pub fn import_shared_project(conn: &mut Connection, sp: &SharedProject) -> Resul
             fk
         }
         None => {
-            let fk = project_svc::create(
-                conn,
-                &ProjectIn {
-                    name: truncate_text(&sp.name),
-                    description: truncate_text(&sp.description),
-                    color: sp.color.and_then(|c| i32::try_from(c).ok()),
-                    tags: sp
-                        .tags
-                        .iter()
-                        .take(MAX_SHARED_ITEMS)
-                        .map(|t| truncate_text(t))
-                        .collect(),
-                    source_fks: Vec::new(),
-                },
-            )?;
+            let fk = project_svc::create(conn, &shared)?;
             // Adopt the remote share uuid onto the fresh row's NULL SHARE_ID.
             project_svc::adopt_share_id(conn, fk, &sp.share_id)?;
             fk
@@ -148,7 +135,7 @@ mod tests {
         load, save, snapshot_at, AutoCommit, RemovalOutcome, SharedNote, SharedPaper,
     };
     use chrono::NaiveDate;
-    use linxiv_core::models::PaperIn;
+    use linxiv_core::models::PaperMetadata;
     use linxiv_core::service::{
         annotation as annotation_svc, note as note_svc, paper as paper_svc,
     };
@@ -163,26 +150,25 @@ mod tests {
         let mut conn = open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
 
-        let pin = |sid: &str, title: &str, authors: &[&str], tags: &[&str]| PaperIn {
-            title: title.into(),
-            published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-            source_id: Some(sid.into()),
-            version: None,
-            authors: Some(authors.iter().map(|s| s.to_string()).collect()),
-            summary: Some(format!("summary of {title}")),
+        let pin = |sid: &str, title: &str, authors: &[&str], tags: &[&str]| PaperMetadata {
             category: Some("cs.LG".into()),
-            doi: None,
-            url: None,
             tags: Some(tags.iter().map(|s| s.to_string()).collect()),
             source: Some("arxiv".into()),
+            ..PaperMetadata::new(
+                sid,
+                title,
+                authors.iter().map(|s| s.to_string()).collect(),
+                NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                format!("summary of {title}"),
+            )
         };
-        paper_svc::upsert(
+        paper_svc::save_paper_metadata(
             &mut conn,
             &pin("arxiv:1", "First", &["Alice", "Bob"], &["ml"]),
             None,
         )
         .unwrap();
-        paper_svc::upsert(
+        paper_svc::save_paper_metadata(
             &mut conn,
             &pin("arxiv:2", "Second", &["Carol"], &["vision"]),
             None,
@@ -198,10 +184,10 @@ mod tests {
                 description: "a project".into(),
                 color: Some(0x00ff00),
                 tags: vec!["RL".into(), "Robotics".into()],
-                source_fks: vec![fk1, fk2],
             },
         )
         .unwrap();
+        storage::queries::project::add_papers(&conn, project_id, &[fk1, fk2]).unwrap();
 
         note_svc::create(
             &conn,
@@ -666,21 +652,19 @@ mod tests {
         // active with different local metadata, arxiv:3 is unknown.
         let mut conn2 = open_in_memory().unwrap();
         storage::init_db(&conn2).unwrap();
-        let pin = |sid: &str, title: &str| PaperIn {
-            title: title.into(),
-            published: NaiveDate::from_ymd_opt(2023, 6, 1).unwrap(),
-            source_id: Some(sid.into()),
-            version: None,
-            authors: Some(vec!["Local".into()]),
-            summary: Some("local summary".into()),
+        let pin = |sid: &str, title: &str| PaperMetadata {
             category: Some("cs.LG".into()),
-            doi: None,
-            url: None,
-            tags: None,
             source: Some("arxiv".into()),
+            ..PaperMetadata::new(
+                sid,
+                title,
+                vec!["Local".into()],
+                NaiveDate::from_ymd_opt(2023, 6, 1).unwrap(),
+                "local summary",
+            )
         };
-        paper_svc::upsert(&mut conn2, &pin("arxiv:1", "Local First"), None).unwrap();
-        paper_svc::upsert(&mut conn2, &pin("arxiv:2", "Local Second"), None).unwrap();
+        paper_svc::save_paper_metadata(&mut conn2, &pin("arxiv:1", "Local First"), None).unwrap();
+        paper_svc::save_paper_metadata(&mut conn2, &pin("arxiv:2", "Local Second"), None).unwrap();
         paper_svc::delete(
             &mut conn2,
             &paper_svc::PaperRef::source("arxiv:1".to_string()),

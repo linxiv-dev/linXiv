@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use percent_encoding::percent_decode_str;
 use reqwest::header::LOCATION;
 use reqwest::Url;
 use serde::de::DeserializeOwned;
@@ -85,10 +86,13 @@ pub fn client() -> reqwest::Client {
         .clone()
 }
 
+pub(crate) fn parse_url(url: &str) -> Result<Url> {
+    Url::parse(url).map_err(|e| CoreError::BadRequest(format!("invalid url {url:?}: {e}")))
+}
+
 /// Allow a host iff it equals an entry or is a `.<entry>` subdomain of one.
 pub fn assert_host_allowed(url: &str, allow: &[&str]) -> Result<()> {
-    let parsed =
-        Url::parse(url).map_err(|e| CoreError::BadRequest(format!("invalid url {url:?}: {e}")))?;
+    let parsed = parse_url(url)?;
     let host = parsed
         .host_str()
         .ok_or_else(|| CoreError::BadRequest(format!("url has no host: {url:?}")))?;
@@ -224,21 +228,12 @@ async fn paced_ratelimit(
 /// Decode `%XX` escapes (and nothing else: `encodeURIComponent` never emits `+` for
 /// space).
 pub fn pct_decode(s: &str) -> String {
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while let Some(&b) = s.as_bytes().get(i) {
-        let escape = s.get(i + 1..i + 3).filter(|_| b == b'%');
-        let byte = escape.and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        out.push(byte.unwrap_or(b));
-        i += if byte.is_some() { 3 } else { 1 };
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
 /// Replace a URL's host, preserving scheme/path/query.
 fn substitute_domain(url: &str, domain: &str) -> Result<String> {
-    let mut parsed =
-        Url::parse(url).map_err(|e| CoreError::BadRequest(format!("invalid url {url:?}: {e}")))?;
+    let mut parsed = parse_url(url)?;
     parsed
         .set_host(Some(domain))
         .map_err(|e| CoreError::BadRequest(format!("cannot set host {domain:?}: {e}")))?;
@@ -341,8 +336,7 @@ pub(crate) fn mock(base: &str) {
 pub(crate) async fn send(cmd: &impl ApiCommand, cx: &Ctx) -> Result<reqwest::Response> {
     debug_assert_eq!(cmd.method(), "GET");
     let url = cmd.url();
-    let parsed =
-        Url::parse(&url).map_err(|e| CoreError::BadRequest(format!("invalid url {url:?}: {e}")))?;
+    let parsed = parse_url(&url)?;
     #[cfg(test)]
     let (url, parsed) = match MOCK.with(|m| m.borrow().clone()) {
         Some(base) => {

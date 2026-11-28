@@ -218,6 +218,34 @@ struct NamesOf<'a> {
     kind: &'a str,
 }
 
+// owners with more items than `least`, through tables of this statement
+#[derive(Select)]
+#[schema("tests/schema_dir")]
+#[table("owners")]
+#[columns("name")]
+#[with(
+    "held",
+    "SELECT OWNER_ID AS who, COUNT(*) AS n FROM ITEMS GROUP BY OWNER_ID"
+)]
+#[with("many", "SELECT who FROM held WHERE n > :least")]
+#[filter("id IN (SELECT who FROM many)")]
+struct Holders {
+    least: i64,
+}
+
+// fields named other than their columns, and one that is nobody's
+#[derive(Insert)]
+#[schema("tests/schema_dir")]
+#[table("ITEMS")]
+struct Filed<'a> {
+    #[column("LABEL")]
+    title: &'a str,
+    #[skip]
+    _shelf: &'a str,
+    #[column("OWNER_ID")]
+    by: i64,
+}
+
 // items with one of the labels, and the owner of the first of `beside` there is
 #[derive(Select)]
 #[schema("tests/schema_dir")]
@@ -355,6 +383,34 @@ fn a_field_binds_what_its_hook_gives() {
     let last = "SELECT name FROM owners ORDER BY id DESC";
     let stored: String = db.query_row(last, [], |r| r.get(0)).unwrap();
     assert_eq!(stored, "Ada Lovelace");
+}
+
+#[test]
+fn a_statement_reads_its_own_tables() {
+    let db = seeded();
+    let holders = |least| rows(&db, &Holders { least }, |r| r.get::<_, String>(0));
+    assert_eq!(holders(1), ["Ada"]);
+    assert_eq!(holders(2), [""; 0]);
+}
+
+#[test]
+fn an_insert_fills_the_columns_its_fields_name() {
+    let db = seeded();
+    let filed = Filed {
+        title: "map",
+        _shelf: "top",
+        by: 1,
+    };
+    let params = rusqlite::params_from_iter(filed.params());
+    assert_eq!(db.execute(Filed::SQL, params), Ok(1));
+    let item = db.query_row("SELECT * FROM ITEMS ORDER BY ID DESC", [], |r| {
+        Item::try_from(r)
+    });
+    let expected = Item {
+        label: "map".to_string(),
+        owner_id: Some(1),
+    };
+    assert_eq!(item, Ok(expected));
 }
 
 #[test]

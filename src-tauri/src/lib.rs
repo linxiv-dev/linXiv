@@ -8,4 +8,4 @@ pub mod remote_backend;
 
 // The shared backend, re-exported so app modules (and tests) keep their
 // `crate::route`-style paths.
-pub use linxiv_server::{full_text_worker, p2p_config, remote_query, route, share_sync, state};
+pub use linxiv_server::{p2p_config, remote_query, route, share_sync};

@@ -1,19 +1,15 @@
 //! The PDF ops (`linxiv_core::service::pdf_ops`) through `route()`.
 
+use linxiv_core::service::db_admin::Db;
 use serde_json::Value;
 
+use super::testutil::state;
 use crate::route::ApiError;
 use crate::route::{route, ApiRequest};
-use crate::state::AppState;
+use linxiv_core::op::Host;
 use linxiv_core::storage;
 
-fn state() -> AppState {
-    let conn = storage::open_in_memory().unwrap();
-    storage::init_db(&conn).unwrap();
-    AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
-}
-
-async fn get(st: &AppState, path: &str) -> Result<Value, ApiError> {
+async fn get(st: &Host, path: &str) -> Result<Value, ApiError> {
     route(
         st,
         ApiRequest {
@@ -53,7 +49,11 @@ async fn list_then_delete_a_managed_pdf() {
     let dir = tempfile::tempdir().unwrap();
     let conn = storage::open_in_memory().unwrap();
     storage::init_db(&conn).unwrap();
-    let st = AppState::from_parts(conn, dir.path().to_path_buf(), std::env::temp_dir());
+    let st = Host::new(
+        Db::held(conn),
+        dir.path().to_path_buf(),
+        std::env::temp_dir(),
+    );
     let meta: PaperMetadata = serde_json::from_value(json!({
         "source_id": "arxiv:1",
         "version": 1,
