@@ -18,14 +18,13 @@ use crate::config;
 use crate::error::{CoreError, Result};
 use crate::models::ProjectUpdateIn;
 use crate::op::{register_op, Op};
-use crate::service::export_import::valid_share_id;
 use crate::service::members::Member;
 use crate::service::paper_ops::PaperList;
 use crate::service::{members, note as note_svc, paper as paper_svc, project as project_svc};
 use crate::share_doc::{
-    apply_content, apply_removals, build_project_snapshot, device_actor_hex, doc_history, doc_path,
-    e2ee_dir, e2ee_received_dir, key_of, missing, received_dir, snapshot, snapshot_at, DocChange,
-    Entry, RemovalOutcome, ShareError, SharedPaper, SharedProject,
+    apply_content, apply_removals, build_project_snapshot, device_actor_hex, doc_dir, doc_history,
+    key_of, missing, snapshot, snapshot_at, DocChange, Entry, RemovalOutcome, ShareError,
+    SharedPaper, SharedProject,
 };
 use crate::storage::query::DbCommand;
 
@@ -404,23 +403,9 @@ impl From<RemovalOutcome> for RestoredToChange {
     }
 }
 
-/// Which role dir holds this share's doc file (hoster, reader, e2ee either).
+/// [`doc_dir`] in this library's share dir.
 fn share_doc_dir(share_id: &str) -> Result<PathBuf> {
-    let missing = || CoreError::NotFound(format!("share {share_id:?} not found"));
-    if !valid_share_id(share_id) {
-        return Err(missing());
-    }
-    let share_dir = config::data_dir().join("share");
-    let candidates = [
-        share_dir.clone(),
-        received_dir(&share_dir),
-        e2ee_dir(&share_dir),
-        e2ee_received_dir(&share_dir),
-    ];
-    candidates
-        .into_iter()
-        .find(|d| doc_path(d, share_id).is_file())
-        .ok_or_else(missing)
+    doc_dir(&config::data_dir().join("share"), share_id)
 }
 
 /// Doc id of the library-wide journal (active papers, project-less notes).
@@ -492,7 +477,7 @@ pub fn restore_library(c: &mut Connection, dir: &Path, to: &str) -> Result<Remov
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::PaperIn;
+    use crate::models::PaperMetadata;
     use crate::service::annotation as ann_svc;
     use crate::service::members::Role;
     use crate::share_doc::{save, SharedNote};
@@ -510,20 +495,17 @@ mod tests {
 
         let mut conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        paper_svc::upsert(
+        paper_svc::save_paper_metadata(
             &mut conn,
-            &PaperIn {
-                title: "First".into(),
-                published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-                source_id: Some("arxiv:1".into()),
-                version: None,
-                authors: Some(vec!["A".into()]),
-                summary: Some("s".into()),
-                category: None,
-                doi: None,
-                url: None,
-                tags: None,
+            &PaperMetadata {
                 source: Some("arxiv".into()),
+                ..PaperMetadata::new(
+                    "arxiv:1",
+                    "First",
+                    vec!["A".into()],
+                    NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                    "s",
+                )
             },
             None,
         )

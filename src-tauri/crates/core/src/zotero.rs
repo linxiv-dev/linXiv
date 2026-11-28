@@ -16,14 +16,14 @@ use serde::{Deserialize, Serialize};
 use crate::models::{
     date_of, date_unknown, doi_source_id, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
 };
-use crate::recognize::{recognize, RecognizedInput};
+use crate::recognize;
 use crate::sources::pdf_metadata::pdf_source_id;
 use crate::sources::{self, FoundId};
 
 /// One CSL JSON item; unknown fields are ignored on read and never written.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CslItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Write-only: the export hardcodes `article-journal` and the import never
     /// reads it, so a missing `type` must not fail the whole file.
@@ -33,30 +33,26 @@ pub struct CslItem {
     pub title: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub author: Vec<CslName>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub issued: Option<CslDate>,
-    #[serde(rename = "DOI", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "DOI", skip_serializing_if = "Option::is_none")]
     pub doi: Option<String>,
-    #[serde(rename = "URL", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "URL", skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub r#abstract: Option<String>,
-    #[serde(
-        rename = "container-title",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "container-title", skip_serializing_if = "Option::is_none")]
     pub container_title: Option<String>,
 }
 
 /// `{family, given}` for people; `{literal}` for institutions.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CslName {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub given: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub literal: Option<String>,
 }
 
@@ -66,9 +62,9 @@ pub struct CslName {
 pub struct CslDate {
     #[serde(rename = "date-parts", default)]
     pub date_parts: Vec<Vec<DatePart>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub literal: Option<String>,
 }
 
@@ -146,10 +142,7 @@ fn identity(item: &CslItem) -> (String, i64) {
     let found = item
         .url
         .as_deref()
-        .and_then(|u| match recognize(u) {
-            RecognizedInput::SourceId(id) => Some(id),
-            _ => None,
-        })
+        .and_then(recognize::source_id)
         .or_else(|| {
             let (source, id) = sources::of_doi(item.doi.as_deref()?)?;
             Some(FoundId { source, id })
@@ -370,7 +363,6 @@ mod tests {
             has_pdf: false,
             pdf_path: None,
             source: None,
-            full_text: None,
             downloaded_source: false,
             source_fk: 1,
         };

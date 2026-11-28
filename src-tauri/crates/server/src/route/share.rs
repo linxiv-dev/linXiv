@@ -3,15 +3,17 @@
 //! a process whose `Host` has a [`ShareState`], and have no such route elsewhere.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
+use futures_util::TryFutureExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use ts_rs::TS;
 
 /// Cap on a single network op (mint ticket / fetch); past it the request returns
@@ -23,13 +25,13 @@ use linxiv_core::error::CoreError;
 use linxiv_core::models::{given, parse_time, OkReceipt};
 use linxiv_core::op::{op_state, register_op, Host, Op};
 use linxiv_core::service::paper::{self as paper_svc, pdf_on_disk_name};
-use linxiv_core::service::paper_import;
 use linxiv_core::service::project as project_svc;
-use linxiv_core::share_doc::ReceivedPaper;
+use linxiv_core::service::{files, paper_import};
 use linxiv_share::{
-    build_shared_project, doc_path, e2ee_dir, e2ee_received_dir, member_id_from_hex, member_id_hex,
-    received_dir, save, valid_share_id, AutoCommit, CustomRelay, MemberMeta, ProjectInvite, Role,
-    ShareError, ShareNode, ShareTicket, SharedProject,
+    build_shared_project, check_share_id, doc_dir, doc_ids, doc_path, e2ee_dir, e2ee_received_dir,
+    has_doc, load, member_id_from_hex, member_id_hex, received_dir, save, share_not_found,
+    valid_share_id, AutoCommit, CustomRelay, MemberId, MemberMeta, ProjectInvite, Role, ShareError,
+    ShareNode, ShareTicket, SharedProject,
 };
 
 use crate::p2p_config::{self, RelaySetting};
@@ -75,11 +77,8 @@ impl ShareState {
     /// Full state with a live iroh node serving the same share directory.
     pub fn with_node(share_dir: impl Into<PathBuf>, node: ShareNode) -> Self {
         Self {
-            share_dir: share_dir.into(),
             node: Mutex::new(Some(Arc::new(node))),
-            write_locks: Mutex::new(HashMap::new()),
-            sync_started: AtomicBool::new(false),
-            api_installer: std::sync::Mutex::new(None),
+            ..Self::new(share_dir)
         }
     }
 
@@ -100,7 +99,7 @@ impl ShareState {
     }
 
     /// Acquire the per-share-id write lock.
-    pub(crate) async fn lock_writes(&self, share_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn lock_writes(&self, share_id: &str) -> OwnedMutexGuard<()> {
         let mut locks = self.write_locks.lock().await;
         let arc = locks
             .entry(share_id.to_string())
@@ -167,29 +166,27 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
     std::fs::create_dir_all(&share_dir)?;
     // Persisted device key lives beside (not inside) the served share dir.
     let p2p_dir = config::data_dir().join("p2p");
-    Ok(match p2p_config::relay_setting() {
+    let relay = match p2p_config::relay_setting() {
         RelaySetting::RequireCustomButMissing => {
             eprintln!(
                 "warning: \"only use this relay\" is on but no valid custom relay is configured; refusing to fall back to the public n0 relay, sharing disabled"
             );
-            (ShareState::new(share_dir), false)
+            return Ok((ShareState::new(share_dir), false));
         }
-        setting => {
-            let relay = match setting {
-                RelaySetting::Custom(relay) => Some(relay),
-                _ => None,
-            };
-            match ShareNode::bind_with_dek(share_dir.clone(), &p2p_dir, dek, relay).await {
-                Ok(node) => (ShareState::with_node(share_dir, node), true),
-                Err(e) => {
-                    eprintln!(
-                        "warning: share node bind failed, sharing (plain and e2ee) and background sync disabled: {e}"
-                    );
-                    (ShareState::new(share_dir), false)
-                }
+        RelaySetting::Custom(relay) => Some(relay),
+        RelaySetting::Default => None,
+    };
+    Ok(
+        match ShareNode::bind_with_dek(share_dir.clone(), &p2p_dir, dek, relay).await {
+            Ok(node) => (ShareState::with_node(share_dir, node), true),
+            Err(e) => {
+                eprintln!(
+                    "warning: share node bind failed, sharing (plain and e2ee) and background sync disabled: {e}"
+                );
+                (ShareState::new(share_dir), false)
             }
-        }
-    })
+        },
+    )
 }
 
 // ── typed envelopes ──────────────────────────────────────────────────────────
@@ -198,17 +195,18 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
 // Serialize field order IS the wire key order (preserve_order) — never reorder.
 
 /// One row of `GET /api/share/{projects,received}` (`SharedSummary` in src/api/share.ts).
-#[derive(Debug, Serialize, JsonSchema, TS)]
+#[derive(Debug, Default, Serialize, JsonSchema, TS)]
+#[ts(optional_fields)]
 pub struct SummaryRow {
     share_id: String,
     name: String,
     // Omitted (not "") when the project has no description.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     description: Option<String>,
     paper_count: usize,
     note_count: usize,
     tag_count: usize,
+    #[ts(optional = false)]
     pub synced_at: Option<String>,
     paused: bool,
     // Always serialized, but optional in the TS contract so partial rows
@@ -216,18 +214,13 @@ pub struct SummaryRow {
     #[ts(optional = nullable)]
     project_fk: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     e2ee: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     member_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pending: Option<bool>,
-    // Plain string in Rust; the TS union mirrors MemberRole in src/api/share.ts.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "\"admin\" | \"co-admin\" | \"editor\" | \"viewer\"")]
-    role: Option<&'static str>,
+    role: Option<MemberRole>,
 }
 
 #[derive(Debug, Serialize, JsonSchema, TS)]
@@ -263,28 +256,6 @@ pub struct LeftReceipt {
 #[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct UnlinkedReceipt {
     unlinked: bool,
-}
-
-/// One received mirror's full subgraph.
-#[derive(Debug, Serialize, JsonSchema, TS)]
-pub struct ReceivedDetail {
-    share_id: String,
-    name: String,
-    description: String,
-    color: Option<i64>,
-    tags: Vec<String>,
-    papers: Vec<ReceivedPaper>,
-    notes: Vec<ReceivedNote>,
-}
-
-/// One note of a received mirror; `id` is the CRDT note uuid.
-#[derive(Debug, Serialize, JsonSchema, TS)]
-pub struct ReceivedNote {
-    id: String,
-    title: String,
-    body: String,
-    created_at: Option<String>,
-    updated_at: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema, TS)]
@@ -342,28 +313,25 @@ pub struct InviteMinted {
 }
 
 #[derive(Debug, Serialize, JsonSchema, TS)]
+#[ts(optional_fields)]
 pub struct MembersListing {
     members: Vec<MemberRow>,
     /// This device's member id — how the UI finds "this device" in `members`.
     /// Absent on the store-only legacy path (no live node).
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "string")]
     self_member_id: Option<String>,
     /// This device's admin-tier standing; member routes require admin-tier.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "\"admin\" | \"co-admin\"")]
-    self_role: Option<&'static str>,
+    self_role: Option<MemberRole>,
 }
 
 #[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct MemberRow {
     member_id: String,
     name: Option<String>,
-    // Plain string in Rust; the TS union mirrors MemberRole in src/api/share.ts.
     // "admin" is THE ADMIN (singleton, from the doc marker), "co-admin" any
     // other keyhive-Admin member; hosting is a device property, not a role.
-    #[ts(type = "\"admin\" | \"co-admin\" | \"editor\" | \"viewer\"")]
-    role: String,
+    role: MemberRole,
     invited_at: String,
     revoked: bool,
     verified: bool,
@@ -402,7 +370,7 @@ pub struct AdminTransferred {
 #[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct RoleChanged {
     member_id: String,
-    role: String,
+    role: MemberRole,
 }
 
 #[derive(Debug, Serialize, JsonSchema, TS)]
@@ -453,10 +421,7 @@ fn summary_row(
         synced_at: synced_at(doc),
         paused: share_sync::load_settings(share_dir, &s.share_id).paused,
         project_fk,
-        e2ee: None,
-        member_count: None,
-        pending: None,
-        role: None,
+        ..Default::default()
     }
 }
 
@@ -472,19 +437,28 @@ async fn list_shared(host: Host, _: ShareList) -> Result<SharedProjectsListing, 
     })
 }
 
+/// A row per readable doc in `docs`.
+fn doc_rows(
+    host: &Host,
+    share_dir: &Path,
+    docs: &Path,
+    e2ee: bool,
+) -> Result<Vec<SummaryRow>, CoreError> {
+    let shared = linxiv_share::list_shared(docs)?.into_iter().map(|s| {
+        let fk = share_sync::project_of(host, &s.share_id)?;
+        let mut row = summary_row(&s, &doc_path(docs, &s.share_id), share_dir, fk);
+        row.e2ee = e2ee.then_some(true);
+        Ok(row)
+    });
+    shared.collect()
+}
+
 /// The `shared_projects` rows; `pub` for the headless bin.
 pub fn shared_rows(host: &Host, share: &ShareState) -> Result<Vec<SummaryRow>, CoreError> {
     let dir = share.share_dir();
-    let mut out = Vec::new();
-    for s in linxiv_share::list_shared(dir)? {
-        let fk = share_sync::project_of(host, &s.share_id)?;
-        out.push(summary_row(&s, &doc_path(dir, &s.share_id), dir, fk));
-    }
-    for s in linxiv_share::list_shared(&e2ee_dir(dir))? {
-        let fk = share_sync::project_of(host, &s.share_id)?;
-        let mut row = summary_row(&s, &doc_path(&e2ee_dir(dir), &s.share_id), dir, fk);
-        row.e2ee = Some(true);
-        row.member_count = Some(live_member_count(dir, &s.share_id));
+    let mut out = doc_rows(host, dir, dir, false)?;
+    for mut row in doc_rows(host, dir, &e2ee_dir(dir), true)? {
+        row.member_count = Some(live_member_count(dir, &row.share_id));
         out.push(row);
     }
     Ok(out)
@@ -494,18 +468,8 @@ pub fn shared_rows(host: &Host, share: &ShareState) -> Result<Vec<SummaryRow>, C
 /// `pub` for the headless bin.
 pub fn received_rows(host: &Host, share: &ShareState) -> Result<Vec<SummaryRow>, CoreError> {
     let dir = share.share_dir();
-    let rec = received_dir(dir);
-    let mut out = Vec::new();
-    for s in linxiv_share::list_shared(&received_dir(dir))? {
-        let fk = share_sync::project_of(host, &s.share_id)?;
-        out.push(summary_row(&s, &doc_path(&rec, &s.share_id), dir, fk));
-    }
-    for s in linxiv_share::list_shared(&e2ee_received_dir(dir))? {
-        let fk = share_sync::project_of(host, &s.share_id)?;
-        let mut row = summary_row(&s, &doc_path(&e2ee_received_dir(dir), &s.share_id), dir, fk);
-        row.e2ee = Some(true);
-        out.push(row);
-    }
+    let mut out = doc_rows(host, dir, &received_dir(dir), false)?;
+    out.extend(doc_rows(host, dir, &e2ee_received_dir(dir), true)?);
     let pending = pending_received(dir, &out);
     out.extend(pending);
     Ok(out)
@@ -516,24 +480,17 @@ pub fn received_rows(host: &Host, share: &ShareState) -> Result<Vec<SummaryRow>,
 /// never hydrates, so the listing above drops it and the join vanishes. Surfaced
 /// as `pending` so the user can retry the sync (or leave) by hand.
 fn pending_received(dir: &Path, listed: &[SummaryRow]) -> Vec<SummaryRow> {
-    share_sync::doc_ids(&e2ee_received_dir(dir))
+    doc_ids(&e2ee_received_dir(dir))
         .into_iter()
         .filter(|id| !listed.iter().any(|r| r.share_id == *id))
         .map(|id| SummaryRow {
             paused: share_sync::load_settings(dir, &id).paused,
             share_id: id,
-            name: String::new(),
-            description: None,
-            paper_count: 0,
-            note_count: 0,
-            tag_count: 0,
             // The placeholder's mtime is the join, not a sync — report none.
             synced_at: None,
-            project_fk: None,
             e2ee: Some(true),
-            member_count: None,
             pending: Some(true),
-            role: None,
+            ..Default::default()
         })
         .collect()
 }
@@ -571,38 +528,24 @@ async fn list_received(host: Host, _: ShareListReceived) -> Result<ReceivedListi
             for (&i, res) in targets.iter().zip(roles) {
                 // A failed or empty query leaves `role` unset (degrades editable).
                 if let Ok(Some(role)) = res {
-                    rows[i].role = match role {
-                        Role::Read => Some("viewer"),
-                        Role::Edit => Some("editor"),
-                        // Admin tier splits on THE-ADMIN standing. Derived
-                        // from the same validated path the member routes use
-                        // (admin_standing), so the label can't disagree with
-                        // enforcement when the marker is garbage or forged.
-                        Role::Admin => {
-                            let sid = rows[i].share_id.clone();
-                            let roster = fetch_roster(&node, share.share_dir(), &sid).await;
-                            let the_admin =
-                                admin_standing(&node, E2eeSide::Received, &sid, &roster)
-                                    .await
-                                    .map(|s| s.the_admin)
-                                    .unwrap_or(false);
-                            Some(if the_admin { "admin" } else { "co-admin" })
-                        }
-                        Role::Relay => continue,
-                    };
+                    // Admin tier splits on THE-ADMIN standing. Derived from the
+                    // same validated path the member routes use
+                    // (admin_standing), so the label can't disagree with
+                    // enforcement when the marker is garbage or forged.
+                    let mut the_admin = false;
+                    if role == Role::Admin {
+                        let sid = &rows[i].share_id;
+                        let roster = fetch_roster(&node, share.share_dir(), sid).await;
+                        the_admin = admin_standing(&node, E2eeSide::Received, sid, &roster)
+                            .await
+                            .is_ok_and(|s| s.the_admin);
+                    }
+                    rows[i].role = MemberRole::of(role, the_admin);
                 }
             }
         }
     }
     Ok(ReceivedListing { received: rows })
-}
-
-/// A doc file for `id` in any role (plain/e2ee, hosted/received).
-fn any_doc_exists(dir: &Path, id: &str) -> bool {
-    doc_path(dir, id).is_file()
-        || doc_path(&received_dir(dir), id).is_file()
-        || doc_path(&e2ee_dir(dir), id).is_file()
-        || doc_path(&e2ee_received_dir(dir), id).is_file()
 }
 
 /// One share's sync settings.
@@ -615,13 +558,8 @@ pub struct ShareSettingsGet {
 /// The per-share sidecar (defaults if unset).
 async fn get_settings(host: Host, p: ShareSettingsGet) -> Result<ShareSettings, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
-    if !valid_share_id(id) {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
-    }
     let dir = share.share_dir();
-    if !any_doc_exists(dir, id) {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
-    }
+    doc_dir(dir, id)?;
     Ok(share_sync::load_settings(dir, id))
 }
 
@@ -629,27 +567,21 @@ async fn get_settings(host: Host, p: ShareSettingsGet) -> Result<ShareSettings, 
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(PUT "/api/share/{id}/settings", verb = set_settings, mutates = Share,
      run = put_settings, alias(POST "/api/share/{id}/settings"))]
+#[ts(optional_fields)]
 pub struct ShareSettingsSet {
     pub id: String,
     #[arg(long)]
     #[serde(default, deserialize_with = "given")]
-    #[ts(optional)]
     pub paused: Option<bool>,
     #[arg(long)]
     #[serde(default, deserialize_with = "given")]
-    #[ts(optional)]
     pub direction: Option<SyncDirection>,
 }
 
 async fn put_settings(host: Host, p: ShareSettingsSet) -> Result<ShareSettings, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
-    if !valid_share_id(id) {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
-    }
     let dir = share.share_dir();
-    if !any_doc_exists(dir, id) {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
-    }
+    doc_dir(dir, id)?;
     let _lock = share.lock_writes(id).await;
     let mut s = share_sync::load_settings(dir, id);
     s.paused = p.paused.unwrap_or(s.paused);
@@ -670,8 +602,7 @@ pub(crate) struct MemberEntry {
     pub member_id_hex: String,
     #[serde(default)]
     pub name: Option<String>,
-    /// "hoster" | "editor" | "viewer"
-    pub role: String,
+    pub role: EntryRole,
     pub invited_at: String,
     #[serde(default)]
     pub revoked: bool,
@@ -689,15 +620,15 @@ pub(crate) struct MemberEntry {
 /// members invited on a co-admin's device still count here. Locally-known
 /// revocations and the hoster row are excluded from both sides.
 pub(crate) fn live_member_count(share_dir: &Path, share_id: &str) -> usize {
-    let sidecar = load_members(share_dir, share_id);
+    let sidecar = shown(load_members(share_dir, share_id));
     let dead: std::collections::HashSet<&str> = sidecar
         .iter()
-        .filter(|m| m.revoked || m.role == "hoster")
+        .filter(|m| m.revoked || m.role == EntryRole::Hoster)
         .map(|m| m.member_id_hex.as_str())
         .collect();
     let mut ids: std::collections::HashSet<String> = sidecar
         .iter()
-        .filter(|m| !m.revoked && m.role != "hoster")
+        .filter(|m| !m.revoked && m.role != EntryRole::Hoster)
         .map(|m| m.member_id_hex.clone())
         .collect();
     for m in load_roster_cache(share_dir, share_id) {
@@ -721,23 +652,28 @@ fn roster_cache_path(share_dir: &Path, share_id: &str) -> PathBuf {
         .join(format!("{share_id}.roster.json"))
 }
 
+/// A JSON sidecar; missing is the default.
+fn read_sidecar<T: Default + serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<T> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        read => Ok(serde_json::from_slice(&read?)?),
+    }
+}
+
+/// Write to a sibling temp file then rename.
+fn write_sidecar(path: &Path, v: &(impl Serialize + ?Sized)) -> std::io::Result<()> {
+    let body = serde_json::to_vec(v).expect("sidecar serialize");
+    files::replace(path, &body)
+}
+
 /// Missing or corrupt mirror → empty list.
 pub(crate) fn load_roster_cache(share_dir: &Path, share_id: &str) -> Vec<linxiv_share::MemberMeta> {
-    std::fs::read(roster_cache_path(share_dir, share_id))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    shown(read_sidecar(&roster_cache_path(share_dir, share_id)))
 }
 
 fn save_roster_cache(share_dir: &Path, share_id: &str, roster: &[linxiv_share::MemberMeta]) {
-    let path = roster_cache_path(share_dir, share_id);
-    let Some(parent) = path.parent() else { return };
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec(roster).expect("roster serialize");
     // Best-effort mirror: a failed write only staled the count, never the op.
-    let _ = std::fs::create_dir_all(parent)
-        .and_then(|()| std::fs::write(&tmp, bytes))
-        .and_then(|()| std::fs::rename(&tmp, &path));
+    let _ = write_sidecar(&roster_cache_path(share_dir, share_id), roster);
 }
 
 /// The doc's synced roster via the live node, mirrored to disk on success.
@@ -760,30 +696,33 @@ fn members_path(share_dir: &Path, share_id: &str) -> PathBuf {
     share_dir.join("members").join(format!("{share_id}.json"))
 }
 
-/// Missing or corrupt sidecar → empty list.
-pub(crate) fn load_members(share_dir: &Path, share_id: &str) -> Vec<MemberEntry> {
-    std::fs::read(members_path(share_dir, share_id))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// Missing sidecar → empty list. One that can't be read (a role this build doesn't
+/// know, say) is an error, so a save can't replace it.
+fn load_members(share_dir: &Path, share_id: &str) -> Result<Vec<MemberEntry>, CoreError> {
+    let path = members_path(share_dir, share_id);
+    read_sidecar(&path)
+        .map_err(|e| CoreError::Internal(format!("could not read {}: {e}", path.display())))
 }
 
-fn save_members(share_dir: &Path, share_id: &str, list: &[MemberEntry]) -> std::io::Result<()> {
-    let path = members_path(share_dir, share_id);
-    std::fs::create_dir_all(path.parent().expect("members path has a parent"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(list).expect("members serialize"))?;
-    std::fs::rename(&tmp, &path)
+/// A sidecar that is only counted: unreadable is empty.
+fn shown<T: Default>(read: Result<T, impl std::fmt::Display>) -> T {
+    read.unwrap_or_else(|e| {
+        eprintln!("share sidecar: {e}");
+        T::default()
+    })
+}
+
+fn save_members(share_dir: &Path, share_id: &str, list: &[MemberEntry]) -> Result<(), CoreError> {
+    write_sidecar(&members_path(share_dir, share_id), list)
+        .map_err(|e| CoreError::Internal(format!("could not persist members sidecar: {e}")))
 }
 
 /// 404 unless `share_id` is a hoster-owned e2ee doc.
 fn ensure_e2ee_hosted(share_dir: &Path, share_id: &str) -> Result<(), CoreError> {
-    if !valid_share_id(share_id) || !doc_path(&e2ee_dir(share_dir), share_id).is_file() {
-        return Err(CoreError::NotFound(format!(
-            "e2ee share {share_id:?} not found"
-        )));
+    match e2ee_side(share_dir, share_id) {
+        Ok(E2eeSide::Hosted) => Ok(()),
+        _ => Err(e2ee_not_found(share_id)),
     }
-    Ok(())
 }
 
 /// Which side of an e2ee share this device is on. Member-management routes
@@ -798,16 +737,22 @@ enum E2eeSide {
 /// 404 unless `share_id` is an e2ee doc on this device (either side).
 fn e2ee_side(share_dir: &Path, share_id: &str) -> Result<E2eeSide, CoreError> {
     if valid_share_id(share_id) {
-        if doc_path(&e2ee_dir(share_dir), share_id).is_file() {
+        if has_doc(&e2ee_dir(share_dir), share_id) {
             return Ok(E2eeSide::Hosted);
         }
-        if doc_path(&e2ee_received_dir(share_dir), share_id).is_file() {
+        if has_doc(&e2ee_received_dir(share_dir), share_id) {
             return Ok(E2eeSide::Received);
         }
     }
-    Err(CoreError::NotFound(format!(
-        "e2ee share {share_id:?} not found"
-    )))
+    Err(e2ee_not_found(share_id))
+}
+
+fn e2ee_not_found(share_id: &str) -> CoreError {
+    CoreError::NotFound(format!("e2ee share {share_id:?} not found"))
+}
+
+fn received_not_found(share_id: &str) -> CoreError {
+    CoreError::NotFound(format!("received share {share_id:?} not found"))
 }
 
 /// The acting device's admin standing on an e2ee share. THE ADMIN is named by
@@ -869,10 +814,7 @@ async fn admin_standing(
     let keyhive_admin = match side {
         // The creator's root delegation is Admin and irrevocable.
         E2eeSide::Hosted => true,
-        E2eeSide::Received => matches!(
-            e2ee_timeout(node.query_role(id, self_id), "role check").await?,
-            Some(Role::Admin)
-        ),
+        E2eeSide::Received => is_keyhive_admin(node, id, &self_hex).await?,
     };
     let the_admin = admin_hex.as_deref() == Some(self_hex.as_str());
     Ok(Standing {
@@ -906,26 +848,9 @@ impl Standing {
         }
     }
 
-    fn role_label(&self) -> &'static str {
-        if self.the_admin {
-            "admin"
-        } else {
-            "co-admin"
-        }
-    }
-
-    /// Wire label for a keyhive role held by `hex`.
-    fn label_for(&self, role: Role, hex: &str) -> Option<&'static str> {
-        match role {
-            Role::Read => Some("viewer"),
-            Role::Edit => Some("editor"),
-            Role::Admin => Some(if self.admin_hex.as_deref() == Some(hex) {
-                "admin"
-            } else {
-                "co-admin"
-            }),
-            Role::Relay => None,
-        }
+    /// The role `hex` holds with a keyhive one.
+    fn label_for(&self, role: Role, hex: &str) -> Option<MemberRole> {
+        MemberRole::of(role, self.admin_hex.as_deref() == Some(hex))
     }
 }
 
@@ -978,11 +903,26 @@ fn unpublished_path(doc: &Path) -> PathBuf {
 fn restore_unpublished(dir: &Path, share_id: &str) {
     let doc = doc_path(dir, share_id);
     if !doc.is_file() {
-        let parked = unpublished_path(&doc);
-        if parked.is_file() {
-            let _ = std::fs::rename(&parked, &doc);
-        }
+        let _ = std::fs::rename(unpublished_path(&doc), &doc);
     }
+}
+
+/// Parks a published doc and drops its settings.
+fn park(share_dir: &Path, docs: &Path, share_id: &str) -> Result<(), CoreError> {
+    let doc = doc_path(docs, share_id);
+    std::fs::rename(&doc, unpublished_path(&doc))
+        .map_err(|e| CoreError::Internal(format!("could not unpublish: {e}")))?;
+    let _ = std::fs::remove_file(share_sync::settings_path(share_dir, share_id));
+    Ok(())
+}
+
+/// Revokes a member; `false` when keyhive already dropped them.
+async fn drop_member(node: &ShareNode, id: &str, member: MemberId) -> Result<bool, CoreError> {
+    if let Ok(None) = e2ee_timeout(node.query_role(id, member), "member query").await {
+        return Ok(false);
+    }
+    e2ee_timeout(node.revoke(id, member), "revoke").await?;
+    Ok(true)
 }
 
 /// Stop serving a published share and revoke its members.
@@ -997,25 +937,19 @@ pub struct ShareUnpublish {
 /// serving it.
 async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
-    if !valid_share_id(id) {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
-    }
+    check_share_id(id)?;
     let dir = share.share_dir();
     let _lock = share.lock_writes(id).await;
-    let doc = doc_path(dir, id);
-    if doc.is_file() {
-        std::fs::rename(&doc, unpublished_path(&doc))
-            .map_err(|e| CoreError::Internal(format!("could not unpublish: {e}")))?;
-        let _ = std::fs::remove_file(share_sync::settings_path(dir, id));
+    if has_doc(dir, id) {
+        park(dir, dir, id)?;
         return Ok(UnpublishedReceipt {
             unpublished: true,
             share_id: id.into(),
             e2ee: None,
         });
     }
-    let e2ee_doc = doc_path(&e2ee_dir(dir), id);
-    if !e2ee_doc.is_file() {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
+    if !has_doc(&e2ee_dir(dir), id) {
+        return Err(share_not_found(id));
     }
     // Revocation runs against the live node (content lives in beelay state).
     let node = live_node(&share).await?;
@@ -1029,9 +963,12 @@ async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, 
             "only THE ADMIN can unpublish; transfer the admin role back first".into(),
         ));
     }
-    let mut list = load_members(dir, id);
+    let mut list = load_members(dir, id)?;
     let mut failed = Vec::new();
-    for m in list.iter_mut().filter(|m| !m.revoked && m.role != "hoster") {
+    for m in list
+        .iter_mut()
+        .filter(|m| !m.revoked && m.role != EntryRole::Hoster)
+    {
         let Some(mid) = member_id_from_hex(&m.member_id_hex) else {
             eprintln!(
                 "share {id}: marking malformed member id {} revoked",
@@ -1040,15 +977,7 @@ async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, 
             m.revoked = true;
             continue;
         };
-        // query_role == None: keyhive already dropped them; just mark the sidecar.
-        if matches!(
-            e2ee_timeout(node.query_role(id, mid), "member query").await,
-            Ok(None)
-        ) {
-            m.revoked = true;
-            continue;
-        }
-        match e2ee_timeout(node.revoke(id, mid), "revoke").await {
+        match drop_member(&node, id, mid).await {
             Ok(_) => m.revoked = true,
             Err(e) => failed.push(format!("{}: {}", m.member_id_hex, e)),
         }
@@ -1068,14 +997,9 @@ async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, 
         let Some(mid) = member_id_from_hex(&m.member_id) else {
             continue;
         };
-        if matches!(
-            e2ee_timeout(node.query_role(id, mid), "member query").await,
-            Ok(None)
-        ) {
-            continue;
-        }
-        match e2ee_timeout(node.revoke(id, mid), "revoke").await {
-            Ok(_) => {
+        match drop_member(&node, id, mid).await {
+            Ok(false) => {}
+            Ok(true) => {
                 let _ = e2ee_timeout(node.remove_member_meta(id, &m.member_id), "roster").await;
             }
             Err(e) => failed.push(format!("{}: {}", m.member_id, e)),
@@ -1084,7 +1008,7 @@ async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, 
     // Mirror the post-revoke roster so counts don't read the parked members.
     fetch_roster(&node, dir, id).await;
     if let Err(e) = save_members(dir, id, &list) {
-        eprintln!("share {id}: could not persist members sidecar: {e}");
+        eprintln!("share {id}: {e}");
     }
     if !failed.is_empty() {
         return Err(CoreError::Upstream(format!(
@@ -1092,9 +1016,7 @@ async fn unpublish(host: Host, p: ShareUnpublish) -> Result<UnpublishedReceipt, 
             failed.join("; ")
         )));
     }
-    std::fs::rename(&e2ee_doc, unpublished_path(&e2ee_doc))
-        .map_err(|e| CoreError::Internal(format!("could not unpublish: {e}")))?;
-    let _ = std::fs::remove_file(share_sync::settings_path(dir, id));
+    park(dir, &e2ee_dir(dir), id)?;
     let _ = std::fs::remove_file(members_path(dir, id));
     Ok(UnpublishedReceipt {
         unpublished: true,
@@ -1115,19 +1037,13 @@ pub struct ShareLeave {
 /// rejoin reuses the old doc.
 async fn leave(host: Host, p: ShareLeave) -> Result<LeftReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
-    if !valid_share_id(id) {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
-    }
+    check_share_id(id)?;
     let dir = share.share_dir();
     let _lock = share.lock_writes(id).await;
-    let mirror = doc_path(&received_dir(dir), id);
-    let e2ee_mirror = doc_path(&e2ee_received_dir(dir), id);
-    let was_e2ee = e2ee_mirror.is_file();
-    let target = [&mirror, &e2ee_mirror].into_iter().find(|p| p.is_file());
-    let Some(target) = target else {
-        return Err(CoreError::NotFound(format!(
-            "received share {id:?} not found"
-        )));
+    let mirrors = [received_dir(dir), e2ee_received_dir(dir)];
+    let was_e2ee = has_doc(&mirrors[1], id);
+    let Some(mirror) = mirrors.iter().find(|d| has_doc(d, id)) else {
+        return Err(received_not_found(id));
     };
     // Beelay first: deleting the mirror while the registration survives is the
     // half-state that makes a rejoin silently reuse the old doc.
@@ -1166,7 +1082,7 @@ async fn leave(host: Host, p: ShareLeave) -> Result<LeftReceipt, CoreError> {
             None => eprintln!("share {id}: leaving with p2p offline; beelay entry survives"),
         }
     }
-    std::fs::remove_file(target)
+    std::fs::remove_file(doc_path(mirror, id))
         .map_err(|e| CoreError::Internal(format!("could not leave share: {e}")))?;
     let _ = std::fs::remove_file(share_sync::ticket_path(dir, id));
     let _ = std::fs::remove_file(share_sync::settings_path(dir, id));
@@ -1175,11 +1091,9 @@ async fn leave(host: Host, p: ShareLeave) -> Result<LeftReceipt, CoreError> {
     share_sync::forget_presence_pass(id);
     // Deletion-propagation baselines must not outlive the mirror: a stale one
     // would seed bogus local deletions on a later rejoin.
-    let _ = std::fs::remove_file(doc_path(&share_sync::applied_dir(&received_dir(dir)), id));
-    let _ = std::fs::remove_file(doc_path(
-        &share_sync::applied_dir(&e2ee_received_dir(dir)),
-        id,
-    ));
+    for mirror in &mirrors {
+        let _ = std::fs::remove_file(doc_path(&share_sync::applied_dir(mirror), id));
+    }
     Ok(LeftReceipt {
         left: true,
         forgotten,
@@ -1195,9 +1109,7 @@ pub struct ShareImport {
 
 async fn import_received(host: Host, p: ShareImport) -> Result<ImportedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
-    if !valid_share_id(id) {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
-    }
+    check_share_id(id)?;
     let _lock = share.lock_writes(id).await;
     let project_fk = share_sync::import_received(&host, share.share_dir(), id)?;
     Ok(ImportedReceipt { project_fk })
@@ -1226,18 +1138,12 @@ pub struct ShareUnlink {
 /// gated on `find_by_share_id`). Re-importing creates a fresh link.
 async fn unlink(host: Host, p: ShareUnlink) -> Result<UnlinkedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
-    if !valid_share_id(id) {
-        return Err(CoreError::NotFound(format!("share {id:?} not found")));
-    }
+    check_share_id(id)?;
     let dir = share.share_dir();
     // Received mirrors only: clearing a hoster project's SHARE_ID would drop
     // its publish identity.
-    if !doc_path(&received_dir(dir), id).is_file()
-        && !doc_path(&e2ee_received_dir(dir), id).is_file()
-    {
-        return Err(CoreError::NotFound(format!(
-            "received share {id:?} not found"
-        )));
+    if !has_doc(&received_dir(dir), id) && !has_doc(&e2ee_received_dir(dir), id) {
+        return Err(received_not_found(id));
     }
     let _lock = share.lock_writes(id).await;
     let unlinked = host.db.with(|c| project_svc::release_share_id(c, id))? > 0;
@@ -1252,32 +1158,13 @@ pub struct ShareGet {
 }
 
 /// The plain mirror, falling back to the e2ee mirror of the same id.
-async fn get_received(host: Host, p: ShareGet) -> Result<ReceivedDetail, CoreError> {
-    let (share, id) = (host.state::<ShareState>()?, &p.id);
+async fn get_received(host: Host, p: ShareGet) -> Result<SharedProject, CoreError> {
+    let share = host.state::<ShareState>()?;
     let dir = share.share_dir();
-    let sp = match linxiv_share::ShareNode::received(dir, id) {
-        Err(ShareError::NotFound(_)) => linxiv_share::ShareNode::e2ee_received(dir, id)?,
-        other => other?,
-    };
-    Ok(ReceivedDetail {
-        share_id: sp.share_id,
-        name: sp.name,
-        description: sp.description,
-        color: sp.color,
-        tags: sp.tags,
-        papers: sp.papers.into_iter().map(Into::into).collect(),
-        notes: sp
-            .notes
-            .into_iter()
-            .map(|n| ReceivedNote {
-                id: n.uuid,
-                title: n.title,
-                body: n.body,
-                created_at: n.created_at,
-                updated_at: n.updated_at,
-            })
-            .collect(),
-    })
+    Ok(match load(&received_dir(dir), &p.id) {
+        Err(ShareError::NotFound(_)) => load(&e2ee_received_dir(dir), &p.id),
+        other => other,
+    }?)
 }
 
 /// Share a project, readable by anyone with its ticket.
@@ -1307,17 +1194,13 @@ async fn publish_plain(
     host: &Host,
     share: &ShareState,
     project_id: i64,
-) -> Result<(SharedProject, AutoCommit, tokio::sync::OwnedMutexGuard<()>), CoreError> {
+) -> Result<(SharedProject, AutoCommit, OwnedMutexGuard<()>), CoreError> {
     let sp = host.db.with(|c| build_shared_project(c, project_id))?;
     let dir = share.share_dir();
-    if doc_path(&received_dir(dir), &sp.share_id).is_file() {
-        return Err(CoreError::Conflict(
-            "project is linked to a received share; leave the share before publishing".into(),
-        ));
+    if has_doc(&received_dir(dir), &sp.share_id) {
+        return Err(linked_to_received());
     }
-    if doc_path(&e2ee_dir(dir), &sp.share_id).is_file()
-        || doc_path(&e2ee_received_dir(dir), &sp.share_id).is_file()
-    {
+    if has_doc(&e2ee_dir(dir), &sp.share_id) || has_doc(&e2ee_received_dir(dir), &sp.share_id) {
         return Err(CoreError::Conflict(
             "project is published as an encrypted share; unpublish it before publishing plain"
                 .into(),
@@ -1329,13 +1212,32 @@ async fn publish_plain(
     Ok((sp, doc, lock))
 }
 
-// Clone the node Arc out from under the lock, then release it: the network
-// op must not hold the guard `shutdown()` also needs.
+fn linked_to_received() -> CoreError {
+    CoreError::Conflict(
+        "project is linked to a received share; leave the share before publishing".into(),
+    )
+}
+
+fn offline() -> CoreError {
+    CoreError::Unavailable("share transport not initialized".into())
+}
+
+/// The node, cloned out from under the lock: a network op must not hold the guard
+/// `shutdown()` also needs.
 async fn live_node(share: &ShareState) -> Result<Arc<ShareNode>, CoreError> {
-    share
-        .node()
-        .await
-        .ok_or_else(|| CoreError::Unavailable("share transport not initialized".into()))
+    share.node().await.ok_or_else(offline)
+}
+
+/// An e2ee share's side, the node and its write lock. The side is read again under the
+/// lock: a concurrent unpublish or leave may have parked the doc.
+async fn open_e2ee(
+    share: &ShareState,
+    id: &str,
+) -> Result<(E2eeSide, Arc<ShareNode>, OwnedMutexGuard<()>), CoreError> {
+    e2ee_side(share.share_dir(), id)?;
+    let node = live_node(share).await?;
+    let lock = share.lock_writes(id).await;
+    Ok((e2ee_side(share.share_dir(), id)?, node, lock))
 }
 
 /// Publish a project if needed and mint a ticket to join it with.
@@ -1354,9 +1256,8 @@ async fn ticket(host: Host, p: ShareTicketMint) -> Result<TicketMinted, CoreErro
     let (sp, _, _lock) = publish_plain(&host, &share, p.project_id).await?;
 
     let node = live_node(&share).await?;
-    let ticket = tokio::time::timeout(SHARE_NET_TIMEOUT, node.ticket(&sp.share_id))
-        .await
-        .map_err(|_| CoreError::Timeout("share ticket timed out".into()))??;
+    let minted = node.ticket(&sp.share_id);
+    let ticket = timed(SHARE_NET_TIMEOUT, minted, "share ticket").await?;
     Ok(TicketMinted {
         ticket: ticket.to_string(),
         share_id: sp.share_id,
@@ -1384,25 +1285,25 @@ async fn join(host: Host, p: ShareJoin) -> Result<JoinReply, CoreError> {
     let node = live_node(&share).await?;
     // Held across the fetch, covering the mirror write for this share id.
     let _lock = share.lock_writes(ticket.project_id()).await;
-    let sp = tokio::time::timeout(SHARE_NET_TIMEOUT, node.fetch(&ticket, share.share_dir()))
-        .await
-        .map_err(|_| CoreError::Timeout("share join timed out".into()))?
-        .map_err(fetch_error)?;
+    let fetched = node.fetch(&ticket, share.share_dir()).map_err(fetch_error);
+    let sp = timed(SHARE_NET_TIMEOUT, fetched, "share join").await?;
     // Ticket sidecar: re-sync needs the origin address. Failed write is logged.
     let tpath = share_sync::ticket_path(share.share_dir(), &sp.share_id);
-    let mut tmp = tpath.clone();
-    tmp.set_extension("tmp");
-    if let Err(e) = std::fs::write(&tmp, raw).and_then(|_| std::fs::rename(&tmp, &tpath)) {
+    if let Err(e) = files::replace(&tpath, raw.as_bytes()) {
         eprintln!("share join: could not persist ticket sidecar: {e}");
     }
-    Ok(JoinReply::Joined(JoinedSummary {
+    Ok(joined(sp, None))
+}
+
+fn joined(sp: SharedProject, e2ee: Option<bool>) -> JoinReply {
+    JoinReply::Joined(JoinedSummary {
         share_id: sp.share_id,
         name: sp.name,
         paper_count: sp.papers.len(),
         note_count: sp.notes.len(),
         tag_count: sp.tags.len(),
-        e2ee: None,
-    }))
+        e2ee,
+    })
 }
 
 /// `join` fall-through for e2ee invites: accept the invite (adopts + one sync +
@@ -1425,13 +1326,7 @@ async fn join_invite(
     }
     let node = live_node(share).await?;
     let _lock = share.lock_writes(invite.project_id()).await;
-    let dir = share.share_dir();
-    let iid = invite.project_id();
-    if doc_path(dir, iid).is_file()
-        || doc_path(&e2ee_dir(dir), iid).is_file()
-        || doc_path(&received_dir(dir), iid).is_file()
-        || doc_path(&e2ee_received_dir(dir), iid).is_file()
-    {
+    if doc_dir(share.share_dir(), invite.project_id()).is_ok() {
         return Err(CoreError::Conflict(
             "share id is already published or mirrored here; unpublish or leave it first".into(),
         ));
@@ -1439,37 +1334,34 @@ async fn join_invite(
     let accepted = e2ee_timeout(node.accept_invite(raw), "share join").await?;
     // Host asleep: the invite is saved and syncs on a later pass — a success with
     // nothing to summarize yet (the mirror is an empty placeholder).
-    if accepted.pending {
-        return Ok(JoinReply::Pending(JoinPending {
-            share_id: accepted.share_id,
+    let pending = |share_id, reason| {
+        Ok(JoinReply::Pending(JoinPending {
+            share_id,
             e2ee: true,
             pending: true,
-            reason: "host unreachable; the invite is saved and will finish syncing when the host is online",
-        }));
+            reason,
+        }))
+    };
+    if accepted.pending {
+        return pending(
+            accepted.share_id,
+            "host unreachable; the invite is saved and will finish syncing when the host is online",
+        );
     }
     let share_id = accepted.share_id;
-    let sp = match ShareNode::e2ee_received(share.share_dir(), &share_id) {
+    let sp = match linxiv_share::load(&e2ee_received_dir(share.share_dir()), &share_id) {
         Ok(sp) => sp,
         // Dialled the host, but nothing decrypted into the mirror yet (no key
         // for our epoch). Same shape as the asleep-host case: adopted, pending.
         Err(ShareError::NotFound(_)) => {
-            return Ok(JoinReply::Pending(JoinPending {
+            return pending(
                 share_id,
-                e2ee: true,
-                pending: true,
-                reason: "joined, but no content has decrypted yet; it will finish syncing shortly",
-            }))
+                "joined, but no content has decrypted yet; it will finish syncing shortly",
+            )
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(JoinReply::Joined(JoinedSummary {
-        share_id: sp.share_id,
-        name: sp.name,
-        paper_count: sp.papers.len(),
-        note_count: sp.notes.len(),
-        tag_count: sp.tags.len(),
-        e2ee: Some(true),
-    }))
+    Ok(joined(sp, Some(true)))
 }
 
 /// Map a `fetch` failure to a status: refused/unknown capability → 404 (the peer
@@ -1487,13 +1379,21 @@ fn fetch_error(e: ShareError) -> CoreError {
 
 /// Keyhive/BeeKEM ops run slower than plain sync; e2ee arms double the budget.
 async fn e2ee_timeout<T>(
-    fut: impl std::future::Future<Output = Result<T, ShareError>>,
+    fut: impl Future<Output = Result<T, ShareError>>,
     what: &str,
 ) -> Result<T, CoreError> {
-    tokio::time::timeout(SHARE_NET_TIMEOUT * 2, fut)
-        .await
-        .map_err(|_| CoreError::Timeout(format!("{what} timed out")))?
-        .map_err(fetch_error)
+    timed(SHARE_NET_TIMEOUT * 2, fut.map_err(fetch_error), what).await
+}
+
+/// `fut`, or a timeout naming `what`.
+async fn timed<T, E: Into<CoreError>>(
+    limit: Duration,
+    fut: impl Future<Output = Result<T, E>>,
+    what: &str,
+) -> Result<T, CoreError> {
+    let done = tokio::time::timeout(limit, fut).await;
+    done.map_err(|_| CoreError::Timeout(format!("{what} timed out")))?
+        .map_err(Into::into)
 }
 
 /// This device's member code, for an inviter to paste.
@@ -1516,26 +1416,21 @@ pub struct ShareReconnect {}
 async fn reconnect_relay(host: Host, _: ShareReconnect) -> Result<OkReceipt, CoreError> {
     let share = host.state::<ShareState>()?;
     let p2p_dir = config::data_dir().join("p2p");
-    match p2p_config::relay_setting() {
+    let relay = match p2p_config::relay_setting() {
         RelaySetting::RequireCustomButMissing => {
             share.shutdown().await?;
             return Err(CoreError::BadRequest("\"Only use this relay\" is on but no valid relay is configured; refusing to fall back to the public n0 relay".into()));
         }
-        setting => {
-            let relay = match setting {
-                RelaySetting::Custom(relay) => Some(relay),
-                _ => None,
-            };
-            // Keychain access is sync (the Linux backend block_ons its own
-            // runtime and panics on a tokio worker thread), so the DEK resolves
-            // off the worker. Join failure degrades to no DEK, as an
-            // unavailable keychain would.
-            let dek = tokio::task::spawn_blocking(p2p_config::p2p_dek)
-                .await
-                .unwrap_or(None);
-            share.rebind(&p2p_dir, dek, relay).await?;
-        }
-    }
+        RelaySetting::Custom(relay) => Some(relay),
+        RelaySetting::Default => None,
+    };
+    // Keychain access is sync (the Linux backend block_ons its own runtime and
+    // panics on a tokio worker thread), so the DEK resolves off the worker. Join
+    // failure degrades to no DEK, as an unavailable keychain would.
+    let dek = tokio::task::spawn_blocking(p2p_config::p2p_dek)
+        .await
+        .unwrap_or(None);
+    share.rebind(&p2p_dir, dek, relay).await?;
     if share.mark_sync_started() {
         // The loop outlives this request: it gets the library, not what the request carries.
         let library = Host::new(host.db, host.pdf_dir, host.vault_dir);
@@ -1557,14 +1452,11 @@ async fn publish_secure(host: Host, p: SharePublishSecure) -> Result<PublishedRe
     let share = host.state::<ShareState>()?;
     let mut sp = host.db.with(|c| build_shared_project(c, p.project_id))?;
     let dir = share.share_dir().to_path_buf();
-    if doc_path(&received_dir(&dir), &sp.share_id).is_file()
-        || doc_path(&e2ee_received_dir(&dir), &sp.share_id).is_file()
+    if has_doc(&received_dir(&dir), &sp.share_id) || has_doc(&e2ee_received_dir(&dir), &sp.share_id)
     {
-        return Err(CoreError::Conflict(
-            "project is linked to a received share; leave the share before publishing".into(),
-        ));
+        return Err(linked_to_received());
     }
-    if doc_path(&dir, &sp.share_id).is_file() {
+    if has_doc(&dir, &sp.share_id) {
         return Err(CoreError::Conflict(
             "project is published as a plain share; unpublish it before publishing encrypted"
                 .into(),
@@ -1572,8 +1464,9 @@ async fn publish_secure(host: Host, p: SharePublishSecure) -> Result<PublishedRe
     }
     let node = live_node(&share).await?;
     let _lock = share.lock_writes(&sp.share_id).await;
+    let mut list = load_members(&dir, &sp.share_id)?;
     restore_unpublished(&e2ee_dir(&dir), &sp.share_id);
-    if doc_path(&e2ee_dir(&dir), &sp.share_id).is_file() {
+    if has_doc(&e2ee_dir(&dir), &sp.share_id) {
         // Republish: populate reads the doc's tickets before publish overwrites it.
         share_sync::populate_pdf_blobs(&host, &node, &dir, &mut sp, false).await?;
         e2ee_timeout(node.publish_secure(&sp), "secure publish").await?;
@@ -1587,24 +1480,20 @@ async fn publish_secure(host: Host, p: SharePublishSecure) -> Result<PublishedRe
             e2ee_timeout(node.publish_secure(&sp), "secure publish").await?;
         }
     }
-    let mut list = load_members(&dir, &sp.share_id);
-    if !list.iter().any(|m| m.role == "hoster") {
+    if !list.iter().any(|m| m.role == EntryRole::Hoster) {
         list.push(MemberEntry {
             member_id_hex: node
                 .self_member_id()
                 .map(|m| member_id_hex(&m))
                 .unwrap_or_default(),
             name: None,
-            role: "hoster".into(),
+            role: EntryRole::Hoster,
             invited_at: chrono::Utc::now().to_rfc3339(),
             revoked: false,
             invite: None,
         });
         if let Err(e) = save_members(&dir, &sp.share_id, &list) {
-            eprintln!(
-                "share {}: could not persist members sidecar: {e}",
-                sp.share_id
-            );
+            eprintln!("share {}: {e}", sp.share_id);
         }
     }
     // Seed the co-admin metadata riding the doc: THE-ADMIN marker (this
@@ -1645,13 +1534,45 @@ async fn publish_secure(host: Host, p: SharePublishSecure) -> Result<PublishedRe
 }
 
 /// A member's role. `admin` is one device's, and moves by transfer.
-#[derive(Clone, Copy, Deserialize, clap::ValueEnum, JsonSchema, TS)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Serialize, Deserialize, clap::ValueEnum, JsonSchema, TS,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum MemberRole {
     Admin,
     CoAdmin,
     Editor,
     Viewer,
+}
+
+impl MemberRole {
+    /// The wire role of a keyhive one; a relay has none.
+    fn of(role: Role, the_admin: bool) -> Option<Self> {
+        Some(match role {
+            Role::Read => Self::Viewer,
+            Role::Edit => Self::Editor,
+            Role::Admin if the_admin => Self::Admin,
+            Role::Admin => Self::CoAdmin,
+            Role::Relay => return None,
+        })
+    }
+
+    fn keyhive(self) -> Role {
+        match self {
+            Self::Viewer => Role::Read,
+            Self::Editor => Role::Edit,
+            Self::Admin | Self::CoAdmin => Role::Admin,
+        }
+    }
+}
+
+/// A members sidecar's role: the hosting device's own row, or a member's.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum EntryRole {
+    Hoster,
+    #[serde(untagged)]
+    Member(MemberRole),
 }
 
 /// Grant a device access to an encrypted share and mint its invite.
@@ -1674,41 +1595,33 @@ pub struct ShareInvite {
 async fn invite(host: Host, p: ShareInvite) -> Result<InviteMinted, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
-    let side = e2ee_side(&dir, id)?;
+    e2ee_side(&dir, id)?;
     let code = p.member_code.as_str();
-    if code.is_empty()
-        || code.len() % 2 != 0
-        || !code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    let lowercase = code.bytes().all(|b| !b.is_ascii_uppercase());
+    if code.is_empty() || !lowercase || hex::decode(code).is_err() {
         return Err(CoreError::Validation(
             "`member_code` must be lowercase hex".into(),
         ));
     }
-    let role = match p.role {
-        MemberRole::Editor => Role::Edit,
-        MemberRole::Viewer => Role::Read,
-        MemberRole::CoAdmin | MemberRole::Admin => {
-            return Err(CoreError::Validation(
-                "invite as \"editor\" or \"viewer\"; promote to co-admin after they join".into(),
-            ))
-        }
-    };
-    let node = live_node(&share).await?;
+    if matches!(p.role, MemberRole::CoAdmin | MemberRole::Admin) {
+        return Err(CoreError::Validation(
+            "invite as \"editor\" or \"viewer\"; promote to co-admin after they join".into(),
+        ));
+    }
+    let role = p.role.keyhive();
     // Standing checks run under the write lock (see set_member_role): a
     // concurrent transfer/demotion must not act on a stale snapshot.
-    let _lock = share.lock_writes(id).await;
-    // A concurrent unpublish/leave may have parked the doc before the lock.
-    e2ee_side(&dir, id)?;
+    let (side, node, _lock) = open_e2ee(&share, id).await?;
     let roster = fetch_roster(&node, &dir, id).await;
     let standing = admin_standing(&node, side, id, &roster).await?;
     standing.require_admin_tier()?;
+    let mut list = load_members(&dir, id)?;
     // A typed ShareError::RoleConflict surfaces as 409 via fetch_error.
     let (member, invite) = e2ee_timeout(node.invite_member(id, code, role), "invite").await?;
     // Keyhive accepted the grant, so a sidecar entry disagreeing on role is
     // stale — overwritten below, never a post-grant 409.
     let hex = member_id_hex(&member);
     let label = standing.label_for(role, &hex).expect("not a relay");
-    let mut list = load_members(&dir, id);
     // Active if the local sidecar says so OR the synced roster carries them
     // (invited from another device): the compensating revoke below must never
     // strip access this request didn't create.
@@ -1720,16 +1633,10 @@ async fn invite(host: Host, p: ShareInvite) -> Result<InviteMinted, CoreError> {
     // the hosting device holds the doc + PDFs; after a co-admin invite the
     // host's Re-key repairs blob epochs if the invitee's PDFs stay locked.
     if side == E2eeSide::Hosted {
-        let mut sp = linxiv_share::load(&e2ee_dir(&dir), id).map_err(fetch_error)?;
-        if sp.papers.iter().any(|p| p.pdf_blob.is_some()) {
-            match share_sync::populate_pdf_blobs(&host, &node, &dir, &mut sp, true).await {
-                Ok(()) => e2ee_timeout(node.publish_secure(&sp), "secure publish").await?,
-                Err(e) => eprintln!("share {id}: blob re-key after invite: {e}"),
-            }
-        }
+        rekey_blobs(&host, &node, &dir, id, "invite").await?;
     }
     if let Some(m) = list.iter_mut().find(|m| m.member_id_hex == hex) {
-        m.role = label.into();
+        m.role = EntryRole::Member(label);
         // Blank name on a re-mint keeps the stored one.
         if p.name.is_some() {
             m.name = p.name;
@@ -1740,7 +1647,7 @@ async fn invite(host: Host, p: ShareInvite) -> Result<InviteMinted, CoreError> {
         list.push(MemberEntry {
             member_id_hex: hex.clone(),
             name: p.name,
-            role: label.into(),
+            role: EntryRole::Member(label),
             invited_at: chrono::Utc::now().to_rfc3339(),
             revoked: false,
             invite: Some(invite.clone()),
@@ -1751,9 +1658,7 @@ async fn invite(host: Host, p: ShareInvite) -> Result<InviteMinted, CoreError> {
             // Undo the fresh grant the sidecar failed to record.
             let _ = e2ee_timeout(node.revoke(id, member), "revoke").await;
         }
-        return Err(CoreError::Internal(format!(
-            "could not persist members sidecar: {e}"
-        )));
+        return Err(e);
     }
     // Shared roster entry so other admin-tier devices can list + manage this
     // member; `invited_by` records the delegation lineage revocations need.
@@ -1783,6 +1688,24 @@ async fn invite(host: Host, p: ShareInvite) -> Result<InviteMinted, CoreError> {
     Ok(InviteMinted { invite })
 }
 
+/// Re-stores a hosted share's PDF blobs under the current epoch and republishes.
+async fn rekey_blobs(
+    host: &Host,
+    node: &ShareNode,
+    dir: &Path,
+    id: &str,
+    after: &str,
+) -> Result<(), CoreError> {
+    let mut sp = linxiv_share::load(&e2ee_dir(dir), id).map_err(fetch_error)?;
+    if sp.papers.iter().any(|p| p.pdf_blob.is_some()) {
+        match share_sync::populate_pdf_blobs(host, node, dir, &mut sp, true).await {
+            Ok(()) => e2ee_timeout(node.publish_secure(&sp), "secure publish").await?,
+            Err(e) => eprintln!("share {id}: blob re-key after {after}: {e}"),
+        }
+    }
+    Ok(())
+}
+
 /// An encrypted share's members, as an admin sees them.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/share/{id}/members", verb = members, run = members)]
@@ -1802,12 +1725,10 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
     let side = e2ee_side(&dir, id)?;
-    let sidecar = load_members(&dir, id);
+    let sidecar = load_members(&dir, id)?;
     let Some(node) = share.node().await else {
         if side == E2eeSide::Received {
-            return Err(CoreError::Unavailable(
-                "share transport not initialized".into(),
-            ));
+            return Err(offline());
         }
         let out = sidecar
             .into_iter()
@@ -1816,11 +1737,10 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
                 name: m.name,
                 // No marker readable without the node; the hosting device is
                 // THE ADMIN on the legacy path.
-                verified: m.role == "hoster",
-                role: if m.role == "hoster" {
-                    "admin".into()
-                } else {
-                    m.role
+                verified: m.role == EntryRole::Hoster,
+                role: match m.role {
+                    EntryRole::Hoster => MemberRole::Admin,
+                    EntryRole::Member(role) => role,
                 },
                 invited_at: m.invited_at,
                 revoked: m.revoked,
@@ -1840,44 +1760,45 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
     // Union keyed by member id: roster (synced) first, then sidecar-only rows
     // (pre-roster invites). Local sidecar names win over synced ones.
     struct Entry {
-        hex: String,
-        name: Option<String>,
-        invited_at: String,
+        meta: MemberMeta,
         sidecar: Option<MemberEntry>,
         in_roster: bool,
     }
-    let mut entries: Vec<Entry> = roster
-        .iter()
-        .map(|m| Entry {
-            hex: m.member_id.clone(),
-            name: m.name.clone(),
-            invited_at: m.invited_at.clone(),
-            sidecar: None,
-            in_roster: true,
-        })
-        .collect();
+    let in_roster = |meta| Entry {
+        meta,
+        sidecar: None,
+        in_roster: true,
+    };
+    let mut entries: Vec<Entry> = roster.into_iter().map(in_roster).collect();
+    let self_hex = &standing.self_hex;
+    let found = |entries: &[Entry], hex: &str| entries.iter().position(|e| e.meta.member_id == hex);
     for s in sidecar {
-        match entries.iter_mut().find(|e| e.hex == s.member_id_hex) {
-            Some(e) => {
-                if s.name.is_some() {
-                    e.name = s.name.clone();
-                }
+        match found(&entries, &s.member_id_hex) {
+            Some(i) => {
+                let e = &mut entries[i];
+                e.meta.name = s.name.clone().or(e.meta.name.take());
                 e.sidecar = Some(s);
             }
             None => entries.push(Entry {
-                hex: s.member_id_hex.clone(),
-                name: s.name.clone(),
-                invited_at: s.invited_at.clone(),
+                meta: MemberMeta {
+                    member_id: s.member_id_hex.clone(),
+                    name: s.name.clone(),
+                    invited_at: s.invited_at.clone(),
+                    invited_by: (s.member_id_hex != *self_hex).then(|| self_hex.clone()),
+                },
                 sidecar: Some(s),
                 in_roster: false,
             }),
         }
     }
-    if !entries.iter().any(|e| e.hex == standing.self_hex) {
+    if found(&entries, self_hex).is_none() {
         entries.push(Entry {
-            hex: standing.self_hex.clone(),
-            name: None,
-            invited_at: String::new(),
+            meta: MemberMeta {
+                member_id: self_hex.clone(),
+                name: None,
+                invited_at: String::new(),
+                invited_by: None,
+            },
             sidecar: None,
             in_roster: false,
         });
@@ -1886,18 +1807,13 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
     // written into it, so co-admins elsewhere see the full membership.
     if side == E2eeSide::Hosted {
         for e in entries.iter().filter(|e| !e.in_roster) {
-            let is_self = e.hex == standing.self_hex;
-            if e.sidecar.as_ref().is_some_and(|s| s.revoked) || e.hex.is_empty() {
+            let hex = &e.meta.member_id;
+            if e.sidecar.as_ref().is_some_and(|s| s.revoked) || hex.is_empty() {
                 continue;
             }
-            let meta = MemberMeta {
-                member_id: e.hex.clone(),
-                name: e.name.clone(),
-                invited_at: e.invited_at.clone(),
-                invited_by: (!is_self).then(|| standing.self_hex.clone()),
-            };
-            if let Err(err) = e2ee_timeout(node.upsert_member_meta(id, meta), "roster").await {
-                eprintln!("share {id}: roster backfill for {}: {}", e.hex, err);
+            let backfill = node.upsert_member_meta(id, e.meta.clone());
+            if let Err(err) = e2ee_timeout(backfill, "roster").await {
+                eprintln!("share {id}: roster backfill for {hex}: {err}");
             }
         }
     }
@@ -1905,7 +1821,7 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
     // One concurrent truth-check per entry, so budgets don't stack
     // (entries × budget). `Some(role)` = answered; `None` = keep fallbacks.
     let checks = futures_util::future::join_all(entries.iter().map(|e| async {
-        let mid = member_id_from_hex(&e.hex)?;
+        let mid = member_id_from_hex(&e.meta.member_id)?;
         e2ee_timeout(node.query_role(id, mid), "member query")
             .await
             .ok()
@@ -1913,47 +1829,42 @@ async fn members(host: Host, p: ShareMembers) -> Result<MembersListing, CoreErro
     .await;
     let mut out = Vec::new();
     for (e, check) in entries.into_iter().zip(checks) {
-        let side_role = e.sidecar.as_ref().map(|s| s.role.clone());
-        let mut revoked = e.sidecar.as_ref().is_some_and(|s| s.revoked);
+        let Entry { meta, sidecar, .. } = e;
+        let mut revoked = sidecar.as_ref().is_some_and(|s| s.revoked);
         let mut verified = false;
-        let mut role = match side_role.as_deref() {
-            Some("hoster") => standing
-                .label_for(Role::Admin, &e.hex)
-                .expect("admin maps")
-                .to_string(),
-            Some(other) => other.to_string(),
+        let the_admin = standing.admin_hex.as_deref() == Some(meta.member_id.as_str());
+        let mut role = match sidecar.as_ref().map(|s| s.role) {
+            Some(EntryRole::Hoster) if the_admin => MemberRole::Admin,
+            Some(EntryRole::Hoster) => MemberRole::CoAdmin,
+            Some(EntryRole::Member(role)) => role,
             // Roster-only with no live answer below: least privilege, and
             // `verified: false` says the key layer hasn't confirmed it.
-            None => "viewer".to_string(),
+            None => MemberRole::Viewer,
         };
         if let Some(live) = check {
             verified = true;
-            match live.and_then(|r| standing.label_for(r, &e.hex)) {
+            match live.and_then(|r| MemberRole::of(r, the_admin)) {
                 Some(label) => {
                     revoked = false;
-                    role = label.to_string();
+                    role = label;
                 }
                 None => revoked = true,
             }
         }
         out.push(MemberRow {
-            member_id: e.hex,
-            name: e.name,
+            member_id: meta.member_id,
+            name: meta.name,
             role,
-            invited_at: e.invited_at,
+            invited_at: meta.invited_at,
             revoked,
             verified,
-            invite: if revoked {
-                None
-            } else {
-                e.sidecar.and_then(|s| s.invite)
-            },
+            invite: sidecar.filter(|_| !revoked).and_then(|s| s.invite),
         });
     }
     Ok(MembersListing {
         members: out,
         self_member_id: Some(standing.self_hex.clone()),
-        self_role: Some(standing.role_label()),
+        self_role: MemberRole::of(Role::Admin, standing.the_admin),
     })
 }
 
@@ -2033,9 +1944,8 @@ async fn set_reading(host: Host, p: PresenceUpdate) -> Result<OkReceipt, CoreErr
     let share = host.state::<ShareState>()?;
     let dir = share.share_dir().to_path_buf();
     let node = live_node(&share).await?;
-    let ids = share_sync::doc_ids(&e2ee_dir(&dir))
-        .into_iter()
-        .chain(share_sync::doc_ids(&e2ee_received_dir(&dir)));
+    let dirs = [e2ee_dir(&dir), e2ee_received_dir(&dir)];
+    let ids = dirs.iter().flat_map(|d| doc_ids(d));
     // The opt-in is enforced here, not in the UI. A member who has opted out
     // clears the indicator instead of publishing one, whatever the caller sent.
     let want = p.reading.filter(|_| share_sync::reading_opt_in());
@@ -2086,27 +1996,18 @@ pub struct ShareSetRole {
 async fn set_member_role(host: Host, p: ShareSetRole) -> Result<RoleChanged, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
-    let side = e2ee_side(&dir, id)?;
-    let role = match p.role {
-        MemberRole::Editor => Role::Edit,
-        MemberRole::Viewer => Role::Read,
-        MemberRole::CoAdmin => Role::Admin,
-        MemberRole::Admin => {
-            return Err(CoreError::Conflict(
-                "THE ADMIN role moves via POST /api/share/{id}/transfer_admin".into(),
-            ))
-        }
-    };
-    let member = member_id_from_hex(&p.mid)
-        .ok_or_else(|| CoreError::Validation("malformed member id".into()))?;
-    let canon_hex = member_id_hex(&member);
-    let node = live_node(&share).await?;
+    e2ee_side(&dir, id)?;
+    if p.role == MemberRole::Admin {
+        return Err(CoreError::Conflict(
+            "THE ADMIN role moves via POST /api/share/{id}/transfer_admin".into(),
+        ));
+    }
+    let role = p.role.keyhive();
+    let (member, canon_hex) = member_id(&p.mid, "member id")?;
     // Standing and target checks all run under the write lock: a concurrent
     // local transfer_admin must not leave a just-demoted device acting on a
     // stale THE-ADMIN snapshot.
-    let _lock = share.lock_writes(id).await;
-    // A concurrent unpublish/leave may have parked the doc before the lock.
-    e2ee_side(&dir, id)?;
+    let (side, node, _lock) = open_e2ee(&share, id).await?;
     let roster = fetch_roster(&node, &dir, id).await;
     let standing = admin_standing(&node, side, id, &roster).await?;
     standing.require_admin_tier()?;
@@ -2135,19 +2036,21 @@ async fn set_member_role(host: Host, p: ShareSetRole) -> Result<RoleChanged, Cor
         ));
     }
     let label = standing.label_for(role, &canon_hex).expect("not a relay");
+    let changed = RoleChanged {
+        member_id: canon_hex.clone(),
+        role: label,
+    };
     if current == role {
         // Idempotent no-op: set_role would revoke + regrant (rotating the
         // project key) for no state change, and outside the caller's lineage
         // it would surface as a raw keyhive error instead of a clean 409.
-        return Ok(RoleChanged {
-            member_id: canon_hex,
-            role: label.into(),
-        });
+        return Ok(changed);
     }
     // set_role revokes + regrants, which keyhive only lets causal ancestors do.
     if !lineage_allows(&roster, side, &standing.self_hex, &canon_hex) {
         return Err(seniority_err());
     }
+    let mut list = load_members(&dir, id)?;
     // ShareError::LastReader surfaces as 409 via fetch_error.
     e2ee_timeout(node.set_role(id, member, role), "role change").await?;
     // A downgrade rotated the project key, so old-epoch blobs must re-key +
@@ -2156,34 +2059,27 @@ async fn set_member_role(host: Host, p: ShareSetRole) -> Result<RoleChanged, Cor
     // Only the hosting device holds the doc + PDFs; elsewhere the host's
     // interval leg (or its Re-key button) repairs blob epochs.
     if side == E2eeSide::Hosted {
-        let mut sp = linxiv_share::load(&e2ee_dir(&dir), id).map_err(fetch_error)?;
-        if sp.papers.iter().any(|p| p.pdf_blob.is_some()) {
-            match share_sync::populate_pdf_blobs(&host, &node, &dir, &mut sp, true).await {
-                Ok(()) => e2ee_timeout(node.publish_secure(&sp), "secure publish").await?,
-                Err(e) => eprintln!("share {id}: blob re-key after role change: {e}"),
-            }
-        }
+        rekey_blobs(&host, &node, &dir, id, "role change").await?;
     }
-    let mut list = load_members(&dir, id);
     for m in list.iter_mut().filter(|m| m.member_id_hex == canon_hex) {
-        m.role = label.into();
+        m.role = EntryRole::Member(label);
         // The regrant behind set_role invalidates the stored invite string.
         m.invite = None;
     }
     if let Err(e) = save_members(&dir, id, &list) {
-        eprintln!("share {id}: could not persist members sidecar: {e}");
+        eprintln!("share {id}: {e}");
     }
     // Push the rotation to the host now (received side), so the revoke+regrant
     // and any key rotation don't sit local-only until the interval sync.
-    if side == E2eeSide::Received {
-        if let Err(e) = e2ee_timeout(node.sync_e2ee(id), "role-change sync").await {
-            eprintln!("share {id}: pushing role change to host: {}", e);
-        }
-    }
-    Ok(RoleChanged {
-        member_id: canon_hex,
-        role: label.into(),
-    })
+    push_membership_change(&node, side, id, "role change").await;
+    Ok(changed)
+}
+
+/// A request's member id, and the hex it is stored as.
+fn member_id(hex: &str, what: &str) -> Result<(MemberId, String), CoreError> {
+    let id = member_id_from_hex(hex)
+        .ok_or_else(|| CoreError::Validation(format!("malformed {what}")))?;
+    Ok((id, member_id_hex(&id)))
 }
 
 /// Shared admission for revoke/remove: parse the target, resolve standing, and
@@ -2193,18 +2089,8 @@ async fn revocation_checks(
     side: E2eeSide,
     id: &str,
     hex: &str,
-) -> Result<
-    (
-        linxiv_share::MemberId,
-        String,
-        Vec<MemberMeta>,
-        Option<Role>,
-    ),
-    CoreError,
-> {
-    let mid = member_id_from_hex(hex)
-        .ok_or_else(|| CoreError::Validation("malformed member id".into()))?;
-    let canon_hex = member_id_hex(&mid);
+) -> Result<(MemberId, String, Vec<MemberMeta>, Option<Role>), CoreError> {
+    let (mid, canon_hex) = member_id(hex, "member id")?;
     let roster = e2ee_timeout(node.member_meta(id), "roster")
         .await
         .unwrap_or_default();
@@ -2240,6 +2126,23 @@ async fn push_membership_change(node: &ShareNode, side: E2eeSide, id: &str, what
     }
 }
 
+/// Takes a revoked member off the synced roster, and off its mirror now so
+/// `live_member_count` stops counting them.
+async fn drop_from_roster(
+    node: &ShareNode,
+    side: E2eeSide,
+    dir: &Path,
+    id: &str,
+    hex: &str,
+    what: &str,
+) {
+    if let Err(e) = e2ee_timeout(node.remove_member_meta(id, hex), "roster").await {
+        eprintln!("share {id}: roster removal for {hex}: {e}");
+    }
+    fetch_roster(node, dir, id).await;
+    push_membership_change(node, side, id, what).await;
+}
+
 /// Revoke a member's access to an encrypted share.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/share/{id}/revoke", verb = revoke, mutates = Share, run = revoke_member)]
@@ -2253,11 +2156,7 @@ pub struct ShareRevoke {
 async fn revoke_member(host: Host, p: ShareRevoke) -> Result<RevokedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
-    let side = e2ee_side(&dir, id)?;
-    let node = live_node(&share).await?;
-    let _lock = share.lock_writes(id).await;
-    // A concurrent unpublish may have parked the doc before the lock.
-    e2ee_side(&dir, id)?;
+    let (side, node, _lock) = open_e2ee(&share, id).await?;
     // The whole matrix runs under the write lock: a concurrent promotion or
     // admin transfer must not let a stale snapshot revoke an admin-tier
     // member (same window set_member_role re-checks under its lock).
@@ -2267,21 +2166,18 @@ async fn revoke_member(host: Host, p: ShareRevoke) -> Result<RevokedReceipt, Cor
     if target_role.is_some() {
         e2ee_timeout(node.revoke(id, mid), "revoke").await?;
     }
-    let mut list = load_members(&dir, id);
-    for m in list.iter_mut().filter(|m| m.member_id_hex == canon_hex) {
-        m.revoked = true;
-        m.invite = None;
+    // Access is already withdrawn: a sidecar that can't be read or saved is left as it is.
+    let marked = load_members(&dir, id).and_then(|mut list| {
+        for m in list.iter_mut().filter(|m| m.member_id_hex == canon_hex) {
+            m.revoked = true;
+            m.invite = None;
+        }
+        save_members(&dir, id, &list)
+    });
+    if let Err(e) = marked {
+        eprintln!("share {id}: {e}");
     }
-    if let Err(e) = save_members(&dir, id, &list) {
-        eprintln!("share {id}: could not persist members sidecar: {e}");
-    }
-    if let Err(e) = e2ee_timeout(node.remove_member_meta(id, &canon_hex), "roster").await {
-        eprintln!("share {id}: roster removal for {canon_hex}: {}", e);
-    }
-    // Refresh the mirror so live_member_count stops counting them now, not
-    // on the next members fetch.
-    fetch_roster(&node, &dir, id).await;
-    push_membership_change(&node, side, id, "revoke").await;
+    drop_from_roster(&node, side, &dir, id, &canon_hex, "revoke").await;
     Ok(RevokedReceipt { revoked: true })
 }
 
@@ -2299,17 +2195,12 @@ pub struct ShareTransferAdmin {
 async fn transfer_admin(host: Host, p: ShareTransferAdmin) -> Result<AdminTransferred, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
-    let side = e2ee_side(&dir, id)?;
-    let hex = p.member_id.as_str();
-    let mid = member_id_from_hex(hex)
-        .ok_or_else(|| CoreError::Validation("malformed `member_id`".into()))?;
-    let canon_hex = member_id_hex(&mid);
-    let node = live_node(&share).await?;
+    e2ee_side(&dir, id)?;
+    let (mid, canon_hex) = member_id(&p.member_id, "`member_id`")?;
     // Checked under the write lock, symmetric with revoke_member: a revoke
     // landing between check and marker write would crown a revoked member and
     // strand the admin tier.
-    let _lock = share.lock_writes(id).await;
-    e2ee_side(&dir, id)?;
+    let (side, node, _lock) = open_e2ee(&share, id).await?;
     let roster = fetch_roster(&node, &dir, id).await;
     let standing = admin_standing(&node, side, id, &roster).await?;
     // Excluding self keeps THE ADMIN naming itself on the 409 below instead
@@ -2419,17 +2310,13 @@ pub struct ShareRemoveMember {
 async fn remove_member(host: Host, p: ShareRemoveMember) -> Result<RemovedReceipt, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let dir = share.share_dir().to_path_buf();
-    let side = e2ee_side(&dir, id)?;
-    let node = live_node(&share).await?;
-    let _lock = share.lock_writes(id).await;
-    e2ee_side(&dir, id)?;
+    let (side, node, _lock) = open_e2ee(&share, id).await?;
     // Under the write lock, like revoke_member: the tier/seniority matrix
     // must see any concurrent promotion, not a pre-lock snapshot.
     let (member, canon_hex, roster, target_role) =
         revocation_checks(&node, side, id, &p.mid).await?;
-    let known = load_members(&dir, id)
-        .iter()
-        .any(|m| m.member_id_hex == canon_hex)
+    let mut list = load_members(&dir, id)?;
+    let known = list.iter().any(|m| m.member_id_hex == canon_hex)
         || roster.iter().any(|m| m.member_id == canon_hex)
         || target_role.is_some();
     if !known {
@@ -2440,16 +2327,9 @@ async fn remove_member(host: Host, p: ShareRemoveMember) -> Result<RemovedReceip
     if target_role.is_some() {
         e2ee_timeout(node.revoke(id, member), "revoke").await?;
     }
-    let mut list = load_members(&dir, id);
     list.retain(|m| m.member_id_hex != canon_hex);
-    save_members(&dir, id, &list)
-        .map_err(|e| CoreError::Internal(format!("could not persist members sidecar: {e}")))?;
-    if let Err(e) = e2ee_timeout(node.remove_member_meta(id, &canon_hex), "roster").await {
-        eprintln!("share {id}: roster removal for {canon_hex}: {}", e);
-    }
-    // Refresh the mirror so live_member_count stops counting them now.
-    fetch_roster(&node, &dir, id).await;
-    push_membership_change(&node, side, id, "remove").await;
+    save_members(&dir, id, &list)?;
+    drop_from_roster(&node, side, &dir, id, &canon_hex, "remove").await;
     Ok(RemovedReceipt {
         removed: true,
         member_id: canon_hex,
@@ -2469,7 +2349,7 @@ pub struct SharePdf {
 async fn shared_pdf(host: Host, p: SharePdf) -> Result<SharedPdfSaved, CoreError> {
     let (share, id) = (host.state::<ShareState>()?, &p.id);
     let source_id = p.source_id;
-    let sp = ShareNode::e2ee_received(share.share_dir(), id)?;
+    let sp = linxiv_share::load(&e2ee_received_dir(share.share_dir()), id)?;
     let paper = sp
         .papers
         .iter()
@@ -2501,69 +2381,54 @@ async fn shared_pdf(host: Host, p: SharePdf) -> Result<SharedPdfSaved, CoreError
             "import the share before downloading PDFs".into(),
         ));
     }
+    let saved = SharedPdfSaved {
+        source_id,
+        version,
+        path: dest.to_string_lossy().into_owned(),
+    };
+    let mark = |c: &mut _| paper_svc::mark_pdf_saved(c, &saved.source_id, &saved.path, version);
     if dest.is_file() {
-        let path = dest.to_string_lossy().into_owned();
         // Re-registers a file left by a crash between rename and mark.
-        host.db
-            .with(|c| paper_svc::mark_pdf_saved(c, &source_id, &path, version))?;
-        return Ok(SharedPdfSaved {
-            source_id,
-            version,
-            path,
-        });
+        host.db.with(mark)?;
+        return Ok(saved);
     }
     let node = live_node(&share).await?;
     // Remaining pdf quota caps the transport fetch (413 past it).
     let max = config::UserSettings::load()?.pdf_save_limit_bytes();
-    let remaining = max.saturating_sub(linxiv_core::service::files::pdf_storage_bytes(&pdf_dir));
-    let bytes = tokio::time::timeout(
-        SHARE_NET_TIMEOUT * 2,
-        node.read_pdf_blob(id, &ticket, remaining),
-    )
-    .await
-    .map_err(|_| CoreError::Timeout("shared PDF fetch timed out".into()))??;
+    let remaining = max.saturating_sub(files::pdf_storage_bytes(&pdf_dir));
+    let read = node.read_pdf_blob(id, &ticket, remaining);
+    let bytes = timed(SHARE_NET_TIMEOUT * 2, read, "shared PDF fetch").await?;
     let _lock = share.lock_writes(id).await;
     let mut wrote = false;
     if !dest.is_file() {
         paper_import::check_pdf_storage_quota(&pdf_dir, bytes.len(), max)?;
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(&pdf_dir)?;
-            let tmp = dest.with_extension(format!("pdf.{id}.tmp"));
-            std::fs::write(&tmp, &bytes)?;
-            std::fs::rename(&tmp, &dest)
-        };
-        write().map_err(|e| CoreError::Internal(format!("could not save shared PDF: {e}")))?;
-        linxiv_core::service::files::note_pdf_written(&dest, bytes.len() as u64);
+        files::replace(&dest, &bytes)
+            .map_err(|e| CoreError::Internal(format!("could not save shared PDF: {e}")))?;
+        files::note_pdf_written(&dest, bytes.len() as u64);
         wrote = true;
     }
-    let path = dest.to_string_lossy().into_owned();
-    if let Err(e) = host
-        .db
-        .with(|c| paper_svc::mark_pdf_saved(c, &source_id, &path, version))
-    {
+    if let Err(e) = host.db.with(mark) {
         // Only clean up a file this request wrote, not one a concurrent request saved.
         if wrote {
-            linxiv_core::service::files::remove_pdf_counted(&dest);
+            files::remove_pdf_counted(&dest);
         }
         return Err(CoreError::Internal(e.to_string()));
     }
-    Ok(SharedPdfSaved {
-        source_id,
-        version,
-        path,
-    })
+    Ok(saved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route::{split_segments, testutil, ApiError};
-    use crate::state::AppState;
+    use crate::route::testutil::{self, state};
+    use crate::route::{split_segments, ApiError};
+    use linxiv_core::op::Host;
     use linxiv_core::op::{self, Mutates};
+    use linxiv_core::service::db_admin::Db;
     use serde_json::{json, Value};
 
     use chrono::NaiveDate;
-    use linxiv_core::models::{PaperIn, ProjectIn};
+    use linxiv_core::models::{PaperMetadata, ProjectIn};
     use linxiv_core::storage::query::DbCommand;
 
     /// A fast clock stays online (its reading would otherwise be masked), a far
@@ -2685,31 +2550,30 @@ mod tests {
     use linxiv_core::storage;
 
     // Seed a canonical in-memory DB via the real service WRITE APIs. Returns
-    // (AppState, project_id).
-    fn seeded_state() -> (AppState, i64) {
+    // (Host, project_id).
+    fn seeded_state() -> (Host, i64) {
         let mut conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
 
-        let pin = |sid: &str, title: &str, authors: &[&str], tags: &[&str]| PaperIn {
-            title: title.into(),
-            published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-            source_id: Some(sid.into()),
-            version: None,
-            authors: Some(authors.iter().map(|s| s.to_string()).collect()),
-            summary: Some(format!("summary of {title}")),
+        let pin = |sid: &str, title: &str, authors: &[&str], tags: &[&str]| PaperMetadata {
             category: Some("cs.LG".into()),
-            doi: None,
-            url: None,
             tags: Some(tags.iter().map(|s| s.to_string()).collect()),
             source: Some("arxiv".into()),
+            ..PaperMetadata::new(
+                sid,
+                title,
+                authors.iter().map(|s| s.to_string()).collect(),
+                NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                format!("summary of {title}"),
+            )
         };
-        paper_svc::upsert(
+        paper_svc::save_paper_metadata(
             &mut conn,
             &pin("arxiv:1", "First", &["Alice"], &["ml"]),
             None,
         )
         .unwrap();
-        paper_svc::upsert(
+        paper_svc::save_paper_metadata(
             &mut conn,
             &pin("arxiv:2", "Second", &["Bob"], &["cv"]),
             None,
@@ -2725,18 +2589,18 @@ mod tests {
                 description: "a project".into(),
                 color: Some(0x00ff00),
                 tags: vec!["RL".into(), "Robotics".into()],
-                source_fks: vec![fk1, fk2],
             },
         )
         .unwrap();
+        storage::queries::project::add_papers(&conn, project_id, &[fk1, fk2]).unwrap();
 
-        let state = AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir());
+        let state = Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
         (state, project_id)
     }
 
     /// One share request, through the door the app uses.
     async fn call(
-        state: &AppState,
+        state: &Host,
         share: &Arc<ShareState>,
         method: &str,
         path: &str,
@@ -2780,7 +2644,7 @@ mod tests {
             e2ee: Some(true),
             member_count: None,
             pending: Some(true),
-            role: Some("viewer"),
+            role: Some(MemberRole::Viewer),
         };
         assert_eq!(
             serde_json::to_string(&pending).unwrap(),
@@ -2913,7 +2777,7 @@ mod tests {
 
         let body = json!({ "ticket": "not-a-valid-ticket" });
         let err = call(
-            &empty_state(),
+            &state(),
             &share,
             "POST",
             "/api/share/join",
@@ -2929,12 +2793,6 @@ mod tests {
     const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
 
     const SID: &str = "33333333-3333-4333-8333-333333333333";
-
-    fn empty_state() -> AppState {
-        let conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
-    }
 
     // A remote doc as a reader would have mirrored it after join.
     fn remote_shared(share_id: &str, note_body: &str) -> linxiv_share::SharedProject {
@@ -2976,7 +2834,7 @@ mod tests {
 
     #[test]
     fn import_creates_project_papers_notes_tags_canonically() {
-        let state = empty_state();
+        let state = state();
         let dir = tempfile::tempdir().unwrap();
         save(
             &received_dir(dir.path()),
@@ -3021,7 +2879,7 @@ mod tests {
 
     #[test]
     fn reimport_updates_changed_note_without_duplicating() {
-        let state = empty_state();
+        let state = state();
         let dir = tempfile::tempdir().unwrap();
         let rec = received_dir(dir.path());
         save(&rec, &remote_shared(SID, "v1 body")).unwrap();
@@ -3048,7 +2906,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlink_clears_link_keeps_project_and_mirror() {
-        let state = empty_state();
+        let state = state();
         let dir = tempfile::tempdir().unwrap();
         let share = Arc::new(ShareState::new(dir.path()));
         save(&received_dir(dir.path()), &remote_shared(SID, "b")).unwrap();
@@ -3113,12 +2971,11 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec![],
-                source_fks: vec![],
             },
         )
         .unwrap();
         project_svc::adopt_share_id(&conn, fk, SID).unwrap();
-        let state = AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir());
+        let state = Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
         let dir = tempfile::tempdir().unwrap();
         let share = Arc::new(ShareState::new(dir.path()));
         save(dir.path(), &remote_shared(SID, "b")).unwrap();
@@ -3151,7 +3008,7 @@ mod tests {
             .unwrap();
 
         call(
-            &empty_state(),
+            &state(),
             &share,
             "POST",
             &format!("/api/share/received/{}/leave", "s-1"),
@@ -3166,7 +3023,7 @@ mod tests {
         // Second leave: mirror is gone → 404.
         assert_eq!(
             call(
-                &empty_state(),
+                &testutil::state(),
                 &share,
                 "POST",
                 &format!("/api/share/received/{}/leave", "s-1"),
@@ -3181,7 +3038,7 @@ mod tests {
 
     #[tokio::test]
     async fn settings_roundtrip_and_validation() {
-        let state = empty_state();
+        let state = state();
         let dir = tempfile::tempdir().unwrap();
         let share = Arc::new(ShareState::new(dir.path()));
         save(&received_dir(dir.path()), &remote_shared("s-1", "b")).unwrap();
@@ -3196,7 +3053,7 @@ mod tests {
 
         let body = json!({ "paused": true, "direction": "shared_to_local" });
         call(
-            &empty_state(),
+            &testutil::state(),
             &share,
             "PUT",
             &format!("/api/share/{}/settings", "s-1"),
@@ -3213,7 +3070,7 @@ mod tests {
 
         let bad = json!({ "direction": "upstream" });
         let err = call(
-            &empty_state(),
+            &testutil::state(),
             &share,
             "PUT",
             &format!("/api/share/{}/settings", "s-1"),
@@ -3248,7 +3105,7 @@ mod tests {
         let share_id = resp["share_id"].as_str().unwrap().to_string();
 
         let resp = call(
-            &empty_state(),
+            &testutil::state(),
             &share,
             "POST",
             &format!("/api/share/{}/unpublish", share_id),
@@ -3260,7 +3117,7 @@ mod tests {
         // Unpublishing twice is a 404 (doc already gone).
         assert_eq!(
             call(
-                &empty_state(),
+                &testutil::state(),
                 &share,
                 "POST",
                 &format!("/api/share/{}/unpublish", share_id),
@@ -3301,12 +3158,17 @@ mod tests {
     }
 
     #[test]
-    fn members_sidecar_corruption_is_empty_list() {
+    fn unreadable_members_sidecar_is_an_error_and_counts_as_empty() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load_members(dir.path(), "s-1").is_empty());
+        assert!(load_members(dir.path(), "s-1").unwrap().is_empty());
         std::fs::create_dir_all(dir.path().join("members")).unwrap();
-        std::fs::write(members_path(dir.path(), "s-1"), b"{ not json").unwrap();
-        assert!(load_members(dir.path(), "s-1").is_empty());
+        let unknown_role = br#"[{"member_id_hex":"aa","role":"auditor","invited_at":""}]"#;
+        for bytes in [&b"{ not json"[..], unknown_role] {
+            std::fs::write(members_path(dir.path(), "s-1"), bytes).unwrap();
+            let err = load_members(dir.path(), "s-1").unwrap_err().to_string();
+            assert!(err.contains("s-1.json"), "{err}");
+            assert_eq!(live_member_count(dir.path(), "s-1"), 0);
+        }
     }
 
     #[tokio::test]
@@ -3314,7 +3176,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let share = Arc::new(ShareState::new(dir.path()));
         let err = call(
-            &empty_state(),
+            &state(),
             &share,
             "POST",
             "/api/share/join",
@@ -3333,7 +3195,7 @@ mod tests {
     // Role-route input validation, cheap (no node, store-only state).
     #[tokio::test]
     async fn set_member_role_validates_before_network() {
-        let state = empty_state();
+        let state = state();
         let dir = tempfile::tempdir().unwrap();
         let share = Arc::new(ShareState::new(dir.path()));
         let viewer = json!({ "role": "viewer" });
@@ -3428,7 +3290,7 @@ mod tests {
         let body = json!({ "member_id": "aa".repeat(32) });
         // Not an e2ee share on this device → 404.
         let err = call(
-            &empty_state(),
+            &state(),
             &share,
             "POST",
             &format!("/api/share/{}/transfer_admin", SID),
@@ -3441,7 +3303,7 @@ mod tests {
         save(&e2ee_dir(dir.path()), &remote_shared(SID, "b")).unwrap();
         // Missing / malformed member id → 422.
         let err = call(
-            &empty_state(),
+            &state(),
             &share,
             "POST",
             &format!("/api/share/{}/transfer_admin", SID),
@@ -3451,7 +3313,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, 422);
         let err = call(
-            &empty_state(),
+            &state(),
             &share,
             "POST",
             &format!("/api/share/{}/transfer_admin", SID),
@@ -3462,7 +3324,7 @@ mod tests {
         assert_eq!(err.status, 422);
         // The marker lives in the live doc → 503 on a store-only state.
         let err = call(
-            &empty_state(),
+            &state(),
             &share,
             "POST",
             &format!("/api/share/{}/transfer_admin", SID),
@@ -3486,7 +3348,7 @@ mod tests {
         let live = MembersListing {
             members: vec![],
             self_member_id: Some("aa".into()),
-            self_role: Some("co-admin"),
+            self_role: Some(MemberRole::CoAdmin),
         };
         assert_eq!(
             serde_json::to_string(&live).unwrap(),
@@ -3504,7 +3366,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_pdf_without_blob_is_404() {
-        let state = empty_state();
+        let state = state();
         let dir = tempfile::tempdir().unwrap();
         let share = Arc::new(ShareState::new(dir.path()));
         save(&e2ee_received_dir(dir.path()), &remote_shared(SID, "b")).unwrap();
@@ -3549,7 +3411,11 @@ mod tests {
         let mut conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         let pid = linxiv_share::import_shared_project(&mut conn, &remote_shared(SID, "b")).unwrap();
-        let state_a = AppState::from_parts(conn, a_pdf.path().to_path_buf(), std::env::temp_dir());
+        let state_a = Host::new(
+            Db::held(conn),
+            a_pdf.path().to_path_buf(),
+            std::env::temp_dir(),
+        );
         let pdf_bytes = b"%PDF-1.7 shared".to_vec();
         std::fs::write(
             a_pdf.path().join(pdf_on_disk_name("arxiv:9", 1)),
@@ -3561,8 +3427,11 @@ mod tests {
         // B's row for the shared paper, as `join` + import would leave it, so the
         // download gate in `shared_pdf` finds it.
         linxiv_share::import_shared_project(&mut conn_b, &remote_shared(SID, "b")).unwrap();
-        let state_b =
-            AppState::from_parts(conn_b, b_pdf.path().to_path_buf(), std::env::temp_dir());
+        let state_b = Host::new(
+            Db::held(conn_b),
+            b_pdf.path().to_path_buf(),
+            std::env::temp_dir(),
+        );
 
         let node_a = ShareNode::bind_offline(a_dir.path(), &a_dir.path().join("p2p"))
             .await
@@ -3587,9 +3456,9 @@ mod tests {
         assert_eq!(resp["e2ee"], json!(true));
         let doc = linxiv_share::load(&linxiv_share::e2ee_dir(a_dir.path()), SID).unwrap();
         assert!(doc.papers[0].pdf_blob.is_some(), "pdf blob ticket stored");
-        let sidecar = load_members(a_dir.path(), SID);
+        let sidecar = load_members(a_dir.path(), SID).unwrap();
         assert_eq!(sidecar.len(), 1);
-        assert_eq!(sidecar[0].role, "hoster");
+        assert_eq!(sidecar[0].role, EntryRole::Hoster);
 
         // Summary carries the e2ee flag + member_count (invited members only,
         // hoster excluded).
@@ -3601,15 +3470,9 @@ mod tests {
         assert_eq!(entry["member_count"], json!(0));
 
         // Invite B as viewer using B's member code.
-        let code = call(
-            &empty_state(),
-            &share_b,
-            "GET",
-            "/api/share/member_code",
-            None,
-        )
-        .await
-        .unwrap()["code"]
+        let code = call(&state(), &share_b, "GET", "/api/share/member_code", None)
+            .await
+            .unwrap()["code"]
             .as_str()
             .unwrap()
             .to_string();
@@ -3629,7 +3492,7 @@ mod tests {
 
         // B pastes the invite into the SAME join arm the plain flow uses.
         let joined = slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "POST",
             "/api/share/join",
@@ -3651,7 +3514,7 @@ mod tests {
         // members: hoster + live-checked viewer. The hoster device is THE
         // ADMIN (marker seeded at publish), so its row and self_role say so.
         let m = slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "GET",
             &format!("/api/share/{}/members", SID),
@@ -3683,7 +3546,7 @@ mod tests {
             .unwrap();
             assert_eq!(changed["role"], json!(target));
             let m = slow(call(
-                &empty_state(),
+                &state(),
                 &share_a,
                 "GET",
                 &format!("/api/share/{}/members", SID),
@@ -3720,7 +3583,7 @@ mod tests {
         // Revoke the viewer; the members list reports it.
         let body = json!({ "member_id": member_id });
         slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "POST",
             &format!("/api/share/{}/revoke", SID),
@@ -3729,7 +3592,7 @@ mod tests {
         .await
         .unwrap();
         let m = slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "GET",
             &format!("/api/share/{}/members", SID),
@@ -3783,9 +3646,9 @@ mod tests {
         let mut conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         let pid = linxiv_share::import_shared_project(&mut conn, &remote_shared(SID, "b")).unwrap();
-        let state_a = AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir());
-        let state_b = empty_state();
-        let state_c = empty_state();
+        let state_a = Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
+        let state_b = state();
+        let state_c = state();
 
         let share_a = Arc::new(ShareState::with_node(
             a_dir.path(),
@@ -3817,15 +3680,9 @@ mod tests {
         .unwrap();
 
         // Invite B as editor and join.
-        let code_b = call(
-            &empty_state(),
-            &share_b,
-            "GET",
-            "/api/share/member_code",
-            None,
-        )
-        .await
-        .unwrap()["code"]
+        let code_b = call(&state(), &share_b, "GET", "/api/share/member_code", None)
+            .await
+            .unwrap()["code"]
             .as_str()
             .unwrap()
             .to_string();
@@ -3843,7 +3700,7 @@ mod tests {
             .unwrap()
             .to_string();
         slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "POST",
             "/api/share/join",
@@ -3852,7 +3709,7 @@ mod tests {
         .await
         .unwrap();
         let m = slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "GET",
             &format!("/api/share/{}/members", SID),
@@ -3872,7 +3729,7 @@ mod tests {
 
         // An editor is not admin-tier: B cannot list or manage members yet.
         let err = slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "GET",
             &format!("/api/share/{}/members", SID),
@@ -3897,7 +3754,7 @@ mod tests {
             .await
             .unwrap();
         let m = slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "GET",
             &format!("/api/share/{}/members", SID),
@@ -3911,15 +3768,9 @@ mod tests {
         // The distributed-admin core: B (co-admin, NOT the hosting device)
         // invites C itself — keyhive delegation runs on B and the invite
         // points C at B's own address.
-        let code_c = call(
-            &empty_state(),
-            &share_c,
-            "GET",
-            "/api/share/member_code",
-            None,
-        )
-        .await
-        .unwrap()["code"]
+        let code_c = call(&state(), &share_c, "GET", "/api/share/member_code", None)
+            .await
+            .unwrap()["code"]
             .as_str()
             .unwrap()
             .to_string();
@@ -3937,7 +3788,7 @@ mod tests {
             .unwrap()
             .to_string();
         let joined = slow(call(
-            &empty_state(),
+            &state(),
             &share_c,
             "POST",
             "/api/share/join",
@@ -3948,7 +3799,7 @@ mod tests {
         assert_eq!(joined["share_id"], json!(SID));
         assert_eq!(joined["paper_count"], json!(1), "content served by B");
         let m = slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "GET",
             &format!("/api/share/{}/members", SID),
@@ -3978,7 +3829,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, 403);
         let err = slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "POST",
             &format!("/api/share/{}/transfer_admin", SID),
@@ -3990,7 +3841,7 @@ mod tests {
 
         // Transfer THE ADMIN to B: the marker moves, A demotes to co-admin.
         slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "POST",
             &format!("/api/share/{}/transfer_admin", SID),
@@ -3999,7 +3850,7 @@ mod tests {
         .await
         .unwrap();
         let m = slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "GET",
             &format!("/api/share/{}/members", SID),
@@ -4013,7 +3864,7 @@ mod tests {
             .await
             .unwrap();
         let m = slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "GET",
             &format!("/api/share/{}/members", SID),
@@ -4039,7 +3890,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, 409, "THE ADMIN only changes via transfer");
         let err = slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "POST",
             &format!("/api/share/{}/revoke", SID),
@@ -4050,7 +3901,7 @@ mod tests {
         assert_eq!(err.status, 409);
         // A (now co-admin) cannot transfer the role onward…
         let err = slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "POST",
             &format!("/api/share/{}/transfer_admin", SID),
@@ -4062,7 +3913,7 @@ mod tests {
         // …but re-requesting the transfer that already happened is an
         // idempotent success (the retry path after a failed flush).
         let again = slow(call(
-            &empty_state(),
+            &state(),
             &share_a,
             "POST",
             &format!("/api/share/{}/transfer_admin", SID),
@@ -4072,10 +3923,25 @@ mod tests {
         .unwrap();
         assert_eq!(again["admin"], *b_hex);
 
+        // An unreadable sidecar fails B's member list, but not a revoke.
+        let sidecar = members_path(b_dir.path(), SID);
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, b"{ not json").unwrap();
+        let err = slow(call(
+            &state(),
+            &share_b,
+            "GET",
+            &format!("/api/share/{}/members", SID),
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, 500);
+
         // B (THE ADMIN) revokes C from B's device: keyhive revocation + PCS
         // rotation run on the co-admin side. C's next sync is refused.
         slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "POST",
             &format!("/api/share/{}/revoke", SID),
@@ -4087,12 +3953,13 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.http_status(), 404, "revoked member is refused");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"{ not json");
 
         // B (THE ADMIN) revoking A pre-empts on keyhive causal seniority: A's
         // root delegation is not in B's subtree, so the op cannot succeed and
         // the route says so instead of surfacing a NoProof transport error.
         let err = slow(call(
-            &empty_state(),
+            &state(),
             &share_b,
             "POST",
             &format!("/api/share/{}/revoke", SID),

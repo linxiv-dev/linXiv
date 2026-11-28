@@ -9,12 +9,13 @@ use tracing::warn;
 
 use super::http::{self, ApiCommand};
 use super::reply::{self, Lenient};
-use super::{Ctx, HostPolicy, Search, Sort, Source, SOURCES};
+use super::{host_of, record_number, words, Ctx, HostPolicy, Search, Sort, Source, SOURCES};
 use crate::error::{CoreError, Result};
-use crate::models::{date_min, date_of, normalize_orcid, strip_provider_prefix, PaperMetadata};
+use crate::models::{date_min, date_of, normalize_orcid, PaperMetadata};
 
 const ID_PREFIX: &str = "pubmed:";
 const HOST: &str = "https://eutils.ncbi.nlm.nih.gov";
+const PAGE: &str = "pubmed.ncbi.nlm.nih.gov/";
 
 #[linkme::distributed_slice(SOURCES)]
 static PUBMED: Source = Source {
@@ -25,7 +26,7 @@ static PUBMED: Source = Source {
     }),
     // Documented limit: 3 requests per second per IP without an API key.
     host_policy: Some(HostPolicy::new(
-        &["eutils.ncbi.nlm.nih.gov"],
+        &[host_of(HOST)],
         Duration::from_millis(350),
     )),
     ..Source::new("pubmed", "PubMed", 40, ID_PREFIX, canonical_id, |cx, id| {
@@ -35,15 +36,8 @@ static PUBMED: Source = Source {
 
 /// The PMID in `123`, `pubmed:123` or a PubMed URL.
 fn canonical_id(id: &str) -> Result<String> {
-    let bare = strip_provider_prefix(id, ID_PREFIX);
-    let bare = match bare.split_once("pubmed.ncbi.nlm.nih.gov/") {
-        Some((_, rest)) => rest.trim_end_matches('/'),
-        None => bare,
-    };
-    if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(CoreError::Validation(format!("Invalid PubMed ID: '{id}'")));
-    }
-    Ok(bare.to_string())
+    record_number(id, ID_PREFIX, PAGE)
+        .ok_or_else(|| CoreError::Validation(format!("Invalid PubMed ID: '{id}'")))
 }
 
 async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
@@ -54,11 +48,15 @@ async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
         .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on PubMed.")))
 }
 
-async fn search(cx: Ctx, query: String, max: u32, sort: String) -> Result<Vec<PaperMetadata>> {
-    let by = Sort::find(SORTS, &sort).map_or("relevance", |s| s.by);
+async fn search(
+    cx: Ctx,
+    query: String,
+    max: u32,
+    sort: &'static Sort,
+) -> Result<Vec<PaperMetadata>> {
     let request = Esearch {
         retmax: max,
-        sort: by,
+        sort: sort.by,
         term: query,
     };
     let found = http::fetch(&request, &cx, "PubMed").await?;
@@ -207,10 +205,6 @@ struct Labelled {
     text: String,
 }
 
-fn words(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Parse an `efetch` reply: one record per `<PubmedArticle>` with a PMID and a title.
 fn parse(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
     let mut out = Vec::new();
@@ -267,8 +261,7 @@ impl PubmedArticle {
         Some(PaperMetadata {
             category: Some(words(&article.journal.title)).filter(|j| !j.is_empty()),
             doi: doi.map(|d| words(&d.text)),
-            url: Some(format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/")),
-            source: Some("pubmed".into()),
+            url: Some(format!("https://{PAGE}{pmid}/")),
             author_orcids: Some(orcids),
             ..PaperMetadata::new(
                 format!("{ID_PREFIX}{pmid}"),

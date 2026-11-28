@@ -10,7 +10,6 @@
 //! like pdf_save_limit_mb, if that bites.`
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use linxiv_core::config::UserSettings;
@@ -20,9 +19,8 @@ use rusqlite::Connection;
 
 use linxiv_core::service::paper_ops::ingest_full_text;
 
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
-const SETTING: &str = "full_text_worker_enabled";
 /// Poll cadence while the worker is switched off — a small JSON file read.
 const OFF_POLL: Duration = Duration::from_secs(60);
 /// Ceiling on the wait before rebuilding the work list when nothing is eligible.
@@ -58,19 +56,15 @@ impl Park {
     };
 }
 
-/// The worker minus any spawner — the headless bin passes its state Arc; the
-/// app wraps [`supervise`]+[`run`] itself to resolve state from its `AppHandle`.
-pub fn spawn_headless(state: Arc<AppState>) {
-    tokio::spawn(supervise(move || {
-        let state = state.clone();
-        async move { run(&state).await }
-    }));
+/// The worker for the life of the process, restarted if it panics.
+pub async fn run_supervised(host: Host) {
+    supervise(move || run(host.clone())).await
 }
 
-/// Bounded restart-on-panic driver shared by both spawn paths: every attempt is
+/// Bounded restart-on-panic driver: every attempt is
 /// its own task, so a panic surfaces as a `JoinError` rather than killing the
 /// supervisor.
-pub async fn supervise<F, Fut>(mut task: F)
+async fn supervise<F, Fut>(mut task: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -102,7 +96,7 @@ async fn nap(total: Duration) {
 
 /// The loop itself. Reads the setting at the top of each pass and between `nap`
 /// steps, so a toggle takes effect within `OFF_POLL` of any in-flight fetch.
-pub async fn run(state: &AppState) {
+async fn run(state: Host) {
     // A failed fetch leaves DOWNLOADED_SOURCE unset, so without parking the loop
     // would retry the head of the list forever and never reach the rest.
     let mut parked: HashMap<String, Park> = HashMap::new();
@@ -139,7 +133,7 @@ pub async fn run(state: &AppState) {
             continue;
         }
         let sid = paper.source_id.clone();
-        match ingest_full_text(&state.host().db, &paper).await {
+        match ingest_full_text(&state.db, &paper).await {
             Ok(receipt) => {
                 match (receipt.indexed, receipt.chars) {
                     (true, Some(0)) => {
@@ -183,7 +177,7 @@ pub async fn run(state: &AppState) {
 /// rather than starting network activity on a guess.
 fn enabled() -> bool {
     match UserSettings::load() {
-        Ok(s) => s.read(SETTING).unwrap_or(false),
+        Ok(s) => s.read("full_text_worker_enabled").unwrap_or(false),
         Err(e) => {
             eprintln!("[full-text] settings unreadable, staying idle: {e}");
             false

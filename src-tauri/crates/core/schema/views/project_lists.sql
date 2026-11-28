@@ -1,7 +1,7 @@
 DROP VIEW IF EXISTS project_lists;
 
 -- A project's tags by label, and its active papers in the order they were
--- added, each as a JSON array.
+-- added, each as a JSON array; and how many papers those are.
 CREATE VIEW project_lists AS
 SELECT
     p.PROJECT_FK AS project_fk,
@@ -22,5 +22,11 @@ SELECT
         FROM PROJECT_TO_PAPER ptp
         JOIN PAPER_ROOTS r ON r.SOURCE_FK = ptp.SOURCE_FK
         WHERE ptp.PROJECT_FK = p.PROJECT_FK AND r.STATUS = 'active'
-    ) AS source_fks
+    ) AS source_fks,
+    (
+        SELECT COUNT(*)
+        FROM PROJECT_TO_PAPER ptp
+        JOIN PAPER_ROOTS r ON r.SOURCE_FK = ptp.SOURCE_FK
+        WHERE ptp.PROJECT_FK = p.PROJECT_FK AND r.STATUS = 'active'
+    ) AS paper_count
 FROM PROJECT p;

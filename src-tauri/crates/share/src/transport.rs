@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(feature = "sync-beelay")]
 use automerge::Automerge;
 use linxiv_p2p::sync::JoinError;
 use linxiv_p2p::DeviceIdentity;
@@ -13,9 +14,10 @@ use linxiv_p2p::DeviceIdentity;
 pub use linxiv_p2p::{MemberId, ProjectInvite, Role};
 pub use linxiv_p2p::{ShareTicket, ALPN};
 
+use crate::{check_id, doc_path, has_doc, received_dir, valid_share_id, ShareError, SharedProject};
 #[cfg(feature = "sync-beelay")]
-use crate::{e2ee_dir, e2ee_received_dir};
-use crate::{load, received_dir, save, valid_share_id, ShareError, SharedProject};
+use crate::{e2ee_dir, e2ee_received_dir, save};
+use linxiv_core::service::files::replace;
 
 const DEVICE_KEY_FILE: &str = "device.key";
 
@@ -64,38 +66,32 @@ impl From<linxiv_p2p::SyncOutcome> for E2eeSyncOutcome {
     }
 }
 
-/// Raw doc bytes to `dir/<share_id>.automerge` via tmp+rename (mirror writes
-/// preserve remote CRDT history byte-for-byte, unlike `save`'s reconcile).
-fn write_doc_bytes(dir: &Path, share_id: &str, bytes: Vec<u8>) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{share_id}.automerge.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, super::doc_path(dir, share_id))?;
-    Ok(())
+/// A join's failure, with the text for a host that refused it.
+fn join_error(refused: &str) -> impl Fn(JoinError) -> ShareError + '_ {
+    move |e| match e {
+        JoinError::Refused => ShareError::NotFound(refused.to_string()),
+        JoinError::Other(e) => net(e),
+    }
 }
 
+/// What a host's refusal means before a join, and after one.
+const REFUSED: &str = "share not found or revoked";
 #[cfg(feature = "sync-beelay")]
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.is_ascii() || !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
+const GONE: &str = "access revoked or removed";
 
 /// Lowercase hex of a member id — the form member ids take on the wire and in
 /// the members sidecar.
 #[cfg(feature = "sync-beelay")]
 pub fn member_id_hex(m: &MemberId) -> String {
-    m.0.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(m.0)
 }
 
 /// Inverse of [`member_id_hex`]; `None` unless `s` is 64 hex chars.
 #[cfg(feature = "sync-beelay")]
 pub fn member_id_from_hex(s: &str) -> Option<MemberId> {
-    Some(MemberId(decode_hex(s)?.try_into().ok()?))
+    let mut id = [0; 32];
+    hex::decode_to_slice(s, &mut id).ok()?;
+    Some(MemberId(id))
 }
 
 /// Owns the p2p node for the share ALPN. One node both serves its own published
@@ -165,9 +161,9 @@ impl ShareNode {
         // mirrors land in the p2p registry after a join.
         let allowed_dir = node.share_dir.clone();
         node.inner.set_access_check(Arc::new(move |_peer, id| {
-            valid_share_id(id) && super::doc_path(&allowed_dir, id).is_file()
+            valid_share_id(id) && has_doc(&allowed_dir, id)
         }));
-        node.register_published().await?;
+        node.register_published().await;
         Ok(node)
     }
 
@@ -243,59 +239,28 @@ impl ShareNode {
         }
     }
 
-    /// Register every published doc (top-level `*.automerge` only). A corrupt
-    /// doc is skipped, mirroring `list_shared`.
-    async fn register_published(&self) -> Result<()> {
-        let entries = match std::fs::read_dir(&self.share_dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("automerge") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let _ = self.refresh(id).await;
+    /// Register every published doc. A corrupt one is skipped, mirroring `list_shared`.
+    async fn register_published(&self) {
+        for id in crate::doc_ids(&self.share_dir) {
+            let _ = self.refresh(&id).await;
         }
-        Ok(())
     }
 
     /// (Re-)register `share_id` from its doc file so the registry serves the
     /// latest bytes; missing file → `NotFound`. Reads/decodes via `spawn_blocking`.
     pub async fn refresh(&self, share_id: &str) -> Result<()> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
-        let doc_path = super::doc_path(&self.share_dir, share_id);
-        let id = share_id.to_string();
-        let doc = tokio::task::spawn_blocking(move || -> Result<Automerge> {
-            let bytes = match std::fs::read(&doc_path) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(ShareError::NotFound(id))
-                }
-                Err(e) => return Err(e.into()),
-            };
-            Automerge::load(&bytes).map_err(super::crdt)
-        })
-        .await
-        .map_err(net)??;
-        self.inner.register(share_id, doc);
-        Ok(())
+        let (dir, id) = (self.share_dir.clone(), share_id.to_string());
+        let doc = tokio::task::spawn_blocking(move || crate::load_doc(&dir, &id))
+            .await
+            .map_err(net)??;
+        self.register_doc(share_id, doc)
     }
 
     /// Register `share_id` from the doc `save()` returned, skipping
     /// [`Self::refresh`]'s re-read. Callers must `save()` first, or the access
     /// check refuses to serve it.
     pub fn register_doc(&self, share_id: &str, mut doc: automerge::AutoCommit) -> Result<()> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
+        check_id(share_id)?;
         self.inner.register(share_id, doc.document().clone());
         Ok(())
     }
@@ -315,20 +280,14 @@ impl ShareNode {
         dest_share_dir: &Path,
     ) -> Result<SharedProject> {
         let share_id = ticket.project_id();
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(
-                "share not found or revoked".to_string(),
-            ));
-        }
-        self.inner.join(ticket).await.map_err(|e| match e {
-            JoinError::Refused => ShareError::NotFound("share not found or revoked".to_string()),
-            JoinError::Other(e) => net(e),
-        })?;
+        check_id(share_id).map_err(|_| ShareError::NotFound(REFUSED.to_string()))?;
+        let joined = self.inner.join(ticket).await;
+        joined.map_err(join_error(REFUSED))?;
         let doc = self
             .inner
             .doc(share_id)
             .ok_or_else(|| net("synced doc missing from registry"))?;
-        let sp: SharedProject = autosurgeon::hydrate(&doc).map_err(super::crdt)?;
+        let sp: SharedProject = autosurgeon::hydrate(&doc).map_err(crate::crdt)?;
         // The doc-internal share_id is host-controlled and feeds caller paths.
         if !valid_share_id(&sp.share_id) {
             return Err(net(format!("remote share_id is unsafe: {:?}", sp.share_id)));
@@ -341,15 +300,9 @@ impl ShareNode {
         }
         // Namespaced mirror dir; raw bytes so the host's actors/timestamps
         // survive instead of being re-authored as this device.
-        write_doc_bytes(&received_dir(dest_share_dir), share_id, doc.save())?;
+        let mirror = doc_path(&received_dir(dest_share_dir), share_id);
+        replace(&mirror, &doc.save())?;
         Ok(sp)
-    }
-    /// Hydrate a received mirror by id from `dest_share_dir/received`.
-    pub fn received(dest_share_dir: &Path, share_id: &str) -> Result<SharedProject> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
-        load(&received_dir(dest_share_dir), share_id)
     }
 
     /// This node's iroh endpoint id (the device's share identity), as hex.
@@ -399,15 +352,13 @@ impl ShareNode {
     /// `share_dir/e2ee`, then register/merge in beelay; encrypts at invite/sync.
     pub async fn publish_secure(&self, sp: &SharedProject) -> Result<()> {
         let beelay = self.beelay()?;
-        if !valid_share_id(&sp.share_id) {
-            return Err(ShareError::NotFound(sp.share_id.clone()));
-        }
+        check_id(&sp.share_id)?;
         let dir = e2ee_dir(&self.share_dir);
         let sp_owned = sp.clone();
         let mut doc = tokio::task::spawn_blocking(move || -> Result<Automerge> {
             save(&dir, &sp_owned)?;
-            let bytes = std::fs::read(super::doc_path(&dir, &sp_owned.share_id))?;
-            Automerge::load(&bytes).map_err(super::crdt)
+            let bytes = std::fs::read(doc_path(&dir, &sp_owned.share_id))?;
+            Automerge::load(&bytes).map_err(crate::crdt)
         })
         .await
         .map_err(net)??;
@@ -416,7 +367,7 @@ impl ShareNode {
                 .with_doc(&sp.share_id, |d| d.merge(&mut doc).map(|_| ()))
                 .await
                 .ok_or_else(|| net("e2ee project missing from beelay registry"))?
-                .map_err(super::crdt)?;
+                .map_err(crate::crdt)?;
         } else {
             beelay
                 .create_shared_project(&sp.share_id, doc)
@@ -436,7 +387,7 @@ impl ShareNode {
     /// hex). Give it to a hoster so they can [`ShareNode::invite_member`] you.
     pub async fn member_code(&self) -> Result<String> {
         let card = self.beelay()?.auth().contact_card().await.map_err(net)?;
-        Ok(card.iter().map(|b| format!("{b:02x}")).collect())
+        Ok(hex::encode(card))
     }
 
     /// Grant the device behind `member_code` `role` on an e2ee share and mint
@@ -447,11 +398,9 @@ impl ShareNode {
         member_code: &str,
         role: Role,
     ) -> Result<(MemberId, String)> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
+        check_id(share_id)?;
         let beelay = self.beelay()?;
-        let card = decode_hex(member_code).ok_or_else(|| net("malformed member code"))?;
+        let card = hex::decode(member_code).map_err(|_| net("malformed member code"))?;
         let member = beelay
             .auth()
             .receive_contact_card(&card)
@@ -500,9 +449,7 @@ impl ShareNode {
 
     /// The member's effective role on an e2ee share; `None` = no access.
     pub async fn query_role(&self, share_id: &str, member: MemberId) -> Result<Option<Role>> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
+        check_id(share_id)?;
         self.beelay()?
             .auth()
             .query_access(share_id, member)
@@ -514,9 +461,7 @@ impl ShareNode {
     /// stored blobs afterwards. Dropping the doc's last reader surfaces as
     /// [`ShareError::LastReader`].
     pub async fn set_role(&self, share_id: &str, member: MemberId, role: Role) -> Result<()> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
+        check_id(share_id)?;
         self.beelay()?
             .auth()
             .set_role(share_id, member, role)
@@ -529,9 +474,7 @@ impl ShareNode {
 
     /// Revoke a member; the project key rotates (PCS).
     pub async fn revoke(&self, share_id: &str, member: MemberId) -> Result<()> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
+        check_id(share_id)?;
         self.beelay()?
             .auth()
             .revoke_member(share_id, member)
@@ -559,22 +502,14 @@ impl ShareNode {
         use linxiv_p2p::beelay::BlobError;
         let beelay = self.beelay()?;
         let classify = |e: linxiv_p2p::AnyError| match e.downcast_ref::<BlobError>() {
-            Some(BlobError::Decrypt { .. }) => {
-                ShareError::NotFound("access revoked or removed".to_string())
-            }
+            Some(BlobError::Decrypt { .. }) => ShareError::NotFound(GONE.to_string()),
             Some(be @ BlobError::TooLarge) => ShareError::TooLarge(be.to_string()),
             _ => net(e),
         };
-        if beelay.has_blob(ticket).await {
-            return beelay
-                .read_blob(share_id, ticket, max_bytes)
-                .await
-                .map_err(classify);
+        if !beelay.has_blob(ticket).await {
+            let fetched = beelay.fetch_blob(ticket, max_bytes).await;
+            fetched.map_err(classify)?;
         }
-        beelay
-            .fetch_blob(ticket, max_bytes)
-            .await
-            .map_err(classify)?;
         beelay
             .read_blob(share_id, ticket, max_bytes)
             .await
@@ -596,36 +531,31 @@ impl ShareNode {
         let share_id = beelay.accept_invite(invite).await.map_err(net)?;
         // Mirror before the first sync so the interval loop retries on failure.
         if let Some(doc) = beelay.doc(&share_id).await {
-            // Validate the host-controlled doc-internal share_id BEFORE the
-            // mirror lands: a prior failed sync can leave a hostile merge in
-            // the in-memory doc. A fresh adopt is empty — nothing to validate.
-            if !doc.get_heads().is_empty() {
-                let doc_id = doc_share_id(&doc)?;
-                if doc_id != share_id {
-                    return Err(net(format!(
-                        "remote share_id {doc_id:?} does not match invite id {share_id:?}"
-                    )));
-                }
-            }
-            let dir = e2ee_received_dir(&self.share_dir);
-            let id = share_id.clone();
-            tokio::task::spawn_blocking(move || write_doc_bytes(&dir, &id, doc.save()))
-                .await
-                .map_err(net)??;
+            self.mirror(&share_id, doc).await?;
         }
         // Host never answered: the adoption is parked, so a sync against the
         // same dead host is pointless; the interval loop finds the placeholder.
-        if beelay.join_pending(&share_id) {
-            return Ok(AcceptedInvite {
-                share_id,
-                pending: true,
-            });
+        let pending = beelay.join_pending(&share_id);
+        if !pending {
+            self.sync_e2ee(&share_id).await?;
         }
-        self.sync_e2ee(&share_id).await?;
-        Ok(AcceptedInvite {
-            share_id,
-            pending: false,
-        })
+        Ok(AcceptedInvite { share_id, pending })
+    }
+
+    /// Writes a received e2ee doc, raw so the host's history survives. The id inside
+    /// is the host's to set, so one that differs is refused; a fresh adopt has none.
+    async fn mirror(&self, share_id: &str, doc: Automerge) -> Result<()> {
+        if !doc.get_heads().is_empty() {
+            let doc_id = doc_share_id(&doc)?;
+            if doc_id != share_id {
+                return Err(net(format!(
+                    "remote share_id {doc_id:?} does not match invite id {share_id:?}"
+                )));
+            }
+        }
+        let path = doc_path(&e2ee_received_dir(&self.share_dir), share_id);
+        let written = tokio::task::spawn_blocking(move || replace(&path, &doc.save()));
+        Ok(written.await.map_err(net)??)
     }
 
     /// Sync a received e2ee mirror and persist it under `e2ee/received/`. A hosted
@@ -633,10 +563,8 @@ impl ShareNode {
     /// a host refusal (revoked/removed) surfaces as `NotFound`.
     pub async fn sync_e2ee(&self, share_id: &str) -> Result<E2eeSyncOutcome> {
         let beelay = self.beelay()?;
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
-        if super::doc_path(&e2ee_dir(&self.share_dir), share_id).is_file() {
+        check_id(share_id)?;
+        if has_doc(&e2ee_dir(&self.share_dir), share_id) {
             return Err(net(format!(
                 "sync_e2ee on hosted share {share_id}: hosted docs update via publish_secure"
             )));
@@ -644,10 +572,7 @@ impl ShareNode {
         let outcome: E2eeSyncOutcome = beelay
             .sync_project(share_id)
             .await
-            .map_err(|e| match e {
-                JoinError::Refused => ShareError::NotFound("access revoked or removed".to_string()),
-                JoinError::Other(e) => net(e),
-            })?
+            .map_err(join_error(GONE))?
             .into();
         let doc = beelay
             .doc(share_id)
@@ -659,28 +584,15 @@ impl ShareNode {
         if doc.get_heads().is_empty() {
             return Ok(outcome);
         }
-        // The doc-internal share_id is host-controlled; same check as fetch().
-        let doc_id = doc_share_id(&doc)?;
-        if doc_id != share_id {
-            return Err(net(format!(
-                "remote share_id {doc_id:?} does not match invite id {share_id:?}"
-            )));
-        }
-        let dir = e2ee_received_dir(&self.share_dir);
-        let id = share_id.to_string();
-        tokio::task::spawn_blocking(move || write_doc_bytes(&dir, &id, doc.save()))
-            .await
-            .map_err(net)??;
+        self.mirror(share_id, doc).await?;
         Ok(outcome)
     }
 
     /// Re-encrypt a hosted e2ee share's whole history under the current epoch —
     /// repairs shares invited before invites did this themselves.
     pub async fn rekey_e2ee(&self, share_id: &str) -> Result<()> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
-        if !super::doc_path(&e2ee_dir(&self.share_dir), share_id).is_file() {
+        check_id(share_id)?;
+        if !has_doc(&e2ee_dir(&self.share_dir), share_id) {
             return Err(ShareError::NotFound(share_id.to_string()));
         }
         self.beelay()?.reseal_project(share_id).await.map_err(net)
@@ -690,23 +602,13 @@ impl ShareNode {
     /// so a re-accept adopts from scratch. Returns whether beelay had it; the
     /// caller deletes the on-disk mirror.
     pub async fn forget_e2ee(&self, share_id: &str) -> Result<bool> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
-        if super::doc_path(&e2ee_dir(&self.share_dir), share_id).is_file() {
+        check_id(share_id)?;
+        if has_doc(&e2ee_dir(&self.share_dir), share_id) {
             return Err(net(format!(
                 "forget_e2ee on hosted share {share_id}: unpublish it instead"
             )));
         }
         self.beelay()?.forget_project(share_id).await.map_err(net)
-    }
-
-    /// Hydrate a received e2ee mirror by id.
-    pub fn e2ee_received(share_dir: &Path, share_id: &str) -> Result<SharedProject> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
-        load(&e2ee_received_dir(share_dir), share_id)
     }
 }
 
@@ -726,36 +628,17 @@ const MEMBER_META_PROP: &str = "member_meta";
 #[cfg(feature = "sync-beelay")]
 const PRESENCE_PROP: &str = "presence";
 
-/// The doc's THE-ADMIN marker; `None` on pre-co-admin docs.
+/// A root prop; the default on docs that never had it.
 #[cfg(feature = "sync-beelay")]
-pub fn doc_admin_marker(doc: &Automerge) -> Option<String> {
-    autosurgeon::hydrate_path(doc, &automerge::ROOT, [ADMIN_PROP.into()])
-        .ok()
-        .flatten()
-}
-
-/// The doc's shared member roster; empty on pre-co-admin docs.
-#[cfg(feature = "sync-beelay")]
-pub fn doc_member_meta(doc: &Automerge) -> Vec<crate::MemberMeta> {
-    autosurgeon::hydrate_path(doc, &automerge::ROOT, [MEMBER_META_PROP.into()])
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-}
-
-/// The doc's presence list; empty on docs nobody has heartbeated into.
-#[cfg(feature = "sync-beelay")]
-pub fn doc_presence(doc: &Automerge) -> Vec<crate::PresenceMeta> {
-    autosurgeon::hydrate_path(doc, &automerge::ROOT, [PRESENCE_PROP.into()])
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+fn read_prop<T: autosurgeon::Hydrate + Default>(doc: &Automerge, prop: &str) -> T {
+    let read = autosurgeon::hydrate_path(doc, &automerge::ROOT, [prop.into()]);
+    read.ok().flatten().unwrap_or_default()
 }
 
 #[cfg(feature = "sync-beelay")]
 fn write_prop<R: autosurgeon::Reconcile>(doc: &mut Automerge, prop: &str, value: R) -> Result<()> {
     let mut tx = doc.transaction();
-    autosurgeon::reconcile_prop(&mut tx, automerge::ROOT, prop, value).map_err(super::crdt)?;
+    autosurgeon::reconcile_prop(&mut tx, automerge::ROOT, prop, value).map_err(crate::crdt)?;
     tx.commit();
     Ok(())
 }
@@ -765,8 +648,7 @@ impl ShareNode {
     /// THE ADMIN's member id (hex) from the live beelay doc (hosted or
     /// adopted). `None` = pre-co-admin doc, where the hoster is THE ADMIN.
     pub async fn admin_marker(&self, share_id: &str) -> Result<Option<String>> {
-        let doc = self.e2ee_doc(share_id).await?;
-        Ok(doc_admin_marker(&doc))
+        Ok(read_prop(&self.e2ee_doc(share_id).await?, ADMIN_PROP))
     }
 
     /// Point the THE-ADMIN marker at `member_hex`. The transfer op: powers
@@ -780,14 +662,13 @@ impl ShareNode {
 
     /// The shared member roster from the live beelay doc.
     pub async fn member_meta(&self, share_id: &str) -> Result<Vec<crate::MemberMeta>> {
-        let doc = self.e2ee_doc(share_id).await?;
-        Ok(doc_member_meta(&doc))
+        Ok(read_prop(&self.e2ee_doc(share_id).await?, MEMBER_META_PROP))
     }
 
     /// Insert or update `entry` in the shared roster (matched by member id).
     pub async fn upsert_member_meta(&self, share_id: &str, entry: crate::MemberMeta) -> Result<()> {
         self.with_e2ee_doc(share_id, |doc| {
-            let mut list = doc_member_meta(doc);
+            let mut list: Vec<crate::MemberMeta> = read_prop(doc, MEMBER_META_PROP);
             match list.iter_mut().find(|m| m.member_id == entry.member_id) {
                 Some(m) => *m = entry,
                 None => list.push(entry),
@@ -800,7 +681,7 @@ impl ShareNode {
     /// Drop `member_hex` from the shared roster (revoke/remove bookkeeping).
     pub async fn remove_member_meta(&self, share_id: &str, member_hex: &str) -> Result<()> {
         self.with_e2ee_doc(share_id, |doc| {
-            let mut list = doc_member_meta(doc);
+            let mut list: Vec<crate::MemberMeta> = read_prop(doc, MEMBER_META_PROP);
             list.retain(|m| m.member_id != member_hex);
             write_prop(doc, MEMBER_META_PROP, list)
         })
@@ -809,8 +690,7 @@ impl ShareNode {
 
     /// The doc's presence list from the live beelay doc.
     pub async fn presence(&self, share_id: &str) -> Result<Vec<crate::PresenceMeta>> {
-        let doc = self.e2ee_doc(share_id).await?;
-        Ok(doc_presence(&doc))
+        Ok(read_prop(&self.e2ee_doc(share_id).await?, PRESENCE_PROP))
     }
 
     // ponytail: heartbeats commit at most once per HEARTBEAT_MIN (~288 sealed
@@ -828,7 +708,7 @@ impl ShareNode {
         let me = member_id_hex(&self.self_member_id()?);
         let now = chrono::Utc::now();
         self.with_e2ee_doc(share_id, |doc| {
-            let mut list = doc_presence(doc);
+            let mut list = read_prop(doc, PRESENCE_PROP);
             if !bump_presence(&mut list, me, now, reading) {
                 return Ok(());
             }
@@ -847,7 +727,7 @@ impl ShareNode {
         let doc = self.e2ee_doc(share_id).await?;
         let ids: Option<Vec<Id>> =
             autosurgeon::hydrate_path(&doc, &automerge::ROOT, ["papers".into()])
-                .map_err(super::crdt)?;
+                .map_err(crate::crdt)?;
         Ok(ids
             .unwrap_or_default()
             .into_iter()
@@ -856,9 +736,7 @@ impl ShareNode {
     }
 
     async fn e2ee_doc(&self, share_id: &str) -> Result<Automerge> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
+        check_id(share_id)?;
         self.beelay()?
             .doc(share_id)
             .await
@@ -870,9 +748,7 @@ impl ShareNode {
         share_id: &str,
         f: impl FnOnce(&mut Automerge) -> Result<()>,
     ) -> Result<()> {
-        if !valid_share_id(share_id) {
-            return Err(ShareError::NotFound(share_id.to_string()));
-        }
+        check_id(share_id)?;
         self.beelay()?
             .with_doc(share_id, f)
             .await
@@ -888,11 +764,11 @@ impl ShareNode {
             let mut merged = if doc.get_heads().is_empty() {
                 local.clone()
             } else {
-                autosurgeon::hydrate(doc).map_err(super::crdt)?
+                autosurgeon::hydrate(doc).map_err(crate::crdt)?
             };
             crate::merge_shared_project(&mut merged, local);
             let mut tx = doc.transaction();
-            autosurgeon::reconcile(&mut tx, &merged).map_err(super::crdt)?;
+            autosurgeon::reconcile(&mut tx, &merged).map_err(crate::crdt)?;
             tx.commit();
             Ok(())
         })
@@ -943,13 +819,14 @@ fn doc_share_id(doc: &Automerge) -> Result<String> {
     struct Meta {
         share_id: String,
     }
-    let meta: Meta = autosurgeon::hydrate(doc).map_err(super::crdt)?;
+    let meta: Meta = autosurgeon::hydrate(doc).map_err(crate::crdt)?;
     Ok(meta.share_id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::save;
     use std::time::Duration;
 
     /// A heartbeat (`reading: None`) keeps the opted-in indicator; an explicit
@@ -962,7 +839,7 @@ mod tests {
         let t2 = t1 + HEARTBEAT_MIN * 2;
         let t3 = t2 + chrono::TimeDelta::seconds(30);
         let mut doc = Automerge::new();
-        let mut list = doc_presence(&doc);
+        let mut list = read_prop(&doc, PRESENCE_PROP);
         assert!(bump_presence(
             &mut list,
             "a".into(),
@@ -981,7 +858,7 @@ mod tests {
             Some(Some("p1".into()))
         ));
         write_prop(&mut doc, PRESENCE_PROP, list).unwrap();
-        let got = doc_presence(&doc);
+        let got: Vec<crate::PresenceMeta> = read_prop(&doc, PRESENCE_PROP);
         assert_eq!(got.len(), 2);
         assert_eq!(
             (got[0].last_seen.as_str(), got[0].reading.as_deref()),
@@ -995,7 +872,7 @@ mod tests {
             (list[0].last_seen.as_str(), list[0].reading.as_deref()),
             (t3.to_rfc3339().as_str(), None)
         );
-        assert!(doc_member_meta(&doc).is_empty());
+        assert!(read_prop::<Vec<crate::MemberMeta>>(&doc, MEMBER_META_PROP).is_empty());
     }
 
     fn sample(share_id: &str, name: &str) -> SharedProject {
@@ -1065,7 +942,7 @@ mod tests {
         let got = with_timeout(b.fetch(&ticket, b_dir.path())).await.unwrap();
         assert_eq!(got, sp);
         assert!(b_dir.path().join("received").join("7.automerge").is_file());
-        assert_eq!(ShareNode::received(b_dir.path(), "7").unwrap(), sp);
+        assert_eq!(crate::load(&received_dir(b_dir.path()), "7").unwrap(), sp);
         let listed = crate::list_shared(&received_dir(b_dir.path())).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].share_id, "7");
@@ -1230,8 +1107,14 @@ mod tests {
             autosurgeon::reconcile(&mut tx, sample("7", "P")).unwrap();
             tx.commit();
 
-            assert_eq!(doc_admin_marker(&doc), Some("aa".repeat(32)));
-            assert_eq!(doc_member_meta(&doc), vec![meta("bb")]);
+            assert_eq!(
+                read_prop::<Option<String>>(&doc, ADMIN_PROP),
+                Some("aa".repeat(32))
+            );
+            assert_eq!(
+                read_prop::<Vec<crate::MemberMeta>>(&doc, MEMBER_META_PROP),
+                vec![meta("bb")]
+            );
             let sp: SharedProject = autosurgeon::hydrate(&doc).unwrap();
             assert_eq!(sp.name, "P");
         }
@@ -1249,8 +1132,11 @@ mod tests {
             a.merge(&mut b).unwrap();
             b.merge(&mut a).unwrap();
 
-            let winner = doc_admin_marker(&a).unwrap();
-            assert_eq!(doc_admin_marker(&b), Some(winner.clone()));
+            let winner = read_prop::<Option<String>>(&a, ADMIN_PROP).unwrap();
+            assert_eq!(
+                read_prop::<Option<String>>(&b, ADMIN_PROP),
+                Some(winner.clone())
+            );
             assert!(winner == "bb" || winner == "cc", "winner={winner}");
         }
 
@@ -1265,10 +1151,11 @@ mod tests {
             write_prop(&mut b, MEMBER_META_PROP, vec![meta("host"), meta("y")]).unwrap();
 
             a.merge(&mut b).unwrap();
-            let ids: std::collections::BTreeSet<String> = doc_member_meta(&a)
-                .into_iter()
-                .map(|m| m.member_id)
-                .collect();
+            let ids: std::collections::BTreeSet<String> =
+                read_prop::<Vec<crate::MemberMeta>>(&a, MEMBER_META_PROP)
+                    .into_iter()
+                    .map(|m| m.member_id)
+                    .collect();
             assert!(ids.contains("x") && ids.contains("y"), "{ids:?}");
         }
     }
@@ -1347,7 +1234,10 @@ mod tests {
 
             // reader mirror lives under e2ee/received and matches the content
             assert!(b_dir.path().join("e2ee/received/7.automerge").is_file());
-            assert_eq!(ShareNode::e2ee_received(b_dir.path(), "7").unwrap(), sp);
+            assert_eq!(
+                crate::load(&e2ee_received_dir(b_dir.path()), "7").unwrap(),
+                sp
+            );
             let listed = crate::list_shared(&e2ee_received_dir(b_dir.path())).unwrap();
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].share_id, "7");
@@ -1389,7 +1279,10 @@ mod tests {
                 "revoked sync must surface as a revocation, got {result:?}"
             );
             // old mirror content intact, no post-revoke content gained
-            assert_eq!(ShareNode::e2ee_received(b_dir.path(), "7").unwrap(), sp);
+            assert_eq!(
+                crate::load(&e2ee_received_dir(b_dir.path()), "7").unwrap(),
+                sp
+            );
 
             a.shutdown().await.unwrap();
             b.shutdown().await.unwrap();
@@ -1460,7 +1353,7 @@ mod tests {
                 "re-accept must not persist the hostile doc, got {r2:?}"
             );
             // Whatever is on disk, it is never the hostile doc.
-            match ShareNode::e2ee_received(b_dir.path(), "7") {
+            match crate::load(&e2ee_received_dir(b_dir.path()), "7") {
                 Err(_) => {}
                 Ok(mirror) => assert_ne!(mirror.share_id, "8", "hostile doc landed in the mirror"),
             }

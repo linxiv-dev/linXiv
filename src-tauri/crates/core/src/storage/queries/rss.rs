@@ -12,7 +12,6 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::error::Result;
-use crate::storage::db::enum_from_sql;
 use crate::storage::query::DbStatement;
 
 #[derive(Insert)]
@@ -71,17 +70,6 @@ struct BlockedRoots;
 #[row((String, i64))]
 #[filter("REMOVAL_TYPE = 'VER'")]
 struct DismissedVersions;
-
-#[derive(Insert)]
-#[table("RSS_CACHE_ENTRY")]
-#[or_ignore]
-struct NewEntry<'a> {
-    feed_url: &'a str,
-    dedup_key: &'a str,
-    source_id: Option<&'a str>,
-    entry_json: &'a str,
-    published_at: Option<&'a str>,
-}
 
 /// Loads more than the 200 `annotate_and_filter` keeps.
 #[derive(Select)]
@@ -224,7 +212,11 @@ pub fn prune_dismissed(conn: &Connection, cache_retention_days: i64) -> Result<(
 /// A freshly-fetched feed entry ready to persist into `RSS_CACHE_ENTRY`.
 /// `dedup_key` is arxiv `id+version` when available, else link/title (see
 /// `service::feed::to_cache_entry`); `source_id` is never read back.
+#[derive(Insert)]
+#[table("RSS_CACHE_ENTRY")]
+#[or_ignore]
 pub struct CacheEntry {
+    pub feed_url: String,
     pub dedup_key: String,
     pub source_id: Option<String>,
     pub entry_json: String,
@@ -233,26 +225,10 @@ pub struct CacheEntry {
 
 /// Additively merge fresh entries into the per-URL cache: insert only unseen
 /// dedup keys, never overwrite an existing row. One transaction for the batch.
-pub fn merge_cache_entries(
-    conn: &mut Connection,
-    feed_url: &str,
-    entries: &[CacheEntry],
-) -> Result<()> {
+pub fn merge_cache_entries(conn: &mut Connection, entries: &[CacheEntry]) -> Result<()> {
     let tx = conn.transaction()?;
     for e in entries {
-        // Space-separated to match datetime('now')'s format -- sorted as a raw
-        // string below, so 'T' would sort newer than same-day ' '-form times.
-        let published_at = e
-            .published_at
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
-        NewEntry {
-            feed_url,
-            dedup_key: &e.dedup_key,
-            source_id: e.source_id.as_deref(),
-            entry_json: &e.entry_json,
-            published_at: published_at.as_deref(),
-        }
-        .execute(&tx)?;
+        e.execute(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -338,10 +314,8 @@ pub enum FilterAction {
 #[table("RSS_FILTER_RULE")]
 pub struct FilterRule {
     pub rule_id: i64,
-    #[from_sql(enum_from_sql)]
     pub field: FilterField,
     pub keywords: String,
-    #[from_sql(enum_from_sql)]
     pub action: FilterAction,
     pub enabled: bool,
 }
@@ -747,6 +721,7 @@ mod tests {
 
     fn entry(dedup_key: &str, source_id: Option<&str>) -> CacheEntry {
         CacheEntry {
+            feed_url: "u".into(),
             dedup_key: dedup_key.to_string(),
             source_id: source_id.map(|s| s.to_string()),
             entry_json: format!(r#"{{"title":"{dedup_key}"}}"#),
@@ -767,11 +742,11 @@ mod tests {
     #[test]
     fn merge_is_additive_and_never_overwrites() {
         let mut c = conn();
-        merge_cache_entries(&mut c, "u", &[entry("a", None)]).unwrap();
+        merge_cache_entries(&mut c, &[entry("a", None)]).unwrap();
         // Same dedup_key again, different payload -- must be ignored, not overwritten.
         let mut changed = entry("a", None);
         changed.entry_json = r#"{"title":"changed"}"#.to_string();
-        merge_cache_entries(&mut c, "u", &[changed, entry("b", None)]).unwrap();
+        merge_cache_entries(&mut c, &[changed, entry("b", None)]).unwrap();
 
         let loaded = load_cache_entries(&c, "u", 30).unwrap();
         assert_eq!(loaded.len(), 2);
@@ -789,7 +764,6 @@ mod tests {
         let mut c = conn();
         merge_cache_entries(
             &mut c,
-            "u",
             &[
                 entry("recent", None),
                 entry("stale", None),
@@ -822,7 +796,6 @@ mod tests {
         let mut c = conn();
         merge_cache_entries(
             &mut c,
-            "u",
             &[
                 entry("recent", None),
                 entry("stale", None),

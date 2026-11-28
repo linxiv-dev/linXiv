@@ -2,9 +2,7 @@
 //!
 //! Thin delegation over `storage::queries::reading_list`. Status is stored
 //! sparsely: the default `Unread` is the absence of a row, so setting a paper
-//! back to `Unread` deletes it. `set` rejects a PROJECT_FK with no reserved
-//! `reading-list` tag (see `is_reading_list_project`); an unknown one instead
-//! trips PAPER_TO_READING's composite FK, or no-ops if the status is `Unread`.
+//! back to `Unread` deletes it.
 
 use clap::Args;
 use junc_opt::Select;
@@ -13,26 +11,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use ts_rs::TS;
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::op::{register_op, Op};
 use crate::storage::queries::reading_list as q;
 pub use crate::storage::queries::reading_list::ReadingStatus;
 use crate::storage::query::DbStatement;
-
-/// Set this paper's reading status. `Unread` clears it (row deleted).
-pub fn set(
-    conn: &Connection,
-    project_fk: i64,
-    source_fk: i64,
-    status: ReadingStatus,
-) -> Result<()> {
-    if q::is_reading_list_project(conn, project_fk)? == Some(false) {
-        return Err(CoreError::BadRequest(format!(
-            "project {project_fk} is not a reading list"
-        )));
-    }
-    q::set_reading_status(conn, project_fk, source_fk, status)
-}
 
 // ── Global-per-paper view (the wire surface) ─────────────────────────────────
 //
@@ -113,9 +96,10 @@ pub fn set_for_paper(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::CoreError;
     use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
-    use q::get_reading_status as get;
+    use crate::test_support::reading_status;
 
     fn setup() -> Connection {
         let conn = open_in_memory().unwrap();
@@ -150,57 +134,6 @@ mod tests {
         conn
     }
 
-    fn row_count(conn: &Connection) -> i64 {
-        conn.query_row("SELECT COUNT(*) FROM PAPER_TO_READING", [], |r| r.get(0))
-            .unwrap()
-    }
-
-    #[test]
-    fn set_read_back_then_default_removes_row() {
-        let conn = setup();
-        // default is Unread with no row.
-        assert_eq!(get(&conn, 10, 1).unwrap(), ReadingStatus::Unread);
-        assert_eq!(row_count(&conn), 0);
-
-        set(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(get(&conn, 10, 1).unwrap(), ReadingStatus::Read);
-        assert_eq!(row_count(&conn), 1);
-
-        // back to default → row gone.
-        set(&conn, 10, 1, ReadingStatus::Unread).unwrap();
-        assert_eq!(get(&conn, 10, 1).unwrap(), ReadingStatus::Unread);
-        assert_eq!(row_count(&conn), 0);
-    }
-
-    #[test]
-    fn set_reading_then_read_upserts_single_row() {
-        let conn = setup();
-        set(&conn, 10, 1, ReadingStatus::Reading).unwrap();
-        assert_eq!(get(&conn, 10, 1).unwrap(), ReadingStatus::Reading);
-        assert_eq!(row_count(&conn), 1);
-
-        set(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(get(&conn, 10, 1).unwrap(), ReadingStatus::Read);
-        assert_eq!(row_count(&conn), 1);
-    }
-
-    #[test]
-    fn set_requires_reading_list_project() {
-        let conn = setup();
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (20, 'Not RL')",
-            [],
-        )
-        .unwrap();
-
-        let err = set(&conn, 20, 1, ReadingStatus::Read).unwrap_err();
-        assert!(matches!(err, CoreError::BadRequest(_)));
-
-        // still works on a project carrying the reading-list tag.
-        set(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(get(&conn, 10, 1).unwrap(), ReadingStatus::Read);
-    }
-
     #[test]
     fn set_for_paper_fans_out_to_every_reading_list() {
         let mut conn = setup();
@@ -232,9 +165,9 @@ mod tests {
             set_for_paper(&mut conn, "arxiv:1", ReadingStatus::Reading).unwrap(),
             2
         );
-        assert_eq!(get(&conn, 10, 1).unwrap(), ReadingStatus::Reading);
-        assert_eq!(get(&conn, 11, 1).unwrap(), ReadingStatus::Reading);
-        assert_eq!(get(&conn, 20, 1).unwrap(), ReadingStatus::Unread);
+        for (project, status) in [(10, "reading"), (11, "reading"), (20, "")] {
+            assert_eq!(reading_status(&conn, project, 1), status);
+        }
 
         assert_eq!(
             ReadingStatusList {}.rows(&conn).unwrap(),

@@ -2,16 +2,17 @@
 //! through `route()`.
 
 use base64::Engine;
+use linxiv_core::service::db_admin::Db;
 use serde_json::{json, Value};
 
 use crate::route::testutil::{req, state};
 use crate::route::{route_remote, ApiError, ApiRequest};
-use crate::state::AppState;
 use linxiv_core::models::PaperMetadata;
+use linxiv_core::op::Host;
 use linxiv_core::service::paper::{self as svc_paper, pdf_on_disk_name};
 use linxiv_core::storage;
 
-async fn post(st: &AppState, path: &str, body: Value) -> Result<Value, ApiError> {
+async fn post(st: &Host, path: &str, body: Value) -> Result<Value, ApiError> {
     req(st, "POST", path, Some(body)).await
 }
 
@@ -32,7 +33,7 @@ fn meta(source_id: &str) -> PaperMetadata {
     .unwrap()
 }
 
-fn save(st: &AppState, source_id: &str) -> String {
+fn save(st: &Host, source_id: &str) -> String {
     st.db
         .with(|conn| svc_paper::save_paper_metadata(conn, &meta(source_id), None))
         .unwrap()
@@ -60,7 +61,7 @@ async fn attach_creates_missing_pdf_dir() {
     let pdf_dir = dir.path().join("pdfs");
     let conn = storage::open_in_memory().unwrap();
     storage::init_db(&conn).unwrap();
-    let st = AppState::from_parts(conn, pdf_dir.clone(), std::env::temp_dir());
+    let st = Host::new(Db::held(conn), pdf_dir.clone(), std::env::temp_dir());
     let sid = save(&st, "arxiv:2204.99998");
     let body = json!({ "file_b64": b64(b"%PDF-1.4 test") });
     let ok = req(&st, "PUT", &format!("/api/papers/{sid}/pdf"), Some(body))

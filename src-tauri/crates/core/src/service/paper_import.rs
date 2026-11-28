@@ -1,20 +1,20 @@
 //! paper_import service — `import_pdf`: a multi-branch rollback matrix over
 //! interleaved DB + filesystem writes, serialized by `IMPORT_ROOT_LOCK`.
 //!
-//! INJECTED SEAM (`resolve`): the async network + pdfium work must not run under
-//! the DB lock, so `import_pdf` takes a resolver. `external` is the optional
-//! upstream `(source_id, version)` identity: `Some` ⇒ key on that arxiv/DOI
-//! identity, `None` ⇒ mint a fresh `local:<sha>` root — do not drop the Option.
+//! The async network + pdfium work must not run under the DB lock, so `import_pdf`
+//! takes what [`resolve_import_pdf`] found. `external` is the optional upstream
+//! `(source_id, version)` identity: `Some` ⇒ key on that arxiv/DOI identity, `None` ⇒ mint a fresh `local:<sha>` root — do not drop the Option.
 //!
 //! Two PDF filename formats stay DISTINCT: on-disk `{safe}v{version}.pdf` vs
 //! `.lxproj` archive `{source_id}_v{version}.pdf`. Never unify.
 
 use crate::error::{CoreError, Result};
-use crate::models::PaperMetadata;
+use crate::models::{PaperMetadata, Status};
 use crate::service::paper::pdf_on_disk_name;
+use crate::service::project;
 pub use crate::sources::pdf_metadata::extract_pdf_metadata_json;
 use crate::sources::Env;
-use crate::storage::queries::{paper as store, project as proj_store};
+use crate::storage::queries::paper as store;
 use rusqlite::Connection;
 use serde::Serialize;
 use std::fs;
@@ -49,11 +49,10 @@ struct ImportState {
     version: Option<i64>,
 }
 
-/// Save a PDF to disk, extract its metadata (via `resolve`), persist to the DB,
-/// and optionally link it to a project. Returns the imported `(source_id, title)`.
+/// Phase 2, under the caller's DB lock: save a PDF and its resolved metadata, and
+/// optionally link it to a project. Returns the imported `(source_id, title)`.
 ///
-/// Dedupe: an `external` arxiv/DOI identity from `resolve` is keyed on instead of
-/// minting a `local:<sha>` root. Adopting a soft-deleted root auto-restores it.
+/// Dedupe: an `external` arxiv/DOI identity is keyed on instead of minting a `local:<sha>` root. Adopting a soft-deleted root auto-restores it.
 ///
 /// Rollback policy on storage/FS failure (the matrix):
 ///   - Brand-new paper (root didn't exist): hard_delete, but only if a re-check
@@ -65,25 +64,20 @@ struct ImportState {
 /// Project linking: the membership guard runs before any import work (missing →
 /// `ProjectNotFound`, deleted → `ProjectDeleted`), and again at link time — a
 /// project deleted mid-import surfaces there as `PaperLink`, paper already saved.
-pub fn import_pdf<R>(
+pub fn import_pdf(
     conn: &mut Connection,
     pdf_dir: &Path,
     content: &[u8],
     project_id: Option<i64>,
     max_total_bytes: u64,
-    resolve: R,
-) -> Result<PaperImportResult>
-where
-    R: Fn(&[u8]) -> Result<(PaperMetadata, Option<(String, i64)>)>,
-{
+    (meta, external): ResolvedPdf,
+) -> Result<PaperImportResult> {
     // `pdf_save_limit_mb` enforcement; the caller DI's the resolved byte cap.
     // First, before any FS/DB write, so an over-cap upload never touches disk.
     check_pdf_storage_quota(pdf_dir, content.len(), max_total_bytes)?;
 
     // Membership guard: fail before mutating the library.
-    if let Some(pid) = project_id {
-        crate::service::project::ensure_membership_writable(conn, pid)?;
-    }
+    precheck_project(conn, project_id)?;
 
     fs::create_dir_all(pdf_dir)
         .map_err(|e| CoreError::Internal(format!("import_pdf: mkdir {pdf_dir:?} failed: {e}")))?;
@@ -95,15 +89,6 @@ where
         CoreError::Internal(format!("import_pdf: write temp PDF failed: {e}"))
     })?;
 
-    // BEFORE any DB write, so an extraction failure's only cleanup is the temp
-    // file — distinct from the rollback matrix below.
-    let (meta, external) = match resolve(content) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(CoreError::PdfImport(e.to_string()));
-        }
-    };
     let title = meta.title.clone();
 
     let mut st = ImportState::default();
@@ -116,7 +101,7 @@ where
     };
 
     if let Some(pid) = project_id {
-        if let Err(e) = link_imported(conn, pid, &sid) {
+        if let Err(e) = project::link_imported(conn, pid, std::slice::from_ref(&sid)) {
             return Err(match e {
                 CoreError::ProjectNotFound(_) | CoreError::ProjectDeleted(_) => {
                     CoreError::PaperLink(format!(
@@ -140,15 +125,15 @@ pub type ResolvedPdf = (PaperMetadata, Option<(String, i64)>);
 /// Fail-fast guard: run BEFORE [`resolve_import_pdf`] so a bad `project_id` is
 /// rejected without paying for the network resolve + pdfium parse. `import_pdf`
 /// re-checks at commit (the project can vanish between the phases).
-pub fn precheck_import_pdf(conn: &Connection, project_id: Option<i64>) -> Result<()> {
+pub fn precheck_project(conn: &Connection, project_id: Option<i64>) -> Result<()> {
     match project_id {
-        Some(pid) => crate::service::project::ensure_membership_writable(conn, pid),
+        Some(pid) => project::ensure_membership_writable(conn, pid),
         None => Ok(()),
     }
 }
 
 /// Phase 1, with NO DB lock held: quota precheck plus the network metadata
-/// resolve; hand the result to [`commit_import_pdf`] under the caller's lock.
+/// resolve; hand the result to [`import_pdf`] under the caller's lock.
 /// Mailtos and `pdf_import_verify_identity_enabled` are read here so
 /// `sources::` stays pure DI; a settings-load failure defaults to `true`.
 pub async fn resolve_import_pdf(
@@ -158,16 +143,14 @@ pub async fn resolve_import_pdf(
     data_dir: &Path,
 ) -> Result<ResolvedPdf> {
     check_pdf_storage_quota(pdf_dir, content.len(), max_total_bytes)?;
-    let verify_identity = crate::config::UserSettings::load()
-        .map(|s| s.pdf_import_verify_identity_enabled())
-        .unwrap_or(true);
+    let settings = crate::config::UserSettings::load().unwrap_or_default();
     crate::sources::pdf_metadata::resolve_pdf_metadata(
         content,
         &Env {
             data_dir: data_dir.into(),
             ..crate::service::source::env()
         },
-        verify_identity,
+        settings.pdf_import_verify_identity_enabled(),
     )
     .await
 }
@@ -175,26 +158,6 @@ pub async fn resolve_import_pdf(
 /// The worker's CLI subcommand name — same service front door (ADR-0010) so
 /// `crates/cli` wires its clap command to the exact string core invokes.
 pub use crate::sources::pdf_metadata::PDF_META_SUBCOMMAND;
-
-/// Phase 2, under the caller's DB lock: `import_pdf` (quota re-check, membership
-/// guard, rollback matrix) with already-resolved metadata.
-pub fn commit_import_pdf(
-    conn: &mut Connection,
-    pdf_dir: &Path,
-    content: &[u8],
-    project_id: Option<i64>,
-    max_total_bytes: u64,
-    resolved: ResolvedPdf,
-) -> Result<PaperImportResult> {
-    import_pdf(
-        conn,
-        pdf_dir,
-        content,
-        project_id,
-        max_total_bytes,
-        move |_| Ok(resolved.clone()),
-    )
-}
 
 /// `POST /api/papers/import/bibtex` receipt; all three surfaces emit it.
 /// Counts DISTINCT roots, not input entries — `saved_count == source_ids.len()`.
@@ -204,43 +167,24 @@ pub struct BibtexImportReceipt {
     pub source_ids: Vec<String>,
 }
 
-/// Import papers from BibTeX text, optionally linking them to a project. Guard
-/// runs before parsing; parse errors → `BadRequest`; a project vanishing between
+/// Reads the papers in a text, or says what is wrong with it.
+pub type Parse = fn(&str) -> std::result::Result<Vec<PaperMetadata>, String>;
+
+/// Import the papers `parse` reads from `text`, optionally linking them to a project.
+/// Guard runs before parsing; parse errors → `BadRequest`; a project vanishing between
 /// guard and link → `PaperLink`, papers kept.
-pub fn import_bibtex(
+pub fn import_papers(
     conn: &mut Connection,
     text: &str,
     project_id: Option<i64>,
+    parse: Parse,
 ) -> Result<BibtexImportReceipt> {
-    if let Some(pid) = project_id {
-        crate::service::project::ensure_membership_writable(conn, pid)?;
-    }
-    let metas = crate::formats::bibtex_import(text).map_err(CoreError::BadRequest)?;
-    save_and_link(conn, &metas, project_id)
-}
-
-/// Zotero CSL JSON twin of [`import_bibtex`]; same guard/parse/save/link order.
-pub fn import_zotero(
-    conn: &mut Connection,
-    text: &str,
-    project_id: Option<i64>,
-) -> Result<BibtexImportReceipt> {
-    if let Some(pid) = project_id {
-        crate::service::project::ensure_membership_writable(conn, pid)?;
-    }
-    let metas = crate::zotero::csl_import(text).map_err(CoreError::BadRequest)?;
-    save_and_link(conn, &metas, project_id)
-}
-
-fn save_and_link(
-    conn: &mut Connection,
-    metas: &[PaperMetadata],
-    project_id: Option<i64>,
-) -> Result<BibtexImportReceipt> {
-    let source_ids = crate::service::paper::save_papers_metadata(conn, metas)?;
+    precheck_project(conn, project_id)?;
+    let metas = parse(text).map_err(CoreError::BadRequest)?;
+    let source_ids = crate::service::paper::save_papers_metadata(conn, &metas)?;
     if let Some(pid) = project_id {
         if !source_ids.is_empty() {
-            if let Err(e) = crate::service::project::link_imported(conn, pid, &source_ids) {
+            if let Err(e) = project::link_imported(conn, pid, &source_ids) {
                 return Err(CoreError::PaperLink(format!(
                     "{} paper(s) were imported but could not be linked: {e}",
                     source_ids.len()
@@ -297,7 +241,7 @@ fn import_body(
         let existing_root = store::get_paper_root(conn, &meta.source_id)?;
         if existing_root
             .as_ref()
-            .is_some_and(|r| r.status == "deleted")
+            .is_some_and(|r| r.status == Status::Deleted)
         {
             // ensure_paper_root will auto-restore; record it for rollback.
             st.restored_deleted_root = true;
@@ -378,17 +322,6 @@ fn rollback(conn: &mut Connection, tmp_path: &Path, st: &ImportState) {
     // protect sibling versions.
 }
 
-/// Link a just-imported paper to a project (same write path as add_papers).
-/// Re-applies `ensure_membership_writable` (the project may have been deleted
-/// since the pre-import check); an unresolvable id is a no-op.
-fn link_imported(conn: &mut Connection, project_fk: i64, source_id: &str) -> Result<()> {
-    crate::service::project::ensure_membership_writable(conn, project_fk)?;
-    if let Some(root) = store::get_paper_root(conn, source_id)? {
-        proj_store::add_papers(conn, project_fk, &[root.source_fk])?;
-    }
-    Ok(())
-}
-
 /// Collision-free token for the temp upload filename.
 fn unique_token() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -407,8 +340,10 @@ mod tests {
     use super::*;
     use crate::service::paper;
     use crate::service::paper_ops::PaperList;
+    use crate::storage::queries::project as proj_store;
     use crate::storage::query::DbCommand;
     use crate::test_support::{db, meta};
+    use crate::zotero::csl_import;
     use tempfile::tempdir;
 
     /// A cap no fixture here (a few bytes each) can reach.
@@ -444,24 +379,21 @@ mod tests {
         assert!(check_pdf_storage_quota(empty.path(), 101, 100).is_err());
     }
 
-    /// Resolver that hands back a fixed (meta, external).
-    fn resolver(
-        m: PaperMetadata,
-        external: Option<(String, i64)>,
-    ) -> impl Fn(&[u8]) -> Result<ResolvedPdf> {
-        move |_| Ok((m.clone(), external.clone()))
+    /// What the resolve phase would hand on.
+    fn resolver(m: PaperMetadata, external: Option<(String, i64)>) -> ResolvedPdf {
+        (m, external)
     }
 
     /// The guard rejects a bad project BEFORE the network phase; the regression
     /// would be surfaces paying for the resolve first.
     #[test]
-    fn precheck_import_pdf_rejects_missing_project_and_passes_none() {
+    fn precheck_project_rejects_missing_project_and_passes_none() {
         let conn = db();
         assert!(matches!(
-            precheck_import_pdf(&conn, Some(999)),
+            precheck_project(&conn, Some(999)),
             Err(CoreError::ProjectNotFound(999))
         ));
-        assert!(precheck_import_pdf(&conn, None).is_ok());
+        assert!(precheck_project(&conn, None).is_ok());
     }
 
     #[test]
@@ -565,18 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_failure_is_pdf_import_and_leaves_nothing() {
-        let mut conn = db();
-        let dir = tempdir().unwrap();
-        let bad = |_: &[u8]| Err(CoreError::Internal("corrupt pdf".into()));
-        let err = import_pdf(&mut conn, dir.path(), b"junk", None, NO_LIMIT, bad).unwrap_err();
-        assert!(matches!(err, CoreError::PdfImport(_)));
-        // No paper saved, temp file cleaned up (dir empty).
-        assert!(PaperList::default().rows(&conn).unwrap().is_empty());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-
-    #[test]
     fn adopt_existing_active_root_dedupes_identity() {
         let mut conn = db();
         let dir = tempdir().unwrap();
@@ -665,10 +585,10 @@ mod tests {
         let csl = r#"[{"id":"k1","type":"article-journal","title":"With DOI","DOI":"10.1/x",
             "author":[{"family":"Smith","given":"Jo"}],"issued":{"date-parts":[["2020","3"]]}},
             {"id":"k2","type":"report","title":"No Ids At All"}]"#;
-        let first = import_zotero(&mut conn, csl, None).unwrap();
+        let first = import_papers(&mut conn, csl, None, csl_import).unwrap();
         assert_eq!(first.source_ids[0], "doi:10.1/x");
         assert!(first.source_ids[1].starts_with("local:"));
-        let again = import_zotero(&mut conn, csl, None).unwrap();
+        let again = import_papers(&mut conn, csl, None, csl_import).unwrap();
         assert_eq!(first.source_ids, again.source_ids);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM latest_papers", [], |r| r.get(0))
@@ -686,7 +606,7 @@ mod tests {
         let mut conn = db();
         let csl = r#"[{"id":"a","type":"article-journal","title":"Dup","DOI":"10.1/dup"},
             {"id":"b","type":"article-journal","title":"Dup Again","DOI":"10.1/dup"}]"#;
-        let r = import_zotero(&mut conn, csl, None).unwrap();
+        let r = import_papers(&mut conn, csl, None, csl_import).unwrap();
         assert_eq!(r.source_ids, vec!["doi:10.1/dup".to_string()]);
         assert_eq!(r.saved_count, 1);
     }
@@ -790,11 +710,10 @@ mod tests {
               2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
               3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>endobj\n\
               trailer<</Root 1 0 R>>\n%%EOF\n";
-        precheck_import_pdf(&conn, None).unwrap();
+        precheck_project(&conn, None).unwrap();
         let resolved = resolve_import_pdf(dir.path(), content, NO_LIMIT, data_dir.path());
         let resolved = resolved.await.unwrap();
-        let res =
-            commit_import_pdf(&mut conn, dir.path(), content, None, NO_LIMIT, resolved).unwrap();
+        let res = import_pdf(&mut conn, dir.path(), content, None, NO_LIMIT, resolved).unwrap();
         assert!(res.source_id.starts_with("local:"));
         let p = paper::get(&conn, &paper::PaperRef::source(res.source_id.clone()))
             .unwrap()

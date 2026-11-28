@@ -115,13 +115,10 @@ fn parse_members(s: &str) -> Result<Vec<Member>, String> {
         .map_err(|e| format!("relay_allowlist.json is unparseable ({e}); fix or delete it"))
 }
 
-/// Sibling tmp + rename, same atomic-write pattern as `sources/download.rs`.
 /// Always writes the object form — a legacy file upgrades on first save.
 pub fn save_members(list: &[Member]) -> std::io::Result<()> {
-    let path = member_list_path();
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(list).unwrap_or_default())?;
-    std::fs::rename(&tmp, &path)
+    let body = serde_json::to_vec_pretty(list).unwrap_or_default();
+    super::files::replace(&member_list_path(), &body)
 }
 
 #[cfg(test)]

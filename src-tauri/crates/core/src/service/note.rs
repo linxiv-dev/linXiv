@@ -26,15 +26,13 @@ macro_rules! scoped_list {
         #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
         #[ts(optional_fields = nullable)]
         #[dynamic]
-        #[filter(
-            "SOURCE_FK = (SELECT r.SOURCE_FK FROM json_each(:source_id) c \
-             JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
-        )]
         $(#[$($attr)*])*
         pub struct $name {
             /// Paper source id; alone it spans the library and every project.
             #[arg(long = "paper-id")]
             #[serde(alias = "paper_id")]
+            #[column("SOURCE_FK")]
+            #[first_of("PAPER_ROOTS.SOURCE_ID")]
             pub source_id: Option<GivenId>,
             /// Numeric project id.
             #[arg(long)]
@@ -533,6 +531,8 @@ mod tests {
         for count in counts {
             // Paper with no project filter spans library + every project.
             assert_eq!(count(Some("arxiv:1"), None), 2);
+            // A bare id is found through its list of candidate ids.
+            assert_eq!(count(Some("1"), None), 2);
             // Paper + project narrows to that project on both.
             assert_eq!(count(Some("arxiv:1"), Some(10)), 1);
             // Neither filter lists everything; an unknown paper nothing.

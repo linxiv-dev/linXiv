@@ -12,7 +12,7 @@ use std::path::Path;
 
 use junc_opt::{Insert, Select, Update};
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::error::{CoreError, Result};
 use crate::storage::queries::paper::set_has_pdf;
@@ -21,19 +21,19 @@ use crate::storage::query::DbStatement;
 /// Rows inserted per entity by one `import_merge` run (`*_links` sums the
 /// respective link tables); `pdf_refs_cleared` counts imported papers whose
 /// PDF file was absent on this machine and had their PDF reference reset.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportReport {
-    pub roots: u64,
-    pub papers: u64,
-    pub paper_meta: u64,
-    pub authors: u64,
-    pub tags: u64,
-    pub projects: u64,
-    pub paper_links: u64,
-    pub project_links: u64,
-    pub notes: u64,
-    pub annotations: u64,
-    pub pdf_refs_cleared: u64,
+    pub roots: usize,
+    pub papers: usize,
+    pub paper_meta: usize,
+    pub authors: usize,
+    pub tags: usize,
+    pub projects: usize,
+    pub paper_links: usize,
+    pub project_links: usize,
+    pub notes: usize,
+    pub annotations: usize,
+    pub pdf_refs_cleared: usize,
 }
 
 /// Merge `src` (a linXiv DB file) into the live DB behind `conn`, insert-only.
@@ -248,23 +248,23 @@ struct LostPath {
 fn merge_attached(conn: &mut Connection) -> Result<ImportReport> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // the rows the others' ids point at, then the maps from the source's ids
-    let roots = Roots.execute(&tx)?;
-    let authors = Authors.execute(&tx)?;
-    let tags = Tags.execute(&tx)?;
-    let projects = Projects.execute(&tx)?;
+    let mut report = ImportReport {
+        roots: Roots.execute(&tx)?,
+        authors: Authors.execute(&tx)?,
+        tags: Tags.execute(&tx)?,
+        projects: Projects.execute(&tx)?,
+        ..Default::default()
+    };
     tx.execute_batch(include_str!("../../schema/import_merge/maps.sql"))?;
-    let papers = Papers.execute(&tx)?;
+    report.papers = Papers.execute(&tx)?;
     tx.execute_batch(include_str!("../../schema/import_merge/paper_map.sql"))?;
-
-    let paper_meta = PaperMeta.execute(&tx)?;
-    let paper_links = AuthorLinks.execute(&tx)? + TagLinks.execute(&tx)?;
-    let project_links =
+    report.paper_meta = PaperMeta.execute(&tx)?;
+    report.paper_links = AuthorLinks.execute(&tx)? + TagLinks.execute(&tx)?;
+    report.project_links =
         Members.execute(&tx)? + ProjectTags.execute(&tx)? + Statuses.execute(&tx)?;
-    let notes = Notes.execute(&tx)?;
-    let annotations = Annotations.execute(&tx)?;
+    report.notes = Notes.execute(&tx)?;
+    report.annotations = Annotations.execute(&tx)?;
 
-    // A backup carries PDF paths, not PDF files — drop references whose file
-    // is not on this machine so papers read as re-downloadable, not broken.
     let mut stale = WithPdf.rows(&tx)?;
     stale.retain(|(.., path)| !path.as_ref().is_some_and(|p| Path::new(p).exists()));
     for &(paper_id, ref source_id, version, _) in &stale {
@@ -278,19 +278,8 @@ fn merge_attached(conn: &mut Connection) -> Result<ImportReport> {
          DROP TABLE temp.project_map;",
     )?;
     tx.commit()?;
-    Ok(ImportReport {
-        roots: roots as u64,
-        papers: papers as u64,
-        paper_meta: paper_meta as u64,
-        authors: authors as u64,
-        tags: tags as u64,
-        projects: projects as u64,
-        paper_links: paper_links as u64,
-        project_links: project_links as u64,
-        notes: notes as u64,
-        annotations: annotations as u64,
-        pdf_refs_cleared: stale.len() as u64,
-    })
+    report.pdf_refs_cleared = stale.len();
+    Ok(report)
 }
 
 #[cfg(test)]

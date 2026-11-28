@@ -134,3 +134,25 @@ struct Paper {
 fn fields_are_listed_by_name() {
     assert_eq!(Paper::FIELDS, ["type"]);
 }
+
+#[derive(Fields)]
+#[allow(dead_code)]
+struct Author {
+    name: u8,
+    orcid: u8,
+}
+
+#[derive(Fields)]
+#[allow(dead_code)]
+struct Work {
+    title: u8,
+    #[nested]
+    #[serde(rename = "by")]
+    authors: Vec<Option<Author>>,
+}
+
+#[test]
+fn nested_fields_are_listed_by_their_path() {
+    assert_eq!(Work::FIELDS, ["title", "by"]);
+    assert_eq!(Work::paths(), ["title", "by.name", "by.orcid"]);
+}

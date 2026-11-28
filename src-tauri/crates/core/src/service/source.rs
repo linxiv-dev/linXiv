@@ -229,13 +229,9 @@ pub async fn search(_: Host, p: SourceSearch) -> Result<Vec<SearchResultOut>> {
         .search
         .as_ref()
         .ok_or_else(|| CoreError::Validation(format!("{} has no keyword search.", source.label)))?;
-    if Sort::find(search.sorts, &p.sort).is_none() {
-        let sort = &p.sort;
-        return Err(CoreError::Validation(format!(
-            "Invalid sort value: {sort:?}"
-        )));
-    }
-    let results = (search.run)(ctx(source), query.into(), p.max_results as u32, p.sort)
+    let sort = Sort::find(search.sorts, &p.sort)
+        .ok_or_else(|| CoreError::Validation(format!("Invalid sort value: {:?}", p.sort)))?;
+    let results = (search.run)(ctx(source), query.into(), p.max_results as u32, sort)
         .await
         .map_err(upstream)?;
     Ok(results.into_iter().map(SearchResultOut::from).collect())

@@ -9,6 +9,20 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{CoreError, Result};
 
+/// Writes `path` whole (with its directory): a temp sibling is renamed over it. The
+/// pid and a count keep two writers apart.
+pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Managed PDF location for a (paper_id, version): `<pdf_dir>/<safe_id>v<n>.pdf`.
 fn pdf_file(pdf_dir: &Path, paper_id: &str, version: i64) -> PathBuf {
     pdf_dir.join(crate::service::paper::pdf_on_disk_name(paper_id, version))

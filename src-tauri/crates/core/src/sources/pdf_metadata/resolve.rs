@@ -109,16 +109,9 @@ async fn resolve_from_extracted(
     verify_identity: bool,
 ) -> Result<(PaperMetadata, Option<(String, i64)>)> {
     if pdf_metadata_is_sufficient(&raw) {
-        let external = if verify_identity {
-            match identity_candidate(&raw) {
-                IdentityCandidate::Id(source, id) => {
-                    verify_id_identity(source, id, &raw, env).await
-                }
-                IdentityCandidate::Doi(doi) => verify_doi_identity(doi, &raw, env).await,
-                IdentityCandidate::None => None,
-            }
-        } else {
-            None
+        let external = match verify_identity {
+            true => verified_identity(&raw, env).await,
+            false => None,
         };
         tracing::debug!(
             local_id = %local_id,
@@ -187,24 +180,16 @@ fn identity_if_title_matches(raw_title: &str, fetched: PaperMetadata) -> Option<
         .then_some((fetched.source_id, fetched.version))
 }
 
-/// A page-1-scanned id is only a CANDIDATE (it may be a citation). `None` on
+/// A page-1-scanned id or DOI is only a CANDIDATE (it may be a citation). `None` on
 /// any fetch failure or title mismatch — never a wrong identity silently adopted.
-async fn verify_id_identity(
-    source: SourceName,
-    id: &str,
-    raw: &Extracted,
-    env: &Env,
-) -> Option<(String, i64)> {
+async fn verified_identity(raw: &Extracted, env: &Env) -> Option<(String, i64)> {
     let raw_title = raw.title.as_deref()?;
-    let fetched = env.fetch(source, id).await.ok()?;
-    identity_if_title_matches(raw_title, fetched)
-}
-
-/// Same guard for a page-1-scanned DOI; only reached when no source id was found.
-async fn verify_doi_identity(doi: &str, raw: &Extracted, env: &Env) -> Option<(String, i64)> {
-    let raw_title = raw.title.as_deref()?;
-    let fetched = doi_resolve::resolve_doi(doi, env).await.ok()?;
-    identity_if_title_matches(raw_title, fetched)
+    let fetched = match identity_candidate(raw) {
+        IdentityCandidate::Id(source, id) => env.fetch(source, id).await,
+        IdentityCandidate::Doi(doi) => doi_resolve::resolve_doi(doi, env).await,
+        IdentityCandidate::None => return None,
+    };
+    identity_if_title_matches(raw_title, fetched.ok()?)
 }
 
 /// PDF bytes -> `Extracted` -> `resolve_from_extracted` (split so tests drive a
@@ -286,10 +271,6 @@ mod tests {
 
     fn arxiv(id: &str) -> BTreeMap<String, Option<String>> {
         BTreeMap::from([("arxiv_id".into(), Some(id.into()))])
-    }
-
-    fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
     // ---- PDF-metadata-first: sufficiency gate + offline identity ----
@@ -541,7 +522,7 @@ mod tests {
         // deterministic id == local:<sha256[:16]>
         assert_eq!(
             m.source_id,
-            format!("local:{}", &hex(&sha256(b"some pdf bytes"))[..16])
+            format!("local:{}", &sha256(b"some pdf bytes")[..16])
         );
     }
 }

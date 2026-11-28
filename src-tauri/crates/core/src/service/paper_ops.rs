@@ -24,7 +24,7 @@ use crate::service::paper::{
 use crate::service::paper_merge::{self};
 use crate::service::pdf_ops::check_version;
 use crate::service::project::{self, RemovedFromProjects};
-use crate::storage::db::list_to_sql;
+use crate::storage::queries::search::{like_pattern, match_expr};
 use crate::storage::query::{DbCommand, DbStatement};
 
 /// A paper on the wire: its source id (a bare id resolves) or, all digits, its source_fk.
@@ -166,35 +166,41 @@ pub struct Category {
      }), remote = Read)]
 #[table("papers")]
 #[columns("source_id")]
-#[filter("source_id IN (SELECT value FROM json_each(:source_ids))")]
 #[group_by("source_id")]
 pub struct PaperSaved {
     /// Stored ids, e.g. "arxiv:2204.12985"; comma-separated in a query string.
     #[arg(required = true, num_args = 1..)]
     #[serde(default, deserialize_with = "crate::op::comma_list")]
     #[ts(as = "Option<Vec<String>>", optional)]
-    #[to_sql(list_to_sql)]
+    #[column("source_id")]
     pub source_ids: Vec<String>,
 }
 
 /// Every stored version of a paper, with full details.
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/{source_id}/versions", verb = versions, run =
-         PaperDetailsAll::of(p.rows(conn)?).ok_or_else(|| {
-             CoreError::PaperNotFound(paper::canonical_source_id(conn, &p.source_id.0))
-         }), remote = Read,
+         match (Newest { source_id: p.source_id.clone() }).row(conn)? {
+             Some(newest) => Ok(PaperDetailsAll { versions: p.rows(conn)?, ..newest }),
+             None => Err(CoreError::PaperNotFound(paper::canonical_source_id(conn, &p.source_id.0))),
+         }, remote = Read,
      alias(mcp = get_paper_versions))]
 #[table("papers")]
 #[row(PaperDetails)]
-#[filter(
-    "source_id = (SELECT c.value FROM json_each(:source_id) c \
-     JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
-)]
 #[order_by("version")]
 pub struct PaperVersions {
     /// Paper source id; a bare id resolves.
     #[serde(alias = "paper_id")]
+    #[first_of("PAPER_ROOTS.SOURCE_ID")]
     pub source_id: GivenId,
+}
+
+#[derive(Select)]
+#[table("papers")]
+#[row(PaperDetailsAll)]
+#[order_by("version DESC")]
+struct Newest {
+    #[first_of("PAPER_ROOTS.SOURCE_ID")]
+    source_id: GivenId,
 }
 
 /// A paper's stored versions as scalars, oldest first.
@@ -229,13 +235,10 @@ pub struct PaperVersionList {
 #[op(GET "/api/papers/{source_id}", remote = Read, alias(mcp = get_paper))]
 #[table("latest_papers")]
 #[row(PaperDetails)]
-#[filter(
-    "source_id = (SELECT c.value FROM json_each(:source_id) c \
-     JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
-)]
 pub struct PaperGet {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
     #[serde(alias = "paper_id")]
+    #[first_of("PAPER_ROOTS.SOURCE_ID")]
     pub source_id: GivenId,
 }
 
@@ -278,28 +281,37 @@ pub fn get_version(conn: &Connection, p: &PaperGetVersion) -> Result<PaperDetail
 /// Full-text search over the library: metadata, indexed TeX and notes.
 // By design a bare array: weblx reads `paper search` that way.
 // Each paper's best bm25 score (lower is better) over its TeX, any version's, and its
-// notes; then those whose note has the text anywhere, the newest note first. A CTE keeps
-// bm25() out of min(), which FTS5 refuses; papers_fts holds active roots only.
+// notes; then, short of `limit`, those whose note has the text anywhere, the newest note
+// first. A CTE keeps bm25() out of min(), which FTS5 refuses; papers_fts holds active
+// roots only. A CROSS JOIN reads its left side first: no scan of NOTE or the library.
 #[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
 #[op(GET "/api/papers/search", verb = search, run = search, remote = Read,
      alias(mcp = search_full_text))]
 #[with(
-    "hits",
-    "SELECT source_id AS paper, 0 AS tier, bm25(papers_fts) AS score, NULL AS noted \
+    "found",
+    "SELECT source_id AS paper, bm25(papers_fts) AS score \
      FROM papers_fts WHERE papers_fts MATCH :fts \
      UNION ALL \
-     SELECT r.SOURCE_ID, 0, bm25(notes_fts), NULL FROM notes_fts \
+     SELECT r.SOURCE_ID, bm25(notes_fts) FROM notes_fts \
      JOIN PAPER_ROOTS r ON r.SOURCE_FK = notes_fts.source_fk \
-     WHERE notes_fts MATCH :fts AND r.STATUS = 'active' \
+     WHERE notes_fts MATCH :fts AND r.STATUS = 'active'"
+)]
+#[with(
+    "hits",
+    "SELECT paper, 0 AS tier, score, NULL AS noted FROM found \
      UNION ALL \
-     SELECT r.SOURCE_ID, 1, NULL, n.UPDATED_AT FROM NOTE n \
-     JOIN PAPER_ROOTS r ON r.SOURCE_FK = n.SOURCE_FK WHERE r.STATUS = 'active' \
+     SELECT r.SOURCE_ID, 1, NULL, n.UPDATED_AT \
+     FROM (SELECT COUNT(DISTINCT paper) AS papers \
+     FROM found CROSS JOIN latest_papers ON source_id = paper) \
+     CROSS JOIN NOTE n JOIN PAPER_ROOTS r ON r.SOURCE_FK = n.SOURCE_FK \
+     WHERE papers < :limit AND r.STATUS = 'active' \
      AND (n.TITLE LIKE :pattern ESCAPE '\\' OR n.NOTE LIKE :pattern ESCAPE '\\')"
 )]
 #[with(
     "best",
     "SELECT paper, min(tier) AS tier, min(score) AS score, max(noted) AS noted \
-     FROM hits GROUP BY paper ORDER BY 2, 3, 4 DESC LIMIT :limit"
+     FROM hits CROSS JOIN latest_papers ON source_id = paper \
+     GROUP BY paper ORDER BY 2, 3, 4 DESC LIMIT :limit"
 )]
 #[table("latest_papers")]
 #[row(PaperDetails)]
@@ -322,7 +334,7 @@ pub struct PaperSearch {
     /// `q` in LIKE's.
     #[arg(skip)]
     #[serde(skip)]
-    pub pattern: Option<String>,
+    pub pattern: String,
 }
 
 fn search_limit() -> i64 {
@@ -336,7 +348,13 @@ pub fn search(conn: &Connection, p: &PaperSearch) -> Result<Vec<PaperDetails>> {
             "Query must contain at least 3 non-whitespace characters".into(),
         ));
     }
-    paper::search_library(conn, q, p.limit.clamp(1, 500))
+    let search = PaperSearch {
+        q: String::new(),
+        limit: p.limit.clamp(1, 500),
+        fts: match_expr(q),
+        pattern: like_pattern(q),
+    };
+    search.rows(conn)
 }
 
 /// Soft-delete a paper into the trash.
@@ -384,9 +402,8 @@ pub fn repair(conn: &mut Connection, p: &PaperRepair) -> Result<PaperDetails> {
 /// missing versions and PDFs move over, then the duplicate is deleted.
 #[derive(Op, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/papers/sfk/{paper}/merge", verb = merge, run = host.db.with(|conn| {
-         let winner = PaperRef::SourceFk(p.paper.source_fk(conn)?);
-         let loser = PaperRef::SourceFk(p.loser.source_fk(conn)?);
-         paper_merge::merge_papers(conn, &host.pdf_dir, &winner, &loser)
+         let (winner, loser) = (p.paper.source_fk(conn)?, p.loser.source_fk(conn)?);
+         paper_merge::merge_papers(conn, &host.pdf_dir, winner, loser)
      }), remote = Write,
      alias(mcp = merge_papers))]
 pub struct PaperMerge {
@@ -601,7 +618,7 @@ pub struct PaperFullTextPending {
     pub limit: Option<i64>,
     #[arg(skip = paper::full_text_served())]
     #[serde(skip, default = "paper::full_text_served")]
-    pub served: String,
+    pub served: Vec<(&'static str, &'static str)>,
 }
 
 /// Splice hunks turning one stored version's TeX into another's.
@@ -719,7 +736,7 @@ mod tests {
         let conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
         let dir = std::env::temp_dir();
-        let host = Host::new(std::sync::Arc::new(Db::held(conn)), dir.clone(), dir);
+        let host = Host::new(Db::held(conn), dir.clone(), dir);
         // An arXiv paper with no /pdf/ URL has no tarball to fetch, so it is off the work list.
         let meta: PaperMetadata = serde_json::from_value(serde_json::json!({
             "source_id": "arxiv:nopdf", "version": 1, "title": "T", "authors": ["Alice"],
@@ -809,7 +826,7 @@ mod wire_tests {
         assert_eq!(row["downloaded_source"], json!(true));
     }
 
-    /// `paper search` runs `search_library`, the FTS call. Seed a temp-dir library with a
+    /// Seed a temp-dir library with a
     /// full-text paper and assert the hit comes back.
     #[test]
     fn local_search_finds_a_full_text_hit() {
@@ -834,7 +851,7 @@ mod wire_tests {
         paper::save_paper_metadata(&mut conn, &meta, None).unwrap();
         paper::set_full_text(&mut conn, "arxiv:1234.5678", 1, "the rare word zymurgy").unwrap();
 
-        let hits = paper::search_library(&conn, "zymurgy", 10).unwrap();
+        let hits = crate::test_support::search(&conn, "zymurgy").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "arxiv:1234.5678");
 

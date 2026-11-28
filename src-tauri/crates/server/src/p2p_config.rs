@@ -11,27 +11,19 @@ use linxiv_core::config;
 /// (headless/CI) → Argon2id-derive from `LINXIV_P2P_PASSPHRASE` if set; else
 /// `None` with a logged warning, keeping today's plaintext key store.
 pub fn p2p_dek() -> Option<[u8; 32]> {
-    let unavailable = |e: &dyn std::fmt::Display| match passphrase_dek() {
-        Some(dek) => Some(dek),
-        None => {
+    let unavailable = |e: &dyn std::fmt::Display| {
+        passphrase_dek().or_else(|| {
             eprintln!("warning: OS keychain unavailable, p2p key store stays plaintext: {e}");
             None
-        }
+        })
     };
     let entry = match keyring::Entry::new("linXiv", "p2p-dek") {
         Ok(entry) => entry,
         Err(e) => return unavailable(&e),
     };
-    let parse = |hex: &str| -> Option<[u8; 32]> {
-        let bytes: Option<Vec<u8>> = (hex.len() == 64 && hex.is_ascii())
-            .then(|| {
-                (0..64)
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-                    .collect()
-            })
-            .flatten();
-        bytes.and_then(|b| <[u8; 32]>::try_from(b).ok())
+    let parse = |text: &str| -> Option<[u8; 32]> {
+        let mut dek = [0; 32];
+        hex::decode_to_slice(text, &mut dek).ok().map(|()| dek)
     };
     let malformed = || {
         // Never clobber an entry we can't read — regenerating would orphan
@@ -40,17 +32,13 @@ pub fn p2p_dek() -> Option<[u8; 32]> {
         None
     };
     match entry.get_password() {
-        Ok(hex) => match parse(&hex) {
-            Some(dek) => Some(dek),
-            None => malformed(),
-        },
+        Ok(hex) => parse(&hex).or_else(malformed),
         Err(keyring::Error::NoEntry) => {
             let mut dek = [0u8; 32];
             if let Err(e) = getrandom::fill(&mut dek) {
                 return unavailable(&e);
             }
-            let hex: String = dek.iter().map(|b| format!("{b:02x}")).collect();
-            if let Err(e) = entry.set_password(&hex) {
+            if let Err(e) = entry.set_password(&hex::encode(dek)) {
                 // A DEK that isn't persisted must not encrypt anything; the
                 // passphrase fallback is fine here — it's re-derivable.
                 return unavailable(&e);
@@ -60,10 +48,7 @@ pub fn p2p_dek() -> Option<[u8; 32]> {
             // value — the local mint can leave state.bin under a key the
             // keychain no longer holds, unrecoverable on the next launch.
             match entry.get_password() {
-                Ok(stored) => match parse(&stored) {
-                    Some(dek) => Some(dek),
-                    None => malformed(),
-                },
+                Ok(stored) => parse(&stored).or_else(malformed),
                 Err(e) => unavailable(&e),
             }
         }

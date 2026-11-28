@@ -127,15 +127,20 @@ pub fn enum_from_sql<T: DeserializeOwned>(v: ValueRef<'_>) -> FromSqlResult<T> {
 }
 
 /// An enum's serde name.
-fn name_of<T: Serialize>(v: &T) -> rusqlite::Result<String> {
+pub fn name_of<T: Serialize>(v: &T) -> rusqlite::Result<String> {
     serde_json::to_value(v)
         .and_then(serde_json::from_value)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
 }
 
-/// Binds each enum by its serde name.
-macro_rules! bind_by_name {
+/// Binds and reads each enum by its serde name.
+macro_rules! by_name {
     ($($enum:ty),*) => {$(
+        impl FromSql for $enum {
+            fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
+                enum_from_sql(v)
+            }
+        }
         impl ToSql for $enum {
             fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
                 name_of(self).map(ToSqlOutput::from)
@@ -143,7 +148,7 @@ macro_rules! bind_by_name {
         }
     )*};
 }
-bind_by_name!(Status, ReadingStatus, FilterField, FilterAction);
+by_name!(Status, ReadingStatus, FilterField, FilterAction);
 
 impl From<Status> for sea_query::Value {
     fn from(status: Status) -> Self {

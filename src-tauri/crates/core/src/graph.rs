@@ -596,9 +596,9 @@ mod tests {
         let fk = paper::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
         paper::repair_paper(&mut conn, fk, &meta("arxiv:9", 2, "Ada")).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let (winner, loser) = ("arxiv:2".into(), "local:3".into());
-        let (winner, loser) = (PaperRef::source(winner), PaperRef::source(loser));
-        merge_papers(&mut conn, dir.path(), &winner, &loser).unwrap();
+        let winner = paper::ensure_paper_root(&mut conn, "arxiv:2").unwrap();
+        let loser = paper::ensure_paper_root(&mut conn, "local:3").unwrap();
+        merge_papers(&mut conn, dir.path(), winner, loser).unwrap();
         assert_eq!(
             canvas(&conn),
             [
@@ -635,10 +635,10 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec!["ml".into(), READING_LIST_TAG.into()],
-                source_fks: vec![sfk],
             },
         )
         .unwrap();
+        crate::storage::queries::project::add_papers(&conn, held, &[sfk]).unwrap();
         let empty = project::create(
             &mut conn,
             &crate::models::ProjectIn {
@@ -646,7 +646,6 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec![],
-                source_fks: vec![],
             },
         )
         .unwrap();

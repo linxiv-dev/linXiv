@@ -32,7 +32,8 @@ use crate::endpoint::Endpoint;
 // (a GET ending in `{param}`, or a change by its last one) or `row` (a change
 // without params). A change has a #[row], its reply, or runs as `done { reply }`.
 // `reply` names the object that `every` or `rows` come in. `check`, an expression over `conn` and `p`, comes
-// first: `check |conn, p| { expr } row(noun, param)`.
+// first: `check |conn, p| { expr } row(noun, param)`. `missing`, an expression over `p`, is the error
+// when there is no row or nothing changed: `row |p| { expr }`, `done { reply } |p| { expr }`.
 // ---------------------------------------------------------------------------
 
 pub(crate) enum OpArg {
@@ -118,7 +119,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     }
 
     let (mut noun, mut verb, mut run, mut remote, mut reply) = (None, None, None, None, None);
-    let (mut mutates, mut check) = (None, None);
+    let (mut mutates, mut check, mut missing) = (None, None, None);
     let mut aliases = Vec::new();
     let mut route_aliases = Vec::new();
     let mut mcp_aliases = Vec::new();
@@ -159,6 +160,7 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
                     "remote" => &mut remote,
                     "mutates" => &mut mutates,
                     "check" => &mut check,
+                    "missing" => &mut missing,
                     "reply" => &mut reply,
                     _ => return Err(syn::Error::new_spanned(key, "unknown #[op] key")),
                 };
@@ -195,10 +197,11 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
     let mutates = mutates.map(ident_of).transpose()?;
     let mcp = mcp_name(&noun, &verb);
     let is_row = fields_are_row(input);
-    if let (Some(check), Some(_)) = (check, run) {
-        let why = "`check` is for an op without `run`";
-        return Err(syn::Error::new_spanned(check, why));
+    if let (Some(given), Some(_)) = (check.or(missing), run) {
+        let why = "`check` and `missing` are for an op without `run`";
+        return Err(syn::Error::new_spanned(given, why));
     }
+    let missing = missing.map(|m| quote! { |p| { #m } });
     let run = match run {
         Some(syn::Expr::Path(path)) => quote! { fn #path },
         Some(expr) => run_expr(expr),
@@ -214,17 +217,17 @@ pub(crate) fn op_impl(input: &DeriveInput) -> Result<proc_macro2::TokenStream> {
             let param = last.map(|(param, _)| syn::Ident::new(param, endpoint.path.span()));
             match (method == "GET", param) {
                 (true, _) if is_row => quote! { every },
-                (true, Some(param)) if ends => quote! { row(#noun, #param) },
-                (true, _) => quote! { rows },
-                _ if !has_attr(&input.attrs, "row") => match reply.take() {
-                    Some(reply) => quote! { done { #reply } },
+                (true, Some(param)) if ends && missing.is_none() => quote! { row(#noun, #param) },
+                (true, _) if missing.is_none() => quote! { rows },
+                (false, _) if !has_attr(&input.attrs, "row") => match reply.take() {
+                    Some(reply) => quote! { done { #reply } #missing },
                     None => {
                         let why = "a change needs `run =`, `reply =`, or a #[row] to reply with";
                         return Err(syn::Error::new_spanned(&endpoint.path, why));
                     }
                 },
-                (_, Some(param)) => quote! { row(#noun, #param) },
-                (_, None) => quote! { row },
+                (_, Some(param)) if missing.is_none() => quote! { row(#noun, #param) },
+                _ => quote! { row #missing },
             }
         }
     };
@@ -571,6 +574,18 @@ mod op_tests {
                 parse_quote! { /// x
                 #[op(POST "/a", reply = R { b: 1 })] #[table("t")] struct X { id: i64 } },
                 "run : { done { R { b : 1 } } } , reply : { }",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(POST "/a", reply = R { b: 1 }, missing = f(p))] #[table("t")]
+                struct X { id: i64 } },
+                "run : { done { R { b : 1 } } | p | { f (p) } }",
+            ),
+            (
+                parse_quote! { /// x
+                #[op(GET "/a/{id}/b", missing = f(p))] #[table("t")] #[row(R)]
+                struct X { id: i64 } },
+                "run : { row | p | { f (p) } }",
             ),
         ] {
             let out = op(input).unwrap();

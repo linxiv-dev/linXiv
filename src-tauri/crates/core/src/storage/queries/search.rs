@@ -82,7 +82,7 @@ fn is_operator(tok: Option<&String>) -> bool {
 /// Push one term as a quoted FTS5 phrase.
 fn push_term(out: &mut Vec<String>, term: &str, prefix: bool) {
     // FTS5 drops punctuation when tokenizing, so an all-punctuation term is an
-    // empty phrase matching nothing; alone it yields `None`.
+    // empty phrase matching nothing: it is left out.
     if !term.chars().any(char::is_alphanumeric) {
         return;
     }
@@ -230,6 +230,24 @@ mod tests {
             .collect();
         sids.sort();
         assert_eq!(sids, ["arxiv:1", "arxiv:2"]);
+    }
+
+    // A root without a version can't be listed, so it must not take a listed one's place.
+    #[test]
+    fn a_root_without_a_version_does_not_spend_the_limit() {
+        let conn = db::open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        seed(&conn, "arxiv:1", "one kelpie among many other words");
+        conn.execute_batch(
+            "INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:bare'); \
+             INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
+             SELECT SOURCE_FK, 'n', 'kelpie kelpie' FROM PAPER_ROOTS \
+             WHERE SOURCE_ID = 'arxiv:bare'",
+        )
+        .unwrap();
+        let hits = search_full_text(&conn, "kelpie", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_id, "arxiv:1");
     }
 
     #[test]

@@ -4,17 +4,17 @@ use linxiv_core::service::paper as svc_paper;
 use serde_json::json;
 
 use crate::route::testutil::{req, state};
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
 const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
 
-fn seed(st: &AppState) {
+fn seed(st: &Host) {
     st.db
         .with(|conn| svc_paper::ensure_paper_root(conn, "arxiv:1"))
         .unwrap();
 }
 
-async fn create(st: &AppState) -> serde_json::Value {
+async fn create(st: &Host) -> serde_json::Value {
     req(
         st,
         "POST",
@@ -25,7 +25,7 @@ async fn create(st: &AppState) -> serde_json::Value {
     .unwrap()
 }
 
-async fn list(st: &AppState) -> serde_json::Value {
+async fn list(st: &Host) -> serde_json::Value {
     req(st, "GET", "/api/annotations?source_id=arxiv:1", None)
         .await
         .unwrap()

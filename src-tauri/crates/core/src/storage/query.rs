@@ -5,14 +5,21 @@ use std::convert::Infallible;
 use rusqlite::types::{FromSql, ToSql, Value};
 use rusqlite::{params_from_iter, Connection, OptionalExtension, Params, Row};
 use sea_query::Values;
+use serde::Serialize;
 
 use crate::error::Result;
+use crate::storage::db::list_to_sql;
 
 /// A statement with SQL fixed at compile time, as junc-opt's derives write it.
 pub trait DbStatement {
     const SQL: &'static str;
     type Row;
     fn params(&self) -> Vec<Box<dyn ToSql + '_>>;
+
+    /// What a list is bound as.
+    fn list<T: Serialize>(list: &[T]) -> String {
+        list_to_sql(list)
+    }
 
     /// Every row.
     fn rows(&self, conn: &Connection) -> Result<Vec<Self::Row>>
@@ -88,15 +95,6 @@ pub trait DbCommand {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bound(values)?), |r| r.try_into())?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Runs it; the number of rows changed, 0 when there is nothing to run.
-    fn execute(&self, conn: &Connection) -> Result<usize> {
-        let (sql, values) = self.statement();
-        if sql.is_empty() {
-            return Ok(0);
-        }
-        Ok(conn.execute(&sql, params_from_iter(bound(values)?))?)
     }
 }
 

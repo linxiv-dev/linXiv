@@ -6,7 +6,7 @@
 use crate::error::Result;
 use crate::models::{PaperDetails, PaperMetadata};
 use crate::service::paper::GivenId;
-use crate::service::paper_ops::{PaperSearch, PaperVersions};
+use crate::service::paper_ops::{self, PaperSearch, PaperVersions};
 use crate::storage::queries::search::match_expr;
 use crate::storage::query::DbStatement;
 use crate::storage::{db::open_in_memory, init_db};
@@ -38,13 +38,19 @@ pub fn meta(source_id: &str, version: i64) -> PaperMetadata {
     }
 }
 
-/// The search's full-text half.
+/// The search op, with its default limit.
+pub fn search(conn: &Connection, q: &str) -> Result<Vec<PaperDetails>> {
+    let search = serde_json::from_value(serde_json::json!({ "q": q })).unwrap();
+    paper_ops::search(conn, &search)
+}
+
+/// The search's full-text half: a LIKE pattern ending in its escape matches nothing.
 pub fn search_full_text(conn: &Connection, query: &str, limit: i64) -> Result<Vec<PaperDetails>> {
     let search = PaperSearch {
         q: String::new(),
         limit,
         fts: match_expr(query),
-        pattern: None,
+        pattern: "\\".into(),
     };
     search.rows(conn)
 }
@@ -52,4 +58,12 @@ pub fn search_full_text(conn: &Connection, query: &str, limit: i64) -> Result<Ve
 pub fn get_all_versions(conn: &Connection, source_id: &str) -> Result<Vec<PaperDetails>> {
     let source_id = GivenId(source_id.into());
     PaperVersions { source_id }.rows(conn)
+}
+
+/// The stored status; "" without a row, which is unread.
+pub fn reading_status(conn: &Connection, project_fk: i64, source_fk: i64) -> String {
+    let sql = "SELECT COALESCE(MAX(STATUS), '') FROM PAPER_TO_READING
+               WHERE PROJECT_FK = ? AND SOURCE_FK = ?";
+    conn.query_row(sql, [project_fk, source_fk], |r| r.get(0))
+        .unwrap()
 }

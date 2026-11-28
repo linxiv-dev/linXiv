@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::models::PaperMetadata;
+use crate::models::{strip_provider_prefix, PaperMetadata};
 use crate::op::BoxFuture;
 
 // Every file here is a module, listed by build.rs.
@@ -106,6 +106,24 @@ pub fn host_policy(url: &str) -> Option<(SourceName, &'static HostPolicy)> {
 /// Settings keys of the contact addresses, one per source that takes one.
 pub fn mailto_keys() -> impl Iterator<Item = &'static str> {
     all().iter().filter_map(|s| s.mailto_key)
+}
+
+/// The host of an `https://` URL with no path.
+const fn host_of(url: &'static str) -> &'static str {
+    url.split_at("https://".len()).1
+}
+
+/// `text` with each run of whitespace as one space.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The digits of a record id: bare, prefixed, or what follows `page` in its URL.
+fn record_number(id: &str, prefix: &str, page: &str) -> Option<String> {
+    let bare = strip_provider_prefix(id, prefix);
+    let in_page = bare.split_once(page);
+    let bare = in_page.map_or(bare, |(_, rest)| rest.trim_end_matches('/'));
+    (!bare.is_empty() && bare.bytes().all(|b| b.is_ascii_digit())).then(|| bare.to_string())
 }
 
 /// `"Doe, Jane"` -> `"Jane Doe"`.
@@ -332,7 +350,7 @@ pub struct Search {
     /// Structured query syntax, for a query builder.
     pub syntax: Option<QuerySyntax>,
     /// Up to so many papers for a query; the sort is one of `sorts`.
-    pub run: fn(Ctx, String, u32, String) -> BoxFuture<Result<Vec<PaperMetadata>>>,
+    pub run: fn(Ctx, String, u32, &'static Sort) -> BoxFuture<Result<Vec<PaperMetadata>>>,
 }
 
 /// What a source's calls are handed: its own configuration.

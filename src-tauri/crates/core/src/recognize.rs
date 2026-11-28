@@ -26,6 +26,14 @@ pub enum RecognizedInput {
     SourceId(FoundId),
 }
 
+/// The source id `input` is or links to.
+pub fn source_id(input: &str) -> Option<FoundId> {
+    match recognize(input) {
+        RecognizedInput::SourceId(found) => Some(found),
+        _ => None,
+    }
+}
+
 /// Classify a pasted string. Scheme-less URL pastes ("arxiv.org/abs/…") are
 /// read as https; anything else falls out as `Unrecognized`.
 pub fn recognize(input: &str) -> RecognizedInput {

@@ -1,16 +1,17 @@
 //! The editor ops (`linxiv_core::service::editor_project`) through `route()`.
 
 use crate::route::testutil::req;
-use crate::state::AppState;
+use linxiv_core::op::Host;
+use linxiv_core::service::db_admin::Db;
 use linxiv_core::storage;
 use serde_json::json;
 
 /// In-memory DB over a fresh temp vault (kept past the guard; tests never clean up).
-fn state() -> AppState {
+fn state() -> Host {
     let conn = storage::open_in_memory().unwrap();
     storage::init_db(&conn).unwrap();
-    AppState::from_parts(
-        conn,
+    Host::new(
+        Db::held(conn),
         std::env::temp_dir(),
         tempfile::tempdir().unwrap().keep(),
     )

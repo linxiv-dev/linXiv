@@ -1,21 +1,16 @@
 //! project service — thin orchestration over `storage::queries::{project,tag,paper}`.
 //! DB-touching fns take `conn` first.
 //!
-//! Two write contracts that are deliberately opposite (do NOT unify):
-//!   * `create` is ATOMIC — insert + membership in ONE transaction; a mid-membership
-//!     failure rolls the PROJECT row back too.
-//!   * `update` is intentionally NON-atomic — tag sync and the field UPDATE are
-//!     separate transactions, so a failure between them leaves tags changed and
-//!     fields not.
+//! `update` is intentionally NON-atomic: tag sync and the field UPDATE are separate
+//! transactions, so a failure between them leaves tags changed and fields not.
 
 use std::collections::HashSet;
 
-use chrono::Utc;
 use rusqlite::Connection;
 
 use crate::error::{CoreError, Result};
 use crate::models::{ProjectDetails, ProjectIn, ProjectUpdateIn, Status};
-use crate::storage::db::{timestamp_to_sql, transaction, Now};
+use crate::storage::db::Now;
 pub use crate::storage::queries::project::{
     find_by_share_id, get_project as get, hard_delete_project as hard_delete, release_share_id,
     remove_paper_from_all_projects, Projects,
@@ -75,11 +70,11 @@ pub fn get_required(conn: &Connection, project_fk: i64) -> Result<ProjectDetails
 /// Existence-only [`get_required`] (same any-status semantics and
 /// `ProjectNotFound` wording) for guard sites that discard the row.
 pub fn require(conn: &Connection, project_fk: i64) -> Result<()> {
-    if pq::project_exists(conn, project_fk)? {
-        Ok(())
-    } else {
-        Err(CoreError::ProjectNotFound(project_fk))
-    }
+    status(conn, project_fk).map(drop)
+}
+
+fn status(conn: &Connection, project_fk: i64) -> Result<Status> {
+    pq::project_status(conn, project_fk)?.ok_or(CoreError::ProjectNotFound(project_fk))
 }
 
 /// Link `tags` to a project, creating any that don't exist yet. Guards existence
@@ -130,7 +125,7 @@ pub fn adopt_share_id(conn: &Connection, project_fk: i64, share_id: &str) -> Res
     Ok(())
 }
 
-// ── Create (ATOMIC insert + membership) ─────────────────────────────────────────
+// ── Create (insert, then tags) ──────────────────────────────────────────────────
 
 pub(crate) fn clean_name(name: &str) -> Result<&str> {
     match name.trim() {
@@ -139,23 +134,17 @@ pub(crate) fn clean_name(name: &str) -> Result<&str> {
     }
 }
 
-/// Insert a new project and its membership in ONE transaction, then link tags
-/// (separate). Atomicity is load-bearing — see the module header.
+/// Insert a new project, then link its tags.
 pub fn create(conn: &mut Connection, project: &ProjectIn) -> Result<i64> {
     let name = clean_name(&project.name)?;
-    let id = transaction(conn, |tx| {
-        let new = pq::NewProject {
-            name,
-            description: &project.description,
-            color: project.color,
-            now: Now,
-        };
-        new.execute(tx)?;
-        let id = tx.last_insert_rowid();
-        pq::save_source_fks(tx, id, &project.source_fks)?;
-        Ok(id)
-    })?;
-    // Tags after the insert tx — the project needs an id first.
+    let new = pq::NewProject {
+        name,
+        description: &project.description,
+        color: project.color,
+        now: Now,
+    };
+    new.execute(conn)?;
+    let id = conn.last_insert_rowid();
     if !project.tags.is_empty() {
         tq::add_project_tags(conn, id, &project.tags)?;
     }
@@ -169,46 +158,30 @@ pub fn create(conn: &mut Connection, project: &ProjectIn) -> Result<i64> {
 /// if absent, `ProjectDeleted` if soft-deleted and the update is not a restore.
 /// Intentionally NON-atomic (do NOT make atomic) — see the module header.
 pub fn update(conn: &mut Connection, upd: &ProjectUpdateIn) -> Result<()> {
-    let mut p =
-        pq::get_project(conn, upd.project_fk)?.ok_or(CoreError::ProjectNotFound(upd.project_fk))?;
-    if p.status == Status::Deleted && upd.status != Some(Status::Active) {
-        return Err(CoreError::ProjectDeleted(
-            "cannot update a deleted project".into(),
-        ));
+    let current = status(conn, upd.project_fk)?;
+    if upd.status != Some(Status::Active) {
+        not_deleted(current)?;
     }
-    let mut dirty = false;
-    if let Some(name) = &upd.name {
-        p.name = clean_name(name)?.to_string();
-        dirty = true;
-    }
-    if let Some(description) = &upd.description {
-        p.description = description.clone();
-        dirty = true;
-    }
-    if let Some(color) = upd.color {
-        p.color = color;
-        dirty = true;
-    }
+    let name = upd.name.as_deref().map(clean_name).transpose()?;
     if let Some(tags) = &upd.project_tags {
-        // Separate transaction; bumps dirty so UPDATED_AT reflects the tag change.
-        sync_tags(conn, p.id, tags)?;
-        dirty = true;
+        // Separate transaction; UPDATED_AT below reflects the tag change.
+        sync_tags(conn, upd.project_fk, tags)?;
     }
-    if let Some(status) = upd.status.filter(|s| *s != p.status) {
-        p.archived_at = (status != Status::Active).then(|| Utc::now().naive_utc());
-        p.status = status;
-        dirty = true;
-    }
-    if dirty {
-        let changed = pq::ChangedProject {
-            project_fk: p.id,
-            name: &p.name,
-            description: &p.description,
-            color: p.color,
-            status: p.status,
-            updated_at: Now,
-            archived_at: p.archived_at.map(timestamp_to_sql),
-        };
+    let changed = pq::ChangedProject {
+        project_fk: upd.project_fk,
+        name,
+        description: upd.description.as_deref(),
+        recolored: upd.color.is_some(),
+        color: upd.color.flatten(),
+        status: upd.status.filter(|s| *s != current),
+        now: Now,
+    };
+    if changed.name.is_some()
+        || changed.description.is_some()
+        || changed.recolored
+        || changed.status.is_some()
+        || upd.project_tags.is_some()
+    {
         changed.execute(conn)?;
     }
     Ok(())
@@ -218,13 +191,15 @@ pub fn update(conn: &mut Connection, upd: &ProjectUpdateIn) -> Result<()> {
 
 /// Guards only (existence + not-deleted), no write.
 pub fn ensure_membership_writable(conn: &Connection, project_fk: i64) -> Result<()> {
-    match pq::get_project(conn, project_fk)? {
-        None => Err(CoreError::ProjectNotFound(project_fk)),
-        Some(p) if p.status == Status::Deleted => Err(CoreError::ProjectDeleted(
-            "cannot update a deleted project".into(),
-        )),
-        Some(_) => Ok(()),
+    not_deleted(status(conn, project_fk)?)
+}
+
+fn not_deleted(status: Status) -> Result<()> {
+    if status == Status::Deleted {
+        let why = "cannot update a deleted project".into();
+        return Err(CoreError::ProjectDeleted(why));
     }
+    Ok(())
 }
 
 /// Paper ids → SOURCE_FKs. Ids are stripped and deduped. Returns (fks in
@@ -379,20 +354,27 @@ mod tests {
         conn
     }
 
-    fn pin(name: &str, source_fks: Vec<i64>, tags: Vec<&str>) -> ProjectIn {
-        ProjectIn {
+    fn made(
+        conn: &mut Connection,
+        name: &str,
+        source_fks: Vec<i64>,
+        tags: Vec<&str>,
+    ) -> Result<i64> {
+        let new = ProjectIn {
             name: name.into(),
             description: "d".into(),
             color: Some(255),
             tags: tags.into_iter().map(String::from).collect(),
-            source_fks,
-        }
+        };
+        let id = create(conn, &new)?;
+        pq::add_papers(conn, id, &source_fks)?;
+        Ok(id)
     }
 
     #[test]
-    fn create_inserts_membership_and_tags_atomically() {
+    fn create_inserts_fields_and_tags() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("Proj", vec![10, 11], vec!["RL", "Vision"])).unwrap();
+        let id = made(&mut conn, "Proj", vec![10, 11], vec!["RL", "Vision"]).unwrap();
 
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.name, "Proj");
@@ -407,7 +389,7 @@ mod tests {
         let mut conn = setup();
         // fk 12 is a trashed root: linked but excluded from paper_count
         // (active-membership semantics, same as source_fks.len()).
-        let id = create(&mut conn, &pin("Proj", vec![10, 12], vec![])).unwrap();
+        let id = made(&mut conn, "Proj", vec![10, 12], vec![]).unwrap();
 
         let receipt = membership_receipt(&conn, id, "arxiv:2", add_papers).unwrap();
         assert_eq!(
@@ -426,7 +408,7 @@ mod tests {
     #[test]
     fn require_matches_get_required_semantics() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("Proj", vec![], vec![])).unwrap();
+        let id = made(&mut conn, "Proj", vec![], vec![]).unwrap();
         require(&conn, id).unwrap();
         // Any-status, like get_required: a trashed project still resolves.
         delete(&conn, id).unwrap();
@@ -469,8 +451,8 @@ mod tests {
     #[test]
     fn get_many_and_list_match_single_paths() {
         let mut conn = setup();
-        let a = create(&mut conn, &pin("A", vec![11, 10], vec!["RL", "Vision"])).unwrap();
-        let b = create(&mut conn, &pin("B", vec![10], vec![])).unwrap();
+        let a = made(&mut conn, "A", vec![11, 10], vec!["RL", "Vision"]).unwrap();
+        let b = made(&mut conn, "B", vec![10], vec![]).unwrap();
 
         let many = Projects::default().rows(&conn).unwrap();
         assert_eq!(many.len(), 2);
@@ -498,37 +480,15 @@ mod tests {
     fn create_blank_name_rejected() {
         let mut conn = setup();
         assert!(matches!(
-            create(&mut conn, &pin("   ", vec![], vec![])).unwrap_err(),
+            made(&mut conn, "   ", vec![], vec![]).unwrap_err(),
             CoreError::Validation(_)
         ));
     }
 
     #[test]
-    fn create_rolls_back_project_on_membership_failure() {
-        let mut conn = setup();
-        // 999 has no PAPER_ROOTS parent → save_source_fks FK-violates mid-transaction.
-        let err = create(&mut conn, &pin("Doomed", vec![10, 999], vec![])).unwrap_err();
-        assert!(
-            matches!(err, CoreError::Internal(_)),
-            "FK violation surfaces as Internal"
-        );
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM PROJECT", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            n, 0,
-            "PROJECT row rolled back with the failed membership write"
-        );
-        let m: i64 = conn
-            .query_row("SELECT COUNT(*) FROM PROJECT_TO_PAPER", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(m, 0, "the partial INSERT of fk 10 rolled back too");
-    }
-
-    #[test]
     fn update_color_sentinel_absent_clear_set() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("P", vec![], vec![])).unwrap();
+        let id = made(&mut conn, "P", vec![], vec![]).unwrap();
 
         // absent (outer None) → unchanged
         update(
@@ -581,7 +541,7 @@ mod tests {
     #[test]
     fn update_status_transitions_and_deleted_guard() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("P", vec![10], vec![])).unwrap();
+        let id = made(&mut conn, "P", vec![10], vec![]).unwrap();
 
         let with_status = |s: Status| ProjectUpdateIn {
             project_fk: id,
@@ -651,7 +611,7 @@ mod tests {
     #[test]
     fn update_syncs_tags_and_fields() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("P", vec![], vec!["keep", "drop"])).unwrap();
+        let id = made(&mut conn, "P", vec![], vec!["keep", "drop"]).unwrap();
         update(
             &mut conn,
             &ProjectUpdateIn {
@@ -672,7 +632,7 @@ mod tests {
     #[test]
     fn add_and_remove_papers_by_source_id() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("P", vec![], vec![])).unwrap();
+        let id = made(&mut conn, "P", vec![], vec![]).unwrap();
 
         // unknown id reported, known ones added (dedup of repeats).
         let failed = add_papers(
@@ -699,7 +659,7 @@ mod tests {
     #[test]
     fn membership_guards() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("P", vec![], vec![])).unwrap();
+        let id = made(&mut conn, "P", vec![], vec![]).unwrap();
         delete(&conn, id).unwrap();
         assert!(matches!(
             add_papers(&conn, id, &["arxiv:1".into()]).unwrap_err(),
@@ -714,7 +674,7 @@ mod tests {
     #[test]
     fn link_imported_links_and_swallows_unresolved() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("P", vec![], vec![])).unwrap();
+        let id = made(&mut conn, "P", vec![], vec![]).unwrap();
         // unresolved id does not error (logged, not returned).
         link_imported(&conn, id, &["arxiv:1".into(), "missing".into()]).unwrap();
         assert_eq!(get(&conn, id).unwrap().unwrap().source_fks, vec![10]);
@@ -723,8 +683,8 @@ mod tests {
     #[test]
     fn list_deleted_orders_newest_first_and_purge_old() {
         let mut conn = setup();
-        let p1 = create(&mut conn, &pin("Old", vec![], vec![])).unwrap();
-        let p2 = create(&mut conn, &pin("New", vec![], vec![])).unwrap();
+        let p1 = made(&mut conn, "Old", vec![], vec![]).unwrap();
+        let p2 = made(&mut conn, "New", vec![], vec![]).unwrap();
         delete(&conn, p1).unwrap();
         delete(&conn, p2).unwrap();
         // Backdate p1's trash time so it is "old" and sorts last.
@@ -743,8 +703,8 @@ mod tests {
     #[test]
     fn get_many_and_get_projects_page() {
         let mut conn = setup();
-        let a = create(&mut conn, &pin("Active", vec![10, 11], vec!["t"])).unwrap();
-        let b = create(&mut conn, &pin("Arch", vec![], vec![])).unwrap();
+        let a = made(&mut conn, "Active", vec![10, 11], vec!["t"]).unwrap();
+        let b = made(&mut conn, "Arch", vec![], vec![]).unwrap();
         archive(&conn, b).unwrap();
         // a note on project a; get_many ignores it.
         conn.execute(
@@ -786,7 +746,7 @@ mod tests {
     #[test]
     fn ensure_share_id_idempotent() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("P", vec![], vec![])).unwrap();
+        let id = made(&mut conn, "P", vec![], vec![]).unwrap();
         let share_id_1 = ensure_share_id(&conn, id).unwrap();
         let share_id_2 = ensure_share_id(&conn, id).unwrap();
         assert_eq!(share_id_1, share_id_2);
@@ -797,7 +757,7 @@ mod tests {
     #[test]
     fn find_by_share_id_hits_live_misses_unknown_and_trashed() {
         let mut conn = setup();
-        let id = create(&mut conn, &pin("P", vec![], vec![])).unwrap();
+        let id = made(&mut conn, "P", vec![], vec![]).unwrap();
         let share_id = ensure_share_id(&conn, id).unwrap();
 
         assert_eq!(find_by_share_id(&conn, &share_id).unwrap(), Some(id));
@@ -820,8 +780,8 @@ mod tests {
     #[test]
     fn adopt_share_id_errors_when_claimed_by_live_project() {
         let mut conn = setup();
-        let id1 = create(&mut conn, &pin("P1", vec![], vec![])).unwrap();
-        let id2 = create(&mut conn, &pin("P2", vec![], vec![])).unwrap();
+        let id1 = made(&mut conn, "P1", vec![], vec![]).unwrap();
+        let id2 = made(&mut conn, "P2", vec![], vec![]).unwrap();
         let share_id = ensure_share_id(&conn, id1).unwrap();
         adopt_share_id(&conn, id2, &share_id).unwrap_err();
         let share_id_2: Option<String> = conn

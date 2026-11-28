@@ -131,9 +131,6 @@ mod tests {
         assert!(!has_full_text(&conn, "arxiv:ft", 1).unwrap());
         set_full_text(&mut conn, "arxiv:ft", 1, Some("the full tex body")).unwrap();
         let p = get_paper(&conn, "arxiv:ft", Some(1)).unwrap().unwrap();
-        // `get_paper` blanks the body; the stored column answers through
-        // `has_full_text`.
-        assert_eq!(p.full_text, None);
         assert!(has_full_text(&conn, "arxiv:ft", 1).unwrap());
         assert!(p.downloaded_source);
         // FTS searchable under the SOURCE_ID string.

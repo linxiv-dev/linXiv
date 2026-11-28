@@ -16,6 +16,7 @@ use crate::models::ProjectOut;
 use crate::op::{register_op, Host, Op};
 use crate::service::paper::{self as svc_paper, DeletedPaperDetails, PaperRef};
 use crate::service::project as svc_project;
+use crate::service::project_ops::project_status;
 use crate::storage::db::{timestamp_from_sql, Now};
 use crate::storage::query::DbStatement;
 
@@ -133,28 +134,19 @@ pub struct RestoredProject {
     pub restored_project_id: i64,
 }
 
-/// Restore a soft-deleted project; 400 unless it is in the trash.
-#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
-#[op(POST "/api/trash/projects/{project_id}/restore", verb = restore_project,
-     run = {
-         svc_project::require_trashed(conn, p.project_id)?;
-         p.row(conn)?.ok_or(CoreError::ProjectNotFound(p.project_id))
-     }, remote = Write, alias(mcp = restore_project_from_trash))]
-#[table("PROJECT")]
-#[row(RestoredProject)]
-#[set("STATUS", "'active'")]
-#[set("UPDATED_AT", ":now")]
-#[set("ARCHIVED_AT", "NULL")]
-#[filter("STATUS = 'deleted'")]
-pub struct TrashRestoreProject {
-    /// Numeric project id.
-    #[key]
-    #[column("PROJECT_FK")]
-    pub project_id: i64,
-    #[arg(skip)]
-    #[serde(skip)]
-    pub now: Now,
-}
+project_status!(
+    TrashRestoreProject,
+    "'active'",
+    "NULL",
+    /// Restore a soft-deleted project; 400 unless it is in the trash.
+    #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+    #[op(POST "/api/trash/projects/{project_id}/restore", verb = restore_project,
+         check = svc_project::require_trashed(conn, p.project_id),
+         missing = CoreError::ProjectNotFound(p.project_id), remote = Write,
+         alias(mcp = restore_project_from_trash))]
+    #[row(RestoredProject)]
+    #[filter("STATUS = 'deleted'")]
+);
 
 /// [`TrashHardDeleteProject`] reply.
 #[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]

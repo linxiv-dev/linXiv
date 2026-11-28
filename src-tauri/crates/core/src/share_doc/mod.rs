@@ -18,14 +18,16 @@ use rusqlite::Connection;
 
 use crate::error::CoreError;
 use crate::models::{parse_date, PaperDetails, PaperMetadata};
-use crate::service::{author as author_svc, paper as paper_svc, project as project_svc};
+use crate::service::export_import::valid_share_id;
+use crate::service::paper_ops::PaperSaved;
+use crate::service::{author as author_svc, files, paper as paper_svc, project as project_svc};
 use crate::storage::query::DbStatement;
 
 pub use entry::key_of;
 pub(crate) use entry::{missing, Entry};
 pub use model::{
-    MemberMeta, PresenceMeta, ReceivedPaper, SharedAnnotation, SharedNote, SharedPaper,
-    SharedProject, SharedSummary,
+    MemberMeta, PresenceMeta, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
+    SharedSummary,
 };
 use model::{SharedAnnotations, SharedNotes};
 
@@ -208,6 +210,7 @@ fn paper_meta(p: &SharedPaper) -> PaperMetadata {
         version: p.version,
         tags: (!p.tags.is_empty()).then(|| p.tags.iter().map(|t| truncate_text(t)).collect()),
         author_orcids: (!p.author_orcids.is_empty()).then(|| p.author_orcids.clone()),
+        source: None,
         ..PaperMetadata::new(
             &p.source_id,
             truncate_text(&p.title),
@@ -234,17 +237,16 @@ pub fn apply_content(
     let mut linked: Vec<String> = Vec::new();
     // Two bulk queries up front instead of two per paper. Nothing in the loop
     // trashes papers, and each save inserts into `known`, so dupes stay current.
-    let candidate_ids: Vec<String> = sp
+    let source_ids: Vec<String> = sp
         .papers
         .iter()
         .take(MAX_SHARED_ITEMS)
         .filter(|p| !p.source_id.is_empty() && p.source_id.len() <= MAX_SOURCE_ID)
         .map(|p| p.source_id.clone())
         .collect();
-    let trashed = paper_svc::deleted_source_ids(conn, &candidate_ids)?;
-    let mut known: HashSet<String> = paper_svc::existing_source_ids(conn, &candidate_ids)?
-        .into_iter()
-        .collect();
+    let trashed = paper_svc::deleted_source_ids(conn, &source_ids)?;
+    let known = PaperSaved { source_ids }.scalars(conn)?;
+    let mut known: HashSet<String> = known.into_iter().collect();
     for p in sp.papers.iter().take(MAX_SHARED_ITEMS) {
         // Identity field: skipped, never truncated.
         if p.source_id.is_empty() || p.source_id.len() > MAX_SOURCE_ID {
@@ -374,13 +376,11 @@ pub fn apply_removals(
             }
         }
         None => {
-            let resolved: HashSet<String> = paper_svc::existing_source_ids(conn, &removed_papers)?
-                .into_iter()
-                .collect();
+            let source_ids = removed_papers.clone();
+            out.papers = PaperSaved { source_ids }.scalars::<String>(conn)?.len();
             for sid in &removed_papers {
                 paper_svc::delete(conn, &paper_svc::PaperRef::source(sid.clone()))?;
             }
-            out.papers = resolved.len();
         }
     }
 
@@ -422,9 +422,46 @@ pub fn e2ee_received_dir(share_dir: &Path) -> PathBuf {
     e2ee_dir(share_dir).join(RECEIVED_SUBDIR)
 }
 
+/// Where each role's docs are: hosted, received, then the same for e2ee.
+pub fn doc_dirs(share_dir: &Path) -> [PathBuf; 4] {
+    let e2ee = e2ee_dir(share_dir);
+    let received = [received_dir(share_dir), received_dir(&e2ee)];
+    let [plain, sealed] = received;
+    [share_dir.to_path_buf(), plain, e2ee, sealed]
+}
+
+/// The dir holding this share's doc, in any role; 404 when none does.
+pub fn doc_dir(share_dir: &Path, share_id: &str) -> crate::error::Result<PathBuf> {
+    check_share_id(share_id)?;
+    let mut dirs = doc_dirs(share_dir).into_iter();
+    dirs.find(|d| has_doc(d, share_id))
+        .ok_or_else(|| share_not_found(share_id))
+}
+
+pub fn share_not_found(share_id: &str) -> CoreError {
+    CoreError::NotFound(format!("share {share_id:?} not found"))
+}
+
+/// `NotFound` for an id that can't name a share.
+pub fn check_id(share_id: &str) -> Result<()> {
+    match valid_share_id(share_id) {
+        true => Ok(()),
+        false => Err(ShareError::NotFound(share_id.to_string())),
+    }
+}
+
+/// [`check_id`], with a route's 404.
+pub fn check_share_id(share_id: &str) -> crate::error::Result<()> {
+    check_id(share_id).map_err(|_| share_not_found(share_id))
+}
+
 /// Path of a published doc: `share_dir/<share_id>.automerge`.
 pub fn doc_path(share_dir: &Path, share_id: &str) -> PathBuf {
     share_dir.join(format!("{share_id}.{SHARE_EXT}"))
+}
+
+pub fn has_doc(share_dir: &Path, share_id: &str) -> bool {
+    doc_path(share_dir, share_id).is_file()
 }
 
 /// A CRDT (de)serialization failure as a [`ShareError`].
@@ -472,15 +509,13 @@ fn save_with(
         return Ok(doc);
     }
     // Write to a sibling temp file then rename.
-    let tmp_path = share_dir.join(format!("{}.{SHARE_EXT}.tmp", sp.share_id));
-    std::fs::write(&tmp_path, doc.save())?;
-    std::fs::rename(&tmp_path, &final_path)?;
+    files::replace(&final_path, &doc.save())?;
     Ok(doc)
 }
 
-/// Load `<share_id>.automerge` as a doc. Missing file, or a doc with no content
-/// yet → `ShareError::NotFound`.
-fn load_doc(share_dir: &Path, share_id: &str) -> Result<AutoCommit> {
+/// A stored doc; `NotFound` for an invalid id, and when there is none or it holds nothing.
+pub fn load_doc(share_dir: &Path, share_id: &str) -> Result<AutoCommit> {
+    check_id(share_id)?;
     let bytes = match std::fs::read(doc_path(share_dir, share_id)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -549,25 +584,28 @@ pub fn snapshot_at(dir: &Path, doc_id: &str, heads: &[String]) -> Result<SharedP
     autosurgeon::hydrate(&fork).map_err(crdt)
 }
 
-/// Summaries of every `*.automerge` doc in `share_dir`. A missing dir is an empty
-/// list, not an error.
-pub fn list_shared(share_dir: &Path) -> Result<Vec<SharedSummary>> {
-    let entries = match std::fs::read_dir(share_dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+/// Ids of the docs in `dir`; a missing dir has none. What can't be read is logged.
+pub fn doc_ids(dir: &Path) -> Vec<String> {
+    let log = |e: &std::io::Error| tracing::warn!("share docs in {}: {e}", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        entries => entries.inspect_err(log),
     };
+    let paths = entries.into_iter().flatten();
+    let paths = paths.filter_map(|entry| Some(entry.inspect_err(log).ok()?.path()));
+    paths
+        .filter(|path| path.extension().is_some_and(|e| e == SHARE_EXT))
+        .filter_map(|path| path.file_stem()?.to_str().map(String::from))
+        .filter(|id| valid_share_id(id))
+        .collect()
+}
+
+/// Summaries of every doc in `share_dir`.
+pub fn list_shared(share_dir: &Path) -> Result<Vec<SharedSummary>> {
     let mut out = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some(SHARE_EXT) {
-            continue;
-        }
-        let Some(share_id) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
+    for share_id in doc_ids(share_dir) {
         // One corrupt or half-written doc must not fail the whole listing.
-        let summary = match summarize(&path, share_id) {
+        let summary = match summarize(share_dir, &share_id) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("share list: skipping unreadable doc {share_id}: {e}");
@@ -588,12 +626,8 @@ pub fn list_shared(share_dir: &Path) -> Result<Vec<SharedSummary>> {
 /// A doc's listing summary: only `share_id`/`name`/`description` are hydrated and
 /// subgraphs are counted by list length — never materializes bodies/anchors like a
 /// full `load`.
-fn summarize(path: &Path, share_id: &str) -> Result<SharedSummary> {
-    let mut doc = AutoCommit::load(&std::fs::read(path)?).map_err(crdt)?;
-    // Empty pre-first-sync e2ee placeholder: nothing here yet (mirrors `load`).
-    if doc.get_heads().is_empty() {
-        return Err(ShareError::NotFound(share_id.to_string()));
-    }
+fn summarize(share_dir: &Path, share_id: &str) -> Result<SharedSummary> {
+    let doc = load_doc(share_dir, share_id)?;
     #[derive(autosurgeon::Hydrate)]
     struct Meta {
         share_id: String,

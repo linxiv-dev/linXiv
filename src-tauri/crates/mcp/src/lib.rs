@@ -3,17 +3,24 @@
 
 pub mod http;
 mod ops;
-mod util;
-
-use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{ServerCapabilities, ServerInfo};
 use rmcp::{tool_handler, ServerHandler};
+use tracing_subscriber::EnvFilter;
 
-use linxiv_core::config;
 use linxiv_core::op::{Host, OPS};
 use linxiv_core::service::db_admin::Db;
+
+/// Core's `tracing` events on stderr; RUST_LOG filters.
+pub fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+}
 
 /// Shared MCP server state: what the ops run against and the tool router.
 #[derive(Clone)]
@@ -29,13 +36,8 @@ impl Server {
     /// The connection is NOT kept: an editor session that is connected but idle
     /// must not hold the database open, or `restore` can never run.
     pub fn local() -> anyhow::Result<Self> {
-        config::init_data_dir()?;
         Ok(Self {
-            host: Host::new(
-                Arc::new(Db::lazy()?),
-                config::pdf_dir(),
-                config::vault_dir(),
-            ),
+            host: Host::open(Db::lazy)?,
             wrote: || {},
             tool_router: ops::tools_ops(),
         })

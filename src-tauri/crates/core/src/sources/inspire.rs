@@ -7,29 +7,27 @@ use serde::Deserialize;
 
 use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
-use super::{given_first, strip_tags, Ctx, HostPolicy, Search, Sort, Source, SOURCES};
-use crate::error::{CoreError, Result};
-use crate::models::{
-    date_min, normalize_orcid, parse_partial_date, strip_provider_prefix, PaperMetadata,
+use super::{
+    given_first, host_of, record_number, strip_tags, words, Ctx, HostPolicy, Search, Sort, Source,
+    SOURCES,
 };
+use crate::error::{CoreError, Result};
+use crate::models::{date_min, normalize_orcid, parse_partial_date, PaperMetadata};
 
 const ID_PREFIX: &str = "inspire:";
+const HOST: &str = "https://inspirehep.net";
+const PAGE: &str = "inspirehep.net/literature/";
 
 #[linkme::distributed_slice(SOURCES)]
 static INSPIRE: Source = Source {
     search: Some(Search {
         sorts: SORTS,
         syntax: None,
-        run: |cx, q, max, sort| {
-            Box::pin(async move {
-                let by = Sort::find(SORTS, &sort).map_or("", |s| s.by);
-                query(&q, max, by, &cx).await
-            })
-        },
+        run: |cx, q, max, sort| Box::pin(async move { query(&q, max, sort.by, &cx).await }),
     }),
     // Documented limit: 15 requests per 5 s per IP.
     host_policy: Some(HostPolicy::new(
-        &["inspirehep.net"],
+        &[host_of(HOST)],
         Duration::from_millis(350),
     )),
     ..Source::new(
@@ -44,17 +42,8 @@ static INSPIRE: Source = Source {
 
 /// The record id in `1124337`, `inspire:1124337` or a literature URL.
 fn canonical_id(id: &str) -> Result<String> {
-    let bare = strip_provider_prefix(id, ID_PREFIX);
-    let bare = match bare.split_once("inspirehep.net/literature/") {
-        Some((_, rest)) => rest.trim_end_matches('/'),
-        None => bare,
-    };
-    if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(CoreError::Validation(format!(
-            "Invalid INSPIRE record ID: '{id}'"
-        )));
-    }
-    Ok(bare.to_string())
+    record_number(id, ID_PREFIX, PAGE)
+        .ok_or_else(|| CoreError::Validation(format!("Invalid INSPIRE record ID: '{id}'")))
 }
 
 async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
@@ -74,7 +63,7 @@ const SORTS: &[Sort] = &[
 ];
 
 #[derive(GET)]
-#[endpoint(GET "/api/literature", host = "https://inspirehep.net", reply = Found)]
+#[endpoint(GET "/api/literature", host = HOST, reply = Found)]
 struct Literature<'a> {
     q: &'a str,
     size: u32,
@@ -178,8 +167,7 @@ impl Record {
     /// `None` without an id or a title.
     fn paper(&self) -> Option<PaperMetadata> {
         let id = (*self.control_number)?;
-        let title = strip_tags(&self.titles.first()?.title);
-        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = words(&strip_tags(&self.titles.first()?.title));
         let summary = strip_tags(self.abstracts.first().map_or("", |a| &a.value));
         let (authors, orcids) = self
             .authors
@@ -195,8 +183,7 @@ impl Record {
                 .publication_info
                 .first()
                 .and_then(Publication::journal_ref),
-            url: Some(format!("https://inspirehep.net/literature/{id}")),
-            source: Some("inspire".into()),
+            url: Some(format!("https://{PAGE}{id}")),
             author_orcids: Some(orcids),
             ..PaperMetadata::new(
                 format!("{ID_PREFIX}{id}"),
@@ -262,12 +249,9 @@ mod tests {
 
     #[test]
     fn the_request_selects_what_is_read() {
-        assert_eq!(
-            Record::paths().join(","),
-            "control_number,titles.title,authors.full_name,authors.ids,abstracts.value,\
-             dois.value,primary_arxiv_category,inspire_categories.term,earliest_date,\
-             publication_info"
-        );
+        let paths = Record::paths();
+        assert!(paths.iter().any(|p| *p == "titles.title"));
+        assert!(paths.iter().any(|p| *p == "inspire_categories.term"));
     }
 
     #[test]

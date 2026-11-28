@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::error::Result;
 use crate::models::PaperDetails;
-use crate::service::paper_ops::{PaperGetVersion, PaperSaved};
-use crate::storage::db::{date_from_sql, list_to_sql};
+use crate::service::paper_ops::PaperGetVersion;
+use crate::storage::db::date_from_sql;
 use crate::storage::query::{DbCommand, DbStatement};
 
 #[derive(Select)]
@@ -22,10 +22,10 @@ struct PaperById {
 #[derive(Select)]
 #[table("latest_papers")]
 #[row(PaperDetails)]
-#[filter("source_fk IN (SELECT value FROM json_each(:source_fks))")]
 #[order_by("+published DESC", "paper_id DESC")]
-struct PapersOfRoots {
-    source_fks: String,
+struct PapersOfRoots<'a> {
+    #[column("source_fk")]
+    source_fks: &'a [i64],
 }
 
 #[derive(Select)]
@@ -36,8 +36,8 @@ struct PapersOfRoots {
      WHERE json_each.value = :label COLLATE NOCASE)"
 )]
 #[order_by("published DESC", "paper_id DESC")]
-struct PapersTagged<'a> {
-    label: &'a str,
+pub struct PapersTagged<'a> {
+    pub label: &'a str,
 }
 
 #[derive(Select)]
@@ -105,28 +105,12 @@ pub fn get_papers_by_source_fks(
     conn: &Connection,
     source_fks: &[i64],
 ) -> Result<Vec<PaperDetails>> {
-    let source_fks = list_to_sql(source_fks);
     PapersOfRoots { source_fks }.rows(conn)
 }
 
 /// How many latest papers there are, and how many of them have a PDF.
 pub fn paper_counts(conn: &Connection) -> Result<(i64, i64)> {
     Ok(PaperCounts.row(conn)?.unwrap_or_default())
-}
-
-/// Latest papers whose JSON TAGS list holds `label`, matched whole and
-/// case-insensitively (NOCASE folds ASCII only). Matches the JSON column, not
-/// PAPER_TO_TAG — the relational half skips empty labels and case-folds into a
-/// shared TAG row. `published DESC` (NULL dates last), `paper_id DESC` ties.
-pub fn get_papers_by_json_tag(conn: &Connection, label: &str) -> Result<Vec<PaperDetails>> {
-    PapersTagged { label }.rows(conn)
-}
-
-/// Which of `source_ids` are stored and active. Ids are namespaced
-/// (`arxiv:2204.12985`); unknown ids are simply absent from the result.
-pub fn existing_source_ids(conn: &Connection, source_ids: &[String]) -> Result<Vec<String>> {
-    let source_ids = source_ids.to_vec();
-    PaperSaved { source_ids }.scalars(conn)
 }
 
 /// One stored version in the versions listing.
@@ -162,7 +146,7 @@ mod tests {
     use super::super::testutil::{meta, seed};
     use super::super::*;
     use super::*;
-    use crate::service::paper_ops::{PaperDoiCandidates, PaperList, SortDir};
+    use crate::service::paper_ops::{PaperDoiCandidates, PaperList, PaperSaved, SortDir};
     use crate::test_support::get_all_versions;
 
     fn list(
@@ -234,7 +218,7 @@ mod tests {
         assert_eq!(latest.len(), 1);
         assert_eq!(latest[0].version, 2);
 
-        // latest_only=false -> both versions.
+        // All versions: both.
         let all = get_all_versions(&conn, "arxiv:2204.12985").unwrap();
         assert_eq!(all.len(), 2);
 
@@ -292,7 +276,7 @@ mod tests {
         let member = list(&conn, None, 0, None, Some(project_fk));
         assert_eq!(member.len(), 1);
         assert_eq!(member[0].source_id, "arxiv:2204.12985");
-        assert_eq!(member[0].version, 2); // latest_only still applies
+        assert_eq!(member[0].version, 2); // still the latest only
 
         // Unknown project matches nothing; no filter returns both papers.
         assert!(list(&conn, None, 0, None, Some(9999)).is_empty());
@@ -303,7 +287,7 @@ mod tests {
         assert!(list(&conn, None, 0, Some("nope"), Some(project_fk)).is_empty());
     }
 
-    /// Pins `PdfList` ≡ `list_papers(latest_only)` filtered on has_pdf —
+    /// Pins `PdfList` ≡ the latest papers filtered on has_pdf —
     /// the SQL-side filter must not change what the old scan-then-filter saw.
     #[test]
     fn pdf_list_matches_filtered_full_list() {
@@ -563,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_source_ids_reports_only_active_stored_papers() {
+    fn paper_saved_reports_only_active_stored_papers() {
         let mut conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:2204.12985", 1), None).unwrap();
@@ -571,25 +555,20 @@ mod tests {
         save_paper_metadata(&mut conn, &meta("openalex:W123", 1), None).unwrap();
         soft_delete_paper(&mut conn, "openalex:W123").unwrap();
 
-        let found = existing_source_ids(
-            &conn,
-            &[
-                "arxiv:2204.12985".into(), // stored, two versions -> reported once
-                "openalex:W123".into(),    // trashed -> absent
-                "arxiv:1111.00001".into(), // never saved -> absent
-            ],
-        )
-        .unwrap();
-        assert_eq!(found, vec!["arxiv:2204.12985".to_string()]);
-        assert!(existing_source_ids(&conn, &[]).unwrap().is_empty());
+        let saved =
+            |source_ids| -> Vec<String> { PaperSaved { source_ids }.scalars(&conn).unwrap() };
+        let found = saved(vec![
+            "arxiv:2204.12985".into(), // stored, two versions -> reported once
+            "openalex:W123".into(),    // trashed -> absent
+            "arxiv:1111.00001".into(), // never saved -> absent
+        ]);
+        assert_eq!(found, ["arxiv:2204.12985"]);
+        assert!(saved(vec![]).is_empty());
 
         // A long list: a stored id in it twice is reported once.
         let mut many: Vec<String> = (0..1000).map(|i| format!("arxiv:absent{i}")).collect();
         many[0] = "arxiv:2204.12985".into();
         many.push("arxiv:2204.12985".into());
-        assert_eq!(
-            existing_source_ids(&conn, &many).unwrap(),
-            vec!["arxiv:2204.12985".to_string()]
-        );
+        assert_eq!(saved(many), ["arxiv:2204.12985"]);
     }
 }

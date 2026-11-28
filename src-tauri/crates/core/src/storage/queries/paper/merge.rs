@@ -8,7 +8,8 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::{CoreError, Result};
-use crate::storage::db::{list_to_sql, transaction};
+use crate::models::Status;
+use crate::storage::db::{name_of, transaction};
 use crate::storage::queries::project::{get_paper_project_fks, RemovedMembers};
 use crate::storage::query::DbStatement;
 
@@ -202,7 +203,7 @@ pub struct MergeStats {
 }
 
 /// A root's (id, status), or a typed miss.
-fn require_root(conn: &Connection, source_fk: i64) -> Result<(String, String)> {
+fn require_root(conn: &Connection, source_fk: i64) -> Result<(String, Status)> {
     RootByFk { source_fk }
         .row(conn)?
         .ok_or_else(|| CoreError::PaperNotFound(source_fk.to_string()))
@@ -257,8 +258,9 @@ pub fn merge_plan(
     }
     let (winner_id, w_status) = require_root(conn, winner_fk)?;
     let (loser_id, l_status) = require_root(conn, loser_fk)?;
-    for (label, status) in [("winner", w_status.as_str()), ("loser", l_status.as_str())] {
-        if status != "active" {
+    for (label, status) in [("winner", w_status), ("loser", l_status)] {
+        if status != Status::Active {
+            let status = name_of(&status)?;
             return Err(CoreError::Conflict(format!(
                 "Cannot merge: the {label} paper is in the trash (status {status:?}); restore it first."
             )));
@@ -335,7 +337,7 @@ pub fn merge_paper_roots(
         // transaction, and the import lock doesn't cover other processes.
         for (fk, id) in [(winner, &plan.winner_id), (loser, &plan.loser_id)] {
             let (cur_id, status) = require_root(tx, fk)?;
-            if cur_id != *id || status != "active" {
+            if cur_id != *id || status != Status::Active {
                 return Err(CoreError::Conflict(format!(
                     "Paper {cur_id:?} changed while the merge was being prepared; retry."
                 )));
@@ -379,8 +381,8 @@ pub fn merge_paper_roots(
         // 3 + 4. Memberships and reading status.
         stats.reading_statuses_moved = AdoptedStatuses { winner, loser }.execute(tx)?;
         stats.memberships_collapsed = RemovedMembers {
-            project_fks: list_to_sql(&get_paper_project_fks(tx, winner)?),
-            source_fks: list_to_sql(&[loser]),
+            project_fks: &get_paper_project_fks(tx, winner)?,
+            source_fks: &[loser],
         }
         .execute(tx)?;
         // Disjoint projects: status child first, then the membership parent.

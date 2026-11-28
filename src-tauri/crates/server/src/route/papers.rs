@@ -5,24 +5,13 @@ use serde_json::Value;
 use linxiv_core::service::paper::{self as svc_paper, PaperRef};
 
 use linxiv_core::models::PaperMetadata;
-use linxiv_core::storage;
 use serde_json::json;
 
+use super::testutil::state;
 use crate::route::{route, ApiError, ApiRequest};
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
-fn state() -> AppState {
-    let conn = storage::open_in_memory().unwrap();
-    storage::init_db(&conn).unwrap();
-    AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
-}
-
-async fn req(
-    st: &AppState,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> Result<Value, ApiError> {
+async fn req(st: &Host, method: &str, path: &str, body: Option<Value>) -> Result<Value, ApiError> {
     route(
         st,
         ApiRequest {

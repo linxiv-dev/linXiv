@@ -18,7 +18,6 @@ use crate::error::{CoreError, Result};
 use crate::models::OkReceipt;
 use crate::op::{json_arg, register_op, Op};
 use crate::sources::SourceName;
-use crate::storage::db::list_to_sql;
 use crate::storage::queries::search_history;
 use crate::storage::query::DbStatement;
 
@@ -108,7 +107,6 @@ pub struct SearchSaveState {
     #[serde(default)]
     #[ts(as = "Option<Vec<Map<String, Value>>>", optional)]
     #[column("CLAUSES_JSON")]
-    #[to_sql(list_to_sql)]
     pub clauses: Vec<Map<String, Value>>,
     #[arg(long, default_value_t = default_source())]
     #[serde(default = "default_source")]
@@ -123,13 +121,11 @@ pub struct SearchSaveState {
     #[serde(default)]
     #[ts(as = "Option<Vec<Value>>", optional)]
     #[column("RESULTS_JSON")]
-    #[to_sql(list_to_sql)]
     pub results: Vec<Value>,
     #[arg(long)]
     #[serde(default)]
     #[ts(as = "Option<Vec<String>>", optional)]
     #[column("SAVED_IDS_JSON")]
-    #[to_sql(list_to_sql)]
     pub saved_ids: Vec<String>,
     /// Sort preferences as a JSON object.
     #[arg(long, value_parser = json_arg::<Map<String, Value>>)]
@@ -179,9 +175,9 @@ struct Clause {
 /// fault, not a cosmetic one.
 pub fn save(conn: &Connection, s: &SearchSaveState) -> Result<()> {
     let settings = UserSettings::load()?;
-    let enabled = settings.read("search_history_enabled").unwrap_or(true);
+    let enabled = settings.read("search_history_enabled").unwrap_or_default();
     if enabled {
-        let max_history = settings.read("search_history_max").unwrap_or(200);
+        let max_history = settings.read("search_history_max").unwrap_or_default();
         for clause in s.clauses.iter().map(Clause::deserialize) {
             if let Some(Clause { value }) = clause.ok().filter(|c| !c.value.trim().is_empty()) {
                 search_history::add_term(conn, &value, max_history)?;

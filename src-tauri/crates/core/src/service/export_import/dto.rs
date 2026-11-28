@@ -4,8 +4,8 @@ use chrono::Utc;
 use junc_opt::{FromRow, Select};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{PaperDetails, PaperMetadata};
-use crate::storage::db::or_default;
+use crate::models::PaperMetadata;
+use crate::storage::db::{date_from_sql, list_from_sql, or_default};
 use crate::storage::queries::note::of_project;
 use crate::storage::query::DbStatement;
 
@@ -82,27 +82,47 @@ pub struct ProjectEntry {
     pub share_id: Option<String>,
 }
 
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(PaperEntry)]
+#[order_by("+published DESC", "paper_id DESC")]
+pub struct PaperEntries<'a> {
+    #[column("source_fk")]
+    pub source_fks: &'a [i64],
+}
+
 /// Archive paper record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[table("latest_papers")]
 pub struct PaperEntry {
+    #[serde(skip)]
+    pub paper_id: i64,
+    #[serde(skip)]
+    pub pdf_path: Option<String>,
     pub source_id: String,
     #[serde(default = "default_version")]
     pub version: i64,
     pub title: String,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
     /// Index-aligned with `authors`; empty on old exports (no ORCID data to fill).
     #[serde(default)]
+    #[skip]
     pub author_orcids: Vec<Option<String>>,
     #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub published: Option<chrono::NaiveDate>,
     #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub updated: Option<chrono::NaiveDate>,
     #[serde(default)]
+    #[from_sql(or_default)]
     pub summary: String,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub categories: Vec<String>,
     #[serde(default)]
     pub doi: Option<String>,
@@ -113,6 +133,7 @@ pub struct PaperEntry {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub source: Option<String>,
@@ -123,29 +144,6 @@ fn default_version() -> i64 {
 }
 
 impl PaperEntry {
-    /// `author_orcids` comes prefetched from the batched
-    /// `author::paper_author_orcids` lookup in `build_manifest`.
-    pub(super) fn from_details(p: &PaperDetails, author_orcids: Vec<Option<String>>) -> Self {
-        PaperEntry {
-            source_id: p.source_id.clone(),
-            version: p.version,
-            title: p.title.clone(),
-            authors: p.authors.clone(),
-            author_orcids,
-            published: p.published,
-            updated: p.updated,
-            summary: p.summary.clone().unwrap_or_default(),
-            category: p.category.clone(),
-            categories: p.categories.clone(),
-            doi: p.doi.clone(),
-            journal_ref: p.journal_ref.clone(),
-            comment: p.comment.clone(),
-            url: p.url.clone(),
-            tags: p.tags.clone(),
-            source: p.source.clone(),
-        }
-    }
-
     /// Archive record → `PaperMetadata`. Missing `published` falls back to today;
     /// empty list fields collapse to None.
     pub(super) fn to_metadata(&self) -> PaperMetadata {
@@ -170,7 +168,7 @@ impl PaperEntry {
     }
 }
 
-of_project!(NoteEntries, #[table("NOTE")] #[row(NoteEntry)]);
+of_project!(NoteEntries in PAPER_ROOTS, #[table("NOTE")] #[row(NoteEntry)]);
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 #[table("NOTE")]
@@ -194,7 +192,7 @@ pub struct NoteEntry {
     pub uuid: Option<String>,
 }
 
-of_project!(AnnotationEntries, #[table("ANNOTATION")] #[row(AnnotationEntry)]);
+of_project!(AnnotationEntries in PAPER_ROOTS, #[table("ANNOTATION")] #[row(AnnotationEntry)]);
 
 /// Archive PDF-annotation record — keyed by source_id like notes. The version the
 /// coords were measured against lives inside the opaque `anchor` JSON.

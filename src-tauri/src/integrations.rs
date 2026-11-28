@@ -812,25 +812,10 @@ fn read_mcp_config(path: &Path) -> Result<serde_json::Value, String> {
 
 /// Write a JSON value back to disk (pretty-printed).
 fn write_mcp_config(path: &Path, value: &serde_json::Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-
-    // Temp file then atomic rename: this overwrites OTHER apps' config files,
-    // and a crash mid-write would corrupt them (as in appimage_stable_copy).
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    if let Err(e) = std::fs::write(&tmp, &text).map_err(|e| e.to_string()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-
-    if let Err(e) = std::fs::rename(&tmp, path).map_err(|e| e.to_string()) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-
-    Ok(())
+    // Renamed into place: this overwrites OTHER apps' config files, and a crash
+    // mid-write would corrupt them (as in appimage_stable_copy).
+    linxiv_core::service::files::replace(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// `(installed, stale, config_error)`: installed when the `linxiv` entry is in

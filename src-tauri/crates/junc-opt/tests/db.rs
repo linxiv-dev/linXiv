@@ -182,6 +182,20 @@ struct NamedThings<'a> {
     skip: i64,
 }
 
+// two fields pick the order; without a limit, all of them
+#[derive(Select)]
+#[dynamic]
+#[table("users")]
+#[row(Named)]
+struct SortedUsers {
+    #[order_by((true, true) => "name DESC", (true, false) => "name", (false, _) => "id")]
+    by_name: bool,
+    #[order_by]
+    backwards: bool,
+    #[limit]
+    most: Option<i64>,
+}
+
 #[derive(Debug, PartialEq)]
 struct User {
     id: i64,
@@ -744,4 +758,24 @@ fn each_call_picks_its_table_filters_and_order() {
         skip: 0,
     };
     assert_eq!(names(one), ["ada"]);
+}
+
+#[test]
+fn several_fields_pick_the_order_and_no_limit_is_none() {
+    let db = seeded();
+    let sorted = |by_name, backwards, most| {
+        let users = SortedUsers {
+            by_name,
+            backwards,
+            most,
+        };
+        fetch(&db, &users, |row| Named::try_from(row))
+            .into_iter()
+            .map(|named| named.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sorted(false, true, None), [1, 2, 3, 4]);
+    assert_eq!(sorted(true, false, None), [1, 3, 2, 4]);
+    assert_eq!(sorted(true, true, None), [4, 2, 3, 1]);
+    assert_eq!(sorted(true, true, Some(1)), [4]);
 }

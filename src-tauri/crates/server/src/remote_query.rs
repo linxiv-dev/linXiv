@@ -21,12 +21,12 @@ use linxiv_p2p::{
 };
 
 use crate::route::{self, ApiRequest};
-use crate::state::AppState;
-use linxiv_core::op::Remote;
+use linxiv_core::op::{Host, Op, Remote};
 pub use linxiv_core::service::members::{
     load_members, member_list_path, save_members, valid_actor_hex, valid_endpoint_id, Member, Role,
 };
-use linxiv_core::service::pdf_ops;
+use linxiv_core::service::pdf_ops::{self, GetPdf, PdfPath, VERSION_RULE};
+use linxiv_core::sources::http::ApiCommand;
 use linxiv_core::sources::reply::Lenient;
 
 /// Request cap for role `read` (1 MiB); the transport answers 413 past it.
@@ -141,8 +141,7 @@ pub fn file_member_check() -> MemberCheckFn<Member> {
 /// The share and headless ops are `Closed` too. `/api/admin/*` is also denied by name,
 /// so a path no op has is no exception.
 pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str> {
-    let raw_path = path.split('?').next().unwrap_or(path);
-    let segs = route::split_segments(raw_path);
+    let (segs, _) = route::split_path(path);
     let s: Vec<&str> = segs.iter().map(String::as_str).collect();
     if let Some(found) = linxiv_core::op::find(method, &s) {
         match found.op.remote {
@@ -231,7 +230,7 @@ impl TransferLog {
 /// gate in front of `route()`, and the PDF byte lane. `transfer_log` is
 /// wrapped to also close the per-member rate bookkeeping.
 pub fn build_api_proto(
-    state: Arc<AppState>,
+    state: Host,
     member_check: MemberCheckFn<Member>,
     knock_log: KnockLogFn,
     transfer_log: TransferLogFn,
@@ -288,7 +287,7 @@ fn err_env(status: u16, detail: &str) -> Value {
 }
 
 async fn handle(
-    state: &Arc<AppState>,
+    state: &Host,
     member: Member,
     body: &[u8],
     rate_bps: u64,
@@ -301,20 +300,24 @@ async fn handle(
     if let Some(reason) = deny_reason(member.role, &req.method, &req.path) {
         return ApiResponse::Json(err_env(403, reason));
     }
-    // PDF byte lane: `GET /api/papers/{id}/pdf?version=`, resolved via the
-    // same resolver the `pdf path` op uses. Errors answer as a bare envelope
+    // PDF byte lane ([`GetPdf`]), resolved via the same resolver the
+    // `pdf path` op uses. Errors answer as a bare envelope
     // (no newline, no bytes) — the client's byte-lane reader handles both.
-    let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
-    let segs = route::split_segments(raw_path);
-    if req.method == "GET" {
-        if let ["api", "papers", sid, "pdf"] = segs
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            return pdf_lane(state, sid, raw_query, &member.id, rate_bps, active).await;
-        }
+    let (segs, query) = route::split_path(&req.path);
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let is_get_pdf = |source_id: &&str| {
+        let get = GetPdf {
+            source_id,
+            version: None,
+        };
+        req.method == get.method() && segs == route::split_segments(&get.url())
+    };
+    if segs.iter().any(is_get_pdf) {
+        return match PdfPath::from_route(PdfPath::ROUTE.1, &segs, query, None) {
+            Ok(p) => pdf_lane(state, p, &member.id, rate_bps, active).await,
+            // Only `version` can fail to read.
+            Err(e) => ApiResponse::Json(err_env(e.http_status(), VERSION_RULE)),
+        };
     }
     // Mutating requests journal their delta under the member's endpoint id
     // (a valid actor), so remote writes need no manual actor pairing.
@@ -341,25 +344,16 @@ async fn handle(
 }
 
 async fn pdf_lane(
-    state: &Arc<AppState>,
-    source_id: &str,
-    raw_query: &str,
+    state: &Host,
+    PdfPath { source_id, version }: PdfPath,
     peer: &str,
     rate_bps: u64,
     active: &Arc<Mutex<HashMap<String, u64>>>,
 ) -> ApiResponse {
-    // Same `?version=` contract as `pdf-path`: absent → latest, else 422.
-    let version = match route::parse_query(raw_query).get("version") {
-        None => None,
-        Some(v) => match v.parse::<i64>().ok().filter(|&n| n >= 1) {
-            Some(n) => Some(n),
-            None => return ApiResponse::Json(err_env(422, "version must be an integer >= 1")),
-        },
-    };
     let pdf_dir = state.pdf_dir.clone();
     let resolved = state
         .db
-        .with(|c| pdf_ops::resolve_pdf(c, &pdf_dir, source_id, version));
+        .with(|c| pdf_ops::resolve_pdf(c, &pdf_dir, &source_id, version));
     let path = match resolved {
         Ok((_, _, path)) => path,
         Err(e) => {
@@ -484,19 +478,16 @@ mod proto_tests {
     use super::*;
     use iroh::{endpoint::presets, protocol::Router, Endpoint};
     use linxiv_core::models::PaperMetadata;
+    use linxiv_core::service::db_admin::Db;
     use linxiv_core::service::paper as svc_paper;
     use serde_json::json;
 
     const RATE: u64 = 1_000_000;
 
-    fn state(pdf_dir: &std::path::Path) -> Arc<AppState> {
+    fn state(pdf_dir: &std::path::Path) -> Host {
         let conn = linxiv_core::storage::open_in_memory().unwrap();
         linxiv_core::storage::init_db(&conn).unwrap();
-        Arc::new(AppState::from_parts(
-            conn,
-            pdf_dir.to_path_buf(),
-            std::env::temp_dir(),
-        ))
+        Host::new(Db::held(conn), pdf_dir.to_path_buf(), std::env::temp_dir())
     }
 
     struct Node {
@@ -507,7 +498,7 @@ mod proto_tests {
     }
 
     /// Serve `state` behind an injected member list, never the on-disk one.
-    async fn serve(state: Arc<AppState>, members: Vec<Member>) -> Node {
+    async fn serve(state: Host, members: Vec<Member>) -> Node {
         let knocks: Arc<Mutex<Vec<String>>> = Default::default();
         let transfers: Arc<Mutex<TransferLog>> = Default::default();
         let member_check: MemberCheckFn<Member> = Arc::new(move |peer| {

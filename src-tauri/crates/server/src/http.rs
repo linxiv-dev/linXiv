@@ -6,16 +6,15 @@ use std::sync::Arc;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
-    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
 
 use linxiv_core::error::Detail;
-use linxiv_core::op::{self, Headers, Reply};
+use linxiv_core::op::{self, FileOut, Host, Reply};
 
 use crate::route::{split_segments, ApiError, ApiRequest};
-use crate::state::AppState;
 
 /// Base64 file uploads ride the JSON body, so allow a large request body.
 pub const MAX_BODY: usize = 200 * 1024 * 1024;
@@ -39,35 +38,15 @@ pub fn detail(status: StatusCode, msg: impl Into<String>) -> Response {
 pub fn api_response(result: Result<Reply, ApiError>) -> Response {
     match result {
         Ok(Reply::Json(value)) => json(StatusCode::OK, &value),
-        Ok(Reply::File(file)) => {
-            let mut resp = Response::new(Body::from(file.bytes));
-            *resp.headers_mut() = header_map(&file.headers);
-            *resp.status_mut() = status(file.status);
-            resp
+        Ok(Reply::File(FileOut(file))) => file.map(Body::from),
+        Err(e) => {
+            let status = StatusCode::from_u16(e.status);
+            detail(
+                status.unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                e.detail,
+            )
         }
-        Err(e) => detail(status(e.status), e.detail),
     }
-}
-
-fn status(code: u16) -> StatusCode {
-    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-}
-
-/// `headers` as an op holds them.
-pub fn op_headers(headers: &HeaderMap) -> Headers {
-    let plain = |(k, v): (&HeaderName, &HeaderValue)| (k.to_string(), v.as_bytes().to_vec());
-    headers.iter().map(plain).collect()
-}
-
-/// An op's headers, less any that HTTP can't carry.
-pub fn header_map(headers: &Headers) -> HeaderMap {
-    let typed = |(k, v): &(String, Vec<u8>)| {
-        Some((
-            k.parse::<HeaderName>().ok()?,
-            HeaderValue::from_bytes(v).ok()?,
-        ))
-    };
-    headers.iter().filter_map(typed).collect()
 }
 
 /// The whole body; over `limit` is a 413 [`ApiError`], unreadable a 400.
@@ -87,10 +66,7 @@ pub async fn read_bytes(body: Body, limit: usize) -> Result<Bytes, ApiError> {
 
 /// The request as an `ApiRequest`, and `state` with the [`op::Request`] its op may read; an
 /// unreadable body is a 413 or 400 [`ApiError`].
-pub async fn read_request(
-    state: &AppState,
-    req: Request,
-) -> Result<(AppState, ApiRequest), ApiError> {
+pub async fn read_request(state: &Host, req: Request) -> Result<(Host, ApiRequest), ApiError> {
     let (mut parts, body) = req.into_parts();
     parts.headers.remove(header::AUTHORIZATION);
     let method = parts.method.to_string();
@@ -100,21 +76,16 @@ pub async fn read_request(
     let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let raw = op::find(&method, &segs).is_some_and(|found| found.op.method == op::ANY);
     let bytes = read_bytes(body, MAX_BODY).await?;
-    let mut request = op::Request {
-        method: method.clone(),
-        uri: parts.uri.to_string(),
-        headers: op_headers(&parts.headers),
-        body: Vec::new(),
-    };
-    let mut body = None;
+    let (mut unread, mut body) = (Bytes::new(), None);
     if raw {
-        request.body = bytes.into();
+        unread = bytes;
     } else if !bytes.is_empty() {
         let json = serde_json::from_slice(&bytes);
         body = Some(
             json.map_err(|e| ApiError::new(400, format!("request body is not valid JSON: {e}")))?,
         );
     }
+    let request = op::Request::from_parts(parts, unread);
     let state = state.clone().with(Arc::new(request));
     Ok((state, ApiRequest { method, path, body }))
 }
@@ -131,7 +102,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn read(body: &'static str) -> Result<(AppState, ApiRequest), ApiError> {
+    async fn read(body: &'static str) -> Result<(Host, ApiRequest), ApiError> {
         read_request(&crate::route::testutil::state(), post(body)).await
     }
 

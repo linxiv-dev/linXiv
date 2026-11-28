@@ -2,15 +2,14 @@
 
 use linxiv_app::p2p_config;
 use linxiv_app::route::share::ShareState;
-use linxiv_app::state::AppState;
 use linxiv_app::{commands, integrations, protocol, remote_backend, route, share_sync};
+use linxiv_server::{full_text_worker, journal, open_host};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
-use tracing_subscriber::EnvFilter;
 
 /// Open a locally-stored PDF in the OS default viewer.
 ///
@@ -83,6 +82,7 @@ fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    linxiv_server::init_tracing();
     tauri::Builder::default()
         // Prevent a second linXiv process from opening shared resources such as
         // the P2P blob database. Focus the existing window instead.
@@ -114,7 +114,7 @@ fn main() {
             // In-process backend: open the DB once and manage it. The webview
             // reaches linxiv-core through the invoke commands below plus the
             // linxiv:// scheme — no sidecar, no HTTP hop, nothing to reap.
-            let state = AppState::new().map_err(|e| e.to_string())?;
+            let state = open_host().map_err(|e| e.to_string())?;
             // Quarantined CRDT "shared projects" store: the share ops reach it
             // through the state, every other p2p-touching command as managed.
             // The Endpoint bind is async: block on it during setup so the
@@ -130,7 +130,7 @@ fn main() {
             app.manage(share.clone());
             // Background TeX full-text indexing, one paper at a time. Idles
             // unless `full_text_worker_enabled` is on (Settings → Library).
-            commands::spawn_full_text_worker(app.handle().clone());
+            tauri::async_runtime::spawn(full_text_worker::run_supervised(state.clone()));
             // Remote Query Mode client half: cached outbound connections,
             // one per registered backend (dials reuse the share endpoint).
             app.manage(remote_backend::RemoteState::default());
@@ -139,10 +139,10 @@ fn main() {
             // still gets exactly one interval-sync loop.
             if node_bound && share.mark_sync_started() {
                 // Share sync: one pass now, then on nudge or 5 min.
-                tauri::async_runtime::spawn(share_sync::interval_sync(state.host(), share));
+                tauri::async_runtime::spawn(share_sync::interval_sync(state.clone(), share));
             }
             // Unconditional, unlike the sync above: undo needs no p2p node.
-            commands::spawn_journal_loop(app.handle().clone());
+            tauri::async_runtime::spawn(journal::run(state));
             // Point the pdfium loader at the libpdfium bundled under the app
             // resources (tauri.conf.json `bundle.resources` maps it into pdfium/).
             if std::env::var_os("LINXIV_PDFIUM_LIB").is_none() {

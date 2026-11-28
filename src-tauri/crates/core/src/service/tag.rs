@@ -12,7 +12,7 @@ use crate::error::{CoreError, Result};
 use crate::models::{PaperDetails, ProjectOut, TagDetails};
 use crate::op::{register_op, Op};
 use crate::service::paper::{self, GivenId};
-use crate::storage::db::{list_from_sql, list_to_sql};
+use crate::storage::db::list_from_sql;
 use crate::storage::queries::tag as q;
 use crate::storage::query::DbStatement;
 
@@ -95,9 +95,10 @@ pub struct TagLabel {
 #[derive(Select)]
 #[table("PROJECT")]
 #[row(ProjectOut)]
-#[filter("STATUS = 'active' AND PROJECT_FK IN (SELECT value FROM json_each(:project_fks))")]
+#[filter("STATUS = 'active'")]
 struct ActiveProjects {
-    project_fks: String,
+    #[column("PROJECT_FK")]
+    project_fks: Vec<i64>,
 }
 
 /// Create a tag; an existing label (any case) returns its id.
@@ -145,13 +146,10 @@ pub struct TagDelete {
      })), remote = Read, alias(mcp = get_paper_tags))]
 #[table("PAPER_ROOTS")]
 #[row(PaperTags)]
-#[filter(
-    "SOURCE_ID = (SELECT r.SOURCE_ID FROM json_each(:source_id) c \
-     JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
-)]
 pub struct PaperTagList {
     /// Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
     #[serde(alias = "paper_id")]
+    #[first_of("PAPER_ROOTS.SOURCE_ID")]
     pub source_id: GivenId,
 }
 
@@ -242,10 +240,10 @@ pub fn detail(conn: &Connection, p: &TagGet) -> Result<TagDetail> {
     .and_then(|t| t.label)
     .unwrap_or_else(|| label.to_string());
 
-    let papers = crate::service::paper::get_papers_by_tag(conn, label)?;
+    let papers = (crate::service::paper::PapersTagged { label }).rows(conn)?;
 
     // Active-only: PROJECT_TO_TAG rows survive soft-delete.
-    let project_fks = list_to_sql(&q::project_fks_by_tag(conn, label)?);
+    let project_fks = q::project_fks_by_tag(conn, label)?;
     let projects = ActiveProjects { project_fks }.rows(conn)?;
 
     Ok(TagDetail {

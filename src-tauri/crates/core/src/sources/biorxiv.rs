@@ -9,12 +9,13 @@ use serde::Deserialize;
 use super::doi_resolve::strip_doi_url;
 use super::http::{self, ApiCommand};
 use super::reply::{Each, Lenient};
-use super::{given_first, Ctx, HostPolicy, Source, SOURCES};
+use super::{given_first, host_of, Ctx, HostPolicy, Source, SOURCES};
 use crate::error::{CoreError, Result};
 use crate::models::{date_min, parse_date, strip_provider_prefix, PaperMetadata, DOI_ID_PREFIX};
 
 /// Its own namespace: `doi:` would make its papers the DOI source's.
 const ID_PREFIX: &str = "biorxiv:";
+const HOST: &str = "https://api.biorxiv.org";
 /// Its DOI registrants; medRxiv shares the first.
 const REGISTRANTS: &[&str] = &["10.1101", "10.64898"];
 /// The API's servers.
@@ -23,10 +24,7 @@ const SERVERS: &[&str] = &["biorxiv", "medrxiv"];
 #[linkme::distributed_slice(SOURCES)]
 static BIORXIV: Source = Source {
     // It documents no limit.
-    host_policy: Some(HostPolicy::new(
-        &["api.biorxiv.org"],
-        Duration::from_secs(1),
-    )),
+    host_policy: Some(HostPolicy::new(&[host_of(HOST)], Duration::from_secs(1))),
     ..Source::new(
         "biorxiv",
         "bioRxiv",
@@ -73,7 +71,7 @@ async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
 }
 
 #[derive(GET)]
-#[endpoint(GET "/details/{server}/{doi..}/na/json", host = "https://api.biorxiv.org", reply = Preprints)]
+#[endpoint(GET "/details/{server}/{doi..}/na/json", host = HOST, reply = Preprints)]
 struct Details {
     server: &'static str,
     doi: String,
@@ -126,7 +124,6 @@ impl Preprints {
             category: Some(text(&latest.category).to_string()).filter(|c| !c.is_empty()),
             doi: Some(doi.to_string()),
             url: Some(format!("https://www.{server}.org/content/{doi}v{number}")),
-            source: Some("biorxiv".into()),
             ..PaperMetadata::new(
                 format!("{ID_PREFIX}{doi}"),
                 text(&latest.title),

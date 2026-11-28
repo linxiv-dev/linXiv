@@ -48,29 +48,7 @@ impl std::str::FromStr for ReadingStatus {
 pub struct PaperStatus {
     #[column("PAPER_ROOTS.SOURCE_ID")]
     pub source_id: String,
-    #[from_sql(enum_from_sql)]
     pub status: ReadingStatus,
-}
-
-#[derive(Select)]
-#[table("PAPER_TO_READING")]
-#[row(PaperStatus)]
-#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "PAPER_TO_READING.SOURCE_FK")]
-struct StatusIn {
-    project_fk: i64,
-    source_fk: i64,
-}
-
-/// Whether the project carries the tag.
-#[derive(Select)]
-#[table("PROJECT")]
-#[columns(
-    "EXISTS (SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK \
-     WHERE pt.PROJECT_FK = PROJECT.PROJECT_FK AND t.TAG = :tag COLLATE NOCASE)"
-)]
-struct Tagged<'a> {
-    project_fk: i64,
-    tag: &'a str,
 }
 
 #[derive(Select)]
@@ -102,32 +80,6 @@ struct SetStatus {
 struct ClearedStatus {
     project_fk: i64,
     source_fk: i64,
-}
-
-/// This paper's reading status in the given reading list. `Unread` if no row.
-pub fn get_reading_status(
-    conn: &Connection,
-    project_fk: i64,
-    source_fk: i64,
-) -> Result<ReadingStatus> {
-    let found = StatusIn {
-        project_fk,
-        source_fk,
-    }
-    .row(conn)?;
-    Ok(found.map_or(ReadingStatus::Unread, |paper| paper.status))
-}
-
-/// Whether the project is a reading list, or `None` if the project row doesn't
-/// exist. Source of truth: the reserved `reading-list` project tag (the signal
-/// the frontend reads and the only one ever set). `PROJECT.IS_READING_LIST` is
-/// superseded — no write path ever set it; the column remains but has no readers.
-pub fn is_reading_list_project(conn: &Connection, project_fk: i64) -> Result<Option<bool>> {
-    Tagged {
-        project_fk,
-        tag: READING_LIST_TAG,
-    }
-    .scalar(conn)
 }
 
 /// PROJECT_FKs of every non-trashed reading list this paper is a member of —
@@ -176,6 +128,7 @@ mod tests {
     use crate::service::reading_list::ReadingStatusList;
     use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
+    use crate::test_support::reading_status;
 
     fn setup() -> Connection {
         let conn = open_in_memory().unwrap();
@@ -219,25 +172,16 @@ mod tests {
     fn set_read_back_then_default_removes_row() {
         let conn = setup();
         // default is Unread with no row.
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Unread
-        );
+        assert_eq!(reading_status(&conn, 10, 1), "");
         assert_eq!(row_count(&conn), 0);
 
         set_reading_status(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Read
-        );
+        assert_eq!(reading_status(&conn, 10, 1), "read");
         assert_eq!(row_count(&conn), 1);
 
         // back to default → row gone.
         set_reading_status(&conn, 10, 1, ReadingStatus::Unread).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Unread
-        );
+        assert_eq!(reading_status(&conn, 10, 1), "");
         assert_eq!(row_count(&conn), 0);
     }
 
@@ -245,40 +189,20 @@ mod tests {
     fn set_reading_then_read_upserts_single_row() {
         let conn = setup();
         set_reading_status(&conn, 10, 1, ReadingStatus::Reading).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Reading
-        );
+        assert_eq!(reading_status(&conn, 10, 1), "reading");
         assert_eq!(row_count(&conn), 1);
 
         set_reading_status(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Read
-        );
+        assert_eq!(reading_status(&conn, 10, 1), "read");
         assert_eq!(row_count(&conn), 1);
-    }
-
-    #[test]
-    fn is_reading_list_project_reflects_tag_and_absence() {
-        let conn = setup();
-        assert_eq!(is_reading_list_project(&conn, 10).unwrap(), Some(true));
-        // Untagged project → not a reading list (the IS_READING_LIST column is ignored).
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME, IS_READING_LIST) VALUES (20, 'P', 1)",
-            [],
-        )
-        .unwrap();
-        assert_eq!(is_reading_list_project(&conn, 20).unwrap(), Some(false));
-        assert_eq!(is_reading_list_project(&conn, 999).unwrap(), None);
     }
 
     #[test]
     fn reading_list_fks_skip_non_lists_and_trashed_lists() {
         let conn = setup();
-        // A plain project and a trashed reading list, both holding the paper.
+        // An untagged project (the flag alone makes no list) and a trashed reading list, both holding the paper.
         conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (20, 'P')",
+            "INSERT INTO PROJECT (PROJECT_FK, NAME, IS_READING_LIST) VALUES (20, 'P', 1)",
             [],
         )
         .unwrap();

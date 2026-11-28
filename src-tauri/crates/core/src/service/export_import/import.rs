@@ -12,7 +12,7 @@ use super::dto::{
     ArchivePdf, ArchivePdfName, ImportPreview, ImportedProject, Manifest, OnConflict,
 };
 use crate::error::{CoreError, Result};
-use crate::models::{validate_anchor, ProjectIn};
+use crate::models::{validate_anchor, ProjectIn, Status};
 use crate::service::project_ops::ProjectDelete;
 use crate::service::{annotation, note, paper, project};
 use crate::storage::{db::Now, query::DbStatement};
@@ -64,7 +64,6 @@ pub fn commit_from_manifest(
             description: manifest.project.description.clone(),
             color,
             tags: manifest.project.tags.clone(),
-            source_fks: Vec::new(),
         },
     )?;
     match commit_body(conn, project_fk, manifest, pdfs, on_conflict, pdf_dir) {
@@ -111,7 +110,7 @@ fn commit_body(
         let source_id = pe.source_id.clone();
         let source_fk = match paper::get_paper_root(conn, &source_id)? {
             Some(root) => {
-                if root.status == "deleted" {
+                if root.status == Status::Deleted {
                     paper::restore(conn, &paper::PaperRef::source(source_id.clone()))?;
                 }
                 if on_conflict == OnConflict::Overwrite {

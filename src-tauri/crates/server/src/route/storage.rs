@@ -1,10 +1,11 @@
 //! The storage ops (`linxiv_core::service::db_admin`) through `route()`.
 
 use linxiv_core::service::db_admin;
+use linxiv_core::service::db_admin::Db;
 
 use crate::route::{route, ApiRequest};
-use crate::state::AppState;
 use linxiv_core::config;
+use linxiv_core::op::Host;
 use tempfile::TempDir;
 
 struct EnvVarGuard(&'static str);
@@ -22,7 +23,7 @@ async fn backup_and_restore_scenarios() {
 
     let db_path = config::db_path();
     let conn = db_admin::open_app_db().unwrap();
-    let state = AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir());
+    let state = Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
 
     // Scenario 1: backup rejects live DB as destination
     let db_path_str = db_path.to_string_lossy();
@@ -123,7 +124,7 @@ async fn backup_and_restore_scenarios() {
 #[tokio::test]
 async fn relative_paths_are_refused_before_any_io() {
     let conn = linxiv_core::storage::open_in_memory().unwrap();
-    let state = AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir());
+    let state = Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
     let err = route(
         &state,
         ApiRequest {

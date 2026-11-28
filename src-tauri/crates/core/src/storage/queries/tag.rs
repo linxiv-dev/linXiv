@@ -79,10 +79,11 @@ struct MetaOfTag {
 /// Of these papers' versions.
 #[derive(Update)]
 #[table("PAPER_META")]
-#[filter("PAPER_ID IN (SELECT value FROM json_each(:paper_ids))")]
-pub(super) struct NewTags {
-    pub paper_ids: String,
-    pub tags: String,
+pub(super) struct NewTags<'a> {
+    #[key]
+    #[column("PAPER_ID")]
+    pub paper_ids: &'a [i64],
+    pub tags: &'a [String],
 }
 
 /// Migration 04 runs this and the next two on the tags it folds.
@@ -158,8 +159,8 @@ pub fn delete_tag(conn: &mut Connection, tag_fk: i64) -> Result<bool> {
                 }
                 meta.tags.retain(|t| !t.eq_ignore_ascii_case(&label));
                 NewTags {
-                    paper_ids: db::list_to_sql(&[meta.paper_id]),
-                    tags: db::list_to_sql(&meta.tags),
+                    paper_ids: &[meta.paper_id],
+                    tags: &meta.tags,
                 }
                 .execute(tx)?;
             }
@@ -374,7 +375,6 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec!["inuse".into()],
-                source_fks: Vec::new(),
             },
         )
         .unwrap();

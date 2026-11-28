@@ -18,7 +18,7 @@ use serde::Deserialize;
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::models::{OkReceipt, PaperMetadata};
+use crate::models::{OkReceipt, PaperMetadata, Status};
 use crate::op::{register_op, Host, Op};
 use crate::service::paper::{resolve_source_fk, GivenId};
 use crate::service::source::ctx;
@@ -112,7 +112,7 @@ fn process_candidate(
     let Some(root) = store::get_paper_root(conn, &cand.source_id)? else {
         return Ok(None);
     };
-    if root.status != "active" {
+    if root.status != Status::Active {
         return Ok(None);
     }
     let newer = fetched
@@ -211,24 +211,17 @@ pub struct VersionNew {}
 /// Clear the new-version flag on one paper
 #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
 #[op(POST "/api/versions/ack", noun = version, verb = ack, remote = Write,
-     run = {
-         resolve_source_fk(conn, &p.source_id.0)?;
-         match p.execute(conn)? {
-             0 => Err(CoreError::NotFound("no new version flagged for this paper".into())),
-             _ => Ok(OkReceipt { ok: true }),
-         }
-     },
+     check = resolve_source_fk(conn, &p.source_id.0).map(drop), reply = OkReceipt { ok: true },
+     missing = CoreError::NotFound("no new version flagged for this paper".into()),
      alias(versions, ack), alias(mcp = ack_version))]
 #[table("VERSION_CHECK")]
 #[set("NEW_VERSION", "NULL")]
 #[filter("NEW_VERSION IS NOT NULL")]
-#[filter(
-    "SOURCE_FK = (SELECT r.SOURCE_FK FROM json_each(:source_id) c \
-     JOIN PAPER_ROOTS r ON r.SOURCE_ID = c.value ORDER BY c.key LIMIT 1)"
-)]
 pub struct VersionAck {
     /// Paper source id (e.g. arxiv:2204.12985).
     #[serde(alias = "paper_id")]
+    #[column("SOURCE_FK")]
+    #[first_of("PAPER_ROOTS.SOURCE_ID")]
     pub source_id: GivenId,
 }
 

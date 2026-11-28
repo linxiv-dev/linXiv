@@ -59,11 +59,6 @@ fn work_id(source_id: &str) -> Result<String> {
     Ok(bare)
 }
 
-/// Maps the public sort key to the OpenAlex `sort` query value.
-fn sort_param(sort: &str) -> Option<&'static str> {
-    Sort::find(SORTS, sort).map(|s| s.by)
-}
-
 #[linkme::distributed_slice(SOURCES)]
 static OPENALEX: Source = Source {
     mailto_key: Some("OPENALEX_MAILTO"),
@@ -74,14 +69,7 @@ static OPENALEX: Source = Source {
     }),
     by_doi: Some(ByDoi {
         order: 20,
-        lookup: |cx, doi| {
-            Box::pin(async move {
-                match fetch_by_doi(cx, doi).await {
-                    Err(CoreError::NotFound(_)) => Ok(None),
-                    found => found.map(Some),
-                }
-            })
-        },
+        lookup: |cx, doi| Box::pin(fetch_by_doi(cx, doi)),
     }),
     ..Source::new(
         "openalex",
@@ -210,7 +198,6 @@ fn work_to_metadata(work: &Work) -> Result<PaperMetadata> {
         category,
         doi,
         url,
-        source: Some("openalex".into()),
         author_orcids,
         ..PaperMetadata::new(
             openalex_source_id(openalex_id),
@@ -233,10 +220,8 @@ pub async fn search(
     cx: Ctx,
     query: String,
     max_results: u32,
-    sort: String,
+    sort: &'static Sort,
 ) -> Result<Vec<PaperMetadata>> {
-    let sort_value =
-        sort_param(&sort).ok_or_else(|| CoreError::BadRequest(format!("unknown sort '{sort}'")))?;
     let sanitized = sanitize_search_query(&query);
     // An empty search returns OpenAlex's unfiltered list; skip the call.
     if sanitized.is_empty() {
@@ -246,7 +231,7 @@ pub async fn search(
         search: Some(sanitized),
         per_page: max_results,
         select: Work::FIELDS.join(","),
-        sort: Some(sort_value),
+        sort: Some(sort.by),
         ..Default::default()
     };
     let works = http::fetch(&request, &cx, "OpenAlex search").await?;
@@ -267,8 +252,8 @@ pub async fn fetch_by_id(cx: Ctx, source_id: String) -> Result<PaperMetadata> {
 }
 
 /// Look up a Work by DOI via `filter=doi:`, the closest OpenAlex offers to a
-/// direct-by-DOI GET. Errors `NotFound` when the filter has no hits.
-pub async fn fetch_by_doi(cx: Ctx, doi: String) -> Result<PaperMetadata> {
+/// direct-by-DOI GET. `Ok(None)` when the filter has no hits.
+pub async fn fetch_by_doi(cx: Ctx, doi: String) -> Result<Option<PaperMetadata>> {
     let request = ListWorks {
         filter: Some(format!("doi:{doi}")),
         per_page: 1,
@@ -276,10 +261,7 @@ pub async fn fetch_by_doi(cx: Ctx, doi: String) -> Result<PaperMetadata> {
         ..Default::default()
     };
     let works = http::fetch(&request, &cx, "OpenAlex DOI lookup").await?;
-    parse_search_results(&works)
-        .into_iter()
-        .next()
-        .ok_or_else(|| CoreError::NotFound(format!("No OpenAlex work found for DOI '{doi}'")))
+    Ok(parse_search_results(&works).into_iter().next())
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +331,7 @@ mod tests {
 
     #[test]
     fn sort_param_known_and_unknown() {
+        let sort_param = |sort| Sort::find(SORTS, sort).map(|s| s.by);
         assert_eq!(sort_param("newest"), Some("publication_date:desc"));
         assert_eq!(sort_param("citations"), Some("cited_by_count:desc"));
         assert_eq!(sort_param("bogus"), None);
@@ -510,7 +493,7 @@ mod tests {
             at(&server, "me@x.io"),
             "deep learning".into(),
             10,
-            "newest".into(),
+            &SORTS[1],
         )
         .await
         .expect("200 search parses");
@@ -542,7 +525,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = search(at(&server, ""), "x".into(), 5, "relevance".into())
+        let err = search(at(&server, ""), "x".into(), 5, &SORTS[0])
             .await
             .expect_err("503 maps to Upstream");
         assert!(matches!(err, CoreError::Upstream(_)), "got {err}");
@@ -560,12 +543,13 @@ mod tests {
 
         let m = fetch_by_doi(at(&server, ""), "10.1000/xyz".into())
             .await
-            .expect("filter hit parses");
+            .expect("filter hit parses")
+            .unwrap();
         assert_eq!(m.source_id, "openalex:W3123456789");
     }
 
     #[tokio::test]
-    async fn fetch_by_doi_no_match_is_not_found() {
+    async fn fetch_by_doi_no_match_is_none() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/works"))
@@ -573,9 +557,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let err = fetch_by_doi(at(&server, ""), "10.1000/none".into())
-            .await
-            .expect_err("empty results is not-found");
-        assert!(matches!(err, CoreError::NotFound(_)), "got {err}");
+        let found = fetch_by_doi(at(&server, ""), "10.1000/none".into()).await;
+        assert!(found.unwrap().is_none());
     }
 }

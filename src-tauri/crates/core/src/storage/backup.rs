@@ -4,14 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::error::{CoreError, Result};
 use crate::storage::query::DbStatement;
 use crate::storage::schema::Definition;
 
 /// Result of a successful `backup`: where it landed and how big it is.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct BackupInfo {
     pub path: PathBuf,
     pub bytes: u64,
@@ -49,7 +49,7 @@ pub fn backup(conn: &Connection, dest: &Path) -> Result<BackupInfo> {
 const PRE_MIGRATION_KEEP: usize = 5;
 
 /// One pre-migration copy in `backups/`; `modified_at` is ISO-8601 UTC.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PreMigrationBackup {
     pub name: String,
     pub path: PathBuf,
@@ -120,6 +120,8 @@ pub fn pre_migration_backup(
     }
     Ok(info)
 }
+
+const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
 /// `p` with `suffix` appended to its file name (e.g. `db.sqlite` → `db.sqlite-wal`).
 fn sidecar(p: &Path, suffix: &str) -> PathBuf {
@@ -210,8 +212,7 @@ fn ensure_no_live_connections(db_path: &Path) -> Result<()> {
             )))
         }
         // Non-busy errors allowed: a broken/corrupted DB is what restore fixes.
-        Err(_) => Ok(()),
-        Ok(_) => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -280,7 +281,7 @@ pub fn restore(src: &Path, db_path: &Path) -> Result<()> {
                  (nothing was changed): {e}"
             ))
         })?;
-        for suffix in ["-journal", "-wal", "-shm"] {
+        for suffix in SIDECARS {
             let src_sc = sidecar(db_path, suffix);
             if src_sc.exists() {
                 std::fs::copy(&src_sc, sidecar(&pre_restore, suffix)).map_err(|e| {
@@ -301,7 +302,7 @@ pub fn restore(src: &Path, db_path: &Path) -> Result<()> {
     }
 
     // Drop the outgoing DB's stale sidecars before the fresh file lands.
-    for suffix in ["-journal", "-wal", "-shm"] {
+    for suffix in SIDECARS {
         let _ = std::fs::remove_file(sidecar(db_path, suffix));
     }
 
@@ -486,7 +487,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("dest.db");
         std::fs::write(&dest, b"prior contents").unwrap();
-        for suffix in ["-journal", "-wal", "-shm"] {
+        for suffix in SIDECARS {
             std::fs::write(sidecar(&dest, suffix), b"stale").unwrap();
         }
 
@@ -495,7 +496,7 @@ mod tests {
 
         restore(&src, &dest).unwrap();
 
-        for suffix in ["-journal", "-wal", "-shm"] {
+        for suffix in SIDECARS {
             assert!(!sidecar(&dest, suffix).exists());
         }
 

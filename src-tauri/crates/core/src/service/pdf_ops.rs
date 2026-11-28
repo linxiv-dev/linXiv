@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use junc_opt::Select;
+use junc_opt::{Select, GET};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::models::PaperDetails;
 use crate::op::{register_op, Host, Op};
 use crate::service::files::{self, DeletedPdf, PdfLocation, SavedPdfListing};
 use crate::service::paper;
+use crate::sources::http::ApiCommand;
 use crate::storage::query::DbStatement;
 
 /// [`PdfStorage`] reply.
@@ -25,11 +26,12 @@ pub struct PdfStorageInfo {
     pub pdf_dir: PathBuf,
 }
 
+/// What a refused version is told.
+pub const VERSION_RULE: &str = "version must be an integer >= 1";
+
 pub(crate) fn check_version(version: Option<i64>) -> Result<()> {
     match version {
-        Some(v) if v < 1 => Err(CoreError::Validation(
-            "version must be an integer >= 1".into(),
-        )),
+        Some(v) if v < 1 => Err(CoreError::Validation(VERSION_RULE.into())),
         _ => Ok(()),
     }
 }
@@ -66,6 +68,14 @@ pub struct PdfPath {
     #[arg(long)]
     #[serde(default)]
     pub version: Option<i64>,
+}
+
+/// A paper's PDF, its latest without a version: the remote byte lane's request.
+#[derive(GET)]
+#[endpoint(GET "/api/papers/{source_id}/pdf")]
+pub struct GetPdf<'a> {
+    pub source_id: &'a str,
+    pub version: Option<u32>,
 }
 
 /// Papers with a PDF saved on disk, largest first.

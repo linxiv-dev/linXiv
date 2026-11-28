@@ -157,7 +157,6 @@ impl Work {
             category: self.journal.first().cloned().filter(|j| !j.is_empty()),
             doi,
             url,
-            source: Some("crossref".to_string()),
             ..PaperMetadata::new(
                 source_id,
                 self.title.first().map_or("", String::as_str),
@@ -198,28 +197,20 @@ pub async fn fetch_by_doi_checked(cx: Ctx, doi: String) -> Result<Option<PaperMe
     Ok(found.and_then(|reply| reply.paper(&doi)))
 }
 
-/// The search request. Unknown sorts are refused rather than silently dropped
-/// (the Provider contract).
-fn search_works(title: String, rows: u32, sort: &str) -> Result<SearchWorks> {
-    let sort = Sort::find(SORTS, sort)
-        .ok_or_else(|| CoreError::Validation(format!("CrossRef: unknown sort '{sort}'")))?;
-    Ok(SearchWorks {
-        title,
-        rows,
-        sort: sort.by,
-        order: sort.order,
-    })
-}
-
 /// Search CrossRef by title. A transport/HTTP failure is an `Err`; a 200 that isn't
 /// JSON is no matches.
 pub async fn search_by_title_checked(
     cx: Ctx,
     title: String,
-    limit: u32,
-    sort: String,
+    rows: u32,
+    sort: &'static Sort,
 ) -> Result<Vec<PaperMetadata>> {
-    let request = search_works(title, limit, &sort)?;
+    let request = SearchWorks {
+        title,
+        rows,
+        sort: sort.by,
+        order: sort.order,
+    };
     let resp = http::send(&request, &cx).await?;
     let body = http::body(resp, "CrossRef search").await?;
     Ok(parse_search_body(&body))
@@ -377,32 +368,31 @@ mod tests {
     }
 
     // ---- sort (honoured, not ignored — the Provider contract) ----
-    #[test]
-    fn search_url_carries_sort_and_order() {
-        let sort_params = |sort| {
-            let r = search_works("attention".into(), 5, sort).unwrap();
-            (r.sort, r.order)
-        };
-        let url = search_works("attention".into(), 5, "newest").unwrap().url();
-        let q: Vec<(String, String)> = reqwest::Url::parse(&url)
-            .unwrap()
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        assert!(q.contains(&("sort".into(), "published".into())), "{q:?}");
-        assert!(q.contains(&("order".into(), "desc".into())), "{q:?}");
-        assert_eq!(sort_params("oldest"), ("published", "asc"));
-        assert_eq!(sort_params("relevance"), ("score", "desc"));
-    }
-
-    #[test]
-    fn unknown_sort_is_refused_not_ignored() {
-        let err = search_works("attention".into(), 5, "bogus").err();
-        assert!(matches!(err, Some(CoreError::Validation(_))), "got {err:?}");
+    #[tokio::test]
+    async fn search_url_carries_sort_and_order() {
+        for (value, by, order) in [
+            ("newest", "published", "desc"),
+            ("oldest", "published", "asc"),
+            ("relevance", "score", "desc"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/works"))
+                .and(query_param("sort", by))
+                .and(query_param("order", order))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let sort = Sort::find(SORTS, value).unwrap();
+            search_by_title_checked(at(&server, ""), "attention".into(), 5, sort)
+                .await
+                .unwrap();
+        }
     }
 
     // ---- fetch_by_doi_checked: the 404-vs-failure split ORCID backfill needs ----
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn at(server: &MockServer, mailto: &str) -> Ctx {

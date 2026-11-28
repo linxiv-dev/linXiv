@@ -4,17 +4,12 @@ use crate::models::local_source_id;
 use sha2::{Digest, Sha256};
 
 pub(crate) fn pdf_source_id(bytes: &[u8]) -> String {
-    let h = sha256(bytes);
-    let mut hex = String::new();
-    for byte in &h[..8] {
-        use std::fmt::Write;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    local_source_id(&hex)
+    local_source_id(&sha256(bytes)[..16])
 }
 
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    Sha256::digest(data).into()
+/// In lowercase hex.
+pub(crate) fn sha256(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
 }
 
 #[cfg(test)]
@@ -28,11 +23,7 @@ mod tests {
         assert_eq!(
             pdf_source_id(b"stable pdf bytes"),
             // sha256("stable pdf bytes")[:16]
-            format!("local:{}", &hex(&sha256(b"stable pdf bytes"))[..16])
+            format!("local:{}", &sha256(b"stable pdf bytes")[..16])
         );
-    }
-
-    fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 }

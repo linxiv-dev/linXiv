@@ -10,16 +10,12 @@
 //! them), so split first, then `pct_decode` — an old-style id like `math-ph/0309136`
 //! stays one segment.
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use linxiv_core::error::CoreError;
 use linxiv_core::op::{Host, Mutates, Reply};
-pub use linxiv_core::sources::http::pct_decode;
-
-use crate::state::AppState;
+use linxiv_core::sources::http::pct_decode;
 
 #[cfg(test)]
 mod annotations; // annotation ops through route()
@@ -96,18 +92,18 @@ impl From<CoreError> for ApiError {
     }
 }
 
-pub async fn route(state: &AppState, req: ApiRequest) -> Result<Value, ApiError> {
+pub async fn route(state: &Host, req: ApiRequest) -> Result<Value, ApiError> {
     Ok(reply(state, req).await?.json()?)
 }
 
 /// [`route`] for a door that can send a file too.
-pub async fn reply(state: &AppState, req: ApiRequest) -> Result<Reply, ApiError> {
-    route_on(state.host(), req).await
+pub async fn reply(state: &Host, req: ApiRequest) -> Result<Reply, ApiError> {
+    route_on(state.clone(), req).await
 }
 
 /// [`route`] for an iroh Remote Query peer: ops may not read or write server paths.
-pub async fn route_remote(state: &AppState, req: ApiRequest) -> Result<Value, ApiError> {
-    Ok(route_on(state.host().remote(), req).await?.json()?)
+pub async fn route_remote(state: &Host, req: ApiRequest) -> Result<Value, ApiError> {
+    Ok(route_on(state.clone().remote(), req).await?.json()?)
 }
 
 async fn route_on(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
@@ -128,8 +124,7 @@ async fn route_on(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
 
 /// Every route is a declared op (`linxiv_core::op::OPS`).
 async fn route_inner(host: Host, req: &ApiRequest) -> Result<Reply, ApiError> {
-    let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
-    let segs = split_segments(raw_path);
+    let (segs, raw_query) = split_path(&req.path);
     let s: Vec<&str> = segs.iter().map(String::as_str).collect();
     let found = linxiv_core::op::find(&req.method, &s).ok_or_else(ApiError::not_routed)?;
     let job = found.job(&s, raw_query, req.body.as_ref())?;
@@ -155,33 +150,29 @@ pub fn split_segments(raw_path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse a raw `k=v&k2=v2` query string, percent-decoding keys and values.
-pub(crate) fn parse_query(raw: &str) -> HashMap<String, String> {
-    raw.split('&')
-        .filter(|s| !s.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (pct_decode(k), pct_decode(v))
-        })
-        .collect()
+/// A request path's [`split_segments`] and its raw query.
+pub(crate) fn split_path(path: &str) -> (Vec<String>, &str) {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    (split_segments(path), query)
 }
 
 /// Shared test helpers for the per-group route test modules.
 #[cfg(test)]
 pub(crate) mod testutil {
     use super::*;
+    use linxiv_core::service::db_admin::Db;
     use linxiv_core::storage;
 
     /// DI: an in-memory DB, never the real data dir. pdf/vault roots are unused
     /// by most arms but must be present.
-    pub(crate) fn state() -> AppState {
+    pub(crate) fn state() -> Host {
         let conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
+        Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir())
     }
 
     pub(crate) async fn req(
-        st: &AppState,
+        st: &Host,
         method: &str,
         path: &str,
         body: Option<Value>,
@@ -207,7 +198,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    async fn get(st: &AppState, path: &str) -> Result<Value, ApiError> {
+    async fn get(st: &Host, path: &str) -> Result<Value, ApiError> {
         route(
             st,
             ApiRequest {

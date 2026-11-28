@@ -1,6 +1,5 @@
 //! Authors: the author ops over `storage::queries::author`, and the lookups they share.
-//! DB-touching fns take `conn` first. D17: `get(Author)` / `get_many(Authors)`
-//! are the ONE lookup seam; no narrower forwarding wrappers.
+//! DB-touching fns take `conn` first.
 
 use clap::Args;
 use junc_opt::{Delete, FromRow, Insert, Select, Update};
@@ -18,9 +17,8 @@ use crate::service::paper::{self, PaperRef};
 use crate::storage::queries::author as store;
 use crate::storage::query::DbStatement;
 
-pub use store::{
-    create_author as create, merge_authors as merge, orcid_merge_candidates, paper_author_orcids,
-};
+pub use store::{merge_authors as merge, paper_author_orcids};
+use store::{PapersOfAuthor, SharingName, SharingOrcid};
 
 fn not_found(author_id: i64) -> CoreError {
     CoreError::NotFound(format!("Author {author_id} not found"))
@@ -87,8 +85,9 @@ pub struct AuthorMergeCandidates {
 
 pub fn merge_candidates(conn: &Connection, p: &AuthorMergeCandidates) -> Result<MergeCandidates> {
     require(conn, p.author_id)?;
-    let candidates = orcid_merge_candidates(conn, p.author_id)?;
-    let mut name_candidates = store::name_merge_candidates(conn, p.author_id)?;
+    let author_fk = p.author_id;
+    let candidates = SharingOrcid { author_fk }.rows(conn)?;
+    let mut name_candidates = SharingName { author_fk }.rows(conn)?;
     // An author matching both buckets surfaces once, as an ORCID match.
     name_candidates.retain(|n| candidates.iter().all(|c| c.author_id != n.author_id));
     Ok(MergeCandidates {
@@ -265,11 +264,11 @@ pub struct MergeCandidates {
 
 /// The author-detail composite (`AuthorWithPapers`) all three surfaces emit:
 /// base fields + `paper_count` + `papers` previews. `Ok(None)` if absent.
-pub fn get_with_papers(conn: &Connection, author_id: i64) -> Result<Option<AuthorWithPapers>> {
-    let Some(base) = store::get_author(conn, author_id)? else {
+pub fn get_with_papers(conn: &Connection, author_fk: i64) -> Result<Option<AuthorWithPapers>> {
+    let Some(base) = store::get_author(conn, author_fk)? else {
         return Ok(None);
     };
-    let papers = store::get_paper_previews(conn, author_id)?;
+    let papers = PapersOfAuthor { author_fk }.rows(conn)?;
     Ok(Some(AuthorWithPapers {
         base,
         paper_count: papers.len(),
@@ -279,7 +278,7 @@ pub fn get_with_papers(conn: &Connection, author_id: i64) -> Result<Option<Autho
 
 #[cfg(test)]
 mod tests {
-    use super::store::{count_paper_links, get_author, get_paper_authors, get_paper_previews};
+    use super::store::{count_paper_links, create_author, get_author};
     use super::*;
     use crate::op::Job;
     use crate::test_support::db;
@@ -314,6 +313,11 @@ mod tests {
         link.execute(conn).map(drop)
     }
 
+    fn link_count(conn: &Connection, paper_id: i64) -> i64 {
+        let sql = "SELECT COUNT(*) FROM PAPER_TO_AUTHOR WHERE PAPER_ID = ?";
+        conn.query_row(sql, [paper_id], |r| r.get(0)).unwrap()
+    }
+
     // One active paper root, two linked authors. Returns (paper_id, bob, alice).
     fn seed(conn: &Connection) -> (i64, i64, i64) {
         conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:1')", [])
@@ -330,8 +334,8 @@ mod tests {
             params![pid],
         )
         .unwrap();
-        let bob = create(conn, "Bob Stone", Some("Bob"), Some("Stone"), None).unwrap();
-        let alice = create(
+        let bob = create_author(conn, "Bob Stone", Some("Bob"), Some("Stone"), None).unwrap();
+        let alice = create_author(
             conn,
             "Alice Cole",
             Some("Alice"),
@@ -347,7 +351,7 @@ mod tests {
     #[test]
     fn create_update_delete() {
         let mut conn = db();
-        let id = create(&conn, "Jane Doe", None, None, None).unwrap();
+        let id = create_author(&conn, "Jane Doe", None, None, None).unwrap();
         assert!(id > 0);
 
         let mut patch = AuthorUpdate {
@@ -420,7 +424,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 2);
-        assert_eq!(get_paper_authors(&conn, shared).unwrap().len(), 1);
+        assert_eq!(link_count(&conn, shared), 1);
     }
 
     #[test]
@@ -430,7 +434,7 @@ mod tests {
 
         assert_eq!(count_paper_links(&conn, bob).unwrap(), 1);
 
-        let prev = get_paper_previews(&conn, bob).unwrap();
+        let prev = (PapersOfAuthor { author_fk: bob }).rows(&conn).unwrap();
         assert_eq!(prev.len(), 1);
         assert_eq!(prev[0].source_id, "arxiv:1");
         assert_eq!(prev[0].title.as_deref(), Some("T1"));
@@ -442,7 +446,7 @@ mod tests {
         // unlink drops the link + one paper author
         unlink(&conn, bob, pid);
         assert_eq!(count_paper_links(&conn, bob).unwrap(), 0);
-        assert_eq!(get_paper_authors(&conn, pid).unwrap().len(), 1);
+        assert_eq!(link_count(&conn, pid), 1);
     }
 
     /// Wire-shape pin: the composite is the flattened author + paper_count + papers.

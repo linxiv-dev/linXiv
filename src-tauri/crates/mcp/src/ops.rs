@@ -6,11 +6,12 @@ use std::sync::Arc;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use rmcp::schemars::generate::SchemaSettings;
+use rmcp::ErrorData;
 use serde_json::Value;
 
+use linxiv_core::error::CoreError;
 use linxiv_core::op::{Job, Mutates, OpTool, Reply, OPS};
 
-use crate::util::{blocking, guard_err, json_ok};
 use crate::Server;
 
 pub(crate) fn tools_ops() -> ToolRouter<Server> {
@@ -24,21 +25,29 @@ pub(crate) fn tools_ops() -> ToolRouter<Server> {
                 let wrote = ctx.service.wrote;
                 Box::pin(async move {
                     let out = match op_tool.call(args).map_err(guard_err)? {
-                        Job::Db(f) => blocking(move || host.db.try_with(f).and_then(|r| r)).await?,
+                        Job::Db(f) => host.blocking(f).await,
                         job => job.exec(host).await.and_then(Reply::json),
                     }
                     .map_err(guard_err)?;
                     if op.mutates != Mutates::Nothing {
                         wrote();
                     }
-                    Ok(CallToolResult::success(vec![ContentBlock::text(json_ok(
-                        &out,
-                    )?)]))
+                    let text = ContentBlock::text(out.to_string());
+                    Ok(CallToolResult::success(vec![text]))
                 })
             }));
         }
     }
     router
+}
+
+/// Service-layer guard failures (absent row, still-linked conflict, empty patch)
+/// → invalid-params; DB/FS failures stay internal.
+fn guard_err(e: CoreError) -> ErrorData {
+    match e {
+        CoreError::Internal(m) => ErrorData::internal_error(m, None),
+        other => ErrorData::invalid_params(other.to_string(), None),
+    }
 }
 
 /// The params struct's schema, as rmcp's `#[tool]` builds it (2020-12, root title and
