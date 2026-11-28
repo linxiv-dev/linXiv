@@ -4,10 +4,6 @@ version = "0.7.3"
 edition = "2021"
 license = "Apache-2.0"
 
-[lib]
-name = "linxiv_share"
-path = "src/lib.rs"
-
 [features]
 auth-keyhive = ["linxiv-p2p/auth-keyhive"]
 sync-beelay = ["linxiv-p2p/sync-beelay"]

@@ -4,14 +4,6 @@ version = "0.7.3"
 edition = "2021"
 license = "Apache-2.0"
 
-[lib]
-name = "linxiv_mcp"
-path = "src/lib.rs"
-
-[[bin]]
-name = "linxiv-mcp"
-path = "src/main.rs"
-
 [dependencies]
 linxiv-core = { path = "../core" }
 # transport-io adds the stdio transport, transport-streamable-http-server the

@@ -14,9 +14,9 @@ use linxiv_core::op::{Job, OpTool, Reply, OPS};
 
 use crate::Server;
 
-pub(crate) fn tools_ops() -> ToolRouter<Server> {
+pub(crate) fn tools_ops(include_local: bool) -> ToolRouter<Server> {
     let mut router = ToolRouter::new();
-    for op in OPS.iter() {
+    for op in OPS.iter().filter(|op| include_local || !op.local_only()) {
         for op_tool in op.tools() {
             let tool = Tool::new(op_tool.name, op_tool.doc(), input_schema(op_tool));
             router.add_route(ToolRoute::<Server>::new_dyn(tool, move |ctx| {
@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn every_op_is_a_tool_with_an_object_schema() {
-        let router = tools_ops();
+        let router = tools_ops(true);
         for op in OPS.iter() {
             for tool in op.tools() {
                 assert!(router.has_route(tool.name), "{}", tool.name);

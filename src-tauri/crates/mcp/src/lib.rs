@@ -9,7 +9,7 @@ use rmcp::model::{ServerCapabilities, ServerInfo};
 use rmcp::{tool_handler, ServerHandler};
 use tracing_subscriber::EnvFilter;
 
-use linxiv_core::op::{Host, OPS};
+use linxiv_core::op::Host;
 use linxiv_core::service::db_admin::Db;
 
 /// Core's `tracing` events on stderr; RUST_LOG filters.
@@ -39,22 +39,16 @@ impl Server {
         Ok(Self {
             host: Host::open(Db::lazy)?,
             wrote: || {},
-            tool_router: ops::tools_ops(),
+            tool_router: ops::tools_ops(true),
         })
     }
 
     /// The same tools without the `local_only` ones, for callers on other machines.
     pub fn remote(host: Host, wrote: fn()) -> Self {
-        let mut tool_router = ops::tools_ops();
-        for op in OPS.iter().filter(|op| op.local_only()) {
-            for tool in op.tools() {
-                tool_router.remove_route(tool.name);
-            }
-        }
         Self {
             host: host.remote(),
             wrote,
-            tool_router,
+            tool_router: ops::tools_ops(false),
         }
     }
 }

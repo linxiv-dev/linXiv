@@ -9,7 +9,6 @@ async fn main() -> anyhow::Result<()> {
     linxiv_mcp::init_tracing();
 
     let server = linxiv_mcp::Server::local()?;
-    let service = server.serve(stdio()).await?;
-    service.waiting().await?;
+    server.serve(stdio()).await?.waiting().await?;
     Ok(())
 }

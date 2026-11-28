@@ -4120,7 +4120,6 @@ dependencies = [
  "clap",
  "linxiv-core",
  "rusqlite",
- "serde",
  "serde_json",
  "tokio",
 ]
