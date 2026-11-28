@@ -49,8 +49,7 @@ mod tests {
     use super::*;
     use crate::op::{Job, Op};
     use crate::service::search_state::SearchHistory;
-    use crate::storage::{self, db};
-    use crate::test_support::value;
+    use crate::test_support::{db as conn, value};
 
     /// The history op's reply, run as a door runs it.
     fn get_suggestions(c: &mut Connection, prefix: &str, limit: i64) -> Vec<String> {
@@ -61,21 +60,6 @@ mod tests {
             unreachable!("a db op")
         };
         serde_json::from_value(run(c).unwrap()["suggestions"].take()).unwrap()
-    }
-
-    fn conn() -> Connection {
-        let c = db::open_in_memory().unwrap();
-        storage::init_db(&c).unwrap();
-        c
-    }
-
-    #[test]
-    fn blank_term_and_prefix_are_noops() {
-        let mut c = conn();
-        add_term(&c, "   ", 200).unwrap();
-        let cnt: i64 = value(&c, "SELECT COUNT(*) FROM SEARCH_HISTORY");
-        assert_eq!(cnt, 0);
-        assert_eq!(get_suggestions(&mut c, "  ", 10), Vec::<String>::new());
     }
 
     #[test]
@@ -99,6 +83,11 @@ mod tests {
         // exact, case-sensitive dedup: the two distinct-case "manifold ..." stay distinct rows
         let total: i64 = value(&c, "SELECT COUNT(*) FROM SEARCH_HISTORY");
         assert_eq!(total, 3);
+
+        // A blank term is a no-op, and a blank prefix matches nothing.
+        add_term(&c, "   ", 200).unwrap();
+        assert_eq!(value::<i64>(&c, "SELECT COUNT(*) FROM SEARCH_HISTORY"), 3);
+        assert_eq!(get_suggestions(&mut c, "  ", 10), Vec::<String>::new());
     }
 
     #[test]

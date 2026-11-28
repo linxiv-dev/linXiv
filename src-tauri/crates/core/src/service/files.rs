@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use junc_opt::FromRow;
 
@@ -62,9 +63,13 @@ pub fn pdf_path(
 /// Cached size of every managed `*.pdf` per `pdf_dir`, keyed by the dir path as the
 /// caller spells it. Lazily seeded by a full walk, then kept current by the write/
 /// delete seams. Per-file, not a running delta, so overlapping writes can't double-count.
-static PDF_STORAGE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<PathBuf, HashMap<std::ffi::OsString, u64>>>,
-> = std::sync::LazyLock::new(Default::default);
+type PdfCache = HashMap<PathBuf, HashMap<std::ffi::OsString, u64>>;
+
+static PDF_STORAGE: LazyLock<Mutex<PdfCache>> = LazyLock::new(Default::default);
+
+fn pdf_cache() -> MutexGuard<'static, PdfCache> {
+    PDF_STORAGE.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// The full scan behind the cache: name → size of all `*.pdf` files directly in
 /// `pdf_dir`, empty if the dir is absent. Files that vanish mid-scan are skipped.
@@ -90,7 +95,7 @@ pub(crate) fn walk_pdf_files(pdf_dir: &Path) -> HashMap<std::ffi::OsString, u64>
 /// library) drift the total until the next seeding walk; move it into the DB if
 /// cross-process accuracy ever matters.
 pub fn pdf_storage_bytes(pdf_dir: &Path) -> u64 {
-    let mut cache = PDF_STORAGE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut cache = pdf_cache();
     cache
         .entry(pdf_dir.to_path_buf())
         .or_insert_with(|| walk_pdf_files(pdf_dir))
@@ -107,22 +112,14 @@ pub fn note_pdf_written(dest: &Path, size: u64) {
     if !name.to_string_lossy().ends_with(".pdf") {
         return;
     }
-    if let Some(files) = PDF_STORAGE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_mut(dir)
-    {
+    if let Some(files) = pdf_cache().get_mut(dir) {
         files.insert(name.to_os_string(), size);
     }
 }
 
 /// Forget `name` from `pdf_dir`'s cache after a managed delete.
 fn forget_pdf(pdf_dir: &Path, name: &std::ffi::OsStr) {
-    if let Some(files) = PDF_STORAGE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_mut(pdf_dir)
-    {
+    if let Some(files) = pdf_cache().get_mut(pdf_dir) {
         files.remove(name);
     }
 }
@@ -145,7 +142,7 @@ pub fn remove_pdf_counted(path: &Path) {
 pub fn rename_pdf_counted(pdf_dir: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)?;
     let stat_size = std::fs::metadata(to).ok().map(|m| m.len());
-    let mut cache = PDF_STORAGE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut cache = pdf_cache();
     let mut old_size = None;
     if let (Some(files), Some(name)) = (cache.get_mut(pdf_dir), from.file_name()) {
         old_size = files.remove(name);
@@ -369,31 +366,17 @@ mod tests {
         assert!(pdf_path(pdf_dir, "math.GT/0309136", 2, None).is_some());
     }
 
-    #[test]
-    fn pdf_storage_bytes_sums_only_pdfs() {
-        let dir = tempfile::tempdir().unwrap();
-        let pdf_dir = dir.path();
-
-        // Missing dir → 0.
-        assert_eq!(pdf_storage_bytes(&pdf_dir.join("nope")), 0);
-
-        // Empty dir → 0 (own dir: the total is cached per dir on first read).
-        assert_eq!(pdf_storage_bytes(tempfile::tempdir().unwrap().path()), 0);
-
-        // 1 + 0.5 MiB of pdf, plus a non-pdf that must be ignored.
-        write_pdf(pdf_dir, "a v1.pdf", 1024 * 1024);
-        write_pdf(pdf_dir, "bv1.pdf", 512 * 1024);
-        write_pdf(pdf_dir, "notes.txt", 9_000_000);
-        assert_eq!(pdf_storage_bytes(pdf_dir), 1536 * 1024);
-    }
-
     /// The cached total walks once, then tracks the service add/delete seams
     /// without re-walking — proven by an out-of-band file the cache must not see.
     #[test]
-    fn pdf_storage_total_tracks_service_mutations_without_rewalk() {
+    fn pdf_storage_total_sums_pdfs_and_tracks_service_mutations() {
         let dir = tempfile::tempdir().unwrap();
         let pdf_dir = dir.path();
         let walk = || walk_pdf_files(pdf_dir).values().sum::<u64>();
+        // Missing and empty dirs count 0; a non-PDF file is ignored.
+        assert_eq!(pdf_storage_bytes(&pdf_dir.join("nope")), 0);
+        assert_eq!(pdf_storage_bytes(tempfile::tempdir().unwrap().path()), 0);
+        write_pdf(pdf_dir, "notes.txt", 9_000_000);
         let a = write_pdf(pdf_dir, "av1.pdf", 100);
         write_pdf(pdf_dir, "bv1.pdf", 50);
 
@@ -453,24 +436,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_pdf_returns_managed_dest_when_present() {
-        // A file already at the managed (pdf_dir, paper_id, version) dest → returned with no
-        // network call, proving the dest mapping. The network happy-path lives in
-        // sources::download's wiremock tests; the public-IP SSRF guard rejects loopback, so a
-        // wiremock host can't drive the real guarded download without weakening that guard.
-        let dir = tempfile::tempdir().unwrap();
-        let _env = crate::test_support::data_dir_at(dir.path()).await;
-        let pdf_dir = dir.path();
-        let body = b"%PDF-1.7 ok".to_vec();
-        fs::write(pdf_dir.join("2204.00001v3.pdf"), &body).unwrap();
-        let out = download_pdf(pdf_dir, "2204.00001", 3, "http://example.com/x.pdf")
-            .await
-            .unwrap();
-        assert_eq!(out, pdf_dir.join("2204.00001v3.pdf"));
-        assert_eq!(fs::read(&out).unwrap(), body);
-    }
-
-    #[tokio::test]
     async fn download_pdf_rejects_when_total_storage_full_before_any_network() {
         // Existing PDFs already meet the pdf_save_limit_mb quota → early TooLarge,
         // proven offline: the unresolvable URL would error differently if fetched.
@@ -499,6 +464,7 @@ mod tests {
         let out = download_pdf(pdf_dir, "2204.00004", 1, "http://example.invalid/x.pdf")
             .await
             .unwrap();
+        assert_eq!(out, pdf_dir.join("2204.00004v1.pdf"));
         assert_eq!(fs::read(&out).unwrap(), body);
     }
 

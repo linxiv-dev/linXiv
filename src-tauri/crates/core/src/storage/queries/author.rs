@@ -340,8 +340,30 @@ mod tests {
         AuthorDelete { author_id }.row(conn)
     }
     use crate::service::author::AuthorList;
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::test_support::db as fresh;
     use rusqlite::params;
+
+    /// One active root + PAPER version + its PAPER_META with `doi`; returns PAPER_ID.
+    fn paper_with_doi(conn: &Connection, source_id: &str, doi: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)",
+            [source_id],
+        )
+        .unwrap();
+        let fk = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES (?, 1, 'T', ?)",
+            params![source_id, fk],
+        )
+        .unwrap();
+        let pid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED, DOI) VALUES (?, '2024-01-01', ?)",
+            params![pid, doi],
+        )
+        .unwrap();
+        pid
+    }
 
     // Seeds one active paper root with two authors linked, returns (paper_id, a1, a2).
     fn seed(conn: &Connection) -> (i64, i64, i64) {
@@ -375,8 +397,7 @@ mod tests {
 
     #[test]
     fn create_get_and_update() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = fresh();
         let id = create_author(&conn, "Jane Doe", None, None, None).unwrap();
         assert!(id > 0);
 
@@ -415,26 +436,30 @@ mod tests {
     }
 
     #[test]
-    fn name_merge_candidates_ignore_case() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (_, bob, alice) = seed(&conn);
-        let twin = create_author(&conn, "BOB stone", None, None, None).unwrap();
-        let found = (SharingName { author_fk: bob }).rows(&conn).unwrap();
+    fn merge_candidates_match_the_same_name_or_orcid_only() {
+        let conn = fresh();
+        let (_, bob, alice) = seed(&conn); // bob: no ORCID; alice: "0000-1"
+        let name_twin = create_author(&conn, "BOB stone", None, None, None).unwrap();
+        let orcid_twin = create_author(&conn, "A. Cole", None, None, Some("0000-1")).unwrap();
+        let ids = |rows: Vec<BasicAuthorDetails>| -> Vec<i64> {
+            rows.iter().map(|a| a.author_id).collect()
+        };
+
         assert_eq!(
-            found.iter().map(|a| a.author_id).collect::<Vec<_>>(),
-            [twin]
+            ids((SharingName { author_fk: bob }).rows(&conn).unwrap()),
+            [name_twin]
         );
-        assert!((SharingName { author_fk: alice })
-            .rows(&conn)
-            .unwrap()
-            .is_empty());
+        assert!(ids((SharingName { author_fk: alice }).rows(&conn).unwrap()).is_empty());
+        assert_eq!(
+            ids((SharingOrcid { author_fk: alice }).rows(&conn).unwrap()),
+            [orcid_twin]
+        );
+        assert!(ids((SharingOrcid { author_fk: bob }).rows(&conn).unwrap()).is_empty());
     }
 
     #[test]
     fn paper_authors_previews_and_counts() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = fresh();
         let (pid, a1, a2) = seed(&conn);
 
         // paper_author_orcids: in AUTHOR_INDEX order, keyed by paper; an id
@@ -481,23 +506,12 @@ mod tests {
         // min_papers above the max drops everyone.
         assert!(AuthorList { min_papers: 2 }.rows(&conn).unwrap().is_empty());
 
-        let _ = a2;
-    }
-
-    #[test]
-    fn list_with_paper_count_zero_count_authors_only_at_min_zero() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (_pid, a1, a2) = seed(&conn);
-        // Trash the only paper: both authors keep their links but count 0.
+        // Trashing the only paper leaves zero-count authors, surfaced only at min=0.
         conn.execute("UPDATE PAPER_ROOTS SET STATUS = 'deleted'", [])
             .unwrap();
         // Link-less orphan, the shape hard delete leaves behind (ADR-0009).
         let ghost = create_author(&conn, "Ghost Author", None, None, None).unwrap();
-
-        // min_papers=1 (the UI default) hides all of them...
         assert!(AuthorList { min_papers: 1 }.rows(&conn).unwrap().is_empty());
-        // ...min_papers=0 (CLI) still surfaces every author, count 0.
         let all = AuthorList { min_papers: 0 }.rows(&conn).unwrap();
         let ids: HashSet<i64> = all.iter().map(|a| a.base.author_id).collect();
         assert_eq!(ids, HashSet::from([a1, a2, ghost]));
@@ -506,9 +520,8 @@ mod tests {
 
     #[test]
     fn unlink_and_delete() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (pid, a1, _a2) = seed(&conn);
+        let conn = fresh();
+        let (pid, a1, a2) = seed(&conn);
 
         // A second version of the same root: one unlink call must cover both.
         conn.execute(
@@ -537,22 +550,15 @@ mod tests {
 
         delete_author(&conn, a1).unwrap();
         assert!(AuthorById { author_fk: a1 }.row(&conn).unwrap().is_none());
-    }
 
-    #[test]
-    fn delete_author_still_linked_is_an_error() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (_pid, a1, _a2) = seed(&conn); // a1 still linked via PAPER_TO_AUTHOR
-
-        assert!(delete_author(&conn, a1).is_err());
-        assert!(AuthorById { author_fk: a1 }.row(&conn).unwrap().is_some()); // row survives the failed delete
+        // Alice is still linked, so deleting her is refused and keeps the row.
+        assert!(delete_author(&conn, a2).is_err());
+        assert!(AuthorById { author_fk: a2 }.row(&conn).unwrap().is_some());
     }
 
     #[test]
     fn merge_resyncs_paper_meta_authors_case_insensitively() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = fresh();
         let (pid, a1, a2) = seed(&conn); // a1 = Bob Stone, a2 = Alice Cole
         conn.execute(
             "UPDATE PAPER_META SET AUTHORS = ? WHERE PAPER_ID = ?",
@@ -585,47 +591,15 @@ mod tests {
 
     #[test]
     fn merge_errors_when_canonical_author_missing() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = fresh();
         let (_pid, _a1, a2) = seed(&conn);
         assert!(merge_authors(&mut conn, 9999, &[a2]).is_err());
     }
 
     #[test]
-    fn orcid_merge_candidates_matches_same_orcid_only() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (_pid, bob, alice) = seed(&conn); // bob: no orcid, alice: "0000-1"
-        let twin = create_author(&conn, "A. Cole", None, None, Some("0000-1")).unwrap();
-
-        // Alice's twin shares her ORCID -> candidate; Bob has none -> no candidates.
-        let candidates = (SharingOrcid { author_fk: alice }).rows(&conn).unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].author_id, twin);
-        assert!((SharingOrcid { author_fk: bob })
-            .rows(&conn)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
     fn orcid_backfill_candidates_and_fill_if_null() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:1')", [])
-            .unwrap();
-        let fk = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES ('arxiv:1', 1, 'T1', ?)",
-            params![fk],
-        )
-        .unwrap();
-        let pid = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED, DOI) VALUES (?, '2024-01-01', '10.1/x')",
-            params![pid],
-        )
-        .unwrap();
+        let conn = fresh();
+        let pid = paper_with_doi(&conn, "arxiv:1", "10.1/x");
 
         let no_orcid = create_author(&conn, "Bob Stone", None, None, None).unwrap();
         let has_orcid = create_author(&conn, "Alice Cole", None, None, Some("0000-1")).unwrap();
@@ -669,61 +643,23 @@ mod tests {
     }
 
     #[test]
-    fn orcid_backfill_candidates_dedupes_multi_doi_author_to_one_row() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let paper = |sid: &str, doi: &str| -> i64 {
-            conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)", [sid])
-                .unwrap();
-            let fk = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES (?, 1, 'T', ?)",
-                params![sid, fk],
-            )
-            .unwrap();
-            let pid = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED, DOI) VALUES (?, '2024-01-01', ?)",
-                params![pid, doi],
-            )
-            .unwrap();
-            pid
-        };
-        let pid_a = paper("arxiv:a", "10.1/a");
-        let pid_b = paper("arxiv:b", "10.1/b");
-
+    fn orcid_backfill_candidates_dedupe_authors_and_respect_the_limit() {
+        let conn = fresh();
+        let pid_a = paper_with_doi(&conn, "arxiv:a", "10.1/a");
+        let pid_b = paper_with_doi(&conn, "arxiv:b", "10.1/b");
         let author = create_author(&conn, "Bob Stone", None, None, None).unwrap();
         link_author_to_paper(&conn, author, pid_a, Some(0)).unwrap();
         link_author_to_paper(&conn, author, pid_b, Some(0)).unwrap();
 
-        // Two DOI-bearing papers for the same author -> exactly one candidate
-        // row, carrying one of the two DOIs (never both, never neither).
+        // Two DOI-bearing papers for one author -> one row, with one of the DOIs.
         let candidates = orcid_backfill_candidates(&conn, 10).unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].author_id, author);
         assert!(["10.1/a", "10.1/b"].contains(&candidates[0].doi.as_str()));
-    }
 
-    #[test]
-    fn orcid_backfill_candidates_respects_limit() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        for i in 0..5 {
-            let sid = format!("arxiv:{i}");
-            conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)", [&sid])
-                .unwrap();
-            let fk = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES (?, 1, 'T', ?)",
-                params![sid, fk],
-            )
-            .unwrap();
-            let pid = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED, DOI) VALUES (?, '2024-01-01', ?)",
-                params![pid, format!("10.1/{i}")],
-            )
-            .unwrap();
+        // Four more authors, each on one DOI paper.
+        for i in 0..4 {
+            let pid = paper_with_doi(&conn, &format!("arxiv:x{i}"), &format!("10.1/x{i}"));
             let author = create_author(&conn, &format!("Author {i}"), None, None, None).unwrap();
             link_author_to_paper(&conn, author, pid, Some(0)).unwrap();
         }

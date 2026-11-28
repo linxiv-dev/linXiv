@@ -200,11 +200,10 @@ pub fn csl_export(papers: &[PaperDetails]) -> String {
                 })
                 .collect(),
             issued: p.published.map(|d| CslDate {
-                raw: None,
-                literal: None,
                 date_parts: vec![[d.year().try_into().unwrap_or(1900), d.month(), d.day()]
                     .map(|part| DatePart(Some(part)))
                     .into()],
+                ..Default::default()
             }),
             doi: p.doi.clone().filter(|s| !s.is_empty()),
             url: p.url.clone().filter(|s| !s.is_empty()),
@@ -231,21 +230,26 @@ mod tests {
         assert_eq!(back[1].source_id, "doi:10.1/y");
     }
 
-    /// Zotero emits `raw` for a date it could not parse; the year in it is
-    /// still better than silently filing the paper under 1900.
+    /// A date Zotero could not parse keeps its year; an out-of-range month or
+    /// day must not drag a good year down to 1900.
     #[test]
-    fn unparsed_date_keeps_its_year() {
-        let json = r#"[{"id":"k","type":"report","title":"T","issued":{"raw":"Spring 2020"}},
-                       {"id":"k2","type":"report","title":"U","issued":{"raw":"no year here"}}]"#;
-        let back = csl_import(json).unwrap();
-        assert_eq!(
-            back[0].published,
-            NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()
-        );
-        assert_eq!(
-            back[1].published,
-            NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()
-        );
+    fn partial_and_out_of_range_dates_keep_the_year() {
+        let cases = [
+            (r#"{"raw":"Spring 2020"}"#, 2020, 1, 1),
+            (r#"{"raw":"no year here"}"#, 1900, 1, 1),
+            (r#"{"date-parts":[[2020,13]]}"#, 2020, 1, 1),
+            (r#"{"date-parts":[[2020,2,30]]}"#, 2020, 2, 1),
+        ];
+        for (i, (issued, year, month, day)) in cases.into_iter().enumerate() {
+            let json =
+                format!(r#"[{{"id":"k{i}","type":"report","title":"T","issued":{issued}}}]"#);
+            let back = csl_import(&json).unwrap();
+            assert_eq!(
+                back[0].published,
+                NaiveDate::from_ymd_opt(year, month, day).unwrap(),
+                "{issued}"
+            );
+        }
     }
 
     /// A namespaced id from our own export outranks the DOI, or an `openalex:`
@@ -262,22 +266,6 @@ mod tests {
         assert_eq!(
             csl_import(foreign).unwrap()[0].source_id,
             "doi:10.7717/peerj.4375"
-        );
-    }
-
-    /// An out-of-range month or day must not drag a good year down to 1900.
-    #[test]
-    fn bad_month_or_day_keeps_the_year() {
-        let json = r#"[{"id":"k","type":"report","title":"T","issued":{"date-parts":[[2020,13]]}},
-                       {"id":"k2","type":"report","title":"U","issued":{"date-parts":[[2020,2,30]]}}]"#;
-        let back = csl_import(json).unwrap();
-        assert_eq!(
-            back[0].published,
-            NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()
-        );
-        assert_eq!(
-            back[1].published,
-            NaiveDate::from_ymd_opt(2020, 2, 1).unwrap()
         );
     }
 

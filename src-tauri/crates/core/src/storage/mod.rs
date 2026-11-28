@@ -158,12 +158,11 @@ mod tests {
     /// writes neither.
     #[test]
     fn upgrade_writes_event_and_backup_fresh_install_writes_no_backup() {
-        let dir = std::env::temp_dir().join(format!("linxiv-mig-events-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = tempfile::tempdir().unwrap();
         let target = env!("CARGO_PKG_VERSION");
 
         // Fresh install: event row, no backups dir.
-        let fresh_dir = dir.join("fresh");
+        let fresh_dir = dir.path().join("fresh");
         std::fs::create_dir_all(&fresh_dir).unwrap();
         let conn = open(&fresh_dir.join("papers.db")).unwrap();
         init_db(&conn).unwrap();
@@ -194,7 +193,7 @@ mod tests {
         assert_eq!(seq(&conn), before, "relaunch must not burn DB_VERSION ids");
 
         // Legacy upgrade: event row pointing at a real copy in backups/.
-        let legacy_dir = dir.join("legacy");
+        let legacy_dir = dir.path().join("legacy");
         std::fs::create_dir_all(&legacy_dir).unwrap();
         let legacy_path = legacy_dir.join("papers.db");
         open(&legacy_path)
@@ -232,8 +231,6 @@ mod tests {
                 .len(),
             1
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A migration that blows up mid-upgrade still leaves an honest
@@ -241,10 +238,8 @@ mod tests {
     /// DB_VERSION — the next launch retries the upgrade.
     #[test]
     fn failed_upgrade_still_writes_event_row_and_keeps_backup() {
-        let dir = std::env::temp_dir().join(format!("linxiv-mig-fail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("papers.db");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("papers.db");
         // Poisoned legacy shape: TAG without its TAG column makes migration 04's
         // SELECT fail after apply_tables no-ops on the existing table.
         let seed = open(&path).unwrap();
@@ -267,8 +262,6 @@ mod tests {
             Some("0.1.2"),
             "a failed upgrade must not stamp DB_VERSION"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression: 8 threads, each with its OWN file-backed connection to one
@@ -279,11 +272,9 @@ mod tests {
     /// rounds on fresh files make the failure reliable.
     #[test]
     fn concurrent_init_from_separate_connections_is_serialized() {
-        let dir = std::env::temp_dir().join(format!("linxiv-init-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         for round in 0..10 {
-            let path = dir.join(format!("race-{round}.db"));
+            let path = dir.path().join(format!("race-{round}.db"));
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
             let handles: Vec<_> = (0..8)
                 .map(|_| {
@@ -300,6 +291,5 @@ mod tests {
                 h.join().unwrap().unwrap();
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

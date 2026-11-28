@@ -117,7 +117,36 @@ pub fn save_papers_metadata(conn: &mut Connection, metas: &[PaperMetadata]) -> R
 /// Normalizes/validates so route, CLI and MCP reject the same input; archive
 /// import bypasses via [`repair_paper_unvalidated`].
 pub fn repair_paper(conn: &mut Connection, source_fk: i64, meta: &PaperMetadata) -> Result<()> {
-    store::repair_paper(conn, source_fk, &validate_repair(meta)?, Some("repair"))
+    // Trim title/summary, dedup non-blank authors/tags (empty tags -> None),
+    // and reject what Paper Repair must never persist: blank title, no
+    // authors, empty DOI.
+    let title = meta.title.trim().to_string();
+    if title.is_empty() {
+        return Err(CoreError::Validation("title must not be blank".into()));
+    }
+    let authors = dedup_nonblank(&meta.authors);
+    if authors.is_empty() {
+        return Err(CoreError::Validation(
+            "at least one author is required".into(),
+        ));
+    }
+    if matches!(meta.doi.as_deref(), Some("")) {
+        return Err(CoreError::Validation(
+            "doi must have at least 1 character".into(),
+        ));
+    }
+    let checked = PaperMetadata {
+        title,
+        authors,
+        summary: meta.summary.trim().to_string(),
+        tags: meta
+            .tags
+            .as_ref()
+            .map(|ts| dedup_nonblank(ts))
+            .filter(|v| !v.is_empty()),
+        ..meta.clone()
+    };
+    store::repair_paper(conn, source_fk, &checked, Some("repair"))
 }
 
 /// `PUT /api/papers/sfk/{fk}` (paper repair) body — the user-editable fields,
@@ -174,37 +203,6 @@ impl RepairFields {
             ..PaperMetadata::new(source_id, self.title, self.authors, published, self.summary)
         })
     }
-}
-
-/// Trim title/summary, dedup non-blank authors/tags (empty tags → None), reject
-/// what Paper Repair must never persist: blank title, no authors, empty DOI.
-fn validate_repair(meta: &PaperMetadata) -> Result<PaperMetadata> {
-    let title = meta.title.trim().to_string();
-    if title.is_empty() {
-        return Err(CoreError::Validation("title must not be blank".into()));
-    }
-    let authors = dedup_nonblank(&meta.authors);
-    if authors.is_empty() {
-        return Err(CoreError::Validation(
-            "at least one author is required".into(),
-        ));
-    }
-    if matches!(meta.doi.as_deref(), Some("")) {
-        return Err(CoreError::Validation(
-            "doi must have at least 1 character".into(),
-        ));
-    }
-    Ok(PaperMetadata {
-        title,
-        authors,
-        summary: meta.summary.trim().to_string(),
-        tags: meta
-            .tags
-            .as_ref()
-            .map(|ts| dedup_nonblank(ts))
-            .filter(|v| !v.is_empty()),
-        ..meta.clone()
-    })
 }
 
 /// Trim each entry, drop blanks, dedup preserving first-seen order.
@@ -291,21 +289,18 @@ pub fn list_deleted(conn: &Connection) -> Result<Vec<DeletedPaperDetails>> {
 
 // ── root / id helpers ────────────────────────────────────────────────────────
 
-/// Namespaces a user-typed bare id could belong to, tried in order: each source's
-/// by rank, then local.
-fn id_prefixes() -> impl Iterator<Item = &'static str> {
-    sources::all()
-        .iter()
-        .map(|s| s.id_prefix)
-        .chain([crate::models::LOCAL_ID_PREFIX])
-}
-
 /// The stored ids a user-supplied one may mean, best first: verbatim, then each
-/// provider namespace.
+/// source's namespace by rank, then local.
 fn id_candidates(raw: &str) -> Vec<String> {
     let mut candidates = vec![raw.to_string()];
     if !raw.contains(':') {
-        candidates.extend(id_prefixes().map(|p| format!("{p}{raw}")));
+        candidates.extend(
+            sources::all()
+                .iter()
+                .map(|s| s.id_prefix)
+                .chain([crate::models::LOCAL_ID_PREFIX])
+                .map(|p| format!("{p}{raw}")),
+        );
     }
     candidates
 }
@@ -687,6 +682,9 @@ mod tests {
         let fk = ensure_paper_root(&mut conn, "arxiv:1").unwrap();
         // The id is trimmed before lookup, like the route's ensure call site.
         assert_eq!(resolve_source_fk(&conn, " arxiv:1 ").unwrap(), fk);
+        let root = |source_fk| RootByFk { source_fk }.scalar::<String>(&conn).unwrap();
+        assert_eq!(root(fk).as_deref(), Some("arxiv:1"));
+        assert!(root(9_999).is_none());
     }
 
     /// Every surface addresses a paper by the id the user knows, namespaced or
@@ -784,21 +782,21 @@ mod tests {
         assert_eq!(pdf_custom_path(&conn, "arxiv:A", Some(1)).unwrap(), None);
     }
 
+    /// The stored row of `source_id` at `version`.
+    fn at(conn: &Connection, source_id: &str, version: i64) -> PaperDetails {
+        let key = PaperRef::Source {
+            source_id: source_id.into(),
+            version: Some(version),
+        };
+        get(conn, &key).unwrap().unwrap()
+    }
+
     // Two versions of one paper. Returns (source_fk, paper_id_v1, paper_id_v2).
     fn seed_two_versions(conn: &mut Connection) -> (i64, i64, i64) {
         save_paper_metadata(conn, &meta("arxiv:A", 1, "cs.LG", &["ml"]), None).unwrap();
         save_paper_metadata(conn, &meta("arxiv:A", 2, "cs.LG", &["ml"]), None).unwrap();
         let fk = ensure_paper_root(conn, "arxiv:A").unwrap();
-        let v1 = get(
-            conn,
-            &PaperRef::Source {
-                source_id: "arxiv:A".into(),
-                version: Some(1),
-            },
-        )
-        .unwrap()
-        .unwrap()
-        .paper_id;
+        let v1 = at(conn, "arxiv:A", 1).paper_id;
         let v2 = get(conn, &PaperRef::source("arxiv:A".into()))
             .unwrap()
             .unwrap()
@@ -822,19 +820,7 @@ mod tests {
         // paper_id -> that exact version.
         assert_eq!(get(&conn, &PaperRef::Id(v1)).unwrap().unwrap().version, 1);
         // source_id + version -> pinned; source_id alone -> latest.
-        assert_eq!(
-            get(
-                &conn,
-                &PaperRef::Source {
-                    source_id: "arxiv:A".into(),
-                    version: Some(1)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .version,
-            1
-        );
+        assert_eq!(at(&conn, "arxiv:A", 1).version, 1);
         assert_eq!(
             get(&conn, &PaperRef::source("arxiv:A".into()))
                 .unwrap()
@@ -842,13 +828,8 @@ mod tests {
                 .version,
             2
         );
-    }
 
-    #[test]
-    fn all_versions_aggregate() {
-        let mut conn = db();
-        seed_two_versions(&mut conn);
-
+        // The versions reply aggregates all of them, oldest published first.
         let mut run = |id: &str| {
             let source_id = GivenId(id.into());
             <PaperVersions as crate::op::Op>::run(PaperVersions { source_id }).on(&mut conn)
@@ -860,11 +841,19 @@ mod tests {
         let versions = all["versions"].as_array().unwrap().iter();
         let versions: Vec<_> = versions.map(|v| v["version"].as_i64().unwrap()).collect();
         assert_eq!(versions, vec![1, 2]);
-        // published comes from the OLDEST version (rows[0]).
-        assert_eq!(all["published"], "2024-01-01");
+        assert_eq!(all["published"], "2024-01-01"); // oldest version
+        assert!(matches!(
+            run("arxiv:nope").unwrap_err(),
+            CoreError::PaperNotFound(_)
+        ));
 
-        let unknown = run("arxiv:nope").unwrap_err();
-        assert!(matches!(unknown, CoreError::PaperNotFound(_)));
+        // A paper_id read names that exact row; FULL_TEXT is blanked but the
+        // downloaded_source flag survives.
+        set_full_text(&mut conn, "arxiv:A", 1, "tex body").unwrap();
+        let p = get(&conn, &PaperRef::Id(v1)).unwrap().unwrap();
+        assert_eq!((p.paper_id, p.version, p.title.as_str()), (v1, 1, "T1"));
+        assert!(p.downloaded_source);
+        assert!(get(&conn, &PaperRef::Id(424242)).unwrap().is_none());
     }
 
     #[test]
@@ -935,11 +924,6 @@ mod tests {
         assert!(got.tags.contains(&"Mine".to_string()) && got.tags.contains(&"shared".to_string()));
 
         save_paper_metadata(&mut conn, &meta("arxiv:Z", 1, "cs.LG", &["other"]), None).unwrap();
-        // categories: sorted distinct.
-        assert_eq!(
-            categories(&conn),
-            vec!["cs.AI".to_string(), "cs.LG".to_string()]
-        );
         // by_tag case-insensitive.
         let hits = (PapersTagged { label: "mine" }).rows(&conn).unwrap();
         assert_eq!(hits.len(), 1);
@@ -948,22 +932,6 @@ mod tests {
             .rows(&conn)
             .unwrap()
             .is_empty());
-    }
-
-    /// Pins the paper_id lookup: the one version row that PK names. FULL_TEXT is
-    /// blanked, as on every `PaperDetails` read.
-    #[test]
-    fn paper_by_id_returns_exact_version_with_full_text_blanked() {
-        let mut conn = db();
-        let (_fk, v1, _v2) = seed_two_versions(&mut conn);
-        set_full_text(&mut conn, "arxiv:A", 1, "tex body").unwrap();
-
-        let p = get(&conn, &PaperRef::Id(v1)).unwrap().unwrap();
-        assert_eq!(p.paper_id, v1);
-        assert_eq!(p.version, 1);
-        assert_eq!(p.title, "T1");
-        assert!(p.downloaded_source);
-        assert!(get(&conn, &PaperRef::Id(424242)).unwrap().is_none());
     }
 
     /// Pins `Category`: distinct, NULLs excluded, latest versions only,
@@ -995,13 +963,16 @@ mod tests {
     }
 
     /// Pins get_papers_by_tag: ASCII-case-insensitive whole-tag match, published
-    /// DESC with NULLs last, NULL-TAGS papers skipped rather than erroring.
+    /// DESC with NULLs last and same-date paper_id DESC, NULL-TAGS skipped.
     #[test]
-    fn get_papers_by_tag_matches_case_insensitively_and_sinks_null_published() {
+    fn get_papers_by_tag_matches_case_insensitively_and_orders_dates() {
         let mut conn = db();
-        // Dated papers whose tag differs only in case (published day 1 vs 2).
+        // Dated papers whose tag differs only in case (published day 1 vs 2),
+        // plus two same-day papers to pin the paper_id DESC tiebreak.
         save_paper_metadata(&mut conn, &meta("arxiv:old", 1, "cs.LG", &["SHARED"]), None).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:new", 2, "cs.LG", &["shared"]), None).unwrap();
+        save_paper_metadata(&mut conn, &meta("arxiv:A", 1, "cs.LG", &["shared"]), None).unwrap();
+        save_paper_metadata(&mut conn, &meta("arxiv:B", 1, "cs.LG", &["shared"]), None).unwrap();
         let untagged = PaperMetadata {
             tags: None,
             ..meta("arxiv:untagged", 1, "cs.LG", &[])
@@ -1032,49 +1003,20 @@ mod tests {
             hits.iter()
                 .map(|p| p.source_id.as_str())
                 .collect::<Vec<_>>(),
-            // published DESC first, then the NULL-published paper last.
-            ["arxiv:new", "arxiv:old", "arxiv:undated"]
+            // published DESC, same-date paper_id DESC, then NULL published last.
+            [
+                "arxiv:new",
+                "arxiv:B",
+                "arxiv:A",
+                "arxiv:old",
+                "arxiv:undated"
+            ]
         );
         // Whole-tag equality only — no substring matching.
         assert!((PapersTagged { label: "share" })
             .rows(&conn)
             .unwrap()
             .is_empty());
-    }
-
-    #[test]
-    fn get_papers_by_tag_tiebreaks_same_date_by_paper_id_desc() {
-        let mut conn = db();
-        // Two papers share the same published date (version 1 -> 2024-01-01) and tag.
-        save_paper_metadata(&mut conn, &meta("arxiv:A", 1, "cs.LG", &["shared"]), None).unwrap();
-        save_paper_metadata(&mut conn, &meta("arxiv:B", 1, "cs.LG", &["shared"]), None).unwrap();
-
-        let hits = (PapersTagged { label: "shared" }).rows(&conn).unwrap();
-        assert_eq!(hits.len(), 2);
-        // Same published date -> deterministic paper_id DESC (B saved after A).
-        assert!(
-            hits[0].paper_id > hits[1].paper_id,
-            "same-date papers ordered by paper_id DESC"
-        );
-    }
-
-    #[test]
-    fn require_trashed_rejects_active_and_missing_papers() {
-        let mut conn = db();
-        let (fk, _v1, _v2) = seed_two_versions(&mut conn);
-        // Active (never-trashed) and unknown papers both 404 out of trash-only ops.
-        assert_eq!(
-            require_trashed(&conn, "arxiv:A").unwrap_err().http_status(),
-            404
-        );
-        assert_eq!(
-            require_trashed(&conn, "arxiv:nope")
-                .unwrap_err()
-                .http_status(),
-            404
-        );
-        delete(&mut conn, &PaperRef::SourceFk(fk)).unwrap();
-        require_trashed(&conn, "arxiv:A").unwrap();
     }
 
     #[test]
@@ -1090,9 +1032,15 @@ mod tests {
         let proj = conn.last_insert_rowid();
         proj_store::add_papers(&conn, proj, &[fk]).unwrap();
 
+        // Active (never-trashed) and unknown papers both 404 out of trash-only ops.
+        for id in ["arxiv:A", "arxiv:nope"] {
+            assert_eq!(require_trashed(&conn, id).unwrap_err().http_status(), 404);
+        }
+
         // Soft-delete resolved via paper_id.
         delete(&mut conn, &PaperRef::Id(v1)).unwrap();
         assert!(store::is_paper_deleted(&conn, "arxiv:A").unwrap());
+        require_trashed(&conn, "arxiv:A").unwrap();
         let deleted = list_deleted(&conn).unwrap();
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].source_id, "arxiv:A");
@@ -1122,43 +1070,16 @@ mod tests {
         }
         .execute(&conn)
         .unwrap();
-        assert!(
-            get(
-                &conn,
-                &PaperRef::Source {
-                    source_id: "arxiv:p".into(),
-                    version: Some(1)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .has_pdf
-        );
+        assert!(at(&conn, "arxiv:p", 1).has_pdf);
 
         set_pdf_path(&conn, "arxiv:p", "/tmp/a.pdf", Some(1)).unwrap();
         mark_pdf_saved(&mut conn, "arxiv:p", "/tmp/b.pdf", 1).unwrap();
-        let got = get(
-            &conn,
-            &PaperRef::Source {
-                source_id: "arxiv:p".into(),
-                version: Some(1),
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let got = at(&conn, "arxiv:p", 1);
         assert_eq!(got.pdf_path.as_deref(), Some("/tmp/b.pdf"));
         assert!(got.has_pdf);
 
         set_full_text(&mut conn, "arxiv:p", 1, "the full tex body").unwrap();
-        let got = get(
-            &conn,
-            &PaperRef::Source {
-                source_id: "arxiv:p".into(),
-                version: Some(1),
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let got = at(&conn, "arxiv:p", 1);
         let stored = store::HasFullText {
             source_id: "arxiv:p",
             version: 1,
@@ -1267,35 +1188,11 @@ mod tests {
     }
 
     #[test]
-    fn backfill_candidates_skip_papers_with_no_tex_source_to_fetch() {
-        // Anything source_fetch_url refuses must stay off the list, or the
-        // UI's progress count never reaches zero.
-        let mut conn = db();
-        let other_provider = PaperMetadata {
-            url: Some("http://arxiv.org/pdf/1234v1".into()),
-            source: Some("openalex".into()),
-            ..meta("openalex:x", 1, "cs.LG", &[])
-        };
-        let abs_url_only = PaperMetadata {
-            url: Some("http://arxiv.org/abs/2345v1".into()),
-            ..meta("arxiv:noPdfLink", 1, "cs.LG", &[])
-        };
-        save_paper_metadata(&mut conn, &other_provider, None).unwrap();
-        save_paper_metadata(&mut conn, &abs_url_only, None).unwrap();
-
-        for sid in ["openalex:x", "arxiv:noPdfLink"] {
-            let key = PaperRef::source(sid.into());
-            let paper = get(&conn, &key).unwrap().unwrap();
-            assert!(source_fetch_url(&paper).is_err());
-        }
-        assert!(full_text_backfill_candidates(&conn).unwrap().is_empty());
-    }
-
-    #[test]
     fn backfill_work_list_agrees_with_source_fetch_url() {
         // The work-list SQL and source_fetch_url must answer "is this arXiv" the
         // same way where the id namespace and PROVIDER disagree, or backfill
-        // queues papers the fetcher then skips.
+        // queues papers the fetcher then skips. Anything source_fetch_url refuses
+        // must stay off the list, or the UI's progress count never reaches zero.
         let mut conn = db();
         let row = |sid: &str, provider: &str, url: &str| PaperMetadata {
             url: Some(url.into()),
@@ -1305,9 +1202,30 @@ mod tests {
         let cases = [
             // arxiv: id, PROVIDER blank as some import paths leave it.
             (row("arxiv:blank", "", "http://arxiv.org/pdf/1v1"), true),
+            (
+                row("arxiv:s1", "arxiv", "http://arxiv.org/pdf/2204.12985v4"),
+                true,
+            ),
             // arxiv: id with no /pdf/ link to derive the tarball URL from.
             (
                 row("arxiv:absonly", "arxiv", "http://arxiv.org/abs/2v1"),
+                false,
+            ),
+            // A stored paper with no URL at all (locally imported PDF).
+            (
+                PaperMetadata {
+                    url: None,
+                    ..row("arxiv:nourl", "arxiv", "")
+                },
+                false,
+            ),
+            // Non-arXiv sources publish no source tarball, even at a /pdf/ URL.
+            (
+                row("openalex:x", "openalex", "http://arxiv.org/pdf/1234v1"),
+                false,
+            ),
+            (
+                row("doi:10.1/y", "crossref", "http://example.com/pdf/y"),
                 false,
             ),
             // Local PDF import: PROVIDER says "pdf", and no arXiv id.
@@ -1329,8 +1247,8 @@ mod tests {
             let key = PaperRef::source(m.source_id.clone());
             let paper = get(&conn, &key).unwrap().unwrap();
             assert_eq!(
-                source_fetch_url(&paper).is_ok(),
-                *fetchable,
+                source_fetch_url(&paper).ok(),
+                m.url.as_deref().filter(|_| *fetchable),
                 "source_fetch_url disagrees on {}",
                 m.source_id
             );
@@ -1343,73 +1261,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn source_fetch_url_takes_arxiv_pdf_links_only() {
-        let mut conn = db();
-        let fetch_url_of = |conn: &Connection, sid: &str| {
-            let p = get(conn, &PaperRef::source(sid.into())).unwrap().unwrap();
-            source_fetch_url(&p).map(str::to_string)
-        };
-
-        let mut ok = meta("arxiv:s1", 1, "cs.LG", &[]);
-        ok.url = Some("http://arxiv.org/pdf/2204.12985v4".into());
-        save_paper_metadata(&mut conn, &ok, None).unwrap();
-        assert_eq!(
-            fetch_url_of(&conn, "arxiv:s1").unwrap(),
-            "http://arxiv.org/pdf/2204.12985v4"
-        );
-
-        // An /abs/ link has no `/pdf/` segment to rewrite into `/src/`.
-        let mut abs_only = meta("arxiv:s2", 1, "cs.LG", &[]);
-        abs_only.url = Some("http://arxiv.org/abs/2204.12985v4".into());
-        save_paper_metadata(&mut conn, &abs_only, None).unwrap();
-        assert!(fetch_url_of(&conn, "arxiv:s2").is_err());
-
-        // A stored paper with no URL at all (locally imported PDF).
-        let mut no_url = meta("arxiv:s3", 1, "cs.LG", &[]);
-        no_url.url = None;
-        save_paper_metadata(&mut conn, &no_url, None).unwrap();
-        assert!(fetch_url_of(&conn, "arxiv:s3").is_err());
-
-        // Non-arXiv sources publish no source tarball, even at a /pdf/ URL.
-        let mut crossref = meta("doi:10.1/y", 1, "cs.LG", &[]);
-        crossref.source = Some("crossref".into());
-        crossref.url = Some("http://example.com/pdf/y".into());
-        save_paper_metadata(&mut conn, &crossref, None).unwrap();
-        assert!(fetch_url_of(&conn, "doi:10.1/y").is_err());
+    /// A note on `source_id` with `body`, updated at `at` (now when absent).
+    fn note_on(conn: &Connection, source_id: &str, body: &str, at: Option<&str>) {
+        conn.execute(
+            "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE, UPDATED_AT) \
+             SELECT SOURCE_FK, 'n', ?2, COALESCE(?3, datetime('now')) \
+             FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
+            rusqlite::params![source_id, body, at],
+        )
+        .unwrap();
     }
 
+    // A note-only hit that FTS tokenization misses (substring) must still come
+    // back; a broken FTS index must fail the search rather than hide it.
     #[test]
-    fn root_and_id_helpers() {
-        let mut conn = db();
-        save_paper_metadata(&mut conn, &meta("arxiv:v", 1, "cs.LG", &[]), None).unwrap();
-        let fk = ensure_paper_root(&mut conn, "arxiv:v").unwrap();
-        assert_eq!(
-            RootByFk { source_fk: fk }
-                .scalar::<String>(&conn)
-                .unwrap()
-                .as_deref(),
-            Some("arxiv:v")
-        );
-        assert!(RootByFk { source_fk: 9_999 }
-            .scalar::<String>(&conn)
-            .unwrap()
-            .is_none());
-    }
-
-    // A note-only hit that FTS tokenization misses (substring) must still come back.
-    #[test]
-    fn search_merges_note_substring_hits() {
+    fn search_merges_note_hits_but_fails_on_a_broken_index() {
         let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:N", 1, "cs.LG", &[]), None).unwrap();
         ensure_paper_root(&mut conn, "arxiv:N").unwrap();
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
-             SELECT SOURCE_FK, 'n', 'on zephyranthes morphology' \
-             FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
-            ["arxiv:N"],
-        )
-        .unwrap();
+        note_on(&conn, "arxiv:N", "on zephyranthes morphology", None);
 
         // notes_fts tokenizes to whole words, so a substring only the LIKE scan
         // can reach.
@@ -1419,6 +1289,10 @@ mod tests {
         let hits = search(&conn, "orpholog").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "arxiv:N");
+
+        // Silently returning the LIKE hits would make a broken search look smaller.
+        conn.execute_batch("DROP TABLE papers_fts;").unwrap();
+        assert!(search(&conn, "zephyranthes").is_err());
     }
 
     // Note-only extras trail in note-recency order (MAX(UPDATED_AT) DESC): B is
@@ -1430,17 +1304,11 @@ mod tests {
             save_paper_metadata(&mut conn, &meta(sid, 1, "cs.LG", &[]), None).unwrap();
             ensure_paper_root(&mut conn, sid).unwrap();
         }
-        for (sid, updated_at) in [
+        for (sid, at) in [
             ("arxiv:noteA", "2024-01-01 00:00:00"),
             ("arxiv:noteB", "2024-06-01 00:00:00"),
         ] {
-            conn.execute(
-                "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE, UPDATED_AT) \
-                 SELECT SOURCE_FK, 'n', 'on zephyranthes morphology', ?2 \
-                 FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
-                rusqlite::params![sid, updated_at],
-            )
-            .unwrap();
+            note_on(&conn, sid, "on zephyranthes morphology", Some(at));
         }
 
         let hits = search(&conn, "orpholog").unwrap();
@@ -1462,13 +1330,12 @@ mod tests {
 
         save_paper_metadata(&mut conn, &meta("arxiv:ntB", 1, "cs.LG", &[]), None).unwrap();
         ensure_paper_root(&mut conn, "arxiv:ntB").unwrap();
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
-             SELECT SOURCE_FK, 'n', 'compare with megazephyranthes cultivars' \
-             FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
-            ["arxiv:ntB"],
-        )
-        .unwrap();
+        note_on(
+            &conn,
+            "arxiv:ntB",
+            "compare with megazephyranthes cultivars",
+            None,
+        );
 
         // "megazephyranthes" is one FTS token, so only the LIKE scan reaches B.
         let fts = crate::test_support::search_full_text(&conn, "zephyranthes", 10).unwrap();
@@ -1484,25 +1351,6 @@ mod tests {
         );
     }
 
-    // A broken FTS index must fail the search even when the note LIKE scan
-    // could still return hits: silently returning those would make a broken
-    // search look like a smaller successful one.
-    #[test]
-    fn search_propagates_a_broken_fts_index() {
-        let mut conn = db();
-        save_paper_metadata(&mut conn, &meta("arxiv:N", 1, "cs.LG", &[]), None).unwrap();
-        ensure_paper_root(&mut conn, "arxiv:N").unwrap();
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
-             SELECT SOURCE_FK, 'n', 'on zephyranthes morphology' \
-             FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
-            ["arxiv:N"],
-        )
-        .unwrap();
-        conn.execute_batch("DROP TABLE papers_fts;").unwrap();
-        assert!(search(&conn, "zephyranthes").is_err());
-    }
-
     // Repair input rules live behind the service seam, not in one caller.
     #[test]
     fn repair_paper_validates_and_normalizes() {
@@ -1510,39 +1358,35 @@ mod tests {
         save_paper_metadata(&mut conn, &meta("arxiv:R", 1, "cs.LG", &[]), None).unwrap();
         let fk = ensure_paper_root(&mut conn, "arxiv:R").unwrap();
 
-        let blank = PaperMetadata {
-            title: "   ".into(),
-            ..meta("arxiv:R", 1, "cs.LG", &[])
+        // The repair body with one field overridden.
+        let case = |set: fn(&mut PaperMetadata)| {
+            let mut m = meta("arxiv:R", 1, "cs.LG", &[]);
+            set(&mut m);
+            m
         };
+        let blank = case(|m| m.title = "   ".into());
         assert!(matches!(
             repair_paper(&mut conn, fk, &blank),
             Err(CoreError::Validation(_))
         ));
 
-        let no_authors = PaperMetadata {
-            authors: vec!["".into(), "  ".into()],
-            ..meta("arxiv:R", 1, "cs.LG", &[])
-        };
+        let no_authors = case(|m| m.authors = vec!["".into(), "  ".into()]);
         assert!(matches!(
             repair_paper(&mut conn, fk, &no_authors),
             Err(CoreError::Validation(_))
         ));
 
-        let empty_doi = PaperMetadata {
-            doi: Some(String::new()),
-            ..meta("arxiv:R", 1, "cs.LG", &[])
-        };
+        let empty_doi = case(|m| m.doi = Some(String::new()));
         assert!(matches!(
             repair_paper(&mut conn, fk, &empty_doi),
             Err(CoreError::Validation(_))
         ));
 
-        let dupes = PaperMetadata {
-            title: "  Fixed  ".into(),
-            authors: vec!["Ada".into(), " Ada ".into(), "".into(), "Bo".into()],
-            tags: Some(vec!["nlp".into(), " nlp ".into(), "  ".into()]),
-            ..meta("arxiv:R", 1, "cs.LG", &[])
-        };
+        let dupes = case(|m| {
+            m.title = "  Fixed  ".into();
+            m.authors = vec!["Ada".into(), " Ada ".into(), "".into(), "Bo".into()];
+            m.tags = Some(vec!["nlp".into(), " nlp ".into(), "  ".into()]);
+        });
         repair_paper(&mut conn, fk, &dupes).unwrap();
         let got = get(&conn, &PaperRef::SourceFk(fk)).unwrap().unwrap();
         assert_eq!(got.title, "Fixed");
@@ -1569,10 +1413,7 @@ mod tests {
 
         // Blank-only tags collapse to None — every front door hands raw
         // tags to repair and relies on this.
-        let blank_tags = PaperMetadata {
-            tags: Some(vec!["  ".into()]),
-            ..meta("arxiv:R", 1, "cs.LG", &[])
-        };
+        let blank_tags = case(|m| m.tags = Some(vec!["  ".into()]));
         repair_paper(&mut conn, fk, &blank_tags).unwrap();
         let got = get(&conn, &PaperRef::SourceFk(fk)).unwrap().unwrap();
         assert!(got.tags.is_empty());

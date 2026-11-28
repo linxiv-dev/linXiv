@@ -48,14 +48,12 @@ fn canonical_id(id: &str) -> Result<String> {
         Some((head, version)) if digits(version) => head,
         _ => &doi,
     };
-    match bare.split_once('/') {
-        Some((r, suffix)) if REGISTRANTS.contains(&r) && suffix.split('.').all(digits) => {
-            Ok(bare.to_string())
-        }
-        _ => Err(CoreError::Validation(format!(
-            "Invalid bioRxiv or medRxiv DOI: '{id}'"
-        ))),
-    }
+    let valid = bare
+        .split_once('/')
+        .is_some_and(|(r, suffix)| REGISTRANTS.contains(&r) && suffix.split('.').all(digits));
+    valid
+        .then(|| bare.to_string())
+        .ok_or_else(|| CoreError::Validation(format!("Invalid bioRxiv or medRxiv DOI: '{id}'")))
 }
 
 async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
@@ -120,8 +118,7 @@ impl Preprints {
         let first = self.collection.each().min_by_key(|p| p.number())?;
         let latest = self.collection.each().max_by_key(|p| p.number())?;
         let number = latest.number();
-        let authors = text(&latest.authors).split(';').map(str::trim);
-        let authors = authors.filter(|a| !a.is_empty()).map(given_first);
+        let authors = crate::models::parts(text(&latest.authors), ';').map(given_first);
         Some(PaperMetadata {
             version: number,
             updated: latest.date(),

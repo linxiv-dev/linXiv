@@ -13,32 +13,25 @@ fn is_word(b: u8) -> bool {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn extract_doi(text: &str) -> Option<String> {
-    let b = text.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    while i + 3 <= n {
-        if b[i] == b'1' && b[i + 1] == b'0' && b[i + 2] == b'.' {
-            let boundary = i == 0 || !is_word(b[i - 1]); // \b
-            if boundary {
-                let ds = i + 3;
-                let mut j = ds;
-                while j < n && b[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j - ds >= 4 && j < n && b[j] == b'/' {
-                    let mut k = j + 1;
-                    while k < n && !b[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if k > j + 1 {
-                        let raw = &text[i..k];
-                        let cleaned = raw.trim_end_matches(['.', ',', ')']);
-                        return Some(cleaned.to_string());
-                    }
-                }
-            }
+    for (i, _) in text.match_indices("10.") {
+        if i > 0 && is_word(text.as_bytes()[i - 1]) {
+            continue; // \b
         }
-        i += 1;
+        let rest = &text[i + 3..];
+        let registrant = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if registrant < 4 {
+            continue;
+        }
+        let Some(tail) = rest[registrant..].strip_prefix('/') else {
+            continue;
+        };
+        let len = tail
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(tail.len());
+        if len > 0 {
+            let raw = &text[i..i + 3 + registrant + 1 + len];
+            return Some(raw.trim_end_matches(['.', ',', ')']).to_string());
+        }
     }
     None
 }
@@ -68,55 +61,31 @@ pub(crate) fn looks_junk_author(author: &str) -> bool {
 
 /// `\b[A-Z][a-z]+,\s*\d` — a surname-then-affiliation-superscript line.
 fn is_author_line(s: &str) -> bool {
-    let b = s.as_bytes();
-    let n = b.len();
-    for i in 0..n {
-        if !b[i].is_ascii_uppercase() || (i > 0 && is_word(b[i - 1])) {
-            continue;
+    s.char_indices().any(|(i, w)| {
+        w.is_ascii_uppercase() && (i == 0 || !is_word(s.as_bytes()[i - 1])) && {
+            let tail = &s[i + 1..];
+            let lower = tail.bytes().take_while(u8::is_ascii_lowercase).count();
+            lower > 0
+                && tail[lower..].strip_prefix(',').is_some_and(|d| {
+                    d.trim_start_matches([' ', '\t'])
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                })
         }
-        let mut j = i + 1;
-        while j < n && b[j].is_ascii_lowercase() {
-            j += 1;
-        }
-        if j == i + 1 || j >= n || b[j] != b',' {
-            continue; // need [a-z]+ then ','
-        }
-        let mut k = j + 1;
-        while k < n && (b[k] == b' ' || b[k] == b'\t') {
-            k += 1; // \s*
-        }
-        if k < n && b[k].is_ascii_digit() {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 pub(crate) fn extract_title_from_text(text: &str) -> Option<String> {
-    let mut lines: Vec<&str> = Vec::new();
-    for raw in text.lines() {
-        let s = raw.trim();
-        if s.is_empty() {
-            if !lines.is_empty() {
-                break; // blank line after content — title block ended
-            }
-            continue; // leading blank
-        }
-        if is_author_line(s) {
-            break;
-        }
-        lines.push(s);
-        if lines.len() == 3 {
-            break;
-        }
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        let joined = lines.join(" ");
-        let capped: String = joined.chars().take(300).collect();
-        Some(capped)
-    }
+    // Up to three non-blank lines from the first block, unless an author line starts it.
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .skip_while(|s| s.is_empty())
+        .take_while(|s| !s.is_empty() && !is_author_line(s))
+        .take(3)
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" ").chars().take(300).collect())
 }
 
 // ---------------------------------------------------------------------------

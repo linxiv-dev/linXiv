@@ -205,9 +205,9 @@ pub fn apply_content(
     let mut linked = Vec::new();
     // Two bulk queries up front instead of two per paper. Nothing in the loop
     // trashes papers, and each save inserts into `known`, so dupes stay current.
-    let papers = sp.papers.iter().take(MAX_SHARED_ITEMS);
+    let papers = &sp.papers[..sp.papers.len().min(MAX_SHARED_ITEMS)];
     let source_ids: Vec<String> = papers
-        .clone()
+        .iter()
         .filter(|p| sound_id(&p.source_id))
         .map(|p| p.source_id.clone())
         .collect();

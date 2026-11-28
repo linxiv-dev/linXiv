@@ -65,8 +65,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::storage::db::open_in_memory;
-    use crate::storage::init_db;
+    use crate::test_support::db;
     use rusqlite::Connection;
 
     fn seed(conn: &Connection) -> (i64, i64) {
@@ -87,8 +86,7 @@ mod tests {
 
     #[test]
     fn create_get_patch_delete_roundtrip() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         let (src, proj) = seed(&conn);
 
         let id = create_annotation(&conn, src, Some(proj), "first", "u1").unwrap();
@@ -115,8 +113,7 @@ mod tests {
 
     #[test]
     fn scopes_by_project_and_lists() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         let (src, proj) = seed(&conn);
 
         // library (no project) + project-scoped, same paper.
@@ -139,24 +136,18 @@ mod tests {
         assert_eq!(pa[0].source_fk, 1);
         assert_eq!(pa[0].comment, "proj");
         assert_eq!(pa[1].source_fk, 2);
-    }
 
-    #[test]
-    fn cascades_on_paper_root_delete() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (src, _) = seed(&conn);
-        create_annotation(&conn, src, None, "c", "u5").unwrap();
-        // Deleting the paper root cascades its annotations (FK ON DELETE CASCADE).
+        // Deleting a paper root cascades its annotations (FK ON DELETE CASCADE).
         conn.execute("DELETE FROM PAPER_ROOTS WHERE SOURCE_FK = ?1", [src])
             .unwrap();
-        assert!(list_all_annotations(&conn).unwrap().is_empty());
+        let left = list_all_annotations(&conn).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].comment, "other");
     }
 
     #[test]
     fn uuid_roundtrip_and_duplicate_check() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         let (src, proj) = seed(&conn);
 
         // A supplied uuid round-trips.

@@ -219,32 +219,13 @@ mod tests {
         assert!(paper_ref(&conn, "arxiv:A", Some(9)).is_err());
         assert!(paper_ref(&conn, "arxiv:B", None).is_err(), "trashed");
 
-        let refs: Vec<String> = vec![
-            PaperRef {
-                source_fk: a,
-                version: 2,
-            }
-            .to_string(),
-            PaperRef {
-                source_fk: a,
-                version: 1,
-            }
-            .to_string(),
-            PaperRef {
-                source_fk: a,
-                version: 9,
-            }
-            .to_string(),
-            PaperRef {
-                source_fk: a + b + 100,
-                version: 1,
-            }
-            .to_string(),
-            PaperRef {
-                source_fk: b,
-                version: 1,
-            }
-            .to_string(),
+        let r = |source_fk, version| PaperRef { source_fk, version }.to_string();
+        let refs = vec![
+            r(a, 2),
+            r(a, 1),
+            r(a, 9),
+            r(a + b + 100, 1),
+            r(b, 1),
             "nonsense".into(),
         ];
         let out = resolve_refs(&conn, &refs).unwrap();

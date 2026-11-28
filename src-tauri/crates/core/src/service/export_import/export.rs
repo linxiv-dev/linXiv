@@ -7,8 +7,8 @@ use chrono::Utc;
 use rusqlite::Connection;
 
 use super::dto::{
-    AnnotationEntries, ArchivePdfName, Manifest, NoteEntries, PaperEntries, PaperEntry,
-    ProjectEntry, Summary, FORMAT_VERSION,
+    AnnotationEntries, ArchivePdfName, Manifest, NoteEntries, PaperEntries, ProjectEntry, Summary,
+    FORMAT_VERSION,
 };
 use crate::error::Result;
 use crate::models::color_to_hex;
@@ -39,8 +39,20 @@ pub fn build_manifest(
     let project_fk = Some(project_fk);
     let note_entries = NoteEntries { project_fk }.rows(conn)?;
     let annotation_entries = AnnotationEntries { project_fk }.rows(conn)?;
-    let pdf_files = if include_pdfs {
-        collect_pdf_files(&papers, pdf_dir)
+    let pdf_files: Vec<(String, PathBuf)> = if include_pdfs {
+        papers
+            .iter()
+            .filter_map(|p| {
+                let local = pdf_dir.join(p.pdf_path.as_ref()?);
+                local.is_file().then(|| {
+                    let name = ArchivePdfName {
+                        source_id: p.source_id.clone(),
+                        version: p.version,
+                    };
+                    (name.to_string(), local)
+                })
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -68,23 +80,6 @@ pub fn build_manifest(
         annotations: annotation_entries,
     };
     Ok((manifest, pdf_files))
-}
-
-/// archive_name -> local path; only files that actually exist on disk.
-fn collect_pdf_files(papers: &[PaperEntry], pdf_dir: &Path) -> Vec<(String, PathBuf)> {
-    let mut pdf_files: Vec<(String, PathBuf)> = Vec::new();
-    for p in papers {
-        let Some(stored) = &p.pdf_path else { continue };
-        let local = pdf_dir.join(stored);
-        if local.is_file() {
-            let name = ArchivePdfName {
-                source_id: p.source_id.clone(),
-                version: p.version,
-            };
-            pdf_files.push((name.to_string(), local));
-        }
-    }
-    pdf_files
 }
 
 /// Write a project to a deflated `.lxproj` archive at `dest_path` (`.lxproj`

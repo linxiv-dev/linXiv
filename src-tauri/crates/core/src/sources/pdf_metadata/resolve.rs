@@ -35,16 +35,13 @@ fn split_authors(raw: &str) -> Vec<String> {
     if raw.contains(';') {
         return crate::models::parts(raw, ';').map(String::from).collect();
     }
-    let parts: Vec<&str> = crate::models::parts(raw, ',').collect();
-    let mut authors = Vec::with_capacity(parts.len());
-    let mut i = 0;
-    while i < parts.len() {
-        if !parts[i].contains(char::is_whitespace) && i + 1 < parts.len() {
-            authors.push(format!("{}, {}", parts[i], parts[i + 1]));
-            i += 2;
+    let mut parts = crate::models::parts(raw, ',').peekable();
+    let mut authors = Vec::new();
+    while let Some(part) = parts.next() {
+        if !part.contains(char::is_whitespace) && parts.peek().is_some() {
+            authors.push(format!("{}, {}", part, parts.next().unwrap()));
         } else {
-            authors.push(parts[i].to_string());
-            i += 1;
+            authors.push(part.to_string());
         }
     }
     authors
@@ -129,19 +126,17 @@ async fn resolve_from_extracted(
             enriched.title
         };
         // The other record's identity, version and extras are reset here.
-        let meta = PaperMetadata {
-            source_id: local_id,
-            version: 1,
+        let mut meta = PaperMetadata::new(
+            local_id,
             title,
-            updated: None,
-            categories: None,
-            journal_ref: None,
-            comment: None,
-            tags: None,
-            source: Some("pdf".into()),
-            author_orcids: None,
-            ..enriched
-        };
+            enriched.authors,
+            enriched.published,
+            enriched.summary,
+        );
+        meta.doi = enriched.doi;
+        meta.url = enriched.url;
+        meta.category = enriched.category;
+        meta.source = Some("pdf".into());
         return Ok((meta, external));
     }
 

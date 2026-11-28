@@ -207,17 +207,12 @@ impl Author {
 impl Publication {
     /// `J.Test 7 (2013) 12`, as far as it is known.
     fn journal_ref(&self) -> Option<String> {
-        let mut out = self.journal_title.clone()?;
-        if let Some(volume) = &*self.journal_volume {
-            out += &format!(" {volume}");
-        }
-        if let Some(year) = &*self.year {
-            out += &format!(" ({year})");
-        }
-        if let Some(page) = self.page_start.as_ref().or(self.artid.as_ref()) {
-            out += &format!(" {page}");
-        }
-        Some(out)
+        let mut parts = vec![self.journal_title.clone()?];
+        parts.extend(self.journal_volume.as_deref().map(|v| format!(" {v}")));
+        parts.extend(self.year.as_ref().map(|y| format!(" ({y})")));
+        let page = self.page_start.as_ref().or(self.artid.as_ref());
+        parts.extend(page.map(|p| format!(" {p}")));
+        Some(parts.concat())
     }
 }
 

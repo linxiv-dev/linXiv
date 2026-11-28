@@ -127,8 +127,6 @@ pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillRespo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::CoreError;
-    use crate::op::single_flight;
     use crate::storage::queries::author::AuthorById;
     use crate::storage::query::DbStatement;
     use chrono::NaiveDate;
@@ -148,26 +146,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validate_limit_accepts_only_1_to_100() {
-        assert!(up_to(100, "", 1).is_ok() && up_to(100, "", 100).is_ok());
-        for bad in [0, 101, -3] {
-            let checked = up_to(100, "", bad);
-            assert!(matches!(checked, Err(CoreError::Validation(_))));
-        }
-    }
-
-    #[test]
-    fn guard_is_single_flight_and_releases_on_drop() {
-        let first = single_flight(&BACKFILL, "busy").expect("slot free");
-        assert!(matches!(
-            single_flight(&BACKFILL, "busy"),
-            Err(CoreError::Conflict(_))
-        ));
-        drop(first);
-        assert!(single_flight(&BACKFILL, "busy").is_ok());
-    }
-
     #[tokio::test]
     async fn fetch_with_no_candidates_is_empty_and_touches_no_network() {
         let (fetched, errored) = fetch_orcid_records(&[]).await;
@@ -184,41 +162,34 @@ mod tests {
         assert_eq!(match_orcid(&m, "alice cole"), Some("0000-1"));
         assert_eq!(match_orcid(&m, "Bob Stone"), None);
         assert_eq!(match_orcid(&m, "Nobody"), None);
+        // A record with no ORCIDs matches nothing.
+        assert_eq!(
+            match_orcid(&meta(&["Alice Cole"], None), "Alice Cole"),
+            None
+        );
     }
 
-    #[test]
-    fn match_orcid_none_when_record_carries_no_orcids() {
-        let m = meta(&["Alice Cole"], None);
-        assert_eq!(match_orcid(&m, "Alice Cole"), None);
+    fn candidate(author_id: i64, full_name: &str, doi: &str) -> OrcidCandidate {
+        OrcidCandidate {
+            author_id,
+            full_name: full_name.into(),
+            doi: doi.into(),
+        }
     }
 
     #[test]
     fn apply_results_fills_matched_skips_unmatched_and_missing_doi() {
-        use crate::storage::{db::open_in_memory, init_db};
         use crate::test_support::create_author;
 
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = crate::test_support::db();
         let alice = create_author(&conn, "Alice Cole", None, None, None).unwrap();
         let bob = create_author(&conn, "Bob Stone", None, None, None).unwrap();
         let ghost = create_author(&conn, "No Doi", None, None, None).unwrap();
 
         let candidates = vec![
-            OrcidCandidate {
-                author_id: alice,
-                full_name: "Alice Cole".into(),
-                doi: "10.1/x".into(),
-            },
-            OrcidCandidate {
-                author_id: bob,
-                full_name: "Bob Stone".into(),
-                doi: "10.1/x".into(),
-            },
-            OrcidCandidate {
-                author_id: ghost,
-                full_name: "No Doi".into(),
-                doi: "10.1/unfetched".into(),
-            },
+            candidate(alice, "Alice Cole", "10.1/x"),
+            candidate(bob, "Bob Stone", "10.1/x"),
+            candidate(ghost, "No Doi", "10.1/unfetched"),
         ];
         let mut fetched = HashMap::new();
         fetched.insert(

@@ -445,15 +445,13 @@ pub fn merge_paper_roots(
                     store_path(*version, false)?;
                     stats.versions_transplanted += 1;
                 }
-                VersionAction::AdoptPdf { version, .. } => store_path(*version, true)?,
-                VersionAction::Collapse { .. } => {}
+                VersionAction::AdoptPdf { version, .. } => {
+                    store_path(*version, true)?;
+                    stats.versions_collapsed += 1;
+                }
+                VersionAction::Collapse { .. } => stats.versions_collapsed += 1,
             }
         }
-        stats.versions_collapsed = plan
-            .actions
-            .iter()
-            .filter(|a| !matches!(a, VersionAction::Transplant { .. }))
-            .count();
 
         // 7. Tag union across every surviving version (both halves of dual
         // tag storage; transplanted rows get the winner SOURCE_ID re-synced).
@@ -496,15 +494,8 @@ pub fn merge_paper_roots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{db::open_in_memory, init_db};
-    use crate::test_support::{rows, value};
+    use crate::test_support::{db, rows, value};
     use rusqlite::params;
-
-    fn db() -> Connection {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        conn
-    }
 
     fn root(conn: &Connection, sid: &str) -> i64 {
         conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)", [sid])
@@ -568,82 +559,99 @@ mod tests {
         conn.query_row(sql, p, |r| r.get(0)).unwrap()
     }
 
+    /// A root's PAPER_ID at `version`.
+    fn version_id(conn: &Connection, source_fk: i64, version: i64) -> i64 {
+        count(
+            conn,
+            "SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ? AND VERSION = ?",
+            params![source_fk, version],
+        )
+    }
+
+    fn root_exists(conn: &Connection, source_fk: i64) -> i64 {
+        count(
+            conn,
+            "SELECT COUNT(*) FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
+            [source_fk],
+        )
+    }
+
     // ── plan classification ─────────────────────────────────────────────────
 
+    /// Each loser version classified against the winner's: transplant, adopt or
+    /// collapse. `''` counts as no PDF, and a ghost winner pointer (stored path,
+    /// file gone) must adopt the loser's real file instead of deleting it.
     #[test]
-    fn plan_classifies_transplant_adopt_and_collapse() {
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
-        version(&conn, w, "arxiv:W", 1, Some("/p/wv1.pdf"));
-        version(&conn, w, "arxiv:W", 2, None);
-        version(&conn, l, "local:L", 1, Some("/p/lv1.pdf")); // collides, W has PDF → dup
-        version(&conn, l, "local:L", 2, Some("/p/lv2.pdf")); // collides, W lacks PDF → adopt
-        version(&conn, l, "local:L", 3, Some("/p/lv3.pdf")); // W lacks v3 → transplant
-        version(&conn, l, "local:L", 4, None); // transplant, no file
-
-        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
-        assert_eq!(plan.winner_id, "arxiv:W");
-        assert_eq!(plan.loser_id, "local:L");
-        assert_eq!(
-            plan.actions,
-            vec![
-                VersionAction::Collapse {
+    fn plan_classifies_each_version_against_the_winner() {
+        // (winner PDF paths, loser PDF paths, winner file exists, expected actions)
+        let cases: [(
+            &[Option<&str>],
+            &[Option<&str>],
+            fn(&str) -> bool,
+            Vec<VersionAction>,
+        ); 3] = [
+            (
+                &[Some("/p/wv1.pdf"), None],
+                &[
+                    Some("/p/lv1.pdf"),
+                    Some("/p/lv2.pdf"),
+                    Some("/p/lv3.pdf"),
+                    None,
+                ],
+                |_| true,
+                vec![
+                    VersionAction::Collapse {
+                        version: 1,
+                        duplicate_pdf_path: Some("/p/lv1.pdf".into()),
+                    },
+                    VersionAction::AdoptPdf {
+                        version: 2,
+                        loser_pdf_path: "/p/lv2.pdf".into(),
+                    },
+                    VersionAction::Transplant {
+                        version: 3,
+                        loser_pdf_path: Some("/p/lv3.pdf".into()),
+                    },
+                    VersionAction::Transplant {
+                        version: 4,
+                        loser_pdf_path: None,
+                    },
+                ],
+            ),
+            (
+                &[Some("")],
+                &[Some("/p/l.pdf")],
+                |_| true,
+                vec![VersionAction::AdoptPdf {
                     version: 1,
-                    duplicate_pdf_path: Some("/p/lv1.pdf".into())
-                },
-                VersionAction::AdoptPdf {
-                    version: 2,
-                    loser_pdf_path: "/p/lv2.pdf".into()
-                },
-                VersionAction::Transplant {
-                    version: 3,
-                    loser_pdf_path: Some("/p/lv3.pdf".into())
-                },
-                VersionAction::Transplant {
-                    version: 4,
-                    loser_pdf_path: None
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn plan_treats_empty_pdf_path_as_no_pdf() {
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
-        version(&conn, w, "arxiv:W", 1, Some("")); // '' == no PDF
-        version(&conn, l, "local:L", 1, Some("/p/l.pdf"));
-        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
-        assert_eq!(
-            plan.actions,
-            vec![VersionAction::AdoptPdf {
-                version: 1,
-                loser_pdf_path: "/p/l.pdf".into()
-            }]
-        );
-    }
-
-    /// A ghost winner pointer (stored path, file gone) must classify as
-    /// AdoptPdf, not mark the loser's real file a deletable duplicate.
-    #[test]
-    fn plan_ghost_winner_pdf_loses_to_a_real_loser_file() {
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
-        version(&conn, w, "arxiv:W", 1, Some("/p/ghost.pdf"));
-        version(&conn, l, "local:L", 1, Some("/p/real.pdf"));
-
-        // The injected check says the winner's file is gone, the loser's real.
-        let plan = merge_plan(&conn, w, l, |p| p == "/p/real.pdf").unwrap();
-        assert_eq!(
-            plan.actions,
-            vec![VersionAction::AdoptPdf {
-                version: 1,
-                loser_pdf_path: "/p/real.pdf".into()
-            }]
-        );
+                    loser_pdf_path: "/p/l.pdf".into(),
+                }],
+            ),
+            (
+                &[Some("/p/ghost.pdf")],
+                &[Some("/p/real.pdf")],
+                |p| p == "/p/real.pdf",
+                vec![VersionAction::AdoptPdf {
+                    version: 1,
+                    loser_pdf_path: "/p/real.pdf".into(),
+                }],
+            ),
+        ];
+        for (winner_pdfs, loser_pdfs, exists, want) in cases {
+            let conn = db();
+            let w = root(&conn, "arxiv:W");
+            let l = root(&conn, "local:L");
+            for (i, pdf) in winner_pdfs.iter().enumerate() {
+                version(&conn, w, "arxiv:W", i as i64 + 1, *pdf);
+            }
+            for (i, pdf) in loser_pdfs.iter().enumerate() {
+                version(&conn, l, "local:L", i as i64 + 1, *pdf);
+            }
+            let plan = merge_plan(&conn, w, l, exists).unwrap();
+            assert_eq!(plan.winner_id, "arxiv:W");
+            assert_eq!(plan.loser_id, "local:L");
+            assert_eq!(plan.actions, want);
+        }
     }
 
     // ── plan guards ─────────────────────────────────────────────────────────
@@ -751,33 +759,35 @@ mod tests {
     }
 
     #[test]
-    fn merge_moves_notes_and_repins_version_pinned_notes() {
+    fn merge_moves_root_children_and_repins_version_pinned_notes() {
         let conn = db();
         let (w, l) = loaded_fixture(&conn);
-        let w_v1: i64 = count(
-            &conn,
-            "SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ? AND VERSION = 1",
-            [w],
-        );
-        let l_v1: i64 = count(
-            &conn,
-            "SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ? AND VERSION = 1",
-            [l],
-        );
-        let l_v2: i64 = count(
-            &conn,
-            "SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ? AND VERSION = 2",
-            [l],
-        );
+        let w_v1 = version_id(&conn, w, 1);
+        let l_v1 = version_id(&conn, l, 1);
+        let l_v2 = version_id(&conn, l, 2);
         let unpinned = note(&conn, l, None);
         let pinned_colliding = note(&conn, l, Some(l_v1));
         let pinned_transplanted = note(&conn, l, Some(l_v2));
         let winner_note = note(&conn, w, Some(w_v1));
+        conn.execute(
+            "INSERT INTO ANNOTATION (SOURCE_FK, ANCHOR) VALUES (?, '{}')",
+            [l],
+        )
+        .unwrap();
 
         let mut conn = conn;
         let plan = merge_plan(&conn, w, l, |_| true).unwrap();
         let stats = merge_paper_roots(&mut conn, &plan, &[]).unwrap();
         assert_eq!(stats.notes_moved, 3);
+        assert_eq!(stats.annotations_moved, 1);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM ANNOTATION WHERE SOURCE_FK = ?",
+                [w]
+            ),
+            1
+        );
 
         let pin = |id: i64| -> (i64, Option<i64>) {
             conn.query_row(
@@ -793,28 +803,6 @@ mod tests {
         // Pinned to the transplanted v2 → the row survived, pin unchanged.
         assert_eq!(pin(pinned_transplanted), (w, Some(l_v2)));
         assert_eq!(pin(winner_note), (w, Some(w_v1)));
-    }
-
-    #[test]
-    fn merge_moves_annotations() {
-        let mut conn = db();
-        let (w, l) = loaded_fixture(&conn);
-        conn.execute(
-            "INSERT INTO ANNOTATION (SOURCE_FK, ANCHOR) VALUES (?, '{}')",
-            [l],
-        )
-        .unwrap();
-        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
-        let stats = merge_paper_roots(&mut conn, &plan, &[]).unwrap();
-        assert_eq!(stats.annotations_moved, 1);
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM ANNOTATION WHERE SOURCE_FK = ?",
-                [w]
-            ),
-            1
-        );
     }
 
     #[test]
@@ -901,14 +889,7 @@ mod tests {
             ]
         );
         // The loser root and its collapsed v1's meta are gone.
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
-                [l]
-            ),
-            0
-        );
+        assert_eq!(root_exists(&conn, l), 0);
         assert_eq!(
             count(
                 &conn,
@@ -1085,53 +1066,75 @@ mod tests {
         assert_eq!(row(2), (None, false), "missing file must clear the pointer");
     }
 
+    /// Any drift between plan and commit refuses, leaving the loser and its
+    /// children untouched: a trashed root, a new loser version, a new winner
+    /// version.
     #[test]
     fn merge_is_atomic_when_the_plan_went_stale() {
-        let mut conn = db();
-        let (w, l) = loaded_fixture(&conn);
-        let proj = project(&conn, "p", None);
-        member(&conn, proj, l);
-        note(&conn, l, None);
-        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
+        // (mutation after the plan, refusal needle, loser PAPER rows left)
+        let cases: [(fn(&Connection, i64, i64), &str, i64); 3] = [
+            (
+                |conn, _, l| {
+                    conn.execute(
+                        "UPDATE PAPER_ROOTS SET STATUS = 'deleted' WHERE SOURCE_FK = ?",
+                        [l],
+                    )
+                    .unwrap();
+                },
+                "changed while the merge was being prepared",
+                2,
+            ),
+            (
+                |conn, _, l| {
+                    version(conn, l, "local:L", 9, None);
+                },
+                "gained or lost versions",
+                3,
+            ),
+            (
+                |conn, w, _| {
+                    version(conn, w, "arxiv:W", 2, None);
+                },
+                "gained or lost versions",
+                2,
+            ),
+        ];
+        for (mutate, needle, papers) in cases {
+            let mut conn = db();
+            let (w, l) = loaded_fixture(&conn);
+            let proj = project(&conn, "p", None);
+            member(&conn, proj, l);
+            note(&conn, l, None);
+            let plan = merge_plan(&conn, w, l, |_| true).unwrap();
+            mutate(&conn, w, l);
 
-        // The loser gets trashed between plan and commit.
-        conn.execute(
-            "UPDATE PAPER_ROOTS SET STATUS = 'deleted' WHERE SOURCE_FK = ?",
-            [l],
-        )
-        .unwrap();
-        let err = merge_paper_roots(&mut conn, &plan, &[]).unwrap_err();
-        assert!(matches!(err, CoreError::Conflict(_)), "{err}");
+            let err = merge_paper_roots(&mut conn, &plan, &[]).unwrap_err();
+            assert!(matches!(err, CoreError::Conflict(_)), "{err}");
+            assert!(err.to_string().contains(needle), "{err}");
 
-        // Nothing moved: root, membership, note, versions all intact.
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
-                [l]
-            ),
-            1
-        );
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM PROJECT_TO_PAPER WHERE SOURCE_FK = ?",
-                [l]
-            ),
-            1
-        );
-        assert_eq!(
-            count(&conn, "SELECT COUNT(*) FROM NOTE WHERE SOURCE_FK = ?", [l]),
-            1
-        );
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM PAPER WHERE SOURCE_ID = 'local:L'",
-                []
-            ),
-            2
-        );
+            // Nothing moved: root, membership, note, versions all intact.
+            assert_eq!(root_exists(&conn, l), 1);
+            assert_eq!(
+                count(
+                    &conn,
+                    "SELECT COUNT(*) FROM PROJECT_TO_PAPER WHERE SOURCE_FK = ?",
+                    [l]
+                ),
+                1
+            );
+            assert_eq!(
+                count(&conn, "SELECT COUNT(*) FROM NOTE WHERE SOURCE_FK = ?", [l]),
+                1
+            );
+            assert_eq!(
+                count(
+                    &conn,
+                    "SELECT COUNT(*) FROM PAPER WHERE SOURCE_ID = 'local:L'",
+                    []
+                ),
+                papers
+            );
+        }
     }
 
     /// An adoption whose loser file also went missing (no rename executed)
@@ -1198,84 +1201,45 @@ mod tests {
         );
     }
 
-    /// Any PDF_PATH change between plan and commit invalidates the
-    /// classification's snapshot — the merge must refuse.
+    /// A PDF_PATH change between plan and commit invalidates the classification's
+    /// snapshot; another process's share link is not covered by the in-process
+    /// lock, so premises are re-checked in the transaction and the merge refuses.
     #[test]
-    fn merge_refuses_when_a_pdf_was_attached_after_the_plan() {
-        let mut conn = db();
-        let (w, l) = loaded_fixture(&conn);
-        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
-        conn.execute(
-            "UPDATE PAPER_META SET PDF_PATH = '/p/new.pdf' WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ? AND VERSION = 1)",
-            [w],
-        )
-        .unwrap();
-        let err = merge_paper_roots(&mut conn, &plan, &[]).unwrap_err();
-        assert!(err.to_string().contains("PDF was attached"), "{err}");
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
-                [l]
+    fn merge_rechecks_plan_premises_in_the_transaction() {
+        // (mutation after the plan, the refusal it must produce)
+        let cases: [(fn(&Connection, i64, i64), &str); 2] = [
+            (
+                |conn, w, _| {
+                    conn.execute(
+                        "UPDATE PAPER_META SET PDF_PATH = '/p/new.pdf' WHERE PAPER_ID IN \
+                         (SELECT PAPER_ID FROM PAPER WHERE SOURCE_FK = ? AND VERSION = 1)",
+                        [w],
+                    )
+                    .unwrap();
+                },
+                "PDF was attached",
             ),
-            1
-        );
-    }
-
-    /// Plan-time premises are re-checked in the transaction (other processes
-    /// aren't covered by the in-process lock).
-    #[test]
-    fn merge_rechecks_the_share_guard_inside_the_transaction() {
-        let mut conn = db();
-        let (w, l) = loaded_fixture(&conn);
-        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
-
-        // Another process links the loser into a shared project post-plan.
-        let shared = project(&conn, "shared", Some("share-uuid"));
-        member(&conn, shared, l);
-
-        let err = merge_paper_roots(&mut conn, &plan, &[]).unwrap_err();
-        assert!(err.to_string().contains("shared project"), "{err}");
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM PAPER_ROOTS WHERE SOURCE_FK = ?",
-                [l]
+            (
+                |conn, _, l| {
+                    let shared = project(conn, "shared", Some("share-uuid"));
+                    member(conn, shared, l);
+                },
+                "shared project",
             ),
-            1,
-            "loser must survive a refused merge"
-        );
-    }
-
-    #[test]
-    fn merge_refuses_when_a_version_appeared_after_the_plan() {
-        let mut conn = db();
-        let (w, l) = loaded_fixture(&conn);
-        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
-
-        // A concurrent import lands a new loser version the plan never saw —
-        // committing anyway would cascade-delete it silently with the root.
-        version(&conn, l, "local:L", 9, None);
-
-        let err = merge_paper_roots(&mut conn, &plan, &[]).unwrap_err();
-        assert!(err.to_string().contains("gained or lost versions"), "{err}");
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM PAPER WHERE SOURCE_ID = 'local:L'",
-                []
-            ),
-            3,
-            "no loser rows may be touched"
-        );
-
-        // Same drift on the WINNER side (e.g. a colliding version fetched
-        // in-between) is refused too, not surfaced as a UNIQUE violation.
-        let plan = merge_plan(&conn, w, l, |_| true).unwrap();
-        version(&conn, w, "arxiv:W", 2, None);
-        let err = merge_paper_roots(&mut conn, &plan, &[]).unwrap_err();
-        assert!(err.to_string().contains("gained or lost versions"), "{err}");
+        ];
+        for (mutate, needle) in cases {
+            let mut conn = db();
+            let (w, l) = loaded_fixture(&conn);
+            let plan = merge_plan(&conn, w, l, |_| true).unwrap();
+            mutate(&conn, w, l);
+            let err = merge_paper_roots(&mut conn, &plan, &[]).unwrap_err();
+            assert!(err.to_string().contains(needle), "{err}");
+            assert_eq!(
+                root_exists(&conn, l),
+                1,
+                "loser must survive a refused merge"
+            );
+        }
     }
 
     #[test]

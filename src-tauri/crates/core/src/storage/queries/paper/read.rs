@@ -62,11 +62,10 @@ pub fn get_paper(
     source_id: &str,
     version: Option<i64>,
 ) -> Result<Option<PaperDetails>> {
-    let found = match super::given(version) {
-        Some(version) => PaperAt { source_id, version }.row(conn)?,
-        None => LatestPaper { source_id }.row(conn)?,
-    };
-    Ok(found)
+    match super::given(version) {
+        Some(version) => PaperAt { source_id, version }.row(conn),
+        None => LatestPaper { source_id }.row(conn),
+    }
 }
 
 /// [`PaperList`] sort metric.
@@ -157,13 +156,12 @@ mod tests {
         };
         key.rows(conn).unwrap()
     }
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::test_support::db;
     use rusqlite::params;
 
     #[test]
     fn get_paper_latest_and_specific_version() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn);
 
         // None -> latest version via latest_papers view.
@@ -192,9 +190,8 @@ mod tests {
     }
 
     #[test]
-    fn list_papers_latest_only_and_category_filter() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+    fn list_papers_latest_category_and_project_filters() {
+        let conn = db();
         seed(&conn);
 
         // Default: latest version only -> one row.
@@ -214,15 +211,9 @@ mod tests {
         assert_eq!(list(&conn, Some(1), 0, None, None).len(), 1);
         assert_eq!(list(&conn, Some(1), 1, None, None).len(), 0);
         assert_eq!(list(&conn, None, 1, None, None).len(), 0);
-    }
 
-    /// The `project` filter narrows to PROJECT_TO_PAPER members in SQL —
-    /// membership, not a client-side window over the first N rows.
-    #[test]
-    fn list_papers_project_filter_returns_only_members() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        seed(&conn); // arxiv:2204.12985
+        // The project filter narrows to PROJECT_TO_PAPER members in SQL —
+        // membership, not a client-side window over the first N rows.
         conn.execute(
             "INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:outside')",
             [],
@@ -272,8 +263,7 @@ mod tests {
     /// the SQL-side filter must not change what the old scan-then-filter saw.
     #[test]
     fn pdf_list_matches_filtered_full_list() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn); // arxiv:2204.12985, HAS_PDF=1, latest version 2
         for (sid, has_pdf) in [("arxiv:nopdf", 0), ("arxiv:withpdf", 1)] {
             conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?1)", [sid])
@@ -292,7 +282,7 @@ mod tests {
             .unwrap();
         }
 
-        let expected: Vec<(String, i64)> = list(&conn, None, 0, None, None)
+        let mut expected: Vec<(String, i64)> = list(&conn, None, 0, None, None)
             .into_iter()
             .filter(|p| p.has_pdf)
             .map(|p| (p.source_id, p.version))
@@ -305,17 +295,15 @@ mod tests {
             .collect();
         // No ORDER BY (callers re-sort in saved_pdf_sizes); compare as sets.
         got.sort();
-        let mut expected_sorted = expected.clone();
-        expected_sorted.sort();
-        assert_eq!(got, expected_sorted);
+        expected.sort();
+        assert_eq!(got, expected);
         assert_eq!(got.len(), 2);
         assert!(got.iter().all(|(sid, _)| sid != "arxiv:nopdf"));
     }
 
     #[test]
     fn list_papers_sorted_orders_by_the_requested_metric() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = db();
         // Insertion order (= add order) matches neither the publication nor the
         // title order. Titles differ in case so a binary-collation ORDER BY
         // (Banana, apple, cherry) would fail.
@@ -432,17 +420,10 @@ mod tests {
         };
         assert_eq!(first(PaperSort::Added), "durian");
         assert_eq!(first(PaperSort::Title), "apple");
-    }
 
-    /// Being indexed doesn't mean SQLite picks the index — a mismatched collation
-    /// or an expression in the leading ORDER BY term silently drops it back to a
-    /// full temp-b-tree sort of the whole library, which is exactly what these
-    /// migration-18 indexes exist to prevent.
-    #[test]
-    fn list_papers_sorted_orderings_use_their_index() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-
+        // Being indexed doesn't mean SQLite picks the index: a mismatched
+        // collation or an expression in the leading ORDER BY term silently drops
+        // back to a full temp-b-tree sort, which these indexes prevent.
         let plan = |sort, desc| -> Vec<String> {
             let (sql, _) = PaperList {
                 sort,
@@ -486,8 +467,7 @@ mod tests {
 
     #[test]
     fn find_doi_version_candidates_matches_same_doi_only() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
 
         let mut arxiv_meta = meta("arxiv:2204.12985", 1);
         arxiv_meta.doi = Some("10.1234/shared".into());
@@ -526,8 +506,7 @@ mod tests {
 
     #[test]
     fn paper_saved_reports_only_active_stored_papers() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:2204.12985", 1), None).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:2204.12985", 2), None).unwrap();
         save_paper_metadata(&mut conn, &meta("openalex:W123", 1), None).unwrap();

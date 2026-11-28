@@ -118,12 +118,11 @@ mod tests {
     use super::super::testutil::meta;
     use super::super::*;
     use super::DbStatement;
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::test_support::db;
 
     #[test]
     fn root_helpers_and_versions() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:v", 1), None).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:v", 2), None).unwrap();
 

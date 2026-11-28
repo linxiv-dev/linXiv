@@ -154,7 +154,7 @@ pub(crate) fn parse_feed_time(s: &str) -> Option<NaiveDateTime> {
 /// `categories`/`tags` stay `Option` here, unlike the DB-row `PaperDetails`
 /// where they default to an empty `Vec`.
 // Inserted as the PAPER_META row of the PAPER version last inserted.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS, Insert)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS, Insert)]
 #[table("PAPER_META")]
 #[set("PAPER_ID", "last_insert_rowid()")]
 #[set("PROVIDER", "COALESCE(:source, '')")]
@@ -215,17 +215,9 @@ impl PaperMetadata {
             title: title.into(),
             authors,
             published,
-            updated: None,
             summary: summary.into(),
-            category: None,
-            categories: None,
-            doi: None,
-            journal_ref: None,
-            comment: None,
-            url: None,
-            tags: None,
             source: source.map(|s| s.name.into()),
-            author_orcids: None,
+            ..Default::default()
         }
     }
 }
@@ -249,21 +241,15 @@ pub fn normalize_orcid(raw: &str) -> Option<String> {
     let t = t.split(['?', '#']).next().unwrap_or(t);
     let t = t.trim_end_matches('/');
     let up = t.to_uppercase();
-    is_orcid_shaped(&up).then_some(up)
-}
-
-/// `\d{4}-\d{4}-\d{4}-\d{3}[\dX]` — the ORCID iD checksum-digit shape.
-fn is_orcid_shaped(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 19
-        && b[4] == b'-'
-        && b[9] == b'-'
-        && b[14] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..9].iter().all(u8::is_ascii_digit)
-        && b[10..14].iter().all(u8::is_ascii_digit)
-        && b[15..18].iter().all(u8::is_ascii_digit)
-        && (b[18].is_ascii_digit() || b[18] == b'X')
+    // `\d{4}-\d{4}-\d{4}-\d{3}[\dX]` — the ORCID iD checksum-digit shape.
+    let b = up.as_bytes();
+    let shaped = b.len() == 19
+        && b.iter().enumerate().all(|(i, &c)| match i {
+            4 | 9 | 14 => c == b'-',
+            18 => c.is_ascii_digit() || c == b'X',
+            _ => c.is_ascii_digit(),
+        });
+    shaped.then_some(up)
 }
 
 // ---------------------------------------------------------------------------
@@ -688,31 +674,20 @@ mod tests {
     }
 
     #[test]
-    fn normalize_orcid_strips_prefix_trailing_slash_and_uppercases() {
-        assert_eq!(
-            normalize_orcid("https://orcid.org/0000-0002-1825-0097"),
-            Some("0000-0002-1825-0097".to_string())
-        );
-        assert_eq!(
-            normalize_orcid("http://orcid.org/0000-0002-1825-0097/"),
-            Some("0000-0002-1825-0097".to_string())
-        );
-        assert_eq!(
-            normalize_orcid("https://orcid.org/0000-0002-1825-0097/?foo=1"),
-            Some("0000-0002-1825-0097".to_string())
-        );
-        assert_eq!(
-            normalize_orcid("0000-0002-1825-009x"),
-            Some("0000-0002-1825-009X".to_string())
-        );
-    }
-
-    #[test]
-    fn normalize_orcid_rejects_malformed_values() {
-        assert_eq!(normalize_orcid(""), None);
-        assert_eq!(normalize_orcid("not-an-orcid"), None);
-        assert_eq!(normalize_orcid("0000-0002-1825-00977"), None); // too long
-        assert_eq!(normalize_orcid("0000-0002-1825-009"), None); // too short
+    fn normalize_orcid_strips_prefix_and_uppercases_or_refuses() {
+        let good = Some("0000-0002-1825-0097");
+        for (raw, want) in [
+            ("https://orcid.org/0000-0002-1825-0097", good),
+            ("http://orcid.org/0000-0002-1825-0097/", good),
+            ("https://orcid.org/0000-0002-1825-0097/?foo=1", good),
+            ("0000-0002-1825-009x", Some("0000-0002-1825-009X")),
+            ("", None),
+            ("not-an-orcid", None),
+            ("0000-0002-1825-00977", None), // too long
+            ("0000-0002-1825-009", None),   // too short
+        ] {
+            assert_eq!(normalize_orcid(raw).as_deref(), want, "{raw}");
+        }
     }
 
     fn meta(source_id: &str, published: NaiveDate) -> PaperMetadata {
@@ -720,17 +695,14 @@ mod tests {
     }
 
     #[test]
-    fn search_result_strips_namespace_keeps_entry_id_and_sentinels() {
+    fn search_result_strips_namespace_and_keeps_entry_id() {
         let out = SearchResultOut::from(meta("arxiv:2204.12985", date_min()));
         assert_eq!(out.source_id, "2204.12985");
         assert_eq!(out.entry_id, "arxiv:2204.12985");
         assert_eq!(out.published, ""); // date.min -> ""
         assert_eq!(out.paper_url, ""); // None -> ""
         assert_eq!(out.primary_category, ""); // None -> ""
-    }
 
-    #[test]
-    fn search_result_passes_through_bare_id_and_real_values() {
         let mut m = meta("1234.5678", NaiveDate::from_ymd_opt(2024, 3, 5).unwrap());
         m.url = Some("http://x".into());
         m.category = Some("cs.LG".into());

@@ -297,18 +297,7 @@ fn fold_doi_results(results: Vec<Result<Option<PaperMetadata>>>) -> (Vec<PaperMe
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn meta(source_id: &str) -> PaperMetadata {
-        serde_json::from_value(serde_json::json!({
-            "source_id": source_id,
-            "version": 1,
-            "title": "T",
-            "authors": ["A"],
-            "published": "2024-01-01",
-            "summary": "S",
-        }))
-        .unwrap()
-    }
+    use crate::test_support::meta;
 
     /// ORCID backfill takes the first name match, so the order is behaviour.
     #[test]
@@ -319,18 +308,18 @@ mod tests {
     }
 
     #[test]
-    fn fold_keeps_order_and_not_found_is_not_errored() {
-        let (records, errored) =
-            fold_doi_results(vec![Ok(Some(meta("a"))), Ok(None), Ok(Some(meta("b")))]);
+    fn fold_keeps_order_and_counts_errors() {
+        let (records, errored) = fold_doi_results(vec![
+            Ok(Some(meta("a", 1))),
+            Ok(None),
+            Ok(Some(meta("b", 1))),
+        ]);
         let ids: Vec<_> = records.iter().map(|m| m.source_id.as_str()).collect();
         assert_eq!(ids, ["a", "b"]);
         assert!(!errored);
-    }
 
-    #[test]
-    fn fold_failure_counts_errored_but_keeps_the_other_match() {
         let failed = || Err(CoreError::Upstream("x".into()));
-        let (records, errored) = fold_doi_results(vec![failed(), Ok(Some(meta("b")))]);
+        let (records, errored) = fold_doi_results(vec![failed(), Ok(Some(meta("b", 1)))]);
         assert_eq!(records.len(), 1);
         assert!(errored);
         let (records, errored) = fold_doi_results(vec![failed(), failed()]);
@@ -340,7 +329,7 @@ mod tests {
 
     #[test]
     fn fetched_paper_keeps_the_old_top_level_keys() {
-        let meta = crate::test_support::meta("arxiv:2204.12985", 1);
+        let meta = meta("arxiv:2204.12985", 1);
         let mut want = serde_json::to_value(&meta).unwrap();
         let text = serde_json::to_string(&fetched(meta, None)).unwrap();
         let got: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -352,7 +341,7 @@ mod tests {
     #[test]
     fn fetched_paper_source_id_is_namespaced() {
         let reply = |stored: Option<&str>| {
-            let meta = crate::test_support::meta("pubmed:42", 1);
+            let meta = meta("pubmed:42", 1);
             let f = fetched(meta, stored.map(String::from));
             (f.saved, f.source_id)
         };

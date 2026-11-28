@@ -253,19 +253,39 @@ mod tests {
         .unwrap();
     }
 
-    /// Winner arxiv:W v1 (own PDF) + v2 (no PDF); loser local:L v1 (duplicate
-    /// PDF), v2 (adoptable PDF), v3 (transplantable PDF). Files really exist.
-    fn seeded(pdf_dir: &Path) -> (Connection, i64, i64) {
+    /// A fresh DB with winner root arxiv:W and loser root local:L.
+    fn pair() -> (Connection, i64, i64) {
         let conn = db();
         let w = root(&conn, "arxiv:W");
         let l = root(&conn, "local:L");
+        (conn, w, l)
+    }
+
+    /// (PDF_PATH, HAS_PDF) of the winner's version `v`.
+    fn pdf_row(conn: &Connection, w: i64, v: i64) -> (Option<String>, bool) {
+        conn.query_row(
+            "SELECT m.PDF_PATH, p.HAS_PDF FROM PAPER p \
+             JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
+             WHERE p.SOURCE_FK = ?1 AND p.VERSION = ?2",
+            params![w, v],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    const SEED_FILES: [(&str, &str); 4] = [
+        ("arxiv_Wv1.pdf", "winner-v1"),
+        ("local_Lv1.pdf", "dup"),
+        ("local_Lv2.pdf", "adopt-me"),
+        ("local_Lv3.pdf", "transplant-me"),
+    ];
+
+    /// Winner arxiv:W v1 (own PDF) + v2 (no PDF); loser local:L v1 (duplicate
+    /// PDF), v2 (adoptable PDF), v3 (transplantable PDF). Files really exist.
+    fn seeded(pdf_dir: &Path) -> (Connection, i64, i64) {
+        let (conn, w, l) = pair();
         let path = |name: &str| pdf_dir.join(name).to_string_lossy().into_owned();
-        for (name, content) in [
-            ("arxiv_Wv1.pdf", "winner-v1"),
-            ("local_Lv1.pdf", "dup"),
-            ("local_Lv2.pdf", "adopt-me"),
-            ("local_Lv3.pdf", "transplant-me"),
-        ] {
+        for (name, content) in SEED_FILES {
             fs::write(pdf_dir.join(name), content).unwrap();
         }
         version(&conn, w, "arxiv:W", 1, Some(&path("arxiv_Wv1.pdf")));
@@ -302,20 +322,11 @@ mod tests {
         }
 
         // DB pointers follow the renames.
-        let row = |v: i64| -> (Option<String>, bool) {
-            conn.query_row(
-                "SELECT m.PDF_PATH, p.HAS_PDF FROM PAPER p \
-                 JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-                 WHERE p.SOURCE_FK = ?1 AND p.VERSION = ?2",
-                params![w, v],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap()
-        };
-        let expect = |n: &str| Some(dir.path().join(n).to_string_lossy().into_owned());
-        assert_eq!(row(1), (expect("arxiv_Wv1.pdf"), true));
-        assert_eq!(row(2), (expect("arxiv_Wv2.pdf"), true));
-        assert_eq!(row(3), (expect("arxiv_Wv3.pdf"), true));
+        for v in 1..=3 {
+            let expect = dir.path().join(format!("arxiv_Wv{v}.pdf"));
+            let expect = Some(expect.to_string_lossy().into_owned());
+            assert_eq!(pdf_row(&conn, w, v), (expect, true));
+        }
 
         // The merge left its PAPER_REPAIRS trail row: loser -> winner.
         let trail: (String, String, String) = conn
@@ -359,15 +370,12 @@ mod tests {
     #[test]
     fn merge_counts_missing_files_and_skips_their_pointers() {
         let dir = tempdir().unwrap();
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
+        let (mut conn, w, l) = pair();
         version(&conn, w, "arxiv:W", 1, None);
         // Both loser versions claim PDFs that don't exist on disk.
         version(&conn, l, "local:L", 1, Some("/nonexistent/lv1.pdf")); // adopt attempt
         version(&conn, l, "local:L", 2, Some("/nonexistent/lv2.pdf")); // transplant
 
-        let mut conn = conn;
         let r = merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_missing, 2);
         assert_eq!(r.pdfs_renamed, 0);
@@ -375,18 +383,8 @@ mod tests {
 
         // Adoption skipped: winner v1 still has no PDF. Transplanted v2's stale
         // pointer cleared.
-        let row = |v: i64| -> (Option<String>, bool) {
-            conn.query_row(
-                "SELECT m.PDF_PATH, p.HAS_PDF FROM PAPER p \
-                 JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-                 WHERE p.SOURCE_FK = ?1 AND p.VERSION = ?2",
-                params![w, v],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap()
-        };
-        assert_eq!(row(1), (None, false));
-        assert_eq!(row(2), (None, false));
+        assert_eq!(pdf_row(&conn, w, 1), (None, false));
+        assert_eq!(pdf_row(&conn, w, 2), (None, false));
     }
 
     #[test]
@@ -404,12 +402,7 @@ mod tests {
         );
 
         // Every file is back under its original name, no winner-name leftovers.
-        for (name, content) in [
-            ("arxiv_Wv1.pdf", "winner-v1"),
-            ("local_Lv1.pdf", "dup"),
-            ("local_Lv2.pdf", "adopt-me"),
-            ("local_Lv3.pdf", "transplant-me"),
-        ] {
+        for (name, content) in SEED_FILES {
             assert_eq!(
                 fs::read_to_string(dir.path().join(name)).unwrap(),
                 content,
@@ -438,29 +431,19 @@ mod tests {
     #[test]
     fn merge_rescues_the_loser_pdf_when_the_winner_pointer_is_a_ghost() {
         let dir = tempdir().unwrap();
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
+        let (mut conn, w, l) = pair();
         let ghost = dir.path().join("arxiv_Wv1.pdf"); // stored, never written
         let real = dir.path().join("local_Lv1.pdf");
         fs::write(&real, "the-only-real-copy").unwrap();
         version(&conn, w, "arxiv:W", 1, Some(&ghost.to_string_lossy()));
         version(&conn, l, "local:L", 1, Some(&real.to_string_lossy()));
 
-        let mut conn = conn;
         let r = merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_adopted, 1);
         assert_eq!(r.pdfs_deleted, 0, "the only real PDF must not be deleted");
 
-        let path: Option<String> = conn
-            .query_row(
-                "SELECT m.PDF_PATH FROM PAPER p JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-                 WHERE p.SOURCE_FK = ?1 AND p.VERSION = 1",
-                params![w],
-                |r| r.get(0),
-            )
-            .unwrap();
         let expected = dir.path().join("arxiv_Wv1.pdf");
+        let path = pdf_row(&conn, w, 1).0;
         assert_eq!(path.as_deref(), Some(&*expected.to_string_lossy()));
         assert_eq!(fs::read_to_string(&expected).unwrap(), "the-only-real-copy");
     }
@@ -470,9 +453,7 @@ mod tests {
     #[test]
     fn merge_never_overwrites_an_orphan_at_the_destination_name() {
         let dir = tempdir().unwrap();
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
+        let (mut conn, w, l) = pair();
         let orphan = dir.path().join("arxiv_Wv2.pdf");
         let loser_file = dir.path().join("local_Lv2.pdf");
         fs::write(&orphan, "orphan-bytes").unwrap();
@@ -480,19 +461,11 @@ mod tests {
         version(&conn, w, "arxiv:W", 1, None);
         version(&conn, l, "local:L", 2, Some(&loser_file.to_string_lossy()));
 
-        let mut conn = conn;
         merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
 
         assert_eq!(fs::read_to_string(&orphan).unwrap(), "orphan-bytes");
         assert_eq!(fs::read_to_string(&loser_file).unwrap(), "loser-bytes");
-        let path: Option<String> = conn
-            .query_row(
-                "SELECT m.PDF_PATH FROM PAPER p JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-                 WHERE p.SOURCE_FK = ?1 AND p.VERSION = 2",
-                params![w],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let path = pdf_row(&conn, w, 2).0;
         assert_eq!(path.as_deref(), Some(&*loser_file.to_string_lossy()));
     }
 
@@ -540,13 +513,10 @@ mod tests {
         fs::write(&w_pdf, "winner").unwrap();
         fs::write(&ext_dup, "dup").unwrap();
 
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
+        let (mut conn, w, l) = pair();
         version(&conn, w, "arxiv:W", 1, Some(&w_pdf.to_string_lossy()));
         version(&conn, l, "local:L", 1, Some(&ext_dup.to_string_lossy()));
 
-        let mut conn = conn;
         let r = merge_papers(&mut conn, pdf_dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_deleted, 0);
         assert_eq!(r.pdfs_kept_external, 1);
@@ -558,15 +528,12 @@ mod tests {
     #[test]
     fn merge_never_deletes_a_file_the_winner_also_points_at() {
         let dir = tempdir().unwrap();
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
+        let (mut conn, w, l) = pair();
         let shared = dir.path().join("shared.pdf");
         fs::write(&shared, "one-copy").unwrap();
         version(&conn, w, "arxiv:W", 1, Some(&shared.to_string_lossy()));
         version(&conn, l, "local:L", 1, Some(&shared.to_string_lossy()));
 
-        let mut conn = conn;
         let r = merge_papers(&mut conn, dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_deleted, 0, "the shared file is not a duplicate");
         assert_eq!(fs::read_to_string(&shared).unwrap(), "one-copy");
@@ -581,48 +548,35 @@ mod tests {
         let external = elsewhere.path().join("my-copy.pdf");
         fs::write(&external, "external").unwrap();
 
-        let conn = db();
-        let w = root(&conn, "arxiv:W");
-        let l = root(&conn, "local:L");
+        let (mut conn, w, l) = pair();
         version(&conn, w, "arxiv:W", 1, None); // adoption target
         version(&conn, l, "local:L", 1, Some(&external.to_string_lossy()));
 
-        let mut conn = conn;
         let r = merge_papers(&mut conn, pdf_dir.path(), &keys(w, l)).unwrap();
         assert_eq!(r.pdfs_adopted, 1);
         assert_eq!(r.pdfs_renamed, 0, "external files must not be moved");
         assert!(external.is_file(), "external file must stay where it was");
 
-        let (path, has): (Option<String>, bool) = conn
-            .query_row(
-                "SELECT m.PDF_PATH, p.HAS_PDF FROM PAPER p \
-                 JOIN PAPER_META m ON m.PAPER_ID = p.PAPER_ID \
-                 WHERE p.SOURCE_FK = ?1 AND p.VERSION = 1",
-                params![w],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let (path, has) = pdf_row(&conn, w, 1);
         assert_eq!(path.as_deref(), Some(&*external.to_string_lossy()));
         assert!(has);
     }
 
     #[test]
-    fn merge_rejects_two_refs_to_the_same_root() {
+    fn merge_refuses_the_same_root_and_an_unknown_ref() {
         let dir = tempdir().unwrap();
-        let mut conn = db();
-        let w = root(&conn, "arxiv:W");
-        version(&conn, w, "arxiv:W", 1, None);
-        let err = merge_papers(&mut conn, dir.path(), &keys(w, w)).unwrap_err();
-        assert!(matches!(err, CoreError::Conflict(_)), "{err}");
-    }
-
-    #[test]
-    fn merge_surfaces_not_found_for_unknown_refs() {
-        let dir = tempdir().unwrap();
-        let mut conn = db();
-        let w = root(&conn, "arxiv:W");
-        version(&conn, w, "arxiv:W", 1, None);
-        let err = merge_papers(&mut conn, dir.path(), &keys(w, w + 1)).unwrap_err();
-        assert!(matches!(err, CoreError::PaperNotFound(_)), "{err}");
+        // The same root is a conflict; an id with no root is not found.
+        for (loser, conflict) in [(0, true), (1, false)] {
+            let mut conn = db();
+            let w = root(&conn, "arxiv:W");
+            version(&conn, w, "arxiv:W", 1, None);
+            let err = merge_papers(&mut conn, dir.path(), &keys(w, w + loser)).unwrap_err();
+            let right_variant = if conflict {
+                matches!(err, CoreError::Conflict(_))
+            } else {
+                matches!(err, CoreError::PaperNotFound(_))
+            };
+            assert!(right_variant, "{err}");
+        }
     }
 }

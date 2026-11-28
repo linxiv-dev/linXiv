@@ -1,12 +1,7 @@
 //! Paper sources: one [`Source`] literal each, collected in [`SOURCES`] at link time.
 //! Names, ids, sorts and capabilities are read off the literal; nothing lists the sources.
 
-use std::borrow::Cow;
-use std::ops::Deref;
-use std::path::PathBuf;
-use std::str::FromStr;
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::{borrow::Cow, ops::Deref, path::PathBuf, str::FromStr, sync::LazyLock, time::Duration};
 
 use chrono::NaiveDate;
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParserFactory};

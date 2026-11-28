@@ -68,6 +68,16 @@ pub async fn fetch_latest(candidates: &[Candidate]) -> Result<Vec<PaperMetadata>
     Ok(fetched)
 }
 
+/// Record a check of `source_fk`, with the version it found (`None`: nothing new).
+fn record_check(conn: &Connection, source_fk: i64, new_version: Option<i64>) -> Result<()> {
+    version_check::Check {
+        source_fk,
+        new_version,
+    }
+    .execute(conn)
+    .map(drop)
+}
+
 /// Process one candidate: for active, resolvable roots save any newer version and
 /// record the check (new version or None). Deleted/inactive roots skip both, as
 /// does an error — leaving the candidate at the front of the staleness queue.
@@ -95,11 +105,7 @@ fn process_candidate(
         // crash can't raise known_version with the discovery unflagged.
         transaction(conn, |tx| {
             store::write_paper_version_in_tx(tx, m, None)?;
-            version_check::Check {
-                source_fk: root.source_fk,
-                new_version: Some(m.version),
-            }
-            .execute(tx)
+            record_check(tx, root.source_fk, Some(m.version))
         })?;
         let result = NewVersion {
             source_fk: root.source_fk,
@@ -109,11 +115,7 @@ fn process_candidate(
         };
         return Ok(Some(result));
     }
-    version_check::Check {
-        source_fk: root.source_fk,
-        new_version: None,
-    }
-    .execute(conn)?;
+    record_check(conn, root.source_fk, None)?;
     Ok(None)
 }
 
@@ -242,23 +244,13 @@ mod tests {
         store::soft_delete_paper(&mut conn, "arxiv:gone").unwrap(); // deleted: excluded
 
         // b checked long ago, c checked just now, a never checked.
-        version_check::Check {
-            source_fk: fk(&conn, "arxiv:b"),
-            new_version: None,
-        }
-        .execute(&conn)
-        .unwrap();
+        record_check(&conn, fk(&conn, "arxiv:b"), None).unwrap();
         conn.execute(
             "UPDATE VERSION_CHECK SET LAST_CHECKED_AT = '2000-01-01 00:00:00' WHERE SOURCE_FK = ?1",
             [fk(&conn, "arxiv:b")],
         )
         .unwrap();
-        version_check::Check {
-            source_fk: fk(&conn, "arxiv:c"),
-            new_version: None,
-        }
-        .execute(&conn)
-        .unwrap();
+        record_check(&conn, fk(&conn, "arxiv:c"), None).unwrap();
 
         let ids: Vec<String> = stale_candidates(&conn, 10)
             .unwrap()
@@ -313,12 +305,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].source_id, "arxiv:up");
         assert_eq!(listed[0].version, 2);
-        version_check::Check {
-            source_fk: fk(&conn, "arxiv:up"),
-            new_version: None,
-        }
-        .execute(&conn)
-        .unwrap();
+        record_check(&conn, fk(&conn, "arxiv:up"), None).unwrap();
         assert_eq!(new_listed(&conn).unwrap().len(), 1);
 
         assert!(ack(&conn, "arxiv:up"));
@@ -383,11 +370,7 @@ mod tests {
         let m = meta("arxiv:x", 2);
         let result = crate::storage::db::transaction(&mut conn, |tx| {
             store::write_paper_version_in_tx(tx, &m, None)?;
-            version_check::Check {
-                source_fk: bad_fk,
-                new_version: Some(m.version),
-            }
-            .execute(tx)
+            record_check(tx, bad_fk, Some(m.version))
         });
         assert!(result.is_err());
 

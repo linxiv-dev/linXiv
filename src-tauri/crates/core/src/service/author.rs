@@ -370,11 +370,26 @@ mod tests {
         );
         assert_eq!(a.orcid.as_deref(), Some("0000-9"));
 
+        // A missing author is 404; an empty patch on a real one is 422.
+        (patch.author_id, patch.full_name) = (99_999, Some("X".into()));
+        assert_eq!(update(&conn, &patch).unwrap_err().http_status(), 404);
+        (patch.author_id, patch.full_name, patch.orcid) = (id, None, None);
+        assert_eq!(update(&conn, &patch).unwrap_err().http_status(), 422);
+
         // a key that resolves to no author errors; with id it removes the row
         assert!(delete(&mut conn, 0).is_err());
         assert!(AuthorById { author_fk: id }.row(&conn).unwrap().is_some());
         delete(&mut conn, id).unwrap();
         assert!(AuthorById { author_fk: id }.row(&conn).unwrap().is_none());
+
+        // Missing and still-linked authors are refused; unlink allows the delete.
+        let (pid, bob, _alice) = seed(&conn);
+        assert_eq!(delete(&mut conn, 99_999).unwrap_err().http_status(), 404);
+        assert_eq!(delete(&mut conn, bob).unwrap_err().http_status(), 409);
+        assert!(AuthorById { author_fk: bob }.row(&conn).unwrap().is_some());
+        unlink(&conn, bob, pid);
+        delete(&mut conn, bob).unwrap();
+        assert!(AuthorById { author_fk: bob }.row(&conn).unwrap().is_none());
     }
 
     #[test]
@@ -430,20 +445,7 @@ mod tests {
         assert_eq!(withc.len(), 2);
         assert_eq!(withc[0].base.last_name.as_deref(), Some("Cole")); // ordered by last name
 
-        // unlink drops the link + one paper author
-        unlink(&conn, bob, pid);
-        assert_eq!(
-            LinkedPapers { author_fk: bob }.scalar(&conn).unwrap(),
-            Some(0)
-        );
-        assert_eq!(link_count(&conn, pid), 1);
-    }
-
-    /// Wire-shape pin: the composite is the flattened author + paper_count + papers.
-    #[test]
-    fn author_with_papers_wire_shape() {
-        let conn = db();
-        let (_pid, bob, _alice) = seed(&conn);
+        // Wire shape: the flattened author + paper_count + papers.
         let v = serde_json::to_value(detail(&conn, bob).unwrap()).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
@@ -461,38 +463,13 @@ mod tests {
         assert_eq!(v["paper_count"], 1);
         assert_eq!(v["papers"][0]["source_id"], "arxiv:1");
         assert_eq!(detail(&conn, 99_999).unwrap_err().http_status(), 404);
-    }
 
-    #[test]
-    fn delete_rejects_missing_and_still_linked_authors() {
-        let mut conn = db();
-        let (pid, bob, _alice) = seed(&conn);
-
-        assert_eq!(delete(&mut conn, 99_999).unwrap_err().http_status(), 404);
-        assert_eq!(delete(&mut conn, bob).unwrap_err().http_status(), 409);
-        assert!(AuthorById { author_fk: bob }.row(&conn).unwrap().is_some());
-
+        // unlink drops the link + one paper author
         unlink(&conn, bob, pid);
-        delete(&mut conn, bob).unwrap();
-        assert!(AuthorById { author_fk: bob }.row(&conn).unwrap().is_none());
-    }
-
-    #[test]
-    fn update_rejects_missing_author_and_empty_patch() {
-        let conn = db();
-        let (_pid, bob, _alice) = seed(&conn);
-        let mut patch = AuthorUpdate {
-            author_id: 99_999,
-            full_name: Some("X".into()),
-            first_name: None,
-            last_name: None,
-            orcid: None,
-        };
-
-        let e = update(&conn, &patch).err().unwrap();
-        assert_eq!(e.http_status(), 404);
-        (patch.author_id, patch.full_name) = (bob, None);
-        let e = update(&conn, &patch).err().unwrap();
-        assert_eq!(e.http_status(), 422);
+        assert_eq!(
+            LinkedPapers { author_fk: bob }.scalar(&conn).unwrap(),
+            Some(0)
+        );
+        assert_eq!(link_count(&conn, pid), 1);
     }
 }

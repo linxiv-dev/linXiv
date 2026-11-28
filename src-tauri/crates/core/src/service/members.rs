@@ -151,6 +151,15 @@ mod tests {
         let json = serde_json::to_value(&named).unwrap();
         assert_eq!(json[0]["name"], "Ada");
         assert!(json[0]["actors"].is_array());
+        // A corrupt list is an error, not an empty list.
+        assert!(parse_members("{ not json").is_err());
+        assert!(parse_members(r#"[{"role":"read"}]"#).is_err()); // no id
+        assert!(parse_members(r#"[{"id":"aa","role":"owner"}]"#).is_err()); // bad role
+                                                                            // `admin` parses (reserved tier) but `deny_reason` refuses it everywhere.
+        assert_eq!(
+            parse_members(r#"[{"id":"aa","role":"admin"}]"#).unwrap()[0].role,
+            Role::Admin
+        );
     }
 
     #[test]
@@ -161,17 +170,5 @@ mod tests {
         assert!(!valid_actor_hex("abc")); // odd length
         assert!(!valid_actor_hex("zz"));
         assert!(!valid_actor_hex(&"ab".repeat(65))); // too long
-    }
-
-    #[test]
-    fn corrupt_member_list_is_an_error_not_an_empty_list() {
-        assert!(parse_members("{ not json").is_err());
-        assert!(parse_members(r#"[{"role":"read"}]"#).is_err()); // no id
-        assert!(parse_members(r#"[{"id":"aa","role":"owner"}]"#).is_err()); // bad role
-                                                                            // `admin` parses (reserved tier) but `deny_reason` refuses it everywhere.
-        assert_eq!(
-            parse_members(r#"[{"id":"aa","role":"admin"}]"#).unwrap()[0].role,
-            Role::Admin
-        );
     }
 }

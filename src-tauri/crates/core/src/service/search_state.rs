@@ -205,51 +205,34 @@ mod tests {
     }
 
     #[test]
-    fn save_records_clause_terms_and_round_trips_state() {
+    fn a_save_records_terms_and_overwrites_the_single_row() {
         let conn = seeded();
         assert!(load(&conn).unwrap().is_none());
-
-        save(
-            &conn,
-            &SearchSaveState {
-                clauses: vec![clause("manifold"), clause("   ")],
-                source: "arxiv".into(),
-                max_results: 25,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let st = json!(load(&conn).unwrap().unwrap());
-        assert_eq!(st["source"], json!("arxiv"));
-        assert_eq!(st["max_results"], json!(25));
-        // the blank clause is not a search term
-        let terms = |prefix: &str| -> Vec<String> {
-            let (prefix, limit) = (prefix.into(), 10);
-            SearchHistory { prefix, limit }.scalars(&conn).unwrap()
-        };
-        assert_eq!(terms("man"), vec!["manifold"]);
-        assert!(terms("zz").is_empty());
-    }
-
-    #[test]
-    fn a_save_overwrites_the_single_row() {
-        let conn = seeded();
         let saved = SearchSaveState {
-            clauses: vec![clause("manifold")],
+            clauses: vec![clause("manifold"), clause("   ")],
             source: "arxiv".into(),
             max_results: 25,
             results: vec![json!({ "source_id": "x" })],
             saved_ids: vec!["x".into()],
             sort_prefs: None,
         };
-        saved.execute(&conn).unwrap();
+        save(&conn, &saved).unwrap();
 
         let st = json!(load(&conn).unwrap().unwrap());
-        assert_eq!(st["clauses"], json!([{ "value": "manifold" }]));
+        assert_eq!(
+            st["clauses"],
+            json!([{ "value": "manifold" }, { "value": "   " }])
+        );
         assert_eq!(st["results"], json!([{ "source_id": "x" }]));
         assert_eq!(st["saved_ids"], json!(["x"]));
         assert_eq!(st["sort_prefs"], Value::Null);
+        // The blank clause is not a search term.
+        let terms = |prefix: &str| -> Vec<String> {
+            let (prefix, limit) = (prefix.into(), 10);
+            SearchHistory { prefix, limit }.scalars(&conn).unwrap()
+        };
+        assert_eq!(terms("man"), vec!["manifold"]);
+        assert!(terms("zz").is_empty());
         // key order is the wire contract.
         assert!(st.as_object().unwrap().keys().eq([
             "clauses",

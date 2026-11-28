@@ -7,8 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::header::CONTENT_TYPE;
-use reqwest::Url;
+use reqwest::{header::CONTENT_TYPE, Url};
 
 use crate::error::{CoreError, Result};
 use crate::sources::http;
@@ -33,9 +32,8 @@ pub async fn download_pdf(dest: &Path, url: &str, configured_max_bytes: u64) -> 
         std::fs::create_dir_all(parent)
             .map_err(|e| CoreError::Internal(format!("could not create pdf dir: {e}")))?;
     }
-    let max_bytes = configured_max_bytes.min(MAX_PDF_BYTES);
     let host_ok = |url| async move { host_is_public(&url).await.unwrap_or(false) };
-    let work = fetch_to_dest(url, dest, max_bytes, host_ok);
+    let work = fetch_to_dest(url, dest, configured_max_bytes.min(MAX_PDF_BYTES), host_ok);
     tokio::time::timeout(DOWNLOAD_TIMEOUT, work)
         .await
         .map_err(|_| {
@@ -56,12 +54,11 @@ async fn check_hop<Fut: Future<Output = bool>>(
         )));
     }
     let host = url.host_str().unwrap_or("").to_string();
-    match host_ok(url).await {
-        true => Ok(()),
-        false => Err(CoreError::Validation(format!(
+    host_ok(url).await.then_some(()).ok_or_else(|| {
+        CoreError::Validation(format!(
             "URL host '{host}' resolves to a disallowed network range."
-        ))),
-    }
+        ))
+    })
 }
 
 /// Core fetch: scheme + `host_ok` on the initial URL and every redirect hop, then the
@@ -247,32 +244,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_non_http_scheme_offline() {
-        let dest = tempfile::tempdir().unwrap();
-        let dest = dest.path().join("out.pdf");
-        let err = fetch_to_dest("file:///etc/passwd", &dest, MAX_PDF_BYTES, |_| ready(true))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, CoreError::Validation(m) if m.contains("scheme")));
-    }
-
-    #[tokio::test]
-    async fn rejects_private_host_offline() {
-        // Real guard, IP literals → no DNS, no network. Each must be vetoed before any send().
-        let dest = tempfile::tempdir().unwrap();
-        for url in [
-            "http://127.0.0.1/x.pdf",
-            "http://169.254.169.254/latest/meta-data",
-            "http://[::1]/x.pdf",
-            "http://[fc00::1]/x.pdf",
+    async fn refuses_unsafe_urls_before_sending() {
+        // Real guard, IP literals -> no DNS, no network, vetoed before any send().
+        let dir = tempfile::tempdir().unwrap();
+        for (url, refused) in [
+            ("file:///etc/passwd", "scheme"),
+            ("http://127.0.0.1/x.pdf", "disallowed"),
+            ("http://169.254.169.254/latest/meta-data", "disallowed"),
+            ("http://[::1]/x.pdf", "disallowed"),
+            ("http://[fc00::1]/x.pdf", "disallowed"),
         ] {
-            let out = dest.path().join("out.pdf");
-            let err = fetch_to_dest(url, &out, MAX_PDF_BYTES, public)
+            let dest = dir.path().join("out.pdf");
+            let err = fetch_to_dest(url, &dest, MAX_PDF_BYTES, public)
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err, CoreError::Validation(m) if m.contains("disallowed")),
-                "{url} should be rejected as disallowed"
+                matches!(err, CoreError::Validation(ref m) if m.contains(refused)),
+                "{url}: {err}"
             );
         }
     }
@@ -303,53 +291,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_wrong_content_type() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/x"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/html")
-                    .set_body_string("<html>nope</html>"),
-            )
-            .mount(&server)
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("o.pdf");
-        let err = fetch_to_dest(&format!("{}/x", server.uri()), &dest, MAX_PDF_BYTES, |_| {
-            ready(true)
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(err, CoreError::Validation(m) if m.contains("Content-Type")));
-        assert!(
-            !dest.exists(),
-            "no temp file should survive a rejected download"
-        );
-    }
-
-    #[tokio::test]
-    async fn enforces_size_cap() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/big"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "application/pdf")
-                    .set_body_bytes(vec![0u8; 64]),
-            )
-            .mount(&server)
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("o.pdf");
-        // max_bytes injected at 4 → the 64-byte body is over the cap.
-        let err = fetch_to_dest(&format!("{}/big", server.uri()), &dest, 4, |_| ready(true))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, CoreError::Validation(m) if m.contains("too large") || m.contains("exceeded"))
-        );
-        assert!(!dest.exists());
+    async fn refuses_a_bad_status_type_or_size_without_leaving_a_file() {
+        for (at, status, content_type, body, max, refused, upstream) in [
+            (
+                "/x",
+                200,
+                "text/html",
+                b"<html>nope</html>".to_vec(),
+                MAX_PDF_BYTES,
+                "Content-Type",
+                false,
+            ),
+            // max_bytes injected at 4 -> the 64-byte body is over the cap.
+            (
+                "/big",
+                200,
+                "application/pdf",
+                vec![0u8; 64],
+                4,
+                "too large",
+                false,
+            ),
+            (
+                "/missing.pdf",
+                404,
+                "application/pdf",
+                b"not here".to_vec(),
+                MAX_PDF_BYTES,
+                "HTTP 404",
+                true,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("content-type", content_type)
+                        .set_body_bytes(body),
+                )
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("o.pdf");
+            let url = format!("{}{at}", server.uri());
+            let err = fetch_to_dest(&url, &dest, max, |_| ready(true))
+                .await
+                .unwrap_err();
+            let text = match (upstream, &err) {
+                (true, CoreError::Upstream(m)) | (false, CoreError::Validation(m)) => m,
+                _ => panic!("{at}: wrong error kind: {err:?}"),
+            };
+            assert!(text.contains(refused), "{at}: {text}");
+            assert!(!dest.exists(), "{at} left a file");
+        }
     }
 
     /// Pins that the effective cap is the REMAINING total-storage allowance (quota minus
@@ -390,48 +385,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remaining_storage_allowance_under_body_size_is_rejected() {
-        // 95-byte seed leaves 5 of a 100-byte quota — under the 10-byte body.
+    async fn remaining_storage_allowance_caps_the_body() {
+        // A 95-byte seed leaves 5 of a 100-byte quota, under a 10-byte body;
+        // 29 of a 124-byte quota is over it.
         remaining_allowance_case(100, 10, false).await;
-    }
-
-    #[tokio::test]
-    async fn remaining_storage_allowance_over_body_size_passes() {
-        // 95-byte seed leaves 29 of a 124-byte quota — comfortably over the 10-byte body.
         remaining_allowance_case(124, 10, true).await;
-    }
-
-    #[tokio::test]
-    async fn rejects_non_2xx_even_with_pdf_content_type() {
-        // A 404 error page served as application/pdf must error, not be saved as a corrupt PDF.
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/missing.pdf"))
-            .respond_with(
-                ResponseTemplate::new(404)
-                    .insert_header("content-type", "application/pdf")
-                    .set_body_string("not here"),
-            )
-            .mount(&server)
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("o.pdf");
-        let err = fetch_to_dest(
-            &format!("{}/missing.pdf", server.uri()),
-            &dest,
-            MAX_PDF_BYTES,
-            |_| ready(true),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, CoreError::Upstream(ref m) if m.contains("HTTP 404")),
-            "{err}"
-        );
-        assert!(
-            !dest.exists(),
-            "a non-2xx response must leave no file at dest"
-        );
     }
 
     #[tokio::test]

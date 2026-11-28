@@ -110,12 +110,11 @@ mod tests {
     use super::super::*;
     use crate::models::Status;
     use crate::storage::query::DbStatement;
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::test_support::db;
 
     #[test]
     fn soft_delete_restore_and_hard_delete() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         // Two versions with text: every delete path must clear the whole
         // lineage's FTS rows, not just one.
         save_paper_metadata(&mut conn, &meta("arxiv:d", 1), None).unwrap();
@@ -189,16 +188,11 @@ mod tests {
             ),
             0
         );
-    }
 
-    #[test]
-    fn deleted_ids_match_per_id_checks() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        // `DeletedIds` answers a batch of ids from the same stored status.
         save_paper_metadata(&mut conn, &meta("arxiv:kept", 1), None).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:gone", 1), None).unwrap();
         soft_delete_paper(&mut conn, "arxiv:gone").unwrap();
-
         let ids = [
             "arxiv:kept".into(),    // active -> absent
             "arxiv:gone".into(),    // trashed -> present

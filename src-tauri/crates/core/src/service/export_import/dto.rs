@@ -52,14 +52,11 @@ pub struct Manifest {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Summary {
-    #[serde(default)]
     pub paper_count: usize,
-    #[serde(default)]
     pub note_count: usize,
-    #[serde(default)]
     pub annotation_count: usize,
-    #[serde(default)]
     pub has_pdfs: bool,
 }
 
@@ -87,7 +84,7 @@ pub struct PaperEntries<'a> {
 }
 
 /// Archive paper record.
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
 #[table("latest_papers")]
 pub struct PaperEntry {
     #[serde(skip)]
@@ -159,24 +156,20 @@ impl PaperEntry {
 
 of_project!(NoteEntries in PAPER_ROOTS, #[table("NOTE")] #[row(NoteEntry)]);
 
-#[derive(Debug, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Default, Serialize, Deserialize, FromRow)]
 #[table("NOTE")]
+#[serde(default)]
 pub struct NoteEntry {
-    #[serde(default)]
     #[column("PAPER_ROOTS.SOURCE_ID")]
     pub paper_source_id: Option<String>,
-    #[serde(default)]
     #[expr("(SELECT p.version FROM papers p WHERE p.paper_id = NOTE.PAPER_ID_FK)")]
     pub paper_version: Option<i64>,
-    #[serde(default)]
     #[from_sql(or_default)]
     pub title: String,
-    #[serde(default)]
     #[column("NOTE")]
     #[from_sql(or_default)]
     pub content: String,
     /// Stable note identity; None on pre-uuid archives (a fresh one is generated).
-    #[serde(default)]
     #[column("NOTE_UUID")]
     pub uuid: Option<String>,
 }

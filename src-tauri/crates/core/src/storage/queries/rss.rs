@@ -347,16 +347,9 @@ mod tests {
     use super::*;
     use crate::op::{Job, Op};
     use crate::service::feed::{FeedDismiss, FeedRuleDelete, FeedRuleList, FeedUndismiss};
-    use crate::storage;
-    use crate::test_support::value;
+    use crate::test_support::{db as conn, value};
     use rusqlite::params;
     use std::collections::HashSet;
-
-    fn conn() -> Connection {
-        let c = storage::open_in_memory().unwrap();
-        storage::init_db(&c).unwrap();
-        c
-    }
 
     #[test]
     fn seen_then_dismissed_shows_up_in_dismissed_versions() {
@@ -369,11 +362,8 @@ mod tests {
         let dismissed = DismissedVersions.rows(&c).unwrap();
         assert!(dismissed.contains(&("arxiv:2401.00001".to_string(), 1)));
         assert!(BlockedRoots.scalars::<String>(&c).unwrap().is_empty());
-    }
 
-    #[test]
-    fn dismiss_without_prior_seen_still_hides() {
-        let c = conn();
+        // A permanent dismissal needs no prior "seen" row.
         dismiss(&c, "arxiv:2401.00002", 1, true).unwrap();
         assert!(BlockedRoots
             .scalars(&c)
@@ -444,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_dismissed_forgets_stale_ver_but_keeps_fresh() {
+    fn prune_dismissed_forgets_stale_versions_and_doi_roots_but_keeps_fresh() {
         let c = conn();
         upsert_seen(&c, "arxiv:2401.00010", 1, "old").unwrap();
         dismiss(&c, "arxiv:2401.00010", 1, false).unwrap();
@@ -454,61 +444,9 @@ mod tests {
             "arxiv:2401.00010",
             VER_DISMISS_PRUNE_HOURS + 1,
         );
-
         upsert_seen(&c, "arxiv:2401.00011", 1, "fresh").unwrap();
         dismiss(&c, "arxiv:2401.00011", 1, false).unwrap();
 
-        prune_dismissed(&c, 1).unwrap();
-        let dismissed = DismissedVersions.rows(&c).unwrap();
-        assert!(!dismissed.contains(&("arxiv:2401.00010".to_string(), 1)));
-        assert!(dismissed.contains(&("arxiv:2401.00011".to_string(), 1)));
-    }
-
-    /// A VER dismissal must outlive its `RSS_CACHE_ENTRY` row, or the entry
-    /// silently reappears once the raw VER_DISMISS_PRUNE_HOURS cutoff passes.
-    #[test]
-    fn prune_dismissed_floors_ver_cutoff_at_cache_retention() {
-        let c = conn();
-        upsert_seen(&c, "arxiv:2401.00012", 1, "old-ish").unwrap();
-        dismiss(&c, "arxiv:2401.00012", 1, false).unwrap();
-        // Past the raw 48h constant, nowhere near a 30-day retention window.
-        backdate_removed_at(
-            &c,
-            "RSS_PAPER",
-            "arxiv:2401.00012",
-            VER_DISMISS_PRUNE_HOURS + 1,
-        );
-
-        prune_dismissed(&c, 30).unwrap();
-        assert!(DismissedVersions
-            .rows(&c)
-            .unwrap()
-            .contains(&("arxiv:2401.00012".to_string(), 1)));
-    }
-
-    #[test]
-    fn prune_dismissed_floors_doi_cutoff_at_cache_retention() {
-        let c = conn();
-        upsert_seen(&c, "arxiv:2401.00013", 1, "old-ish, blocked").unwrap();
-        dismiss(&c, "arxiv:2401.00013", 1, true).unwrap();
-        // Past the raw 730-day constant, nowhere near an 830-day retention window.
-        backdate_removed_at(
-            &c,
-            "RSS_PAPER_ROOTS",
-            "arxiv:2401.00013",
-            (DOI_DISMISS_PRUNE_DAYS + 1) * 24,
-        );
-
-        prune_dismissed(&c, DOI_DISMISS_PRUNE_DAYS + 100).unwrap();
-        assert!(BlockedRoots
-            .scalars(&c)
-            .unwrap()
-            .contains(&"arxiv:2401.00013".to_string()));
-    }
-
-    #[test]
-    fn prune_dismissed_forgets_stale_doi_and_cascades_to_paper_rows() {
-        let c = conn();
         upsert_seen(&c, "arxiv:2401.00020", 1, "old blocked").unwrap();
         dismiss(&c, "arxiv:2401.00020", 1, true).unwrap();
         backdate_removed_at(
@@ -517,16 +455,18 @@ mod tests {
             "arxiv:2401.00020",
             DOI_DISMISS_PRUNE_DAYS * 24 + 1,
         );
-
         upsert_seen(&c, "arxiv:2401.00021", 1, "fresh blocked").unwrap();
         dismiss(&c, "arxiv:2401.00021", 1, true).unwrap();
 
         prune_dismissed(&c, 1).unwrap();
+        let dismissed = DismissedVersions.rows(&c).unwrap();
+        assert!(!dismissed.contains(&("arxiv:2401.00010".to_string(), 1)));
+        assert!(dismissed.contains(&("arxiv:2401.00011".to_string(), 1)));
         let blocked: Vec<String> = BlockedRoots.scalars(&c).unwrap();
         assert!(!blocked.contains(&"arxiv:2401.00020".to_string()));
         assert!(blocked.contains(&"arxiv:2401.00021".to_string()));
 
-        // ON DELETE CASCADE must have taken the RSS_PAPER row with it.
+        // ON DELETE CASCADE takes the pruned root's RSS_PAPER rows with it.
         let remaining: i64 = value(
             &c,
             "SELECT COUNT(*) FROM RSS_PAPER WHERE SOURCE_ID = 'arxiv:2401.00020'",
@@ -534,13 +474,52 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 
-    /// A fresh DOI root must survive delete #2 pruning its own 'NOT' child.
+    /// A dismissal must outlive the `RSS_CACHE_ENTRY` row it hides, or the entry
+    /// silently reappears once the raw cutoff passes.
     #[test]
-    fn prune_dismissed_keeps_fresh_doi_root_after_its_not_child_is_pruned() {
+    fn prune_dismissed_floors_cutoffs_at_cache_retention() {
+        let c = conn();
+        upsert_seen(&c, "arxiv:2401.00012", 1, "old-ish").unwrap();
+        dismiss(&c, "arxiv:2401.00012", 1, false).unwrap();
+        // Past the raw 48h constant, nowhere near the long retention window.
+        backdate_removed_at(
+            &c,
+            "RSS_PAPER",
+            "arxiv:2401.00012",
+            VER_DISMISS_PRUNE_HOURS + 1,
+        );
+        upsert_seen(&c, "arxiv:2401.00013", 1, "old-ish, blocked").unwrap();
+        dismiss(&c, "arxiv:2401.00013", 1, true).unwrap();
+        // Past the raw 730-day constant, still inside that window.
+        backdate_removed_at(
+            &c,
+            "RSS_PAPER_ROOTS",
+            "arxiv:2401.00013",
+            (DOI_DISMISS_PRUNE_DAYS + 1) * 24,
+        );
+
+        prune_dismissed(&c, DOI_DISMISS_PRUNE_DAYS + 100).unwrap();
+        assert!(DismissedVersions
+            .rows(&c)
+            .unwrap()
+            .contains(&("arxiv:2401.00012".to_string(), 1)));
+        assert!(BlockedRoots
+            .scalars(&c)
+            .unwrap()
+            .contains(&"arxiv:2401.00013".to_string()));
+    }
+
+    /// A fresh DOI root survives delete #2 pruning its own 'NOT' child, and an
+    /// old root survives while a fresh dismissal child still references it.
+    #[test]
+    fn prune_dismissed_keeps_roots_with_live_bookkeeping() {
         let c = conn();
         upsert_seen(&c, "arxiv:2401.00022", 1, "blocked, old seen row").unwrap();
         backdate_created_at(&c, "RSS_PAPER", "arxiv:2401.00022", 31);
         dismiss(&c, "arxiv:2401.00022", 1, true).unwrap();
+        upsert_seen(&c, "arxiv:2401.00040", 1, "old root, fresh dismissal").unwrap();
+        backdate_created_at(&c, "RSS_PAPER_ROOTS", "arxiv:2401.00040", 31);
+        dismiss(&c, "arxiv:2401.00040", 1, false).unwrap();
 
         prune_dismissed(&c, 30).unwrap();
 
@@ -553,6 +532,16 @@ mod tests {
             "SELECT COUNT(*) FROM RSS_PAPER WHERE SOURCE_ID = 'arxiv:2401.00022'",
         );
         assert_eq!(remaining, 0, "the 'NOT' child should still be pruned");
+
+        assert!(DismissedVersions
+            .rows(&c)
+            .unwrap()
+            .contains(&("arxiv:2401.00040".to_string(), 1)));
+        let roots_count: i64 = value(
+            &c,
+            "SELECT COUNT(*) FROM RSS_PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:2401.00040'",
+        );
+        assert_eq!(roots_count, 1, "root must survive while its child does");
     }
 
     #[test]
@@ -576,28 +565,6 @@ mod tests {
             roots_count, 0,
             "orphaned root with no remaining children must go too"
         );
-    }
-
-    /// The EXISTS guard must not orphan-delete a root while a live child
-    /// (not yet stale) still references it.
-    #[test]
-    fn prune_dismissed_keeps_old_root_with_a_live_child() {
-        let c = conn();
-        upsert_seen(&c, "arxiv:2401.00040", 1, "old root, fresh dismissal").unwrap();
-        backdate_created_at(&c, "RSS_PAPER_ROOTS", "arxiv:2401.00040", 31);
-        dismiss(&c, "arxiv:2401.00040", 1, false).unwrap();
-
-        prune_dismissed(&c, 30).unwrap();
-
-        assert!(DismissedVersions
-            .rows(&c)
-            .unwrap()
-            .contains(&("arxiv:2401.00040".to_string(), 1)));
-        let roots_count: i64 = value(
-            &c,
-            "SELECT COUNT(*) FROM RSS_PAPER_ROOTS WHERE SOURCE_ID = 'arxiv:2401.00040'",
-        );
-        assert_eq!(roots_count, 1, "root must survive while its child does");
     }
 
     #[test]
@@ -649,6 +616,22 @@ mod tests {
                 action: FilterAction::Allow,
                 enabled: true,
             },
+            // Separators only: vacuous `.all()` must not match everything.
+            FilterRule {
+                rule_id: 3,
+                field: FilterField::Title,
+                keywords: " , ".into(),
+                action: FilterAction::Deny,
+                enabled: true,
+            },
+            // Disabled rules never compile in.
+            FilterRule {
+                rule_id: 4,
+                field: FilterField::Title,
+                keywords: "spam".into(),
+                action: FilterAction::Deny,
+                enabled: false,
+            },
         ]);
         assert!(is_hidden(
             &rules,
@@ -664,18 +647,9 @@ mod tests {
         ));
         // Only one of the two DENY keywords present -> AND means it doesn't fire.
         assert!(!is_hidden(&rules, "New AI results only", "irrelevant", ""));
-    }
-
-    #[test]
-    fn separators_only_keywords_never_match() {
-        let rules = compile_rules(vec![FilterRule {
-            rule_id: 1,
-            field: FilterField::Title,
-            keywords: " , ".into(),
-            action: FilterAction::Deny,
-            enabled: true,
-        }]);
+        // A separators-only DENY and a disabled DENY both match nothing.
         assert!(!is_hidden(&rules, "Anything at all", "", ""));
+        assert!(!is_hidden(&rules, "spam spam spam", "", ""));
     }
 
     fn entry(dedup_key: &str, source_id: Option<&str>) -> CacheEntry {
@@ -783,17 +757,5 @@ mod tests {
         assert!(remaining.contains("recent"));
         assert!(!remaining.contains("stale"));
         assert!(!remaining.contains("stale-and-blocked"));
-    }
-
-    #[test]
-    fn disabled_rule_never_matches() {
-        let rules = compile_rules(vec![FilterRule {
-            rule_id: 1,
-            field: FilterField::Title,
-            keywords: "spam".into(),
-            action: FilterAction::Deny,
-            enabled: false,
-        }]);
-        assert!(!is_hidden(&rules, "spam spam spam", "", ""));
     }
 }

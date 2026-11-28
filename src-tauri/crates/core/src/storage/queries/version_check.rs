@@ -92,8 +92,7 @@ mod tests {
     use crate::service::paper::GivenId;
     use crate::service::version_monitor::VersionAck;
     use crate::service::version_monitor::VersionNew;
-    use crate::storage::{self, db};
-    use crate::test_support::{one, value};
+    use crate::test_support::{db, one, value};
     use rusqlite::params;
 
     /// Insert an active root + one PAPER row per version. Returns the SOURCE_FK.
@@ -132,14 +131,13 @@ mod tests {
 
     /// The `GLOB 'arxiv:*'` filter is an ANCHORED, CASE-SENSITIVE prefix match —
     /// this fails if GLOB is "simplified" back to the case-insensitive LIKE.
-    /// The seeded rows pin anchoring (mid-string `arxiv:`) and the full prefix
-    /// (`arxiv-sanity:` / `arxivlike:`).
+    /// Anchoring, case, and GLOB metacharacters in a stored id are all literal.
     #[test]
-    fn stale_candidates_matches_arxiv_prefix_anchored_and_case_sensitively() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-
-        seed_root(&conn, "arxiv:2401.00001", &[1]);
+    fn stale_candidates_glob_is_anchored_case_sensitive_and_literal() {
+        let conn = db();
+        for id in ["arxiv:2401.00001", "arxiv:*"] {
+            seed_root(&conn, id, &[1]);
+        }
         for reject in [
             "ARXIV:2401.00002",             // LIKE would match this; GLOB must not
             "arXiv:2401.00003",             // the canonical arXiv branding spelling
@@ -148,37 +146,25 @@ mod tests {
             "arxivlike:2401.00006",         // near-miss prefix, no separator at all
             "openalex:W123",
             "local:deadbeef",
-            ":arxiv:2401.00007", // prefix present but not at position 0
+            ":arxiv:2401.00007",  // prefix present but not at position 0
+            "arxi?:2401.00001",   // `?` must not stand in for a character
+            "[a]rxiv:2401.00002", // `[…]` must not act as a class
         ] {
             seed_root(&conn, reject, &[1]);
         }
 
-        assert_eq!(candidate_ids(&conn), vec!["arxiv:2401.00001".to_string()]);
+        assert_eq!(
+            candidate_ids(&conn),
+            vec!["arxiv:2401.00001".to_string(), "arxiv:*".to_string()]
+        );
     }
 
-    /// GLOB's own metacharacters (`*`, `?`, `[…]`) live in the PATTERN, never in
-    /// the data — a stored id containing them is matched literally, and a stored
-    /// id is never treated as a pattern itself.
+    /// Deleted roots and roots with no stored PAPER row are excluded,
+    /// `known_version` is the newest stored version, and `limit` clamps into
+    /// `1..=MAX_VERSION_CHECK_BATCH`.
     #[test]
-    fn stale_candidates_treats_wildcard_chars_in_data_literally() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-
-        seed_root(&conn, "arxiv:*", &[1]); // in-prefix: matched, but only literally
-        seed_root(&conn, "arxi?:2401.00001", &[1]); // `?` must not stand in for `v`
-        seed_root(&conn, "[a]rxiv:2401.00002", &[1]); // `[…]` must not act as a class
-
-        assert_eq!(candidate_ids(&conn), vec!["arxiv:*".to_string()]);
-    }
-
-    /// Deleted roots and roots with no stored PAPER row (nothing to compare a
-    /// poll result against) are both excluded; `known_version` is the newest
-    /// stored version, not the first or the count.
-    #[test]
-    fn stale_candidates_excludes_deleted_and_versionless_roots() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-
+    fn stale_candidates_filter_and_clamp_the_limit() {
+        let conn = db();
         seed_root(&conn, "arxiv:kept", &[1, 3, 2]);
         seed_root(&conn, "arxiv:no-versions", &[]);
         let deleted = seed_root(&conn, "arxiv:deleted", &[1]);
@@ -187,13 +173,23 @@ mod tests {
             [deleted],
         )
         .unwrap();
+        for id in ["arxiv:b", "arxiv:c"] {
+            seed_root(&conn, id, &[1]);
+        }
 
         let got = stale_candidates(&conn, MAX_VERSION_CHECK_BATCH, &["arxiv:"]).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].source_id, "arxiv:kept");
+        assert_eq!(got.len(), 3, "deleted and version-less roots excluded");
+        let kept = got.iter().find(|c| c.source_id == "arxiv:kept").unwrap();
+        assert_eq!(kept.known_version, 3, "known_version must be MAX(VERSION)");
+
+        assert_eq!(stale_candidates(&conn, 0, &["arxiv:"]).unwrap().len(), 1);
+        assert_eq!(stale_candidates(&conn, -7, &["arxiv:"]).unwrap().len(), 1);
+        assert_eq!(stale_candidates(&conn, 2, &["arxiv:"]).unwrap().len(), 2);
         assert_eq!(
-            got[0].known_version, 3,
-            "known_version must be MAX(VERSION)"
+            stale_candidates(&conn, i64::MAX, &["arxiv:"])
+                .unwrap()
+                .len(),
+            3
         );
     }
 
@@ -202,8 +198,7 @@ mod tests {
     /// is deterministic rather than whatever order the join happens to emit.
     #[test]
     fn stale_candidates_orders_never_checked_first_then_stalest() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
 
         let recent = seed_root(&conn, "arxiv:recent", &[1]);
         let old = seed_root(&conn, "arxiv:old", &[1]);
@@ -240,36 +235,13 @@ mod tests {
         );
     }
 
-    /// `limit` is clamped into `1..=MAX_VERSION_CHECK_BATCH` — a caller passing 0
-    /// or a negative must still make progress, and one passing a huge number must
-    /// not drag the whole library into a single poll pass.
-    #[test]
-    fn stale_candidates_clamps_limit() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        for i in 0..3 {
-            seed_root(&conn, &format!("arxiv:{i}"), &[1]);
-        }
-
-        assert_eq!(stale_candidates(&conn, 0, &["arxiv:"]).unwrap().len(), 1);
-        assert_eq!(stale_candidates(&conn, -7, &["arxiv:"]).unwrap().len(), 1);
-        assert_eq!(stale_candidates(&conn, 2, &["arxiv:"]).unwrap().len(), 2);
-        assert_eq!(
-            stale_candidates(&conn, i64::MAX, &["arxiv:"])
-                .unwrap()
-                .len(),
-            3
-        );
-    }
-
     /// A repeat check bumps LAST_CHECKED_AT but must not silently drop a flag the
     /// user hasn't acknowledged yet (the COALESCE in the upsert) — that's the
     /// difference between "you have a new version" and a badge that vanishes on
     /// the next poll pass.
     #[test]
     fn record_check_upserts_and_preserves_unacked_flag() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         let fk = seed_root(&conn, "arxiv:2401.00001", &[1, 2]);
 
         Check {
@@ -316,8 +288,7 @@ mod tests {
     /// version was actually captured as a PAPER row, newest check first.
     #[test]
     fn list_new_versions_filters_and_orders() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
 
         let a = seed_root(&conn, "arxiv:a", &[1, 2]);
         let b = seed_root(&conn, "arxiv:b", &[1, 5]);
@@ -367,8 +338,7 @@ mod tests {
 
     #[test]
     fn ack_clears_once_and_reports_whether_it_did() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         let fk = seed_root(&conn, "arxiv:2401.00001", &[1, 2]);
 
         assert!(!ack(&conn, fk).unwrap(), "no VERSION_CHECK row yet");
@@ -397,8 +367,7 @@ mod tests {
     /// root to reuse that SOURCE_FK inherits a stale flag.
     #[test]
     fn version_check_row_cascades_with_its_root() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         let fk = seed_root(&conn, "arxiv:2401.00001", &[1, 2]);
         Check {
             source_fk: fk,

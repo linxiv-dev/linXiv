@@ -1,8 +1,6 @@
 //! How replies read into the types their requests declare.
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::ops::Deref;
+use std::{borrow::Cow, collections::BTreeMap, ops::Deref};
 
 use quick_xml::escape::{resolve_predefined_entity, unescape};
 use quick_xml::events::{BytesRef, BytesStart, Event};
@@ -208,8 +206,7 @@ fn push_ref(e: &BytesRef<'_>, text: &mut String) {
     if let Ok(Some(c)) = e.resolve_char_ref() {
         return text.push(c);
     }
-    let name = e.decode().unwrap_or_default();
-    text.push_str(match name.as_ref() {
+    text.push_str(match e.decode().unwrap_or_default().as_ref() {
         "nbsp" => "\u{00A0}",
         "mdash" => "\u{2014}",
         "ndash" => "\u{2013}",

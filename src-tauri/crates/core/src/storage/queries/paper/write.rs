@@ -468,15 +468,15 @@ pub fn repair_paper(
 mod tests {
     use super::super::testutil::{count, meta, seed};
     use super::super::*;
-    use crate::storage::{db::open_in_memory, init_db, query::DbStatement};
+    use crate::storage::query::DbStatement;
+    use crate::test_support::db;
     use crate::test_support::value;
     use chrono::NaiveDate;
     use rusqlite::Connection;
 
     #[test]
     fn save_paper_metadata_writes_dual_tag_author_storage() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
 
         let m = meta("arxiv:2204.12985", 1);
         let (sid, ver) =
@@ -515,14 +515,8 @@ mod tests {
                 .len(),
             1
         );
-    }
 
-    #[test]
-    fn save_papers_metadata_bulk_saves_all_in_input_order() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-
-        // Duplicate (source_id, version) inside the batch: id echoed, row not doubled.
+        // The bulk path keeps input order and ignores an in-batch duplicate.
         let ids = save_papers_metadata(
             &mut conn,
             &[meta("arxiv:A", 1), meta("arxiv:B", 1), meta("arxiv:A", 1)],
@@ -535,23 +529,17 @@ mod tests {
                 .len(),
             1
         );
-
-        // Same stored shape as the per-paper path (dual author storage populated).
-        let p = get_paper(&conn, "arxiv:B", None).unwrap().unwrap();
-        assert_eq!(p.authors, vec!["Alice".to_string(), "Bob".to_string()]);
-
-        // UPDATED_AT keeps its legacy date-only precision (now set in the
-        // INSERT rather than a follow-up UPDATE).
+        let b = get_paper(&conn, "arxiv:B", None).unwrap().unwrap();
+        assert_eq!(b.authors, vec!["Alice".to_string(), "Bob".to_string()]);
+        // UPDATED_AT keeps its legacy date-only precision.
         let updated_at: String = value(&conn, "SELECT UPDATED_AT FROM PAPER LIMIT 1");
         assert_eq!(updated_at.len(), 10, "date-only, got {updated_at:?}");
-
         assert!(save_papers_metadata(&mut conn, &[]).unwrap().is_empty());
     }
 
     #[test]
     fn sync_paper_authors_fills_null_orcid_but_never_overwrites() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
 
         let mut m = meta("arxiv:2204.12985", 1);
         m.author_orcids = Some(vec![Some("0000-1".to_string()), None]);
@@ -580,8 +568,7 @@ mod tests {
 
     #[test]
     fn author_gc_spares_manual_orcid_on_respelled_name() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:X", 1), None).unwrap();
         let source_fk = ensure_paper_root(&mut conn, "arxiv:X").unwrap();
 
@@ -624,8 +611,7 @@ mod tests {
 
     #[test]
     fn add_then_remove_paper_tags_syncs_both_halves() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         seed(&conn); // 2 versions, PAPER_META.TAGS = ["ml"], no relational rows yet
         let sid = "arxiv:2204.12985";
         let label_rows = "SELECT COUNT(*) FROM PAPER_TO_TAG pt JOIN TAG t ON pt.TAG_FK = t.TAG_FK \
@@ -658,8 +644,7 @@ mod tests {
 
     #[test]
     fn save_then_repair_renames_and_moves_fts() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         save_paper_metadata(&mut conn, &meta("arxiv:OLD", 1), None).unwrap();
         let source_fk = ensure_paper_root(&mut conn, "arxiv:OLD").unwrap();
 
