@@ -98,11 +98,11 @@ wedged node. For an Orange Pi Zero 3W see [orange-pi.md](orange-pi.md).
   150 MB the largest importable file. The admin page's "Database" section
   drives both.
 - `GET /api/status` is the one-call health/config aggregate; the
-  container healthcheck itself probes the lighter `GET /api/papers`.
+  container healthcheck itself probes the lighter `GET /api/papers?limit=1`
+  (one row: a real DB query that stays cheap however big the library is).
 
 > [!TODO]
 > Allow configurable, important for defaults to not be blank
-
 - `POST /mcp` serves the library's tools to MCP clients over streamable
   HTTP, behind the same bearer token. Tools that take a path on the node or
   touch its settings are left out, and a browser page may only call it from
