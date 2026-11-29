@@ -1,8 +1,12 @@
 # Running a node on an Orange Pi Zero 3W
 
 > **Status:** this covers getting a headless Armbian board onto Wi-Fi and
-> reachable over SSH. Installing linXiv on it (an arm64 `.deb`) comes next and
-> is not written yet.
+> reachable over SSH. For a board with linXiv already installed, build the
+> image in [packaging/orange-pi](../../packaging/orange-pi/README.md) and flash
+> that instead of the stock image (it replaces step 1). Flash it as in step 2.
+> Its own first boot then offers a setup at the board's console, so steps 3
+> to 6 become optional (they're the headless route); skip step 7, because
+> that image already answers as `linxiv.local`.
 
 The Zero 3W is a small Wi-Fi-only board: Allwinner A733 (2x Cortex-A76 +
 6x Cortex-A55, arm64), up to 16 GB LPDDR5, microSD, no Ethernet port. There is
@@ -262,7 +266,7 @@ Checked on Armbian 26.8.1, kernel `6.6.98-vendor-sun60iw2`:
 | Check | Command | Result | Why it matters |
 |---|---|---|---|
 | Memory cgroup | `grep memory /sys/fs/cgroup/cgroup.controllers` | present (cgroup v2) | systemd's `MemoryMax=` can cap the node |
-| Hardware watchdog | `ls /dev/watchdog0` | present | systemd can reboot a hung board |
+| Hardware watchdog | `ls /dev/watchdog0` | present, `sunxi-wdt`, 16 s maximum timeout | systemd can reboot a hung board; `RuntimeWatchdogSec` must be 16 s or less |
 | RAM | `free -h` | 5.7 GiB on the 6 GB board | |
 | Wi-Fi | `ip -br addr show wlan0` | AIC8800D80, 2.4 and 5 GHz | |
 | Kernel arguments | `/boot/armbianEnv.txt` (`extraargs=`) | | where you'd add boot options |

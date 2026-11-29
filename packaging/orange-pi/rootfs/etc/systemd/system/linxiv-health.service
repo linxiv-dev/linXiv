@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart the linXiv node if it stops answering
+After=linxiv.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/linxiv/health.sh
