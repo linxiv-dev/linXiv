@@ -54,8 +54,9 @@ The step-by-step guide for flashing and setting up a board is
 In short: write the image to the card, then set the board up in one of three
 ways.
 
-**At the board (keyboard and screen, or the serial adapter).** Boot it and
-the console opens the linXiv setup. It asks for:
+**At the board (keyboard and screen, or the serial adapter).** Connect the
+screen before the power, or it may stay blank. Boot it and the console opens
+the linXiv setup. It asks for:
 - your user name and password (an admin account);
 - the root password (the default is the same password);
 - the timezone and the device name.
@@ -236,6 +237,23 @@ then refused to apply ("already completed"), without holding up the
 others. The Wi-Fi example in the guide was checked with `netplan generate`.
 The container has no Wi-Fi adapter, so joining a network was not tested.
 
-Still to try on hardware: the first-login setup at the board's own console
-(HDMI and keyboard, or the serial adapter), and the headless route end to
-end, from the Wi-Fi file on the card to `ssh setup@linxiv.local`.
+The screen was tried on the same board (2026-11-30, image
+`0.7.3-g9f876054-dirty`). Connected before the power, it came up on HDMI.
+Connected after the power, on the boot before, it showed nothing. The image
+itself has what the screen needs, read from the built image rather than
+assumed: the vendor kernel has the HDMI driver and the framebuffer console
+built in (`CONFIG_AW_DRM_HDMI_TX`, `CONFIG_AW_DRM_HDMI20`,
+`CONFIG_DRM_FBDEV_EMULATION`, `CONFIG_FRAMEBUFFER_CONSOLE`, all `=y`); the
+board's device tree has `hdmi0`, the display engine and both TV timing
+controllers at `status = "okay"`; `armbianEnv.txt` has `console=both`, which
+boots with `console=tty1` last, so the screen is the main console; and
+`getty@tty1` is enabled. The remaster changes none of these.
+
+The same day, with a Wi-Fi file put on the card as in the guide
+(`/etc/netplan/30-wifi.yaml`, mode 600), the board joined the network on
+its first boot and answered at `linxiv.local` with its SSH port open.
+
+Still to try on hardware: the whole first-login setup typed at the board's
+own console (HDMI and keyboard, or the serial adapter), and
+`ssh setup@linxiv.local` on a board that got its Wi-Fi from the file on the
+card. Each half of that headless route has worked, but not yet in one run.

@@ -19,7 +19,8 @@ board itself, and on why each step below exists, see
   Docker. On an Intel or AMD computer it also needs `qemu-user-static`,
   because the image is for an ARM board.
 - **One way to answer the setup questions on first boot**, any of:
-  - a screen (micro-HDMI) and a USB keyboard;
+  - a screen (micro-HDMI) and a USB keyboard. Connect the screen before
+    the power (step 3);
   - a 3.3 V USB serial adapter;
   - nothing extra: the board joins your Wi-Fi from a file you put on the
     card, and you answer the questions over SSH from your computer
@@ -100,6 +101,10 @@ the card out once the reader's light goes off.
 
 Connect a screen and keyboard, or the serial adapter, then put the card in
 the board and plug in power.
+
+**Plug the screen in before the power.** The board looks for a screen when
+it starts. On the board tested, a screen connected after the power stayed
+blank, and the same screen connected first worked.
 
 **On the serial adapter**, the board's console is its first serial port
 (`ttyS0`) at **115200 baud**. Connect the adapter's ground, TX and RX to the
@@ -310,6 +315,22 @@ the database by itself. There's no need to write a new card.
   they're wrong: check `wifi.yaml` for the name, password and quotes. Or
   connect a screen and keyboard (or the serial adapter), log in, and use
   **Device > Network and Wi-Fi**.
+- **The screen stays blank.** Unplug the power, connect the screen, then
+  plug the power back in: the screen has to be there when the board starts.
+  Check the cable is in the micro-HDMI port and the power LED is lit. If
+  it's still blank, set the board up over SSH (step 4), log in and ask the
+  board what it sees:
+
+  ```bash
+  cat /sys/class/drm/card*-HDMI-A-*/status     # "connected": the screen was found
+  cat /sys/class/drm/card*-HDMI-A-*/modes      # empty: the screen didn't report its sizes
+  cat /proc/fb                                 # empty: nothing to draw the console on
+  sudo dmesg | grep -iE 'hdmi|drm|edid'        # errors from the display driver
+  ```
+
+  "disconnected" points at the cable, the adapter or the screen. "connected"
+  with a blank screen points at the board's software; include the last
+  command's output when you report it.
 - **`ssh setup@linxiv.local` says "Permission denied"** with the password
   `linxiv`: the board is already set up (on another console, or by a
   preset), and the setup login is gone. Log in as the user that was made.
