@@ -60,6 +60,20 @@ sha256sum -c linxiv-orangepizero3w-<version>.img.xz.sha256
 
 It must print `OK`.
 
+**For a handheld with a built-in keyboard** (the bunchiez40 or handheld60
+handheld, whose keys are wired to the board's pin header), build with its
+profile instead, so the keyboard is set up on the card:
+
+```bash
+HANDHELD=bunchiez40 packaging/orange-pi/build-image.sh   # or HANDHELD=handheld60
+```
+
+The image's name then has the profile in it, for example
+`linxiv-orangepizero3w-bunchiez40-<version>.img.xz`; check and write it the
+same way. The keyboard hasn't been tried on a handheld yet: see
+[packaging/orange-pi/handheld/README.md](../../packaging/orange-pi/handheld/README.md)
+for what the profile adds and what is still to check.
+
 ## 2. Write the image to the card
 
 Put the card in the reader and find its device name. **A wrong name here

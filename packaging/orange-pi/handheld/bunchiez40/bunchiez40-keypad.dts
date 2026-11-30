@@ -1,0 +1,56 @@
+// bunchiez40 matrix scanned directly by the Orange Pi Zero 3W (no RP2040).
+// Kernel driver: gpio-matrix-keypad. Wiring: see pi/README.md.
+//
+// PCB diodes are COL2ROW: the driver pulls one column high at a time and
+// reads the rows, which idle low on internal pull-downs.
+// Rows are the interrupt lines, so they sit on bank PB.
+//
+// The keymap is the QMK base layer. Layers and tap-hold live in keyd (pi/keyd.conf).
+// The MO(1) key sends F13, which keyd turns into the nav layer.
+// The KC_NO key (row 4, col 3) has no entry, so it sends nothing.
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			bunchiez40_keypad {
+				compatible = "gpio-matrix-keypad";
+				debounce-delay-ms = <5>;
+				col-scan-delay-us = <2>;
+
+				// <&pio bank pin flags>, banks: B=1, D=3, E=4
+				// flags 0x20 = GPIO_ACTIVE_HIGH | GPIO_PULL_DOWN
+				row-gpios = <&pio 1 0 0x20>,	// row1  PB0  header 11
+					    <&pio 1 1 0x20>,	// row2  PB1  header 13
+					    <&pio 1 4 0x20>,	// row3  PB4  header 7
+					    <&pio 1 5 0x20>;	// row4  PB5  header 12
+
+				col-gpios = <&pio 4 11 0>,	// col1  PE11 header 15
+					    <&pio 4 2 0>,	// col2  PE2  header 19
+					    <&pio 4 3 0>,	// col3  PE3  header 21
+					    <&pio 4 1 0>,	// col4  PE1  header 23
+					    <&pio 4 0 0>,	// col5  PE0  header 24
+					    <&pio 4 4 0>,	// col6  PE4  header 26
+					    <&pio 4 12 0>,	// col7  PE12 header 29
+					    <&pio 4 13 0>,	// col8  PE13 header 31
+					    <&pio 3 0 0>,	// col9  PD0  header 22
+					    <&pio 3 1 0>;	// col10 PD1  header 32
+
+				// (row << 24) | (col << 16) | linux keycode
+				linux,keymap = <
+					// Q W E R T Y U I O P
+					0x00000010 0x00010011 0x00020012 0x00030013 0x00040014 0x00050015 0x00060016 0x00070017 0x00080018 0x00090019
+					// A S D F G H J K L ;
+					0x0100001e 0x0101001f 0x01020020 0x01030021 0x01040022 0x01050023 0x01060024 0x01070025 0x01080026 0x01090027
+					// Z X C V B N M , . /
+					0x0200002c 0x0201002d 0x0202002e 0x0203002f 0x02040030 0x02050031 0x02060032 0x02070033 0x02080034 0x02090035
+					// Esc Meta (none) Tab Space F13 Backspace LShift LAlt Enter
+					0x03000001 0x0301007d 0x0303000f 0x03040039 0x030500b7 0x0306000e 0x0307002a 0x03080038 0x0309001c
+				>;
+			};
+		};
+	};
+};
