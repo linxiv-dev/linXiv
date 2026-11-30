@@ -1,0 +1,95 @@
+// handheld60: the 5 x 12 key matrix on the Orange Pi Zero 3W's own GPIO, read by
+// Linux's gpio-matrix-keypad driver (build it as in ../pi/matrix_keypad if the
+// kernel lacks it). Columns are driven high one at a time; the board has 100k
+// pull-downs on the rows and a diode per key (COL2ROW), so the matrix is active high.
+//
+// Pins (pcb/gen/design.py ROW_PINS / COL_PINS), Allwinner pio banks: PB=1, PD=3, PE=4.
+//   rows: PB0 PB1 PB4 PB5 PB7            (header 11 13 7 12 40; interrupt-capable)
+//   cols: PE11 PE2 PE3 PD0 PE1 PE0 PE4 PE12 PE13 PB6 PD2 PB8
+//         (header 15 19 21 22 23 24 26 29 31 35 36 38), left to right
+//
+// The keymap is the base layer only. keyd.conf adds the Fn layer.
+// Build:   dtc -@ -I dts -O dtb -o handheld60-keypad.dtbo handheld60-keypad.dts
+// Install: sudo cp handheld60-keypad.dtbo /boot/overlay-user/ and add
+//          "user_overlays=handheld60-keypad" to /boot/armbianEnv.txt, then reboot.
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+#define ROW(n) (n)
+#define COL(n) (n)
+
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			handheld60_keys: matrix-keypad {
+				compatible = "gpio-matrix-keypad";
+				debounce-delay-ms = <5>;
+				col-scan-delay-us = <5>;
+				linux,no-autorepeat;
+				row-gpios = <&pio 1 0 GPIO_ACTIVE_HIGH>,	/* ROW1 PB0 */
+					    <&pio 1 1 GPIO_ACTIVE_HIGH>,	/* ROW2 PB1 */
+					    <&pio 1 4 GPIO_ACTIVE_HIGH>,	/* ROW3 PB4 */
+					    <&pio 1 5 GPIO_ACTIVE_HIGH>,	/* ROW4 PB5 */
+					    <&pio 1 7 GPIO_ACTIVE_HIGH>;	/* ROW5 PB7 */
+				col-gpios = <&pio 4 11 GPIO_ACTIVE_HIGH>,	/* COL1  PE11 */
+					    <&pio 4 2 GPIO_ACTIVE_HIGH>,	/* COL2  PE2  */
+					    <&pio 4 3 GPIO_ACTIVE_HIGH>,	/* COL3  PE3  */
+					    <&pio 3 0 GPIO_ACTIVE_HIGH>,	/* COL4  PD0  */
+					    <&pio 4 1 GPIO_ACTIVE_HIGH>,	/* COL5  PE1  */
+					    <&pio 4 0 GPIO_ACTIVE_HIGH>,	/* COL6  PE0  */
+					    <&pio 4 4 GPIO_ACTIVE_HIGH>,	/* COL7  PE4  */
+					    <&pio 4 12 GPIO_ACTIVE_HIGH>,	/* COL8  PE12 */
+					    <&pio 4 13 GPIO_ACTIVE_HIGH>,	/* COL9  PE13 */
+					    <&pio 1 6 GPIO_ACTIVE_HIGH>,	/* COL10 PB6  */
+					    <&pio 3 2 GPIO_ACTIVE_HIGH>,	/* COL11 PD2  */
+					    <&pio 1 8 GPIO_ACTIVE_HIGH>;	/* COL12 PB8  */
+				linux,keymap = <
+					/* row 0: Esc 1 2 3 4 5 6 7 8 9 0 Backspace */
+					MATRIX_KEY(0, 0, KEY_ESC)        MATRIX_KEY(0, 1, KEY_1)          MATRIX_KEY(0, 2, KEY_2)
+					MATRIX_KEY(0, 3, KEY_3)          MATRIX_KEY(0, 4, KEY_4)          MATRIX_KEY(0, 5, KEY_5)
+					MATRIX_KEY(0, 6, KEY_6)          MATRIX_KEY(0, 7, KEY_7)          MATRIX_KEY(0, 8, KEY_8)
+					MATRIX_KEY(0, 9, KEY_9)          MATRIX_KEY(0, 10, KEY_0)         MATRIX_KEY(0, 11, KEY_BACKSPACE)
+					/* row 1: Tab Q W E R T Y U I O P Delete */
+					MATRIX_KEY(1, 0, KEY_TAB)        MATRIX_KEY(1, 1, KEY_Q)          MATRIX_KEY(1, 2, KEY_W)
+					MATRIX_KEY(1, 3, KEY_E)          MATRIX_KEY(1, 4, KEY_R)          MATRIX_KEY(1, 5, KEY_T)
+					MATRIX_KEY(1, 6, KEY_Y)          MATRIX_KEY(1, 7, KEY_U)          MATRIX_KEY(1, 8, KEY_I)
+					MATRIX_KEY(1, 9, KEY_O)          MATRIX_KEY(1, 10, KEY_P)         MATRIX_KEY(1, 11, KEY_DELETE)
+					/* row 2: Ctrl A S D F G H J K L ; ' */
+					MATRIX_KEY(2, 0, KEY_LEFTCTRL)   MATRIX_KEY(2, 1, KEY_A)          MATRIX_KEY(2, 2, KEY_S)
+					MATRIX_KEY(2, 3, KEY_D)          MATRIX_KEY(2, 4, KEY_F)          MATRIX_KEY(2, 5, KEY_G)
+					MATRIX_KEY(2, 6, KEY_H)          MATRIX_KEY(2, 7, KEY_J)          MATRIX_KEY(2, 8, KEY_K)
+					MATRIX_KEY(2, 9, KEY_L)          MATRIX_KEY(2, 10, KEY_SEMICOLON) MATRIX_KEY(2, 11, KEY_APOSTROPHE)
+					/* row 3: Shift Z X C V B N M , . / Enter */
+					MATRIX_KEY(3, 0, KEY_LEFTSHIFT)  MATRIX_KEY(3, 1, KEY_Z)          MATRIX_KEY(3, 2, KEY_X)
+					MATRIX_KEY(3, 3, KEY_C)          MATRIX_KEY(3, 4, KEY_V)          MATRIX_KEY(3, 5, KEY_B)
+					MATRIX_KEY(3, 6, KEY_N)          MATRIX_KEY(3, 7, KEY_M)          MATRIX_KEY(3, 8, KEY_COMMA)
+					MATRIX_KEY(3, 9, KEY_DOT)        MATRIX_KEY(3, 10, KEY_SLASH)     MATRIX_KEY(3, 11, KEY_ENTER)
+					/* row 4: Fn Ctrl Super Alt - Space Space = Left Down Up Right  (Fn arrives as F13) */
+					MATRIX_KEY(4, 0, KEY_F13)        MATRIX_KEY(4, 1, KEY_LEFTCTRL)   MATRIX_KEY(4, 2, KEY_LEFTMETA)
+					MATRIX_KEY(4, 3, KEY_LEFTALT)    MATRIX_KEY(4, 4, KEY_MINUS)      MATRIX_KEY(4, 5, KEY_SPACE)
+					MATRIX_KEY(4, 6, KEY_SPACE)      MATRIX_KEY(4, 7, KEY_EQUAL)      MATRIX_KEY(4, 8, KEY_LEFT)
+					MATRIX_KEY(4, 9, KEY_DOWN)       MATRIX_KEY(4, 10, KEY_UP)        MATRIX_KEY(4, 11, KEY_RIGHT)
+				>;
+			};
+
+			// lid: the board's Hall switch on PL3 (header 18), low when the lid is closed.
+			// PL is on the always-on r_pio controller (bank 0 = PL). Check the label in
+			// the running device tree (ls /proc/device-tree/soc*/ | grep pinctrl) before use.
+			lid-switch {
+				compatible = "gpio-keys";
+				lid {
+					label = "Lid";
+					gpios = <&r_pio 0 3 GPIO_ACTIVE_LOW>;
+					linux,input-type = <EV_SW>;
+					linux,code = <SW_LID>;
+					wakeup-source;
+				};
+			};
+		};
+	};
+};

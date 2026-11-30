@@ -14,12 +14,16 @@ pkg=/pkg
 R=/mnt/root
 GROW_MB=${GROW_MB:-768} # headroom for the node, avahi, and a couple of updates
 NODE_HOSTNAME=${NODE_HOSTNAME:-linxiv}
+# A handheld profile (handheld/<name>/, see handheld/README.md), or empty for
+# the plain node image. build-image.sh has already checked the name.
+HANDHELD=${HANDHELD:-}
 
 log() { echo "[remaster] $*"; }
+die() { echo "[remaster] $*" >&2; exit 1; }
 
 apt-get -qq update >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends \
-    fdisk e2fsprogs xz-utils >/dev/null
+    fdisk e2fsprogs xz-utils ${HANDHELD:+device-tree-compiler cpp} >/dev/null
 
 log "unpacking $(basename "$src")"
 xz -dc -T0 "$src" >"$img"
@@ -37,8 +41,32 @@ loop=$(losetup -f | awk '{print $1}')
 [ -e "$loop" ] || mknod "$loop" b 7 "${loop#/dev/loop}"
 losetup -o $((start * 512)) --sizelimit $((size * 512)) "$loop" "$img"
 
+# PIDs of processes whose root is the image (chrooted into it). Any of them
+# keeps the bind-mounted /dev busy, so `umount -R` fails.
+chroot_pids() {
+    local l
+    for l in /proc/[0-9]*/root; do
+        if [ "$(readlink "$l" 2>/dev/null)" = "$R" ]; then l=${l#/proc/}; echo "${l%/root}"; fi
+    done
+}
+# Waits a few seconds for those to exit on their own, then stops them.
+stop_chroot_pids() {
+    local i p pids
+    for i in 1 2 3 4 5; do
+        pids=$(chroot_pids)
+        [ -n "$pids" ] || return 0
+        sleep 1
+    done
+    for p in $pids; do log "stopping $p left running in the image: $(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)"; done
+    kill $pids 2>/dev/null || true
+    sleep 1
+    pids=$(chroot_pids)
+    [ -z "$pids" ] || kill -9 $pids 2>/dev/null || true
+}
+
 cleanup() {
     rm -f "$R/usr/sbin/policy-rc.d" 2>/dev/null || true
+    stop_chroot_pids 2>/dev/null || true
     umount -R "$R" 2>/dev/null || true
     losetup -d "$loop" 2>/dev/null || true
 }
@@ -62,7 +90,7 @@ chmod 755 "$R/usr/sbin/policy-rc.d"
 log "installing packages"
 chroot "$R" apt-get -qq update
 chroot "$R" env DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends \
-    avahi-daemon whiptail curl jq ca-certificates
+    avahi-daemon whiptail curl jq ca-certificates ${HANDHELD:+keyd dkms}
 chroot "$R" apt-get clean
 rm -rf "$R"/var/lib/apt/lists/* # ~50 MB, refetched by the next `apt update`
 
@@ -114,6 +142,86 @@ chroot "$R" visudo -cq -f /etc/sudoers.d/linxiv-setup \
 grep -q linxiv/bash-help.sh "$R/etc/bash.bashrc" \
     || printf '\n# linXiv: `help` lists the node admin commands\n[ -r /usr/local/lib/linxiv/bash-help.sh ] && . /usr/local/lib/linxiv/bash-help.sh\n' >>"$R/etc/bash.bashrc"
 
+# --- handheld keyboard (HANDHELD=<profile>; handheld/README.md) --------------
+# The key matrix is wired to the GPIO header: a device-tree overlay describes
+# it, matrix_keypad scans it, keyd adds the layers. The vendor kernel lacks
+# matrix_keypad, matrix-keymap and uinput (keyd's output), so DKMS builds them
+# against the headers the image already carries, and again for each new kernel.
+if [ -n "$HANDHELD" ]; then
+    hh=$pkg/handheld
+    prof=$hh/$HANDHELD
+    overlay=$HANDHELD-keypad
+    kmod=linxiv-handheld-keys/$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$hh/kmod/dkms.conf")
+    kver=$(readlink "$R/boot/Image") && kver=${kver#vmlinuz-}
+    headers=$(chroot "$R" readlink -f "/lib/modules/$kver/build")
+    [ -f "$R$headers/Makefile" ] || die "no kernel headers for $kver in the image"
+    log "handheld $HANDHELD: modules for $kver"
+
+    rm -rf "$R/usr/src/${kmod/\//-}"
+    cp -r "$hh/kmod" "$R/usr/src/${kmod/\//-}"
+    chroot "$R" dkms add "$kmod" >/dev/null
+    # --verbose also turns off dkms's progress dots, a `while sleep 3` loop it
+    # kills when the build ends but whose last `sleep` outlives it and would
+    # still hold the chroot's /dev when it is unmounted.
+    chroot "$R" dkms install --verbose "$kmod" -k "$kver" >"$R/tmp/dkms-install.log" 2>&1 \
+        || { tail -n 40 "$R/tmp/dkms-install.log" >&2; die "dkms could not build $kmod for $kver"; }
+    rm -f "$R/tmp/dkms-install.log"
+    for m in matrix-keymap matrix_keypad uinput; do
+        chroot "$R" modinfo -k "$kver" -F vermagic "$m" | grep -q "^$kver " \
+            || die "module $m was not installed for $kver"
+    done
+    # keyd opens /dev/uinput when it starts; load the module before it.
+    echo uinput >"$R/etc/modules-load.d/linxiv-handheld.conf"
+
+    # The overlay, compiled the way armbian-add-overlay does it (cpp for the
+    # #include <dt-bindings/...> lines, then dtc -@), into /boot/overlay-user.
+    log "handheld $HANDHELD: overlay $overlay, TWI0"
+    work=$(mktemp -d)
+    cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I "$prof" \
+        -I "$R$headers/scripts/dtc/include-prefixes" -I "$R$headers/include" \
+        -o "$work/$overlay.pp.dts" "$prof/$overlay.dts"
+    dtc -@ -q -I dts -O dtb -o "$work/$overlay.dtbo" "$work/$overlay.pp.dts"
+    install -D -m 644 "$work/$overlay.dtbo" "$R/boot/overlay-user/$overlay.dtbo"
+    # Adds a word to a space-separated armbianEnv.txt list (overlays=,
+    # user_overlays=), creating the line if needed.
+    env=$R/boot/armbianEnv.txt
+    env_add() {
+        if ! grep -q "^$1=" "$env"; then
+            [ -z "$(tail -c1 "$env")" ] || echo >>"$env"
+            echo "$1=$2" >>"$env"
+        elif ! grep -qE "^$1=(.*[[:space:]])?$2([[:space:]]|$)" "$env"; then
+            sed -i -E "/^$1=/ { s/=[[:space:]]*$/=$2/; t; s/$/ $2/ }" "$env"
+        fi
+    }
+    env_add overlays i2c0 # TWI0, header pins 3/5: both boards put I2C parts there
+    env_add user_overlays "$overlay"
+    # U-Boot drops every overlay if one fails to apply, keyboard included, so
+    # check now that both apply to the board's device tree the same way.
+    fdtfile=$(sed -n 's/^fdtfile=//p' "$env")
+    prefix=$(sed -n 's/^overlay_prefix=//p' "$env" | awk '{print $1}')
+    fdtoverlay -i "$R/boot/dtb/$fdtfile" -o "$work/merged.dtb" \
+        "$R/boot/dtb/allwinner/overlay/$prefix-i2c0.dtbo" "$R/boot/overlay-user/$overlay.dtbo" \
+        || die "the overlays don't apply to $fdtfile"
+    dtc -q -I dtb -O dts -o "$work/merged.dts" "$work/merged.dtb"
+    grep -q '"gpio-matrix-keypad"' "$work/merged.dts" \
+        || die "the merged device tree has no gpio-matrix-keypad node"
+    [ "$(fdtget "$work/merged.dtb" "$(fdtget "$work/merged.dtb" /__symbols__ twi0)" status)" = okay ] \
+        || die "TWI0 is not enabled in the merged device tree"
+    rm -rf "$work"
+
+    # Debian names the keyd command keyd.rvaiya; the unit and /etc/keyd are
+    # upstream's. Its 2.5.0 has no `keyd check`, so the config is only parsed
+    # when the daemon starts on the board.
+    log "handheld $HANDHELD: keyd layers"
+    install -D -m 644 "$prof/keyd.conf" "$R/etc/keyd/$HANDHELD.conf"
+    chroot "$R" systemctl enable keyd.service
+
+    # The overlay and keyd.conf are GPL-3.0: their source goes with the image.
+    # (The driver sources stay in /usr/src for DKMS.)
+    d=$R/usr/share/doc/linxiv/handheld
+    install -D -m 644 -t "$d" "$hh/README.md" "$hh/COPYING.GPL-3.0" "$prof/$overlay.dts" "$prof/keyd.conf"
+fi
+
 log "hostname $NODE_HOSTNAME, enabling units"
 echo "$NODE_HOSTNAME" >"$R/etc/hostname"
 sed -i "s/\borangepizero3w\b/$NODE_HOSTNAME/g" "$R/etc/hosts"
@@ -121,6 +229,7 @@ chroot "$R" systemctl enable linxiv-firstboot.service linxiv.service \
     linxiv-health.timer avahi-daemon.service
 
 rm -f "$R/usr/sbin/policy-rc.d"
+stop_chroot_pids
 umount -R "$R"
 e2fsck -pf "$loop" || [ $? -le 1 ]
 losetup -d "$loop"
