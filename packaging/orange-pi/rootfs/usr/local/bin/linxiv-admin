@@ -59,7 +59,7 @@ Device
   user remove NAME [--delete-home]
   hostname [NAME]            show or change the device name (NAME.local)
   timezone [ZONE]            show or change the timezone
-  setup [--force]            the first-login setup (runs on the console by itself)
+  setup [--force]            the first-login setup (opens on the console, or ssh setup@)
   wifi                       network and Wi-Fi settings (armbian-config)
   reboot                     reboot the board
 

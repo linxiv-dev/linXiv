@@ -61,8 +61,8 @@ Published images are on GHCR (`ghcr.io/linxiv-dev/linxiv-headless:<version>`,
 plus `:latest` for stable releases) if you'd rather pull than build. Those are
 amd64 only — for an arm64 host see [raspberry-pi.md](raspberry-pi.md), which
 covers building on the box, storage, and a podman/systemd unit that restarts a
-wedged node. For an Orange Pi Zero 3W see [orange-pi.md](orange-pi.md), or flash the
-prebuilt node image from [packaging/orange-pi](../../packaging/orange-pi/README.md).
+wedged node. For an Orange Pi Zero 3W, build and flash the linXiv image with
+[orange-pi-image.md](orange-pi-image.md).
 
 > The library is single-writer: never point two running nodes (or a node and
 > the desktop app) at the same `LINXIV_DATA_DIR` / volume — they contend on the

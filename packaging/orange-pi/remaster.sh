@@ -100,6 +100,16 @@ fi
 # and the linXiv setup then stands down.
 rm -f "$R/root/.not_logged_in_yet"
 touch "$R/etc/linxiv-setup-pending"
+# Headless: `ssh setup@linxiv.local`, password linxiv, runs the same setup
+# (sshd_config.d/20-linxiv-setup.conf, sudoers.d/linxiv-setup). A system
+# account (uid under 1000), so the setup doesn't mistake it for a person's.
+chroot "$R" getent passwd setup >/dev/null || chroot "$R" useradd --system \
+    --no-create-home --home-dir / --shell /bin/sh \
+    --comment "linXiv first-boot setup over SSH" setup
+echo 'setup:linxiv' | chroot "$R" chpasswd
+chmod 0440 "$R/etc/sudoers.d/linxiv-setup"
+chroot "$R" visudo -cq -f /etc/sudoers.d/linxiv-setup \
+    || { echo "[remaster] sudoers.d/linxiv-setup doesn't parse" >&2; exit 1; }
 # `help` at the shell lists linxiv-admin (bash-help.sh).
 grep -q linxiv/bash-help.sh "$R/etc/bash.bashrc" \
     || printf '\n# linXiv: `help` lists the node admin commands\n[ -r /usr/local/lib/linxiv/bash-help.sh ] && . /usr/local/lib/linxiv/bash-help.sh\n' >>"$R/etc/bash.bashrc"

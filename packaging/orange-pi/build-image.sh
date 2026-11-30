@@ -49,7 +49,13 @@ ver=$ver-g$(git -C "$repo" rev-parse --short=8 HEAD)
 git -C "$repo" diff --quiet HEAD -- src-tauri scripts Dockerfile || ver=$ver-dirty
 name=linxiv-node-$ver
 bundle=$out/$name-arm64.tar.gz
-image=$out/linxiv-orangepizero3w-$ver.img
+# The image also holds everything under packaging/orange-pi, so uncommitted
+# (or new) files there make the image dirty even when the node isn't.
+img_ver=$ver
+case $ver in *-dirty) ;; *)
+    [ -z "$(git -C "$repo" status --porcelain -- packaging/orange-pi)" ] || img_ver=$ver-dirty ;;
+esac
+image=$out/linxiv-orangepizero3w-$img_ver.img
 mkdir -p "$out" "$cache"
 
 # --- 1. the node bundle ------------------------------------------------------
@@ -91,10 +97,10 @@ docker run --rm --privileged --platform linux/arm64 \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -v "$here:/pkg:ro" -v "$cache:/cache:ro" -v "$out:/out" \
     debian:trixie /pkg/remaster.sh "/cache/$(basename "$base")" \
-    "/out/$(basename "$bundle")" "/out/$(basename "$image")" "$ver"
+    "/out/$(basename "$bundle")" "/out/$(basename "$image")" "$img_ver"
 
 log "compressing"
 xz -T0 -f "$image"
 (cd "$out" && sha256sum "$(basename "$image").xz" >"$(basename "$image").xz.sha256")
 log "done: $image.xz"
-log "flash it per docs/headless/orange-pi.md (same steps as the stock Armbian image)"
+log "flash and set it up: docs/headless/orange-pi-image.md"
