@@ -1,12 +1,10 @@
 # Running a node on an Orange Pi Zero 3W
 
-> **Status:** this covers getting a headless Armbian board onto Wi-Fi and
-> reachable over SSH. For a board with linXiv already installed, build the
-> image in [packaging/orange-pi](../../packaging/orange-pi/README.md) and flash
-> that instead of the stock image (it replaces step 1). Flash it as in step 2.
-> Its own first boot then offers a setup at the board's console, so steps 3
-> to 6 become optional (they're the headless route); skip step 7, because
-> that image already answers as `linxiv.local`.
+> **Setting up a linXiv node?** Follow
+> [orange-pi-image.md](orange-pi-image.md) instead. It builds a card image
+> with linXiv already installed and walks through it from start to finish.
+> This page covers the stock Armbian image: getting a headless board onto
+> Wi-Fi and reachable over SSH, and why each step is needed.
 
 The Zero 3W is a small Wi-Fi-only board: Allwinner A733 (2x Cortex-A76 +
 6x Cortex-A55, arm64), up to 16 GB LPDDR5, microSD, no Ethernet port. There is

@@ -12,6 +12,13 @@ SETUP_MARKER=/etc/linxiv-setup-pending
 SETUP_APPLYING=/etc/linxiv-setup-applying
 SETUP_LOCK=/run/linxiv-setup.lock
 SETUP_DONE_USER=/run/linxiv-setup-user
+# The account for setting a headless board up over SSH (password `linxiv`,
+# made by remaster.sh). sshd forces the setup as its only command
+# (sshd_config.d/20-linxiv-setup.conf) and sudo allows it nothing else
+# (sudoers.d/linxiv-setup). It's removed once the board has an account.
+SETUP_ACCOUNT=setup
+SETUP_SSHD_CONF=/etc/ssh/sshd_config.d/20-linxiv-setup.conf
+SETUP_SUDOERS=/etc/sudoers.d/linxiv-setup
 USERNAME_RE='^[a-z_][a-z0-9_-]{0,31}$'
 HOSTNAME_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 # Armbian's groups for a normal user (EXTRA_GROUPS in /etc/adduser.conf).
@@ -258,6 +265,22 @@ The passwords you type next must be typed the same way later, so the layout has 
     return 0
 }
 
+# Ends the setup account once the board has a real one. Locked and expired
+# at once, so it can't log in again; deleted when its last session (likely
+# the one running this) has ended, since userdel refuses a user with
+# processes. Safe to run when the account is already gone.
+retire_setup_account() {
+    local had_conf=
+    [ -e "$SETUP_SSHD_CONF" ] && had_conf=1
+    rm -f "$SETUP_SSHD_CONF" "$SETUP_SUDOERS"
+    [ -n "$had_conf" ] && systemctl try-reload-or-restart ssh.service 2>/dev/null
+    getent passwd "$SETUP_ACCOUNT" >/dev/null || return 0
+    usermod --lock --expiredate 1 --shell /usr/sbin/nologin "$SETUP_ACCOUNT" 2>/dev/null
+    systemd-run --quiet --no-block --collect --unit=linxiv-setup-retire /bin/sh -c \
+        "while pgrep -u $SETUP_ACCOUNT >/dev/null; do sleep 5; done; userdel $SETUP_ACCOUNT" \
+        2>/dev/null || true
+}
+
 # Undoes a setup that stopped partway (see SETUP_APPLYING).
 undo_partial_setup() {
     local made
@@ -270,30 +293,45 @@ undo_partial_setup() {
 }
 
 # The first-login setup, run on the board's console (keyboard and screen, or
-# the serial adapter): the root autologin opens it instead of Armbian's
-# questions. The answers are typed there and applied locally.
+# the serial adapter), where the root autologin opens it instead of Armbian's
+# questions, or over SSH as the setup account. The answers are typed there
+# and applied locally.
+#
+# A headless board still has setups open on its screen and serial port, with
+# nobody at them, so the lock is held only while answers are checked and
+# applied, not while someone types: whichever setup finishes first wins, and
+# the others find the board already set up.
 #
 # Exit status: 0 set up; 1 cancelled or failed; 2 can't run here (no
 # whiptail); 3 nothing to do (already set up, or an Armbian preset made the
 # account). The login hook logs root out after 0, 1 and 3; after 2 it leaves
 # the shell so the board can still be repaired from its console.
 cmd_setup() {
-    local name pw rootpw tz host why fixed
-    [ -e "$SETUP_MARKER" ] || [ "${1:-}" = --force ] || { echo "This node is already set up."; return 3; }
+    local name pw rootpw tz host why fixed force=
+    # --force: run it again on a board that's already set up (adds another
+    # admin; existing accounts are left alone).
+    [ "${1:-}" = --force ] && force=1
+    [ -e "$SETUP_MARKER" ] || [ -n "$force" ] || { echo "This node is already set up."; return 3; }
     command -v whiptail >/dev/null || { echo "whiptail is missing; cannot run the setup" >&2; return 2; }
     exec 8>"$SETUP_LOCK"
-    if ! flock -n 8; then
-        echo "The setup is already running on another console. Finish it there." >&2
-        sleep 5
-        return 1
-    fi
+    # Another setup applying its answers takes a few seconds.
+    flock -w 60 8 || { echo "Another setup is busy. Try again in a minute." >&2; return 1; }
     [ -e "$SETUP_APPLYING" ] && undo_partial_setup
-    # An Armbian preset made the account (it also removed the autologin):
-    # nothing for this setup to do.
-    if [ -n "$(human_users)" ] && [ "${1:-}" != --force ]; then
+    # Finished elsewhere meanwhile, or an Armbian preset made the account (it
+    # also removed the autologin): nothing for this setup to do.
+    if [ -z "$force" ] && { [ ! -e "$SETUP_MARKER" ] || [ -n "$(human_users)" ]; }; then
         rm -f "$SETUP_MARKER"
         disable_autologin
+        retire_setup_account
+        echo "This node is already set up."
         return 3
+    fi
+    flock -u 8
+    # Over SSH as the setup account (sudo runs this as root for it).
+    local via_ssh= sent_how="is applied on this device and is not sent anywhere"
+    if [ "${SUDO_USER:-}" = "$SETUP_ACCOUNT" ]; then
+        via_ssh=1
+        sent_how="travels only inside this encrypted SSH connection and is applied on this device"
     fi
 
     # The questions are steps: Esc or Back on one goes back to the one before,
@@ -312,7 +350,7 @@ This sets up who can log in. You'll choose:
   - the root password
   - the timezone and the device's name
 
-What you type here is applied on this device and is not sent anywhere.
+What you type here $sent_how.
 Esc goes back a step. Nothing is saved until the last screen.
 Network and Wi-Fi are set separately, from the admin menu." 18 70; then
                     step=keyboard
@@ -371,7 +409,13 @@ root's password is needed for the recovery console if the board ever fails to bo
     done
 
     # Someone may have finished the setup on another console meanwhile.
-    { [ -e "$SETUP_MARKER" ] && [ -z "$(human_users)" ]; } || { echo "The setup was already completed elsewhere." >&2; return 3; }
+    flock -w 60 8 || die "another setup is busy; nothing was changed"
+    if [ -z "$force" ] && ! { [ -e "$SETUP_MARKER" ] && [ -z "$(human_users)" ]; }; then
+        # Not while holding the lock: nobody may be at this console to close it.
+        flock -u 8
+        box --msgbox "The setup was already completed on another console or over SSH. Nothing here was applied." 9 64
+        return 3
+    fi
     clear
     echo "$name" >"$SETUP_APPLYING"
     sync
@@ -381,11 +425,23 @@ root's password is needed for the recovery console if the board ever fails to bo
     timedatectl set-timezone "$tz" || die "could not set the timezone"
     [ "$host" = "$(hostname)" ] || cmd_hostname "$host" >/dev/null
     disable_autologin
+    retire_setup_account
     rm -f "$SETUP_MARKER" /root/.not_logged_in_yet "$SETUP_APPLYING"
     sync
+    flock -u 8
+
+    if [ -n "$via_ssh" ]; then
+        box --ok-button "Close" --msgbox "Done. This setup login has now been removed. Log in as $name instead:
+
+    ssh $name@$host.local
+
+The admin page is http://$host.local:$LINXIV_PORT/admin
+Its API token: in the admin menu, Node, then 'Admin page and API token'." 14 70
+        return 0
+    fi
 
     # The login hook reads this and logs the new user in on this console
-    # (login -f), so the first session after the setup is theirs, not root's.
+    # (su -), so the first session after the setup is theirs, not root's.
     (umask 077; printf '%s\n' "$name" >"$SETUP_DONE_USER")
     box --ok-button "Log in" --msgbox "Done. You're logged in as $name next. From now on, log in as $name: here, or over SSH as $name@$host.local once the board is on a network.
 

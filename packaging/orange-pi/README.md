@@ -33,8 +33,10 @@ on top (avahi) come from Debian's archive at build time and are not pinned.
 
 ## Flash and first boot
 
-Flash the card as in [docs/headless/orange-pi.md](../../docs/headless/orange-pi.md)
-step 2. Then set the board up in one of two ways.
+The step-by-step guide for flashing and setting up a board is
+[docs/headless/orange-pi-image.md](../../docs/headless/orange-pi-image.md).
+In short: write the image to the card, then set the board up in one of three
+ways.
 
 **At the board (keyboard and screen, or the serial adapter).** Boot it and
 the console opens the linXiv setup. It asks for:
@@ -58,19 +60,34 @@ Everything is typed on the board, so the passwords never leave it.
 network with "Device > Network and Wi-Fi" in the admin menu, or with a netplan
 file on the card.
 
-**Headless, from your computer.** Put an Armbian preset in
+**Headless, over SSH.** Put a netplan Wi-Fi file in `/etc/netplan/` on the
+card (mode 600; the guide has an example), boot, and run
+`ssh setup@linxiv.local` with the password `linxiv`. That account runs the
+same setup and nothing else: sshd forces the command
+(`/etc/ssh/sshd_config.d/20-linxiv-setup.conf`) and sudo allows only that
+command (`/etc/sudoers.d/linxiv-setup`). The setup locks the account and
+deletes it once its session ends, along with both files. Until then anyone
+on the network can use it, so set the board up as soon as it joins.
+
+The board offers the setup on its screen, its serial port and over SSH at
+once. The setup's lock is held only while answers are applied, so an idle
+console doesn't block SSH; the first to finish wins, and the consoles reset.
+
+**Headless, unattended.** Put an Armbian preset in
 `/root/.not_logged_in_yet` on the card, as in orange-pi.md steps 3 and 4.
 Armbian's unattended first login then makes the account, and the linXiv setup
-stands down. To reuse a working Wi-Fi config instead of the preset's network
-keys, copy its netplan file to `/etc/netplan/` (mode 600) and set
-`PRESET_NET_CHANGE_DEFAULTS=0`.
+stands down and removes the `setup` account. To reuse a working Wi-Fi config
+instead of the preset's network keys, copy its netplan file to
+`/etc/netplan/` (mode 600) and set `PRESET_NET_CHANGE_DEFAULTS=0`.
 
 Either way:
 
 - **root can't log in over SSH** (`/etc/ssh/sshd_config.d/10-linxiv.conf`).
-  Armbian allows it by default with a known first-boot password, which would
-  let anyone on the network set up a board that was already on Wi-Fi. Log in
-  as your own user and use sudo.
+  Armbian allows it by default with a known first-boot password, which
+  would hand anyone on the network a root shell on a board that was already
+  on Wi-Fi. The `setup` login has a known password too, but it can only run
+  the setup and is gone once the board has an account. Log in as your own
+  user and use sudo.
 - **Optional `/boot/linxiv.env`** on the card seeds the node on first boot.
   Only these keys are read, and the file is deleted afterwards:
   `LINXIV_P2P_RELAY_URL`, `LINXIV_P2P_RELAY_TOKEN`, `LINXIV_HTTP_ADDR`,
@@ -164,6 +181,7 @@ through `apt` as usual.
 | hardware watchdog | `RuntimeWatchdogSec=15s` (sunxi-wdt maximum is 16 s), so the board reboots if systemd itself hangs |
 | mDNS | avahi: `linxiv.local`, plus `_http._tcp` pointing at `/admin` |
 | admin | `/usr/local/bin/linxiv-admin` with `/usr/local/lib/linxiv/admin-{node,device}.sh`; banner `/etc/update-motd.d/45-linxiv`; login hook and first-login setup `/etc/profile.d/zz-linxiv-admin.sh` (marker `/etc/linxiv-setup-pending`); `help` via `/usr/local/lib/linxiv/bash-help.sh` from `/etc/bash.bashrc` |
+| headless setup | account `setup` (system uid, password `linxiv`) until the setup finishes; `/etc/ssh/sshd_config.d/20-linxiv-setup.conf`, `/etc/sudoers.d/linxiv-setup` |
 
 Armbian already keeps logs in RAM (`armbian-ramlog`) and swap in zram, so the
 card sees few writes beyond the library itself.
@@ -193,5 +211,15 @@ build's 30 s (sunxi-wdt tops out at 16 s); at 15 s it arms, as
 "Watchdog running with a hardware timeout of 16s". The vendor kernel has no
 `/sys/class/watchdog/*/state`, so that journal line is the check.
 
+The headless SSH setup was tested the same way (2026-11-29): a login as
+`setup` with password `linxiv`; the full setup over SSH; the `setup`
+account locked at once, refused on the next try, and deleted once its
+session ended; the new user logging in by password to the admin menu. So
+was a setup left open on the console while another finished over SSH. It
+then refused to apply ("already completed"), without holding up the
+others. The Wi-Fi example in the guide was checked with `netplan generate`.
+The container has no Wi-Fi adapter, so joining a network was not tested.
+
 Still to try on hardware: the first-login setup at the board's own console
-(HDMI and keyboard, or the serial adapter).
+(HDMI and keyboard, or the serial adapter), and the headless route end to
+end, from the Wi-Fi file on the card to `ssh setup@linxiv.local`.
