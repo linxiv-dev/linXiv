@@ -52,6 +52,31 @@ image's kernel, and the overlay and `i2c0` together apply to the board's
 device tree with `fdtoverlay` (U-Boot drops every overlay if one fails). The
 keys themselves can only be tested on a handheld.
 
+## Tested so far
+
+Without a handheld (2026-11-30, images `0.7.3-g6731ba4a-dirty`), for both
+profiles and the plain image:
+
+- **The built image:** the `.dtbo` is in `/boot/overlay-user/` and listed in
+  `user_overlays=`, with `overlays=i2c0`; `modinfo -k 6.6.98-vendor-sun60iw2`
+  finds all three modules under `updates/dkms/` with that kernel's
+  vermagic; `dkms status` says `installed`; `keyd` is enabled. The plain
+  image has none of these.
+- **First boot under `systemd-nspawn`,** as in the [main README](../README.md#tested-so-far):
+  first boot, the node, avahi and ssh came up, and the whole setup over
+  `ssh setup@…` (password `linxiv`) went through, with the new user able to
+  log in and the setup login refused afterwards. Same result for the plain
+  image. keyd fails there, as expected: the container has no
+  `/dev/uinput`. The only other failed unit, `systemd-remount-fs`, fails
+  on the plain image too.
+- **QEMU:** the vendor kernel under `qemu-system-aarch64 -M virt` prints
+  nothing (it has no PL011 or virtio drivers), so the image's own kernel
+  can't be booted there. As a stand-in, the image's userspace was booted
+  with Debian's generic arm64 kernel over virtio: `uinput` loaded from
+  `modules-load.d`, and keyd started, parsed the profile's config without
+  errors and created its virtual keyboard. That checks keyd and its config,
+  not the vendor kernel or the DKMS modules.
+
 ## Known gaps
 
 - **Both profiles:** the board's device tree gives pin PE0 to the camera
