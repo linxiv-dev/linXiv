@@ -110,11 +110,13 @@ pub async fn route_remote(state: &Host, req: ApiRequest) -> Result<Value, ApiErr
 /// [`route`] for a door that can send a file too.
 pub async fn reply(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
     // Live docs are the one hand-written family (they hold long-lived iroh
-    // sessions, not one-shot ops). Reaching them needs this process's own
-    // `ShareState`, which travels on the host: [`route_remote`] marks the host
-    // remote, so a peer's request never has one and 404s instead of reaching a
-    // live doc.
+    // sessions, not one-shot ops). They are this device's own: a Remote Query
+    // peer's host is marked remote (and `remote_query::deny_reason` refuses the
+    // group by name), so a peer 404s instead of reaching a live doc.
     if is_live_path(&req.path) {
+        if host.remote {
+            return Err(ApiError::new(404, "route not found"));
+        }
         return Ok(Reply::Json(share::dispatch_live(host, req).await?));
     }
     let res = route_inner(host, &req).await;
@@ -367,5 +369,40 @@ mod tests {
         assert_eq!(pct_decode("2204.12985"), "2204.12985");
         assert_eq!(pct_decode("a%20b"), "a b");
         assert_eq!(pct_decode("trailing%"), "trailing%"); // malformed: left as-is
+    }
+}
+
+#[cfg(test)]
+mod live_guard_tests {
+    use super::*;
+
+    /// A remote host still carrying a `ShareState` must not reach the live
+    /// arms: the 404 comes from the route layer, not from a missing state.
+    #[tokio::test]
+    async fn remote_host_never_reaches_a_live_doc() {
+        let dir = std::env::temp_dir().join(format!("linxiv-live-guard-{}", std::process::id()));
+        let host = testutil::state().with(std::sync::Arc::new(share::ShareState::new(&dir)));
+        let req = ApiRequest {
+            method: "GET".into(),
+            path: "/api/share/live".into(),
+            body: None,
+        };
+        let err = route_remote(&host, req).await.unwrap_err();
+        assert_eq!(err.status, 404, "{err:?}");
+    }
+
+    /// The same request from this process's own host reaches the live arms:
+    /// with no share node bound it is a 503 from the dispatcher, not a 404.
+    #[tokio::test]
+    async fn local_host_reaches_the_live_arms() {
+        let dir = std::env::temp_dir().join(format!("linxiv-live-local-{}", std::process::id()));
+        let host = testutil::state().with(std::sync::Arc::new(share::ShareState::new(&dir)));
+        let req = ApiRequest {
+            method: "GET".into(),
+            path: "/api/share/live".into(),
+            body: None,
+        };
+        let err = route(&host, req).await.unwrap_err();
+        assert_eq!(err.status, 503, "{err:?}");
     }
 }

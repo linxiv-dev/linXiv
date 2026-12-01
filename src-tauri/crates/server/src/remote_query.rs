@@ -140,6 +140,13 @@ pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str>
     if segs.get(1).map(String::as_str) == Some("admin") {
         return Some("operator-only route group");
     }
+    // Live docs are this device's own: they hold long-lived sessions keyed by
+    // unguessable ids, so no peer gets to list, join or type into one.
+    if segs.get(1).map(String::as_str) == Some("share")
+        && segs.get(2).map(String::as_str) == Some("live")
+    {
+        return Some("live docs are not served remotely");
+    }
     role_denial(role, method)
 }
 
@@ -419,6 +426,14 @@ mod tests {
             denied(role, "GET", "/api/papers/2204.12985/pdf-path?version=2");
             denied(role, "POST", "/api/storage/restore");
             denied(role, "GET", "/api/pdfs/storage");
+            // Live docs are this device's own, not a shared surface.
+            denied(role, "GET", "/api/share/live");
+            denied(role, "POST", "/api/share/live");
+            denied(
+                role,
+                "POST",
+                "/api/share/live/live-0123456789abcdef0123456789abcdef/sync",
+            );
         }
         denied(Role::Read, "POST", "/api/pdfs/arxiv:1");
         ok(Role::Read, "GET", "/api/pdfs");
