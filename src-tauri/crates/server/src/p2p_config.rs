@@ -23,10 +23,7 @@ pub fn p2p_dek() -> Option<[u8; 32]> {
         Ok(entry) => entry,
         Err(e) => return unavailable(&e),
     };
-    let parse = |text: &str| -> Option<[u8; 32]> {
-        let mut dek = [0; 32];
-        hex::decode_to_slice(text, &mut dek).ok().map(|()| dek)
-    };
+    let parse = |text: &str| -> Option<[u8; 32]> { hex::decode(text).ok()?.try_into().ok() };
     let malformed = || {
         // Never clobber an entry we can't read — regenerating would orphan
         // any files sealed under the old DEK.
