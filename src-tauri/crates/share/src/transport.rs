@@ -5,7 +5,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(feature = "sync-beelay")]
 use automerge::Automerge;
 use linxiv_p2p::sync::JoinError;
 use linxiv_p2p::DeviceIdentity;
@@ -90,7 +89,7 @@ impl From<linxiv_p2p::SyncOutcome> for E2eeSyncOutcome {
 /// A join's failure, with the text for a host that refused it.
 fn join_error(refused: &str) -> impl Fn(JoinError) -> ShareError + '_ {
     move |e| match e {
-        JoinError::Refused => ShareError::NotFound(refused.to_string()),
+        JoinError::Refused | JoinError::Kicked => ShareError::NotFound(refused.to_string()),
         JoinError::Other(e) => net(e),
     }
 }
@@ -147,12 +146,34 @@ pub struct ShareNode {
 }
 
 impl ShareNode {
-    /// Node serving only `share_dir`; `p2p_dir` holds key files + keyhive state.
-    /// `offline` skips relays; `relay` picks a custom one; `Some(dek)` encrypts keys at rest.
+    /// Production node: iroh n0 defaults (relay + discovery). Serves only
+    /// `share_dir`; `p2p_dir` holds the key files + keyhive/beelay state.
+    pub async fn bind(share_dir: impl Into<PathBuf>, p2p_dir: &Path) -> Result<Self> {
+        Self::bind_inner(share_dir.into(), p2p_dir, false, None, None).await
+    }
+
+    /// Like [`Self::bind`]; `Some(dek)` AEAD-wraps the at-rest key files under the
+    /// 32-byte DEK (legacy plaintext migrates once), `None` keeps plaintext.
+    /// `relay` swaps in a self-hosted relay; `None` keeps n0 defaults.
+    #[cfg(feature = "sync-beelay")]
+    pub async fn bind_with_dek(
+        share_dir: impl Into<PathBuf>,
+        p2p_dir: &Path,
+        dek: Option<[u8; 32]>,
+        relay: Option<linxiv_p2p::CustomRelay>,
+    ) -> Result<Self> {
+        Self::bind_inner(share_dir.into(), p2p_dir, false, relay, dek).await
+    }
+
+    /// Offline/hermetic test node: no relays or discovery, direct addrs only.
+    pub async fn bind_offline(share_dir: impl Into<PathBuf>, p2p_dir: &Path) -> Result<Self> {
+        Self::bind_inner(share_dir.into(), p2p_dir, true, None, None).await
+    }
+
     // `_dek` is only read with the beelay stack; the underscore keeps the
     // plain-sync build warning-free.
-    pub async fn bind(
-        share_dir: impl Into<PathBuf>,
+    async fn bind_inner(
+        share_dir: PathBuf,
         p2p_dir: &Path,
         offline: bool,
         relay: Option<linxiv_p2p::CustomRelay>,
@@ -173,7 +194,7 @@ impl ShareNode {
         let inner = Self::bind_plain(&identity, offline, relay).await?;
         let node = Self {
             inner,
-            share_dir: share_dir.into(),
+            share_dir,
             #[cfg(feature = "sync-beelay")]
             beelay,
             live_saved: Default::default(),
@@ -193,14 +214,14 @@ impl ShareNode {
         // mirrors land in the p2p registry after a join.
         let allowed_dir = node.share_dir.clone();
         node.inner.set_access_check(Arc::new(move |_peer, id| {
-            valid_share_id(id) && has_doc(&allowed_dir, id)
+            valid_share_id(id) && super::doc_path(&allowed_dir, id).is_file()
         }));
         // Live peers write, so they reach live docs only, never a share.
         let live_dir = node.share_dir.clone();
         node.inner.set_live_access_check(Arc::new(move |_peer, id| {
             live_hosted(&live_dir, id) || live_alias_target(&live_dir, id).is_some()
         }));
-        node.register_published().await;
+        node.register_published().await?;
         node.register_live();
         Ok(node)
     }
@@ -229,54 +250,90 @@ impl ShareNode {
         offline: bool,
         relay: Option<linxiv_p2p::CustomRelay>,
         dek: Option<&[u8; 32]>,
-    ) -> Result<(linxiv_p2p::ShareNode, Option<linxiv_p2p::BeelayNode>)> {
-        let stack = async {
-            let auth_identity =
-                linxiv_p2p::AuthIdentity::load_or_generate_with_dek(p2p_dir.join("auth.key"), dek)
-                    .map_err(|e| {
-                        format!("keyhive auth key failed to load, e2ee sharing disabled: {e}")
-                    })?;
-            let auth = linxiv_p2p::ProjectAuth::load_or_new_with_dek(
+    ) -> Result<(
+        linxiv_p2p::ShareNode,
+        Option<linxiv_p2p::BeelayNode>,
+        Option<linxiv_p2p::AuthIdentity>,
+    )> {
+        let auth_identity = match linxiv_p2p::AuthIdentity::load_or_generate_with_dek(
+            p2p_dir.join("auth.key"),
+            dek,
+        ) {
+            Ok(identity) => identity,
+            Err(e) => {
+                tracing::warn!("keyhive auth key failed to load, e2ee sharing disabled: {e}");
+                return Ok((
+                    Self::bind_plain(identity, offline, relay).await?,
+                    None,
+                    None,
+                ));
+            }
+        };
+        let auth = match linxiv_p2p::ProjectAuth::load_or_new_with_dek(
+            &auth_identity,
+            &p2p_dir.join("keyhive"),
+            dek,
+        )
+        .await
+        {
+            Ok(auth) => auth,
+            Err(e) => {
+                tracing::warn!("keyhive auth state failed to load, e2ee sharing disabled: {e}");
+                return Ok((
+                    Self::bind_plain(identity, offline, relay).await?,
+                    None,
+                    None,
+                ));
+            }
+        };
+        let beelay_dir = p2p_dir.join("beelay");
+        let stack = if offline {
+            linxiv_p2p::bind_stack_local(identity, &auth_identity, auth, Some(&beelay_dir)).await
+        } else if let Some(relay) = relay.clone() {
+            linxiv_p2p::bind_stack_custom_relay(
+                identity,
                 &auth_identity,
-                &p2p_dir.join("keyhive"),
-                dek,
+                auth,
+                Some(&beelay_dir),
+                relay,
             )
             .await
-            .map_err(|e| {
-                format!("keyhive auth state failed to load, e2ee sharing disabled: {e}")
-            })?;
-            let beelay_dir = p2p_dir.join("beelay");
-            if offline {
-                linxiv_p2p::bind_stack_local(identity, &auth_identity, auth, Some(&beelay_dir))
-                    .await
-            } else if let Some(relay) = relay.clone() {
-                linxiv_p2p::bind_stack_custom_relay(
-                    identity,
-                    &auth_identity,
-                    auth,
-                    Some(&beelay_dir),
-                    relay,
-                )
-                .await
-            } else {
-                linxiv_p2p::bind_stack(identity, &auth_identity, auth, Some(&beelay_dir)).await
-            }
-            .map_err(|e| format!("beelay/blob stack failed to bind, e2ee sharing disabled: {e}"))
+        } else {
+            linxiv_p2p::bind_stack(identity, &auth_identity, auth, Some(&beelay_dir)).await
         };
-        match stack.await {
-            Ok((inner, beelay)) => Ok((inner, Some(beelay))),
-            Err(warning) => {
-                tracing::warn!("{warning}");
-                Ok((Self::bind_plain(identity, offline, relay).await?, None))
+        match stack {
+            Ok((inner, beelay)) => Ok((inner, Some(beelay), Some(auth_identity))),
+            Err(e) => {
+                tracing::warn!("beelay/blob stack failed to bind, e2ee sharing disabled: {e}");
+                Ok((
+                    Self::bind_plain(identity, offline, relay).await?,
+                    None,
+                    None,
+                ))
             }
         }
     }
 
-    /// Register every published doc. A corrupt one is skipped, mirroring `list_shared`.
-    async fn register_published(&self) {
-        for id in crate::doc_ids(&self.share_dir) {
-            let _ = self.refresh(&id).await;
+    /// Register every published doc (top-level `*.automerge` only). A corrupt
+    /// doc is skipped, mirroring `list_shared`.
+    async fn register_published(&self) -> Result<()> {
+        let entries = match std::fs::read_dir(&self.share_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("automerge") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let _ = self.refresh(id).await;
         }
+        Ok(())
     }
 
     /// (Re-)register `share_id` from its doc file so the registry serves the
@@ -313,7 +370,6 @@ impl ShareNode {
         dest_share_dir: &Path,
     ) -> Result<SharedProject> {
         let share_id = ticket.project_id();
-        node.register_published().await;
         check_id(share_id).map_err(|_| ShareError::NotFound(REFUSED.to_string()))?;
         let joined = self.inner.join(ticket).await;
         joined.map_err(join_error(REFUSED))?;
@@ -1182,12 +1238,9 @@ impl ShareNode {
     /// stored blobs afterwards. Dropping the doc's last reader surfaces as
     /// [`ShareError::LastReader`].
     pub async fn set_role(&self, share_id: &str, member: MemberId, role: Role) -> Result<()> {
-        node.register_published().await;
-        check_id(share_id).map_err(|_| ShareError::NotFound(REFUSED.to_string()))?;
-        let joined = self.inner.join(ticket).await;
-        joined.map_err(join_error(REFUSED))?;
         check_id(share_id)?;
-        self.beelay()?
+        let out = self
+            .beelay()?
             .auth()
             .set_role(share_id, member, role)
             .await
@@ -1202,14 +1255,9 @@ impl ShareNode {
 
     /// Revoke a member; the project key rotates (PCS).
     pub async fn revoke(&self, share_id: &str, member: MemberId) -> Result<()> {
-        node.register_published().await;
-        check_id(share_id).map_err(|_| ShareError::NotFound(REFUSED.to_string()))?;
-        let joined = self.inner.join(ticket).await;
-        joined.map_err(join_error(REFUSED))?;
         check_id(share_id)?;
-        self.beelay()?
-        check_id(share_id)?;
-        self.beelay()?
+        let out = self
+            .beelay()?
             .auth()
             .revoke_member(share_id, member)
             .await
@@ -1299,14 +1347,6 @@ impl ShareNode {
         let outcome: E2eeSyncOutcome = beelay
             .sync_project(share_id)
             .await
-        node.register_published().await;
-        check_id(share_id).map_err(|_| ShareError::NotFound(REFUSED.to_string()))?;
-        let joined = self.inner.join(ticket).await;
-        joined.map_err(join_error(REFUSED))?;
-        check_id(share_id)?;
-        self.beelay()?
-        check_id(share_id)?;
-        self.beelay()?
             .map_err(join_error(GONE))?
             .into();
         let doc = beelay
@@ -1648,12 +1688,18 @@ mod tests {
     }
 
     /// `N` offline nodes, each serving its own temp dir.
+    async fn node(dir: &Path) -> ShareNode {
+        ShareNode::bind_offline(dir, &dir.join("p2p"))
+            .await
+            .unwrap()
+    }
+
     async fn nodes<const N: usize>() -> [(tempfile::TempDir, ShareNode); N] {
         let mut out = Vec::new();
         for _ in 0..N {
             let dir = tempfile::tempdir().unwrap();
             let p2p = dir.path().join("p2p");
-            let node = ShareNode::bind(dir.path(), &p2p, true, None, None).await;
+            let node = ShareNode::bind_offline(dir.path(), &p2p).await;
             out.push((dir, node.unwrap()));
         }
         out.try_into().unwrap_or_else(|_| unreachable!())

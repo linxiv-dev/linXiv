@@ -148,7 +148,7 @@ impl ShareState {
         if let Some(old) = guard.take() {
             old.shutdown().await?;
         }
-        let fresh = ShareNode::bind(&self.share_dir, p2p_dir, false, relay, dek).await?;
+        let fresh = ShareNode::bind_with_dek(&self.share_dir, p2p_dir, dek, relay).await?;
         if let Some(install) = self.api_installer.lock().unwrap().clone() {
             install(&fresh);
         }
@@ -180,7 +180,7 @@ pub async fn startup_share_state(dek: Option<[u8; 32]>) -> std::io::Result<(Shar
         return Ok((ShareState::new(share_dir), false));
     };
     Ok(
-        match ShareNode::bind(share_dir.clone(), &p2p_dir, false, relay, dek).await {
+        match ShareNode::bind_with_dek(share_dir.clone(), &p2p_dir, dek, relay).await {
             Ok(node) => {
                 let state = ShareState::with_node(share_dir, node);
                 if let Some(node) = state.node().await {
@@ -1494,9 +1494,12 @@ pub enum MemberRole {
 impl MemberRole {
     /// The wire role of a keyhive one; a relay has none.
     fn of(role: Role, the_admin: bool) -> Option<Self> {
-        let wire: Self = serde_json::to_value(role)
-            .and_then(serde_json::from_value)
-            .ok()?;
+        let wire = match role {
+            Role::Relay => return None,
+            Role::Read => Self::Viewer,
+            Role::Edit => Self::Editor,
+            Role::Admin => Self::CoAdmin,
+        };
         Some(if the_admin && wire == Self::CoAdmin {
             Self::Admin
         } else {
@@ -1505,9 +1508,11 @@ impl MemberRole {
     }
 
     fn keyhive(self) -> Role {
-        serde_json::to_value(self)
-            .and_then(serde_json::from_value)
-            .expect("every member role is a keyhive role")
+        match self {
+            Self::Admin | Self::CoAdmin => Role::Admin,
+            Self::Editor => Role::Edit,
+            Self::Viewer => Role::Read,
+        }
     }
 }
 
@@ -2546,7 +2551,7 @@ mod tests {
 
     /// A share state over a node bound offline in `dir`.
     async fn bound(dir: &Path) -> Arc<ShareState> {
-        let node = ShareNode::bind(dir, &dir.join("p2p"), true, None, None)
+        let node = ShareNode::bind_offline(dir, &dir.join("p2p"))
             .await
             .unwrap();
         Arc::new(ShareState::with_node(dir, node))
@@ -3010,7 +3015,7 @@ mod tests {
         assert_eq!(unpublish().await.unwrap_err().status, 404);
 
         let b_dir = tempfile::tempdir().unwrap();
-        let b = ShareNode::bind(b_dir.path(), &b_dir.path().join("p2p"), true, None, None)
+        let b = ShareNode::bind_offline(b_dir.path(), &b_dir.path().join("p2p"))
             .await
             .unwrap();
         let result = tokio::time::timeout(

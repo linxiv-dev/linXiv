@@ -10,6 +10,8 @@
 //! them), so split first, then `pct_decode` — an old-style id like `math-ph/0309136`
 //! stays one segment.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,7 +25,8 @@ mod annotations; // annotation ops through route()
 mod authors; // author ops through route()
 #[cfg(test)]
 mod editor; // editor ops through route()
-pub mod feed; // refresh reused by the headless bin's feed poll loop
+#[cfg(test)]
+mod feed; // feed ops through route()
 #[cfg(test)]
 mod graph; // graph op through route()
 pub(crate) mod live; // /api/share/live arms, entered from share::dispatch
@@ -88,6 +91,13 @@ impl From<CoreError> for ApiError {
     }
 }
 
+/// The share transport's errors carry the same status classes as core's.
+impl From<linxiv_share::ShareError> for ApiError {
+    fn from(e: linxiv_share::ShareError) -> Self {
+        CoreError::from(e).into()
+    }
+}
+
 pub async fn route(state: &Host, req: ApiRequest) -> Result<Value, ApiError> {
     Ok(reply(state.clone(), req).await?.json()?)
 }
@@ -126,28 +136,6 @@ pub async fn reply(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
 fn is_live_path(path: &str) -> bool {
     let raw = path.split('?').next().unwrap_or(path);
     raw == "/api/share/live" || raw.starts_with("/api/share/live/")
-}
-
-/// [`route`] for an iroh Remote Query peer: ops may not read or write server paths.
-pub async fn route_remote(state: &Host, req: ApiRequest) -> Result<Value, ApiError> {
-    Ok(reply(state.clone().remote(), req).await?.json()?)
-}
-
-/// [`route`] for a door that can send a file too.
-pub async fn reply(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
-    let res = route_inner(host, &req).await;
-    if let Err(e) = &res {
-        // Annotation errors log at any status: their 4xxs (anchor/source_id
-        // validation) are UI-flow bugs, not user typos. A 503 is the share node being off,
-        // answered on every paper open and close.
-        if (e.status >= 500 && e.status != 503) || req.path.starts_with("/api/annotations") {
-            eprintln!(
-                "[linxiv] {} {} -> {}: {}",
-                req.method, req.path, e.status, e.detail
-            );
-        }
-    }
-    res
 }
 
 /// Every route is a declared op (`linxiv_core::op::OPS`).
@@ -207,6 +195,17 @@ pub fn split_segments(raw_path: &str) -> Vec<String> {
         .split('/')
         .filter(|s| !s.is_empty())
         .map(pct_decode)
+        .collect()
+}
+
+/// Parse a raw `k=v&k2=v2` query string, percent-decoding keys and values.
+pub(crate) fn parse_query(raw: &str) -> HashMap<String, String> {
+    raw.split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (pct_decode(k), pct_decode(v))
+        })
         .collect()
 }
 

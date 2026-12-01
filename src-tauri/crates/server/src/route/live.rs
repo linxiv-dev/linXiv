@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use linxiv_core::models::NoteUpdateIn;
 use linxiv_core::service::note as svc_note;
+use linxiv_core::storage::query::DbStatement;
 use linxiv_share::{
     live_dir, valid_live_id, LiveDialEnd, LiveState, ShareError, ShareNode, ShareTicket,
 };
@@ -236,15 +236,16 @@ fn store(state: &Host, source: &LiveSource, text: &str) -> Result<(), ApiError> 
     match source.kind.as_str() {
         "note" => {
             let note_id = path_i64(&source.key)?;
-            let update = NoteUpdateIn {
-                note_id,
-                title: None,
-                content: Some(text.to_string()),
-            };
-            state
-                .db
-                .with(|conn| svc_note::update(conn, &update))?
-                .ok_or_else(|| svc_note::not_found(note_id))?;
+            state.db.with(|conn| {
+                svc_note::NoteUpdate {
+                    note_id,
+                    title: None,
+                    content: Some(text.to_string()),
+                }
+                .row(conn)?
+                .map(drop)
+                .ok_or_else(|| linxiv_core::op::not_found("note", &note_id))
+            })?;
             Ok(())
         }
         kind => Err(ApiError::new(
@@ -468,7 +469,7 @@ pub(crate) async fn dispatch_request(
     };
     match dispatch(host, share, &ctx).await {
         Some(res) => res,
-        None => Err(ApiError::not_routed()),
+        None => Err(ApiError::new(404, "route not found")),
     }
 }
 
@@ -685,7 +686,7 @@ mod tests {
         let got = req(st, "GET", &format!("/api/notes/{note}"), None)
             .await
             .unwrap();
-        got["note"]["content"].as_str().unwrap().to_string()
+        got["content"].as_str().unwrap().to_string()
     }
 
     /// A doc bound to a note is seeded from it, writes live edits back, and
@@ -693,7 +694,8 @@ mod tests {
     #[tokio::test]
     async fn note_source_bridges_both_ways() {
         let st = state();
-        st.with_conn(|conn| svc_paper::ensure_paper_root(conn, "arxiv:1"))
+        st.db
+            .with(|conn| svc_paper::ensure_paper_root(conn, "arxiv:1"))
             .unwrap();
         let created = req(
             &st,

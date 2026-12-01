@@ -942,6 +942,167 @@ export type LeftReceipt = {
 
 export type LibraryStats = Record<symbol, never>;
 
+export type LiveClosed = {
+  id: string,
+};
+
+export type LiveCursorBody = {
+  /**
+   * Selection ends as UTF-16 offsets into the text; both absent when the
+   * editor has no selection (blurred).
+   */
+  anchor?: number,
+  focus?: number,
+};
+
+export type LiveCursorRow = {
+  /**
+   * The peer's node id; stable, so it can key a color.
+   */
+  peer: string,
+  anchor: number,
+  focus: number,
+};
+
+export type LiveCursorSent = {
+  sent: boolean,
+};
+
+export type LiveHostBody = {
+  /**
+   * Initial text.
+   */
+  text?: string,
+  /**
+   * Mirror this instead: seeds the text from it and keeps it updated. One
+   * doc per source; asking again returns the existing doc.
+   */
+  source?: LiveSource,
+  /**
+   * Encrypt the doc end to end for the members of this e2ee share: only
+   * they can read it, and only its editors can type. The ticket then just
+   * says where to connect.
+   */
+  share_id?: string,
+};
+
+export type LiveJoinBody = {
+  ticket: string,
+};
+
+export type LiveListing = {
+  docs: Array<LiveRow>,
+};
+
+export type LiveOpened = {
+  id: string,
+};
+
+export type LiveRow = {
+  id: string,
+  /**
+   * First non-blank line of the text.
+   */
+  title: string,
+  /**
+   * Hosted on this device, as opposed to joined from a ticket.
+   */
+  hosted: boolean,
+  /**
+   * Set when the doc mirrors something in this library.
+   */
+  source?: LiveSource,
+  /**
+   * End-to-end encrypted for the members of an e2ee share.
+   */
+  secure: boolean,
+};
+
+export type LiveSource = {
+  /**
+   * `note` today.
+   */
+  kind: string,
+  /**
+   * For `note`: the note id.
+   */
+  key: string,
+};
+
+export type LiveStored = {
+  /**
+   * False when the doc mirrors nothing.
+   */
+  bound: boolean,
+};
+
+export type LiveSyncBody = {
+  /**
+   * The editor's whole text, when it changed; absent to just read.
+   */
+  text?: string,
+  /**
+   * Version the editor's text was typed on: the last `heads` or `own` it got.
+   */
+  base: Array<string>,
+  /**
+   * With no `text`: hold the request until the doc moves past `base` or the
+   * peer count leaves `peers`.
+   */
+  wait: boolean,
+  peers: number,
+  /**
+   * The cursor `rev` last seen; `wait` also returns when it moves.
+   */
+  rev: number,
+};
+
+export type LiveSynced = {
+  /**
+   * False until a joined doc's first sync lands; not editable before.
+   */
+  ready: boolean,
+  /**
+   * The merged text, at `heads`.
+   */
+  text: string,
+  heads: Array<string>,
+  /**
+   * Version holding exactly the posted `text`; the next `base` if the
+   * editor has typed on since posting.
+   */
+  own: Array<string>,
+  /**
+   * Open live sessions: joiners when hosted, 1 when connected to the host.
+   */
+  peers: number,
+  hosted: boolean,
+  /**
+   * Where other people's selections are.
+   */
+  cursors: Array<LiveCursorRow>,
+  /**
+   * Version of `cursors`; echo it in the next `wait`.
+   */
+  rev: number,
+  /**
+   * End-to-end encrypted; `peers` then counts members present.
+   */
+  secure: boolean,
+  /**
+   * False for a viewer of an encrypted doc.
+   */
+  can_edit: boolean,
+  /**
+   * Encrypted, and this device is not a member: it will never open.
+   */
+  denied: boolean,
+};
+
+export type LiveTicket = {
+  ticket: string,
+};
+
 export type MemberCode = {
   code: string,
 };

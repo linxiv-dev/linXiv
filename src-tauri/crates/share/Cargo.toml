@@ -18,6 +18,9 @@ linxiv-p2p = { path = "../p2p", version = "0.2.0" }
 rusqlite = "0.40"
 # CRDT engine, as core pins it.
 automerge = "0.11.0"
+# Live-doc wire messages and the secure-live frames.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 autosurgeon = "0.13.0"
 tracing = "0.1"
 hex = "0.4"

@@ -596,7 +596,7 @@ mod proto_tests {
         let (knock, transfer) = (Arc::new(|_: &str| {}), Arc::new(|_: &str, _| {}));
         let proto = build_api_proto(state(dir.path()), check, knock, transfer, RATE);
         let (share, p2p) = (dir.path().join("share"), dir.path().join("p2p"));
-        let node = linxiv_share::ShareNode::bind(share, &p2p, true, None, None)
+        let node = linxiv_share::ShareNode::bind_offline(share, &p2p)
             .await
             .unwrap();
         let addr = node.endpoint().addr();

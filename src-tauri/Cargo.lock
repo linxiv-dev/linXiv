@@ -4261,6 +4261,8 @@ dependencies = [
  "linxiv-core",
  "linxiv-p2p",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

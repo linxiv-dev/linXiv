@@ -994,7 +994,7 @@ mod tests {
 
     /// A ShareState over a node bound in `dir`.
     async fn bound(dir: &Path) -> ShareState {
-        let node = ShareNode::bind(dir, &dir.join("p2p"), true, None, None)
+        let node = ShareNode::bind_offline(dir, &dir.join("p2p"))
             .await
             .unwrap();
         ShareState::with_node(dir, node)
