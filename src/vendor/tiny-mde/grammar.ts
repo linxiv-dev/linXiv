@@ -228,7 +228,8 @@ export const lineGrammar: Record<string, GrammarRule> = {
  */
 export const htmlBlockGrammar: HTMLBlockRule[] = [
   { start: /^ {0,3}<(?:script|pre|style)(?:\s|>|$)/i, end: /(?:<\/script>|<\/pre>|<\/style>)/i, paraInterrupt: true },
-  { start: /^ {0,3}<!--/, end: /-->/, paraInterrupt: true },
+  // vendored edit: also end on `--!>`, the other comment close CodeQL checks for.
+  { start: /^ {0,3}<!--/, end: /--!?>/, paraInterrupt: true },
   { start: /^ {0,3}<\?/, end: /\?>/, paraInterrupt: true },
   { start: /^ {0,3}<![A-Z]/, end: />/, paraInterrupt : true},
   { start: /^ {0,3}<!\[CDATA\[/, end: /\]\]>/, paraInterrupt : true},
