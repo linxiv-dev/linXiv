@@ -1,24 +1,40 @@
 //! Manifest wire model and the archive PDF-name codec.
 
-use chrono::Utc;
+use junc_opt::{FromRow, Select};
 use serde::{Deserialize, Serialize};
 
-use crate::models::{PaperDetails, PaperMetadata};
+use crate::models::{or_today, PaperMetadata};
+use crate::storage::db::{date_from_sql, list_from_sql, or_default};
+use crate::storage::queries::note::of_project;
+use crate::storage::query::DbStatement;
 
 pub(super) const FORMAT_VERSION: i64 = 1;
 
 /// Merge vs. overwrite behaviour for papers whose source_id already exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    Deserialize,
+    schemars::JsonSchema,
+    ts_rs::TS,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum OnConflict {
     /// Keep the stored paper metadata; just (re)link it to the imported project.
+    #[default]
     Merge,
     /// Re-write stored paper metadata from the archive (unvalidated).
     Overwrite,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Manifest {
-    #[serde(default = "default_format_version")]
+    #[serde(default = "crate::op::one")]
     pub format_version: i64,
     #[serde(default)]
     pub exported_at: Option<String>,
@@ -35,23 +51,16 @@ pub struct Manifest {
     pub annotations: Vec<AnnotationEntry>,
 }
 
-fn default_format_version() -> i64 {
-    1
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Summary {
-    #[serde(default)]
     pub paper_count: usize,
-    #[serde(default)]
     pub note_count: usize,
-    #[serde(default)]
     pub annotation_count: usize,
-    #[serde(default)]
     pub has_pdfs: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ProjectEntry {
     pub name: String,
     #[serde(default)]
@@ -65,27 +74,47 @@ pub struct ProjectEntry {
     pub share_id: Option<String>,
 }
 
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(PaperEntry)]
+#[order_by("+published DESC", "paper_id DESC")]
+pub struct PaperEntries<'a> {
+    #[column("source_fk")]
+    pub source_fks: &'a [i64],
+}
+
 /// Archive paper record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow)]
+#[table("latest_papers")]
 pub struct PaperEntry {
+    #[serde(skip)]
+    pub paper_id: i64,
+    #[serde(skip)]
+    pub pdf_path: Option<String>,
     pub source_id: String,
-    #[serde(default = "default_version")]
+    #[serde(default = "crate::op::one")]
     pub version: i64,
     pub title: String,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
     /// Index-aligned with `authors`; empty on old exports (no ORCID data to fill).
     #[serde(default)]
+    #[skip]
     pub author_orcids: Vec<Option<String>>,
     #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub published: Option<chrono::NaiveDate>,
     #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub updated: Option<chrono::NaiveDate>,
     #[serde(default)]
+    #[from_sql(or_default)]
     pub summary: String,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub categories: Vec<String>,
     #[serde(default)]
     pub doi: Option<String>,
@@ -96,88 +125,70 @@ pub struct PaperEntry {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub source: Option<String>,
 }
 
-fn default_version() -> i64 {
-    1
-}
-
 impl PaperEntry {
-    /// `author_orcids` comes prefetched from the batched
-    /// `author::paper_author_orcids` lookup in `build_manifest`.
-    pub(super) fn from_details(p: &PaperDetails, author_orcids: Vec<Option<String>>) -> Self {
-        PaperEntry {
-            source_id: p.source_id.clone(),
-            version: p.version,
-            title: p.title.clone(),
-            authors: p.authors.clone(),
-            author_orcids,
-            published: p.published,
-            updated: p.updated,
-            summary: p.summary.clone().unwrap_or_default(),
-            category: p.category.clone(),
-            categories: p.categories.clone(),
-            doi: p.doi.clone(),
-            journal_ref: p.journal_ref.clone(),
-            comment: p.comment.clone(),
-            url: p.url.clone(),
-            tags: p.tags.clone(),
-            source: p.source.clone(),
-        }
-    }
-
     /// Archive record → `PaperMetadata`. Missing `published` falls back to today;
     /// empty list fields collapse to None.
     pub(super) fn to_metadata(&self) -> PaperMetadata {
+        let e = self.clone();
+        let published = or_today(e.published);
         PaperMetadata {
-            source_id: self.source_id.clone(),
-            version: self.version,
-            title: self.title.clone(),
-            authors: self.authors.clone(),
-            published: self.published.unwrap_or_else(|| Utc::now().date_naive()),
-            updated: self.updated,
-            summary: self.summary.clone(),
-            category: self.category.clone(),
-            categories: (!self.categories.is_empty()).then(|| self.categories.clone()),
-            doi: self.doi.clone(),
-            journal_ref: self.journal_ref.clone(),
-            comment: self.comment.clone(),
-            url: self.url.clone(),
-            tags: (!self.tags.is_empty()).then(|| self.tags.clone()),
-            source: self.source.clone(),
-            author_orcids: (!self.author_orcids.is_empty()).then(|| self.author_orcids.clone()),
+            version: e.version,
+            updated: e.updated,
+            category: e.category,
+            categories: Some(e.categories).filter(|c| !c.is_empty()),
+            doi: e.doi,
+            journal_ref: e.journal_ref,
+            comment: e.comment,
+            url: e.url,
+            tags: Some(e.tags).filter(|t| !t.is_empty()),
+            source: e.source,
+            author_orcids: Some(e.author_orcids).filter(|o| !o.is_empty()),
+            ..PaperMetadata::new(e.source_id, e.title, e.authors, published, e.summary)
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+of_project!(NoteEntries in PAPER_ROOTS, #[table("NOTE")] #[row(NoteEntry)]);
+
+#[derive(Debug, Default, Serialize, Deserialize, FromRow)]
+#[table("NOTE")]
+#[serde(default)]
 pub struct NoteEntry {
-    #[serde(default)]
+    #[column("PAPER_ROOTS.SOURCE_ID")]
     pub paper_source_id: Option<String>,
-    #[serde(default)]
+    #[expr("(SELECT p.version FROM papers p WHERE p.paper_id = NOTE.PAPER_ID_FK)")]
     pub paper_version: Option<i64>,
-    #[serde(default)]
+    #[from_sql(or_default)]
     pub title: String,
-    #[serde(default)]
+    #[column("NOTE")]
+    #[from_sql(or_default)]
     pub content: String,
     /// Stable note identity; None on pre-uuid archives (a fresh one is generated).
-    #[serde(default)]
+    #[column("NOTE_UUID")]
     pub uuid: Option<String>,
 }
 
+of_project!(AnnotationEntries in PAPER_ROOTS, #[table("ANNOTATION")] #[row(AnnotationEntry)]);
+
 /// Archive PDF-annotation record — keyed by source_id like notes. The version the
 /// coords were measured against lives inside the opaque `anchor` JSON.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+#[table("ANNOTATION")]
 pub struct AnnotationEntry {
+    #[column("PAPER_ROOTS.SOURCE_ID")]
     pub paper_source_id: String,
     pub anchor: String,
     #[serde(default)]
     pub comment: String,
     /// Stable annotation identity; None on pre-uuid archives.
     #[serde(default)]
+    #[column("ANNOTATION_UUID")]
     pub uuid: Option<String>,
 }
 
@@ -186,7 +197,7 @@ pub struct AnnotationEntry {
 /// the on-disk managed name `{safe}v{version}.pdf`
 /// (`service::paper::pdf_on_disk_name`) — the two types keep the formats
 /// unmixable; do NOT unify them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ArchivePdfName {
     pub source_id: String,
     pub version: i64,
@@ -215,14 +226,14 @@ impl std::fmt::Display for ArchivePdfName {
 
 /// A decoded archive PDF entry. `archive_name` is the in-zip path, e.g.
 /// `pdfs/2204.12985_v1.pdf`; the zip layer fills `bytes` from the archive.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ArchivePdf {
     pub archive_name: String,
     pub bytes: Vec<u8>,
 }
 
 /// What `commit_import` would do, read without touching the DB.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportPreview {
     pub project_name: String,
     pub description: String,
@@ -233,32 +244,8 @@ pub struct ImportPreview {
     pub format_version: i64,
 }
 
-/// `POST /api/projects/import/preview` envelope (route/uploads.rs) — [`ImportPreview`] minus `annotation_count`.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
-pub struct ImportPreviewResponse {
-    pub project_name: String,
-    pub description: String,
-    pub paper_count: usize,
-    pub note_count: usize,
-    pub has_pdfs: bool,
-    pub format_version: i64,
-}
-
-impl From<ImportPreview> for ImportPreviewResponse {
-    fn from(p: ImportPreview) -> Self {
-        ImportPreviewResponse {
-            project_name: p.project_name,
-            description: p.description,
-            paper_count: p.paper_count,
-            note_count: p.note_count,
-            has_pdfs: p.has_pdfs,
-            format_version: p.format_version,
-        }
-    }
-}
-
-/// `POST /api/projects/import/commit` and MCP `import_project` envelope — the created/merged project id.
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+/// `project import` reply: the created or merged project.
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct ImportedProject {
     pub project_id: i64,
     /// Bundled PDF basenames that could not be attached; the import still succeeds.

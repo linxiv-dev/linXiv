@@ -1,174 +1,98 @@
-//! `/api/reading-status` — the wire surface for PAPER_TO_READING. Keyed globally
-//! per paper; `service::reading_list` maps onto the per-(project, paper) rows.
+//! The reading-status ops (`linxiv_core::service::reading_list`) through `route()`.
 
-use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use linxiv_core::service::reading_list;
+use crate::route::testutil::{req, state};
+use linxiv_core::op::Host;
 
-use crate::route::{to_value, ApiError, ReqCtx};
-use crate::state::AppState;
-
-pub(crate) async fn handle(state: &AppState, ctx: &ReqCtx<'_>) -> Option<Result<Value, ApiError>> {
-    match (ctx.method, ctx.segs) {
-        ("GET", ["api", "reading-status"]) => Some(list(state)),
-        ("PUT", ["api", "reading-status", sid]) => Some(put(state, sid, ctx)),
-        _ => None,
-    }
+/// `PUT` one paper's reading status through its route.
+async fn put(st: &Host, source_id: &str, status: &str) -> Result<Value, crate::route::ApiError> {
+    let path = format!("/api/reading-status/{source_id}");
+    req(st, "PUT", &path, Some(json!({ "status": status }))).await
 }
 
-/// `GET /api/reading-status` — `{"statuses": {source_id: "reading"|"read"}}`.
-/// Sparse: unread papers are absent.
-fn list(state: &AppState) -> Result<Value, ApiError> {
-    let statuses = state.with_conn(|conn| reading_list::statuses_response(conn))?;
-    to_value(&statuses)
+/// Seed the arxiv:1 paper root (no route creates roots).
+fn root(st: &Host) {
+    st.db.with(|conn| {
+        conn.execute(
+            "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1')",
+            [],
+        )
+        .unwrap();
+    });
 }
 
-#[derive(Deserialize, ts_rs::TS)]
-pub struct ReadingStatusPutBody {
-    pub status: String,
+/// Seed a paper root plus a tagged reading-list project through the public
+/// routes where possible (paper roots have no route, so that row is direct).
+async fn seed_list_with_paper(st: &Host) -> i64 {
+    root(st);
+    let created = req(
+        st,
+        "POST",
+        "/api/projects",
+        Some(json!({ "name": "RL", "project_tags": ["reading-list"] })),
+    )
+    .await
+    .unwrap();
+    let pid = created["id"].as_i64().unwrap();
+    req(
+        st,
+        "POST",
+        &format!("/api/projects/{pid}/papers"),
+        Some(json!({ "source_id": "arxiv:1" })),
+    )
+    .await
+    .unwrap();
+    pid
 }
 
-/// `PUT /api/reading-status/{source_id}` — set the status in every reading list
-/// the paper is on; `"unread"` clears. `applied` = lists written (0 is a no-op, not an error).
-fn put(state: &AppState, sid: &str, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    let b: ReadingStatusPutBody = ctx.parse_body()?;
-    // CoreError::Validation → 422 (invalid status value).
-    let status = b.status.parse::<reading_list::ReadingStatus>()?;
-    let applied = state.with_conn(|conn| reading_list::set_for_paper(conn, sid, status))?;
-    to_value(&reading_list::ReadingStatusReceipt { ok: true, applied })
+#[tokio::test]
+async fn put_then_get_round_trips_and_unread_clears() {
+    let st = state();
+    assert_eq!(
+        req(&st, "GET", "/api/reading-status", None).await.unwrap(),
+        json!({ "statuses": {} })
+    );
+    seed_list_with_paper(&st).await;
+
+    let out = put(&st, "arxiv:1", "reading").await.unwrap();
+    assert_eq!(out, json!({ "ok": true, "applied": 1 }));
+    assert_eq!(
+        req(&st, "GET", "/api/reading-status", None).await.unwrap(),
+        json!({ "statuses": { "arxiv:1": "reading" } })
+    );
+
+    put(&st, "arxiv:1", "unread").await.unwrap();
+    assert_eq!(
+        req(&st, "GET", "/api/reading-status", None).await.unwrap(),
+        json!({ "statuses": {} })
+    );
+
+    // A paper outside any reading-list project accepts the write but applies zero.
+    let other = state();
+    root(&other);
+    assert_eq!(
+        put(&other, "arxiv:1", "read").await.unwrap(),
+        json!({ "ok": true, "applied": 0 })
+    );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::route::testutil::{req, state};
-    use serde_json::json;
-
-    /// Seed a paper root plus a tagged reading-list project through the public
-    /// routes where possible (paper roots have no route, so that row is direct).
-    async fn seed_list_with_paper(st: &AppState) -> i64 {
-        st.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1')",
-                [],
-            )
-            .unwrap();
-        });
-        let created = req(
-            st,
-            "POST",
-            "/api/projects",
-            Some(json!({ "name": "RL", "project_tags": ["reading-list"] })),
-        )
-        .await
-        .unwrap();
-        let pid = created["project"]["id"].as_i64().unwrap();
-        req(
-            st,
-            "POST",
-            &format!("/api/projects/{pid}/papers"),
-            Some(json!({ "source_id": "arxiv:1" })),
-        )
-        .await
-        .unwrap();
-        pid
-    }
-
-    #[tokio::test]
-    async fn list_on_empty_db_wraps_empty_object() {
+#[tokio::test]
+async fn put_rejects_a_bad_status_or_unknown_paper() {
+    let st = state();
+    seed_list_with_paper(&st).await;
+    let bad = "Invalid reading status \"skimmed\". Use 'unread', 'reading', or 'read'.";
+    #[rustfmt::skip]
+    let cases = [
+        ("arxiv:1", "skimmed", 422, bad),
+        ("ghost", "read", 404, "Paper ghost not found"),
+    ];
+    for (source_id, status, want, detail) in cases {
+        let err = put(&st, source_id, status).await.unwrap_err();
         assert_eq!(
-            req(&state(), "GET", "/api/reading-status", None)
-                .await
-                .unwrap(),
-            json!({ "statuses": {} })
+            (err.status, err.detail.as_str()),
+            (want, detail),
+            "{source_id}"
         );
-    }
-
-    #[tokio::test]
-    async fn put_then_get_round_trips_and_unread_clears() {
-        let st = state();
-        seed_list_with_paper(&st).await;
-
-        let out = req(
-            &st,
-            "PUT",
-            "/api/reading-status/arxiv:1",
-            Some(json!({ "status": "reading" })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out, json!({ "ok": true, "applied": 1 }));
-        assert_eq!(
-            req(&st, "GET", "/api/reading-status", None).await.unwrap(),
-            json!({ "statuses": { "arxiv:1": "reading" } })
-        );
-
-        req(
-            &st,
-            "PUT",
-            "/api/reading-status/arxiv:1",
-            Some(json!({ "status": "unread" })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            req(&st, "GET", "/api/reading-status", None).await.unwrap(),
-            json!({ "statuses": {} })
-        );
-    }
-
-    #[tokio::test]
-    async fn put_unknown_paper_is_404() {
-        let err = req(
-            &state(),
-            "PUT",
-            "/api/reading-status/ghost",
-            Some(json!({ "status": "read" })),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status, 404);
-        assert_eq!(err.detail, "Paper ghost not found");
-    }
-
-    #[tokio::test]
-    async fn put_invalid_status_is_422() {
-        let st = state();
-        seed_list_with_paper(&st).await;
-        let err = req(
-            &st,
-            "PUT",
-            "/api/reading-status/arxiv:1",
-            Some(json!({ "status": "skimmed" })),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.status, 422);
-        assert_eq!(
-            err.detail,
-            "Invalid reading status \"skimmed\". Use 'unread', 'reading', or 'read'."
-        );
-    }
-
-    #[tokio::test]
-    async fn put_on_paper_outside_any_reading_list_applies_zero() {
-        let st = state();
-        st.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO PAPER_ROOTS (SOURCE_FK, SOURCE_ID) VALUES (1, 'arxiv:1')",
-                [],
-            )
-            .unwrap();
-        });
-        let out = req(
-            &st,
-            "PUT",
-            "/api/reading-status/arxiv:1",
-            Some(json!({ "status": "read" })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out, json!({ "ok": true, "applied": 0 }));
     }
 }

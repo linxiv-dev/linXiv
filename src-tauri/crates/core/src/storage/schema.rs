@@ -1,42 +1,49 @@
-//! Schema DDL. Plan §5.3 + D6. The `.sql` files live in `crates/core/sql/` and
+//! Schema DDL. Plan §5.3 + D6. The `.sql` files live in `crates/core/schema/` and
 //! are embedded with include_str!, keeping the crate self-contained.
 
+use junc_opt::Select;
 use rusqlite::Connection;
 
 use crate::error::Result;
+use crate::storage::query::DbStatement;
+
+/// The DDL of one table or index.
+#[derive(Select)]
+#[table("sqlite_master")]
+#[columns("sql")]
+#[row((Option<String>,))]
+pub(super) struct Definition<'a> {
+    #[column("type")]
+    pub kind: &'a str,
+    pub name: &'a str,
+}
 
 // Table DDL in FK-dependency order.
 const TABLE_DDL: &[&str] = &[
-    include_str!("../../sql/tables/AUTHOR.sql"),
-    include_str!("../../sql/tables/TAG.sql"),
-    include_str!("../../sql/tables/PROJECT.sql"),
-    include_str!("../../sql/tables/PAPER_ROOTS.sql"),
-    include_str!("../../sql/tables/PAPER.sql"),
-    include_str!("../../sql/tables/PAPER_META.sql"),
-    include_str!("../../sql/tables/PAPER_TO_AUTHOR.sql"),
-    include_str!("../../sql/tables/PAPER_TO_TAG.sql"),
-    include_str!("../../sql/tables/PROJECT_TO_PAPER.sql"),
-    include_str!("../../sql/tables/PAPER_TO_READING.sql"),
-    include_str!("../../sql/tables/PROJECT_TO_TAG.sql"),
-    include_str!("../../sql/tables/NOTE.sql"),
-    include_str!("../../sql/tables/papers_fts.sql"),
+    include_str!("../../schema/tables/AUTHOR.sql"),
+    include_str!("../../schema/tables/TAG.sql"),
+    include_str!("../../schema/tables/PROJECT.sql"),
+    include_str!("../../schema/tables/PAPER_ROOTS.sql"),
+    include_str!("../../schema/tables/PAPER.sql"),
+    include_str!("../../schema/tables/PAPER_META.sql"),
+    include_str!("../../schema/tables/PAPER_TO_AUTHOR.sql"),
+    include_str!("../../schema/tables/PAPER_TO_TAG.sql"),
+    include_str!("../../schema/tables/PROJECT_TO_PAPER.sql"),
+    include_str!("../../schema/tables/PAPER_TO_READING.sql"),
+    include_str!("../../schema/tables/PROJECT_TO_TAG.sql"),
+    include_str!("../../schema/tables/NOTE.sql"),
+    include_str!("../../schema/tables/papers_fts.sql"),
     // After NOTE: its sync triggers reference the NOTE table.
-    include_str!("../../sql/tables/notes_fts.sql"),
-    include_str!("../../sql/tables/DB_VERSION.sql"),
-    include_str!("../../sql/tables/SEARCH_HISTORY.sql"),
-    include_str!("../../sql/tables/SEARCH_STATE.sql"),
+    include_str!("../../schema/tables/notes_fts.sql"),
+    include_str!("../../schema/tables/DB_VERSION.sql"),
+    include_str!("../../schema/tables/SEARCH_HISTORY.sql"),
+    include_str!("../../schema/tables/SEARCH_STATE.sql"),
 ];
 
 // Views are DROP-then-CREATE (idempotent); each references columns added by the
 // migrations, so on a legacy DB run_migrations MUST precede this — see init_db.
-const VIEW_DDL: &[&str] = &[
-    include_str!("../../sql/views/author_paper_counts.sql"),
-    include_str!("../../sql/views/papers.sql"),
-    // After papers.sql: paper_index_text selects from `papers`. Carries the
-    // papers_fts sync triggers, which read it — see the file header for why
-    // they cannot ride along with the table in TABLE_DDL.
-    include_str!("../../sql/views/paper_index_text.sql"),
-];
+// Every file of schema/views, listed by build.rs.
+const VIEW_DDL: &[&str] = include!("../views.mods.rs");
 
 /// Create the base tables (FK-safe order). FTS5 + JSON1 are compiled in via
 /// rusqlite's `bundled` feature, so `papers_fts` and `json_each` are available.
@@ -46,7 +53,7 @@ pub fn apply_tables(conn: &Connection) -> Result<()> {
         .try_for_each(|ddl| conn.execute_batch(ddl))?)
 }
 
-/// (Re)create the five views and the papers_fts sync triggers.
+/// (Re)create the views and the papers_fts sync triggers.
 pub fn apply_views(conn: &Connection) -> Result<()> {
     Ok(VIEW_DDL
         .iter()
@@ -61,6 +68,7 @@ pub fn apply_views(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use crate::storage::{db, migrations};
+    use crate::test_support::{rows, value};
 
     /// A DB predating migrations 01/02, whose columns the views select.
     /// `apply_tables` cannot repair these: `CREATE TABLE IF NOT EXISTS` no-ops.
@@ -97,14 +105,12 @@ mod tests {
     }
 
     fn has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> bool {
-        conn.prepare(&format!("PRAGMA table_info({table})"))
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(1))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<String>>>()
-            .unwrap()
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(col))
+        migrations::has_column(conn, table, col).unwrap()
+    }
+
+    /// The first column of every row of `sql`.
+    fn names(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        rows(conn, sql).into_iter().map(|(n,)| n).collect()
     }
 
     /// `CREATE TABLE IF NOT EXISTS` never reconciles new columns onto an existing
@@ -133,13 +139,7 @@ mod tests {
         let legacy = legacy_conn();
         crate::storage::init_db(&legacy).unwrap();
 
-        let triggers: Vec<String> = legacy
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'papers_fts%' ORDER BY name")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
+        let triggers = names(&legacy, "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'papers_fts%' ORDER BY name");
         assert_eq!(
             triggers,
             [
@@ -168,13 +168,10 @@ mod tests {
 
         crate::storage::init_db(&conn).unwrap();
 
-        let sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'papers_fts_meta_ai'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let sql: String = value(
+            &conn,
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'papers_fts_meta_ai'",
+        );
         assert!(
             !sql.contains("stale body"),
             "re-init left the decoy body in place: {sql}"
@@ -211,12 +208,8 @@ mod tests {
         // Same DB, correct order: migrations first, then the views build and run.
         migrations::run_migrations(&conn).unwrap();
         apply_views(&conn).unwrap();
-        conn.query_row("SELECT COUNT(*) FROM papers", [], |r| r.get::<_, i64>(0))
-            .unwrap();
-        conn.query_row("SELECT COUNT(*) FROM deleted_papers", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap();
+        value::<i64>(&conn, "SELECT COUNT(*) FROM papers");
+        value::<i64>(&conn, "SELECT COUNT(*) FROM deleted_papers");
     }
 
     /// Pins the phase order in `init_db` ITSELF: dedup → tables → migrations →
@@ -246,21 +239,25 @@ mod tests {
     /// DELETE itself is a hard "foreign key mismatch".
     #[test]
     fn dedup_project_to_paper_must_run_before_apply_tables() {
-        let conn = db::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE PROJECT_TO_PAPER(
-                 PROJECT_TO_PAPER_FK INTEGER NOT NULL PRIMARY KEY,
-                 PROJECT_FK  INTEGER NOT NULL,
-                 SOURCE_FK   INTEGER NOT NULL,
-                 CREATED_AT  TIMESTAMP NOT NULL DEFAULT (datetime('now')),
-                 UPDATED_AT  TIMESTAMP NOT NULL DEFAULT (datetime('now'))
-             );
-             INSERT INTO PROJECT_TO_PAPER (PROJECT_TO_PAPER_FK, PROJECT_FK, SOURCE_FK)
-                 VALUES (1, 7, 42), (2, 7, 42);",
-        )
-        .unwrap();
+        let legacy = || {
+            let conn = db::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE PROJECT_TO_PAPER(
+                     PROJECT_TO_PAPER_FK INTEGER NOT NULL PRIMARY KEY,
+                     PROJECT_FK  INTEGER NOT NULL,
+                     SOURCE_FK   INTEGER NOT NULL,
+                     CREATED_AT  TIMESTAMP NOT NULL DEFAULT (datetime('now')),
+                     UPDATED_AT  TIMESTAMP NOT NULL DEFAULT (datetime('now'))
+                 );
+                 INSERT INTO PROJECT_TO_PAPER (PROJECT_TO_PAPER_FK, PROJECT_FK, SOURCE_FK)
+                     VALUES (1, 7, 42), (2, 7, 42);",
+            )
+            .unwrap();
+            conn
+        };
 
         // Wrong order: tables first.
+        let conn = legacy();
         apply_tables(&conn).unwrap();
         let err = migrations::dedup_project_to_paper(&conn)
             .expect_err("dedup DML after apply_tables must not silently work")
@@ -271,20 +268,7 @@ mod tests {
         );
 
         // Right order (what init_db does) on the same legacy shape: boots clean.
-        let conn = db::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE PROJECT_TO_PAPER(
-                 PROJECT_TO_PAPER_FK INTEGER NOT NULL PRIMARY KEY,
-                 PROJECT_FK  INTEGER NOT NULL,
-                 SOURCE_FK   INTEGER NOT NULL,
-                 CREATED_AT  TIMESTAMP NOT NULL DEFAULT (datetime('now')),
-                 UPDATED_AT  TIMESTAMP NOT NULL DEFAULT (datetime('now'))
-             );
-             INSERT INTO PROJECT_TO_PAPER (PROJECT_TO_PAPER_FK, PROJECT_FK, SOURCE_FK)
-                 VALUES (1, 7, 42), (2, 7, 42);",
-        )
-        .unwrap();
-        crate::storage::init_db(&conn).unwrap();
+        crate::storage::init_db(&legacy()).unwrap();
     }
 
     /// Views are DROP-then-CREATE, so `apply_views` is safe to re-run on every
@@ -295,23 +279,19 @@ mod tests {
         crate::storage::init_db(&conn).unwrap();
         apply_views(&conn).unwrap();
 
-        let mut views: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'view'")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        views.sort();
-        assert_eq!(
-            views,
-            vec![
-                "author_paper_counts",
-                "deleted_papers",
-                "latest_papers",
-                "paper_index_text",
-                "papers"
-            ]
+        let views = names(
+            &conn,
+            "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name",
         );
+        // What the files say they create.
+        let mut declared: Vec<&str> = VIEW_DDL
+            .iter()
+            .flat_map(|ddl| ddl.lines())
+            .filter_map(|line| line.strip_prefix("CREATE VIEW "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .collect();
+        declared.sort_unstable();
+        assert!(!declared.is_empty());
+        assert_eq!(views, declared);
     }
 }

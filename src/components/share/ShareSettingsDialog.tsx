@@ -67,8 +67,8 @@ export function ShareSettingsDialog({
     queryFn: () => listProjectsLocal("archived"),
   });
   const projects = [
-    ...(projectsActiveQ.data?.projects ?? []),
-    ...(projectsArchivedQ.data?.projects ?? []),
+    ...(projectsActiveQ.data ?? []),
+    ...(projectsArchivedQ.data ?? []),
   ];
   const hosterProject = hosted
     ? projects.find((p) => p.share_id === share.share_id)

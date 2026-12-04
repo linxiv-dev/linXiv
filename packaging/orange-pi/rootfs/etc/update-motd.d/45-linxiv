@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# linXiv section of the login banner: is the node up, where is the admin page,
+# can it be dialed. Runs as root on every login (pam_motd), so every probe is
+# bounded by a short timeout.
+. /usr/local/lib/linxiv/common.sh
+LINXIV_API_TIMEOUT=2
+
+bold=$'\e[1m' green=$'\e[32m' red=$'\e[31m' yellow=$'\e[33m' dim=$'\e[2m' off=$'\e[0m'
+row() { printf ' %-14s %s\n' "$1" "$2"; }
+
+echo
+echo "${bold}linXiv node${off}"
+
+state=$(systemctl is-active linxiv.service 2>/dev/null)
+if status=$(linxiv_api /api/status 2>/dev/null); then
+    version=$(jq -r .version <<<"$status")
+    up=$(jq -r '.uptime_secs / 3600 | floor' <<<"$status")
+    row Node "${green}● running${off}, v$version, up ${up}h"
+elif [ "$state" = active ] || [ "$state" = activating ]; then
+    row Node "${yellow}● starting or not answering${off} (systemctl status linxiv)"
+else
+    row Node "${red}● $state${off} (sudo linxiv-admin restart)"
+fi
+
+first=1
+while read -r url; do
+    if [ "$first" = 1 ]; then row "Admin page" "$url"; first=0; else row "" "${dim}$url${off}"; fi
+done < <(linxiv_admin_urls)
+
+if [ -n "${status:-}" ]; then
+    relay=$(jq -r .relay <<<"$status")
+    case $relay in
+        default*) row Relay "$relay ${dim}(set one to mint a Node Address)${off}" ;;
+        require-custom-missing) row Relay "${red}relay-only is on but no relay is set: sharing is off${off}" ;;
+        *) row Relay "$relay" ;;
+    esac
+    row Shares "$(jq -r '"\(.hosted_shares // "?") hosted, \(.received_shares // "?") received"' <<<"$status")"
+fi
+
+# Database size only: `du` over the PDF store would make every login wait on
+# a walk of the whole library.
+if [ -d "$LINXIV_DATA_DIR" ]; then
+    db=$(du -h "$LINXIV_DATA_DIR/papers.db" 2>/dev/null | cut -f1)
+    free=$(df -h --output=avail "$LINXIV_DATA_DIR" | tail -n1 | tr -d ' ')
+    row Storage "database ${db:-not created yet}, $free free on the card"
+fi
+
+echo
+echo " Admin menu: ${bold}linxiv-admin${off}   (token, backup, relay, update, Wi-Fi, logs)"
+echo

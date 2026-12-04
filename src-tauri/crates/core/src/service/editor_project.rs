@@ -20,19 +20,30 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use chrono::{NaiveDateTime, Timelike};
+use clap::Args;
+use junc_opt::{Fields, FromRow, Select};
+use rusqlite::types::{FromSqlResult, ValueRef};
+use schemars::JsonSchema;
+use serde::de::value::MapDeserializer;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
-use crate::error::Result;
-use crate::models::{NoteDetails, NoteIn};
-use crate::service::note::{self, Note};
-use crate::service::vault;
+use crate::error::{CoreError, Result};
+use crate::models::Seconds;
+use crate::op::{json_arg, register_op, Host, Op};
+use crate::service::note;
+use crate::service::note::NoteCreate;
+use crate::service::vault::{self, FsOp, FsResult};
+use crate::storage::db::{or_default, timestamp_from_sql};
 use crate::storage::queries::{note as note_q, paper};
+use crate::storage::query::DbStatement;
 
 /// Sentinel paper root for standalone editor projects (not about a specific paper).
 pub const STANDALONE_SOURCE_ID: &str = "texbrain:local";
 
 /// Frontmatter key flagging a note as an editor project owning a vault.
-pub const VAULT_FLAG: &str = "linxiv-editor-vault";
+pub const VAULT_FLAG: &str = Frontmatter::FIELDS[0];
 
 /// Starter main file written into a fresh vault.
 pub const DEFAULT_TEX: &str = r#"\documentclass{article}
@@ -52,24 +63,35 @@ Hello, world!
 
 // ── frontmatter parse / build ───────────────────────────────────────────────────
 
-/// Parse a note body's frontmatter map. No leading `---` fence, or an unterminated
-/// one, yields an empty map.
-pub fn parse_frontmatter(content: &str) -> HashMap<String, String> {
+/// A note's frontmatter; a key it lacks is empty.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize, Fields)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Frontmatter {
+    #[serde(rename = "linxiv-editor-vault")]
+    vault: String,
+    project_name: String,
+    main_file: String,
+}
+
+/// Parse a note body's frontmatter. No leading `---` fence, or an unterminated
+/// one, yields an empty one.
+pub fn parse_frontmatter(content: &str) -> Frontmatter {
     let mut lines = content.lines();
     if lines.next().map(str::trim) != Some("---") {
-        return HashMap::new();
+        return Frontmatter::default();
     }
     let mut meta = HashMap::new();
     for line in lines {
         if line.trim() == "---" {
-            return meta;
+            let meta = MapDeserializer::<_, serde::de::value::Error>::new(meta.into_iter());
+            return Frontmatter::deserialize(meta).unwrap_or_default();
         }
         if let Some((k, v)) = line.split_once(':') {
-            meta.insert(k.trim().to_string(), v.trim().to_string());
+            meta.insert(k.trim(), v.trim());
         }
     }
     // Unterminated fence: not frontmatter at all.
-    HashMap::new()
+    Frontmatter::default()
 }
 
 /// Collapse CR/LF to spaces and trim. Frontmatter is line-oriented, so a newline
@@ -81,64 +103,107 @@ fn sanitize_line(s: &str) -> String {
 /// Serialize the frontmatter fence + optional body. Sanitizes the values so a
 /// stray newline can never break or forge the fence.
 pub fn build_content(project_name: &str, main_file: &str, body: &str) -> String {
-    format!(
-        "---\n{VAULT_FLAG}: true\nprojectName: {}\nmainFile: {}\n---\n{body}",
-        sanitize_line(project_name),
-        sanitize_line(main_file),
-    )
+    let meta = Frontmatter {
+        vault: "true".into(),
+        project_name: sanitize_line(project_name),
+        main_file: sanitize_line(main_file),
+    };
+    let meta = serde_json::to_value(meta).and_then(serde_json::from_value);
+    let meta: HashMap<String, String> = meta.expect("a struct of strings");
+    let line = |key: &str| format!("{key}: {}\n", meta[key]);
+    let lines: String = Frontmatter::FIELDS.iter().copied().map(line).collect();
+    format!("---\n{lines}---\n{body}")
 }
 
-fn is_editor_project(meta: &HashMap<String, String>) -> bool {
-    meta.get(VAULT_FLAG)
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+fn is_editor_project(meta: &Frontmatter) -> bool {
+    meta.vault.eq_ignore_ascii_case("true")
+}
+
+fn whole_seconds(v: ValueRef<'_>) -> FromSqlResult<Option<Seconds>> {
+    Ok(timestamp_from_sql(v)?
+        .and_then(|t| t.with_nanosecond(0))
+        .map(Seconds))
 }
 
 /// One editor project's listing summary (camelCase wire keys).
-#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS, FromRow)]
 #[serde(rename_all = "camelCase")]
+#[table("NOTE")]
 pub struct EditorProjectSummary {
+    #[column("NOTE_SK")]
     pub note_id: i64,
+    #[skip]
     pub project_name: String,
+    #[skip]
     pub main_file: String,
     pub source_fk: i64,
+    #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
-    pub updated_at: Option<String>,
+    #[from_sql(whole_seconds)]
+    pub updated_at: Option<Seconds>,
 }
 
-#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+/// A note read as an editor project: its summary columns, title and body.
+#[derive(FromRow)]
+#[table("NOTE")]
+pub struct EditorNote {
+    #[serde(flatten)]
+    pub summary: EditorProjectSummary,
+    #[from_sql(or_default)]
+    pub title: String,
+    #[column("NOTE")]
+    #[from_sql(or_default)]
+    pub content: String,
+    // Read only so a corrupt row fails as the note read does.
+    #[column("NOTE_UUID")]
+    #[from_sql(or_default)]
+    pub uuid: String,
+    pub paper_id_fk: Option<i64>,
+    #[from_sql(timestamp_from_sql)]
+    pub created_at: Option<NaiveDateTime>,
+}
+
+#[derive(Select)]
+#[table("NOTE")]
+#[row(EditorNote)]
+struct EditorNoteGet {
+    #[column("NOTE_SK")]
+    note_id: i64,
+}
+
+/// `instr`, not LIKE: NOTE has BLOB affinity, and instr searches blob and text
+/// rows alike.
+#[derive(Select)]
+#[table("NOTE")]
+#[row(EditorNote)]
+#[filter("instr(NOTE, :needle) > 0")]
+#[filter(":project_fk IS NULL OR PROJECT_FK = :project_fk")]
+#[order_by("CREATED_AT")]
+struct NotesContaining<'a> {
+    needle: &'a str,
+    project_fk: Option<i64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]
 pub struct EditorProjectsResponse {
     pub projects: Vec<EditorProjectSummary>,
 }
 
-fn to_summary(note: &NoteDetails, meta: &HashMap<String, String>) -> EditorProjectSummary {
-    // Fallback chain treats "" as unset.
-    let project_name = meta
-        .get("projectName")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .or_else(|| Some(note.title.clone()).filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| format!("project {}", note.note_id));
-    let main_file = meta
-        .get("mainFile")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "main.tex".to_string());
+fn to_summary(note: EditorNote, meta: Frontmatter) -> EditorProjectSummary {
+    let note_id = note.summary.note_id;
+    let names = [meta.project_name, note.title];
+    let project_name = names.into_iter().find(|s| !s.is_empty());
+    let main_file = Some(meta.main_file).filter(|s| !s.is_empty());
     EditorProjectSummary {
-        note_id: note.note_id,
-        project_name,
-        main_file,
-        source_fk: note.source_fk,
-        project_id: note.project_id,
-        updated_at: note
-            .updated_at
-            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string()),
+        project_name: project_name.unwrap_or_else(|| format!("project {note_id}")),
+        main_file: main_file.unwrap_or_else(default_main_file),
+        ..note.summary
     }
 }
 
 /// Body of `GET /api/editor/projects/{id}/doc`. `files` is empty: the guest
 /// pulls each file over the vault FS RPC instead.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DocOpenPayload {
     pub main_file: String,
@@ -162,12 +227,16 @@ pub fn list_projects(
     let mut out: Vec<EditorProjectSummary> = Vec::new();
     // SQL prefilters on the flag substring + project scope so we never load every
     // note body; parse_frontmatter then rejects notes that merely mention the flag.
-    for note in note_q::list_notes_containing(conn, VAULT_FLAG, project_id)? {
+    let flagged = NotesContaining {
+        needle: VAULT_FLAG,
+        project_fk: project_id,
+    };
+    for note in flagged.rows(conn)? {
         let meta = parse_frontmatter(&note.content);
         if !is_editor_project(&meta) {
             continue;
         }
-        out.push(to_summary(&note, &meta));
+        out.push(to_summary(note, meta));
     }
     // Newest first; None updatedAt sorts last.
     out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -175,7 +244,7 @@ pub fn list_projects(
 }
 
 /// Result of `create_project` — the 3-key wire shape, not a full summary.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedProject {
     pub note_id: i64,
@@ -187,22 +256,21 @@ pub struct CreatedProject {
 pub fn create_project(
     conn: &mut rusqlite::Connection,
     vault_dir: &Path,
-    project_name: &str,
-    main_file: &str,
-    source_id: Option<&str>,
-    project_id: Option<i64>,
+    p: &EditorCreate,
 ) -> Result<CreatedProject> {
-    let name = Some(sanitize_line(project_name))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Untitled".to_string());
-    let main = Some(sanitize_line(main_file))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "main.tex".to_string());
+    let line_or = |s: &str, blank: fn() -> String| {
+        Some(sanitize_line(s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(blank)
+    };
+    let name = line_or(&p.project_name, || "Untitled".to_string());
+    let main = line_or(&p.main_file, default_main_file);
     // Validate main BEFORE creating the note, so a bad name fails clean instead of
     // orphaning a vault-less note. Note 0's root stands in; only the shape matters.
     vault::safe_path(&vault_root(vault_dir, 0), &main)?;
 
     // Only "" (not whitespace) falls back to the standalone sentinel.
+    let source_id = p.source_id.as_deref();
     let source_id = source_id
         .filter(|s| !s.is_empty())
         .unwrap_or(STANDALONE_SOURCE_ID);
@@ -210,13 +278,12 @@ pub fn create_project(
 
     let note_id = note::create(
         conn,
-        &NoteIn {
+        &NoteCreate {
             source_fk,
-            paper_id: None,
-            project_fk: project_id,
+            project_id: p.project_id,
             title: name.clone(),
             content: build_content(&name, &main, ""),
-            uuid: None,
+            ..Default::default()
         },
     )?
     .note_id;
@@ -224,12 +291,7 @@ pub fn create_project(
     // Scaffold the vault; on failure roll back the note so no flagged project is left
     // without a vault.
     if let Err(e) = vault::write_file(&vault_root(vault_dir, note_id), &main, DEFAULT_TEX, false) {
-        let _ = note::delete(
-            conn,
-            &Note {
-                note_id: Some(note_id),
-            },
-        );
+        let _ = note::delete(conn, note_id);
         return Err(e);
     }
 
@@ -245,15 +307,9 @@ pub fn create_project(
 pub fn get_meta(
     conn: &rusqlite::Connection,
     note_id: i64,
-) -> Result<Option<(NoteDetails, HashMap<String, String>)>> {
-    let note = match note::get(
-        conn,
-        &Note {
-            note_id: Some(note_id),
-        },
-    )? {
-        Some(n) => n,
-        None => return Ok(None),
+) -> Result<Option<(EditorNote, Frontmatter)>> {
+    let Some(note) = (EditorNoteGet { note_id }).row(conn)? else {
+        return Ok(None);
     };
     let meta = parse_frontmatter(&note.content);
     if !is_editor_project(&meta) {
@@ -280,13 +336,13 @@ pub fn get_doc(
         Some(x) => x,
         None => return Ok(None),
     };
-    let summary = to_summary(&note, &meta);
+    let summary = to_summary(note, meta);
     let mut main = summary.main_file;
 
     let existing = vault::list_files(&vault_root(vault_dir, note_id))?;
     if !existing.contains(&main) {
-        if existing.iter().any(|p| p == "main.tex") {
-            main = "main.tex".to_string();
+        if existing.contains(&default_main_file()) {
+            main = default_main_file();
         } else if let Some(first) = existing
             .iter()
             .filter(|p| p.to_lowercase().ends_with(".tex"))
@@ -308,12 +364,7 @@ pub fn get_doc(
 /// `false` if no note matched (nothing deleted).
 pub fn delete_note(conn: &rusqlite::Connection, vault_dir: &Path, note_id: i64) -> Result<bool> {
     let is_editor_project = is_editor_project_note(conn, note_id)?;
-    if !note::delete(
-        conn,
-        &Note {
-            note_id: Some(note_id),
-        },
-    )? {
+    if !note::delete(conn, note_id)? {
         return Ok(false);
     }
     if is_editor_project {
@@ -322,11 +373,116 @@ pub fn delete_note(conn: &rusqlite::Connection, vault_dir: &Path, note_id: i64) 
     Ok(true)
 }
 
+// ── ops ─────────────────────────────────────────────────────────────────────────
+
+/// List editor projects, newest first, optionally scoped to a linXiv project.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+#[op(GET "/api/editor/projects", remote = Read, run = Ok(EditorProjectsResponse { projects: list_projects(conn, p.project_id)? }))]
+pub struct EditorList {
+    /// Only projects in this linXiv project.
+    #[arg(long)]
+    pub project_id: Option<i64>,
+}
+
+/// Create an editor project: a note plus its scaffolded vault.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+#[op(POST "/api/editor/projects", remote = Write, run = {
+         // Only "" is a 422; whitespace passes and is sanitized to "Untitled".
+         if p.project_name.is_empty() {
+             let message = "project_name must not be empty";
+             return Err(CoreError::Validation(message.into()));
+         }
+         let vault_dir = host.vault_dir.clone();
+         host.blocking(move |c| create_project(c, &vault_dir, &p)).await
+     })]
+pub struct EditorCreate {
+    /// Project name; empty is refused, whitespace becomes "Untitled".
+    pub project_name: String,
+    /// Main file inside the vault.
+    #[arg(long, default_value_t = default_main_file())]
+    #[serde(default = "default_main_file")]
+    #[ts(as = "Option<String>", optional)]
+    pub main_file: String,
+    /// Paper the project is about (default: standalone).
+    #[arg(long)]
+    pub source_id: Option<String>,
+    /// linXiv project to file it under.
+    #[arg(long)]
+    pub project_id: Option<i64>,
+}
+
+const NOT_EDITOR: &str = "Editor project not found";
+
+fn default_main_file() -> String {
+    "main.tex".to_string()
+}
+
+/// The doc the editor opens: main file and project name.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/editor/projects/{note_id}/doc", verb = doc, remote = Read, run = {
+         let vault_dir = host.vault_dir.clone();
+         host.blocking(move |c| get_doc(c, &vault_dir, p.note_id))
+             .await?
+             .ok_or_else(|| CoreError::NotFound(NOT_EDITOR.into()))
+     })]
+pub struct EditorDoc {
+    pub note_id: i64,
+}
+
+/// Run one filesystem op inside an editor project's vault.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/editor/vault/{note_id}/fs", verb = fs, remote = Write, run = fs)]
+pub struct EditorFs {
+    pub note_id: i64,
+    /// The op as JSON, e.g. `{"kind": "list", "path": ""}`.
+    #[arg(long, value_parser = json_arg::<FsOp>)]
+    #[serde(flatten)]
+    pub op: FsOp,
+}
+
+async fn fs(host: Host, p: EditorFs) -> Result<FsResult> {
+    let vault_dir = host.vault_dir.clone();
+    host.blocking(move |conn| {
+        if !is_editor_project_note(conn, p.note_id)? {
+            return Err(CoreError::NotFound(NOT_EDITOR.into()));
+        }
+        // run_fs_op only fails NotFound / BadRequest / Internal; all but NotFound answer 400.
+        vault::run_fs_op(&vault_root(&vault_dir, p.note_id), &p.op).map_err(|e| match e {
+            CoreError::NotFound(s) => CoreError::NotFound(format!("Not found: {s}")),
+            other => CoreError::BadRequest(other.to_string()),
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::CoreError;
+    use crate::models::NoteDetails;
+    use crate::service::note::NoteList;
+    use crate::storage::query::DbCommand;
     use crate::test_support::db;
+
+    fn all_notes(conn: &rusqlite::Connection) -> Result<Vec<NoteDetails>> {
+        NoteList {
+            source_id: None,
+            project_id: None,
+        }
+        .rows(conn)
+    }
+
+    /// Standalone, so the texbrain:local root is created.
+    fn draft(project_name: &str, main_file: &str) -> EditorCreate {
+        EditorCreate {
+            project_name: project_name.into(),
+            main_file: main_file.into(),
+            source_id: None,
+            project_id: None,
+        }
+    }
 
     #[test]
     fn parse_frontmatter_variants() {
@@ -334,17 +490,18 @@ mod tests {
         let m = parse_frontmatter(
             "---\nlinxiv-editor-vault: true\nprojectName: My Draft\n---\nhello\nworld",
         );
-        assert_eq!(m.get(VAULT_FLAG).map(String::as_str), Some("true"));
-        assert_eq!(m.get("projectName").map(String::as_str), Some("My Draft"));
+        assert_eq!(m.vault, "true");
+        assert_eq!(m.project_name, "My Draft");
 
         // No leading fence.
-        assert!(parse_frontmatter("just a note").is_empty());
+        assert_eq!(parse_frontmatter("just a note"), Frontmatter::default());
 
         // Unterminated fence: no partial parse.
-        assert!(parse_frontmatter("---\nprojectName: X\nno closing fence").is_empty());
+        let unterminated = parse_frontmatter("---\nprojectName: X\nno closing fence");
+        assert_eq!(unterminated, Frontmatter::default());
 
         // Empty.
-        assert!(parse_frontmatter("").is_empty());
+        assert_eq!(parse_frontmatter(""), Frontmatter::default());
     }
 
     #[test]
@@ -353,11 +510,8 @@ mod tests {
         let c = build_content("evil\n---\nmainFile: hacked.tex", "main.tex", "body");
         let m = parse_frontmatter(&c);
         assert!(is_editor_project(&m));
-        assert_eq!(
-            m.get("projectName").map(String::as_str),
-            Some("evil --- mainFile: hacked.tex"),
-        );
-        assert_eq!(m.get("mainFile").map(String::as_str), Some("main.tex"));
+        assert_eq!(m.project_name, "evil --- mainFile: hacked.tex");
+        assert_eq!(m.main_file, "main.tex");
         assert!(c.ends_with("\n---\nbody"));
     }
 
@@ -373,36 +527,30 @@ mod tests {
             [],
         )
         .unwrap();
-        let ed = build_content("Draft A", "main.tex", "");
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, NULL, 'Draft A', ?1, '2024-01-01 10:00:00', '2024-01-01 10:00:00')",
-            [&ed],
-        )
-        .unwrap();
-        let ed2 = build_content("Draft B", "main.tex", "");
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, 5, 'Draft B', ?1, '2024-02-02 10:00:00', '2024-02-02 10:00:00')",
-            [&ed2],
-        )
-        .unwrap();
-        // Plain note, not an editor project — must be skipped.
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, NULL, 'plain', 'just an annotation', '2024-03-03 10:00:00', '2024-03-03 10:00:00')",
-            [],
-        )
-        .unwrap();
-        // Mentions the flag in its body but has no frontmatter — the SQL prefilter
-        // matches it, so this pins that parse_frontmatter still excludes it.
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
-             VALUES (1, NULL, 'impostor', 'talking about linxiv-editor-vault: true in prose', \
-             '2024-04-04 10:00:00', '2024-04-04 10:00:00')",
-            [],
-        )
-        .unwrap();
+        let note = |title: &str, project_id: Option<i64>, body: &str, at: &str| {
+            conn.execute(
+                "INSERT INTO NOTE (SOURCE_FK, PROJECT_FK, TITLE, NOTE, CREATED_AT, UPDATED_AT) \
+                 VALUES (1, ?1, ?2, ?3, ?4, ?4)",
+                rusqlite::params![project_id, title, body, at],
+            )
+            .unwrap();
+        };
+        // The last two are not editor projects: a plain note, and one that only
+        // mentions the flag in prose (the SQL prefilter matches it, so
+        // parse_frontmatter must still exclude it).
+        let (draft_a, draft_b) = (
+            build_content("Draft A", "main.tex", ""),
+            build_content("Draft B", "main.tex", ""),
+        );
+        let impostor = "talking about linxiv-editor-vault: true in prose";
+        for (title, project_id, body, at) in [
+            ("Draft A", None, draft_a.as_str(), "2024-01-01 10:00:00"),
+            ("Draft B", Some(5), draft_b.as_str(), "2024-02-02 10:00:00"),
+            ("plain", None, "just an annotation", "2024-03-03 10:00:00"),
+            ("impostor", None, impostor, "2024-04-04 10:00:00"),
+        ] {
+            note(title, project_id, body, at);
+        }
     }
 
     #[test]
@@ -417,7 +565,8 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].project_name, "Draft B");
         assert_eq!(all[1].project_name, "Draft A");
-        assert_eq!(all[0].updated_at.as_deref(), Some("2024-02-02T10:00:00"));
+        let wire = serde_json::to_value(all[0].updated_at).unwrap();
+        assert_eq!(wire, "2024-02-02T10:00:00");
         assert_eq!(all[0].main_file, "main.tex");
 
         // Scoped to project 5: only Draft B.
@@ -432,8 +581,7 @@ mod tests {
     fn delete_note_removes_the_vault_tree() {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
-        let created =
-            create_project(&mut conn, vault.path(), "Draft", "main.tex", None, None).unwrap();
+        let created = create_project(&mut conn, vault.path(), &draft("Draft", "main.tex")).unwrap();
         let root = vault.path().join(format!("note_{}", created.note_id));
         assert!(root.is_dir());
 
@@ -450,7 +598,7 @@ mod tests {
         let conn = db();
         let vault = tempfile::tempdir().unwrap();
         seed_notes(&conn);
-        let plain_id = note::list_all(&conn)
+        let plain_id = all_notes(&conn)
             .unwrap()
             .into_iter()
             .find(|n| n.title == "plain")
@@ -468,24 +616,20 @@ mod tests {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
 
-        let created = create_project(
-            &mut conn,
-            vault.path(),
-            "My Paper",
-            "main.tex",
-            None, // standalone -> texbrain:local root created
-            None,
-        )
-        .unwrap();
+        let created =
+            create_project(&mut conn, vault.path(), &draft("My Paper", "main.tex")).unwrap();
         assert_eq!(created.project_name, "My Paper");
         assert_eq!(created.main_file, "main.tex");
 
         // The note is a real editor project, attached to the sentinel root.
         let (note, meta) = get_meta(&conn, created.note_id).unwrap().unwrap();
         assert!(is_editor_project(&meta));
-        let sid = paper::get_source_id(&conn, note.source_fk)
-            .unwrap()
-            .unwrap();
+        let sid = paper::RootByFk {
+            source_fk: note.summary.source_fk,
+        }
+        .scalar::<String>(&conn)
+        .unwrap()
+        .unwrap();
         assert_eq!(sid, STANDALONE_SOURCE_ID);
 
         // The starter file is really on disk under the note's vault root.
@@ -505,36 +649,30 @@ mod tests {
     }
 
     #[test]
-    fn create_rejects_unsafe_main_before_touching_db() {
+    fn create_rejects_bad_input_and_scaffold_failure() {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
         let err =
-            create_project(&mut conn, vault.path(), "X", "../escape.tex", None, None).unwrap_err();
+            create_project(&mut conn, vault.path(), &draft("X", "../escape.tex")).unwrap_err();
         // vault::safe_path maps traversal to BadRequest (HTTP 400).
         assert!(matches!(err, CoreError::BadRequest(_)));
         // No note was created (validation happens before any insert).
-        assert!(note::list_all(&conn).unwrap().is_empty());
-    }
+        assert!(all_notes(&conn).unwrap().is_empty());
 
-    #[test]
-    fn create_rolls_back_note_when_scaffold_fails() {
-        let mut conn = db();
-        // vault_dir is a regular FILE, so the vault scaffold fails -> rollback.
+        // vault_dir is a regular FILE, so the scaffold fails and rolls back.
         let tmp = tempfile::tempdir().unwrap();
         let bogus = tmp.path().join("not_a_dir");
         std::fs::write(&bogus, b"x").unwrap();
-
-        let err = create_project(&mut conn, &bogus, "X", "main.tex", None, None).unwrap_err();
+        let err = create_project(&mut conn, &bogus, &draft("X", "main.tex")).unwrap_err();
         assert!(matches!(err, CoreError::Internal(_)));
-        // The note was deleted on the scaffold failure.
-        assert!(note::list_all(&conn).unwrap().is_empty());
+        assert!(all_notes(&conn).unwrap().is_empty());
     }
 
     #[test]
     fn get_doc_falls_back_to_present_tex() {
         let mut conn = db();
         let vault = tempfile::tempdir().unwrap();
-        let created = create_project(&mut conn, vault.path(), "P", "main.tex", None, None).unwrap();
+        let created = create_project(&mut conn, vault.path(), &draft("P", "main.tex")).unwrap();
 
         // Simulate an in-editor rename: remove main.tex, drop a different .tex.
         let root = vault.path().join(format!("note_{}", created.note_id));
@@ -554,7 +692,7 @@ mod tests {
         seed_notes(&conn);
         assert!(get_meta(&conn, 9999).unwrap().is_none()); // missing
                                                            // The plain note is not an editor project.
-        let plain = note::list_all(&conn)
+        let plain = all_notes(&conn)
             .unwrap()
             .into_iter()
             .find(|n| n.title == "plain")

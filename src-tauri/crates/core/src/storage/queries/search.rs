@@ -1,102 +1,23 @@
-use std::collections::HashMap;
+//! What a library search is given: the query in FTS5's and in LIKE's syntax.
 
-use rusqlite::Connection;
-
-use crate::error::Result;
-use crate::models::PaperDetails;
-
-/// FTS5 over TeX source AND note content: the latest version of each matching
-/// paper, ranked by bm25 (lower = better); a paper matched both ways (or on
-/// several versions' bodies) takes its best score.
-///
-/// `papers_fts.source_id` is the lineage string that `latest_papers` is then
-/// read by — a hit on an older version's body still surfaces the paper as its
-/// latest version; notes_fts carries SOURCE_FK, joined back through
-/// PAPER_ROOTS. `match_expr` turns raw input into FTS5 syntax; an index that
-/// cannot be queried is an error, never an empty result.
-pub fn search_full_text(conn: &Connection, query: &str, limit: i64) -> Result<Vec<PaperDetails>> {
-    let limit = limit.clamp(0, 1000);
-    let Some(expr) = match_expr(query) else {
-        return Ok(Vec::new());
-    };
-    // Each branch keeps only its own top-`limit` (bm25 ascending = best first),
-    // so a whole-library match ("the" over a TeX corpus) never crosses the FFI.
-    // Sound for the min-merge below: a paper outside both branch top-`limit`s is
-    // beaten by `limit` papers whose merged score is at least as good. Both
-    // branches are many rows per paper (one per version body / per NOTE), so
-    // each groups to per-paper best before limiting — a row-limit could crowd a
-    // distinct paper out behind one many-version or many-note paper.
-    // MATERIALIZED is load-bearing: flattened, bm25() would land inside min(),
-    // which FTS5 refuses. No STATUS gate on the papers branch: papers_fts only
-    // ever holds active roots' rows (delete sites + triggers drop the rest).
-    let mut best: HashMap<String, f64> = HashMap::new();
-    for (sid, score) in fts_matches(
-        conn,
-        "WITH p AS MATERIALIZED (SELECT source_id, bm25(papers_fts) AS score \
-             FROM papers_fts WHERE papers_fts MATCH ?1) \
-         SELECT source_id, min(score) FROM p \
-         GROUP BY source_id ORDER BY 2 LIMIT ?2",
-        &expr,
-        limit,
-    )?
-    .into_iter()
-    .chain(fts_matches(
-        conn,
-        "WITH n AS MATERIALIZED (SELECT source_fk, bm25(notes_fts) AS score \
-             FROM notes_fts WHERE notes_fts MATCH ?1) \
-         SELECT r.SOURCE_ID, min(n.score) FROM n \
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = n.source_fk \
-         WHERE r.STATUS = 'active' \
-         GROUP BY r.SOURCE_ID ORDER BY 2 LIMIT ?2",
-        &expr,
-        limit,
-    )?) {
-        best.entry(sid)
-            .and_modify(|s| {
-                if score < *s {
-                    *s = score;
-                }
-            })
-            .or_insert(score);
-    }
-
-    let mut scored: Vec<(String, f64)> = best.into_iter().collect();
-    scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit as usize);
-    if scored.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let sql = format!(
-        "SELECT {} FROM latest_papers WHERE source_id IN ({})",
-        super::paper::PAPER_COLUMNS_NO_TEXT,
-        vec!["?"; scored.len()].join(", ")
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let ids: Vec<&str> = scored.iter().map(|(sid, _)| sid.as_str()).collect();
-    // Manual loop (not query_map): row_to_paper returns CoreError on a bad
-    // DATE/LIST decode, which query_map's rusqlite::Result closure can't carry.
-    let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
-    let mut by_source_id: HashMap<String, PaperDetails> = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let details = super::paper::row_to_paper(row)?;
-        by_source_id.insert(details.source_id.clone(), details);
-    }
-    Ok(scored
-        .into_iter()
-        .filter_map(|(sid, _)| by_source_id.remove(&sid))
-        .collect())
+/// `query` anywhere in a text, taken literally (`\` is the ESCAPE char).
+pub fn like_pattern(query: &str) -> String {
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
 }
 
 /// Rewrite raw search box input into an FTS5 MATCH expression. FTS5 reads
 /// `-`/`:` as column-filter syntax and rejects stray punctuation, so each bare
 /// word becomes a quoted phrase (tokenized like the document, so
 /// `encoder-decoder` still matches). Double-quoted phrases, AND/OR/NOT, and a
-/// trailing `*` are preserved. `None` when nothing searchable is left — an
-/// empty MATCH is itself an error.
+/// trailing `*` are preserved. With nothing searchable left it is an empty phrase,
+/// which matches nothing: an empty MATCH is itself an error.
 /// `ponytail: NEAR()/^ are not preserved (they'd need a real parser); they
 /// fall through to a literal term search.`
-fn match_expr(raw: &str) -> Option<String> {
+pub fn match_expr(raw: &str) -> String {
     // FTS5 reads its query as a C string; an embedded NUL truncates it before
     // the closing quote is seen, so strip NUL up front.
     let raw: String = raw.chars().filter(|&c| c != '\0').collect();
@@ -128,27 +49,23 @@ fn match_expr(raw: &str) -> Option<String> {
             tok.push(next);
             chars.next();
         }
-        match_expr_helper(&mut out, &tok);
+        // AND/OR/NOT are FTS5 operators, kept only after a term.
+        let prefix = tok.ends_with('*');
+        let body = tok.strip_suffix('*').unwrap_or(&tok);
+        if prefix || !matches!(body, "AND" | "OR" | "NOT") {
+            push_term(&mut out, body, prefix);
+        } else if !out.is_empty() && !is_operator(out.last()) {
+            // Two operators in a row (or a leading one) is a syntax error.
+            out.push(body.to_string());
+        }
     }
     if is_operator(out.last()) {
         out.pop();
     }
-    (!out.is_empty()).then(|| out.join(" "))
-}
-
-/// Classifies one raw token as an FTS5 operator (AND/OR/NOT, kept only after
-/// a term) or a term/prefix (via `push_term`).
-fn match_expr_helper(out: &mut Vec<String>, tok: &str) {
-    let prefix = tok.ends_with('*');
-    let body = tok.strip_suffix('*').unwrap_or(tok);
-    if !prefix && matches!(body, "AND" | "OR" | "NOT") {
-        // Two operators in a row (or a leading one) is a syntax error.
-        if !out.is_empty() && !is_operator(out.last()) {
-            out.push(body.to_string());
-        }
-    } else {
-        push_term(out, body, prefix);
+    if out.is_empty() {
+        return "\"\"".to_string();
     }
+    out.join(" ")
 }
 
 fn is_operator(tok: Option<&String>) -> bool {
@@ -158,7 +75,7 @@ fn is_operator(tok: Option<&String>) -> bool {
 /// Push one term as a quoted FTS5 phrase.
 fn push_term(out: &mut Vec<String>, term: &str, prefix: bool) {
     // FTS5 drops punctuation when tokenizing, so an all-punctuation term is an
-    // empty phrase matching nothing; alone it yields `None`.
+    // empty phrase matching nothing: it is left out.
     if !term.chars().any(char::is_alphanumeric) {
         return;
     }
@@ -169,29 +86,12 @@ fn push_term(out: &mut Vec<String>, term: &str, prefix: bool) {
     });
 }
 
-/// Run one FTS MATCH query, returning (source_id, bm25 score) pairs. A missing,
-/// corrupt, or unqueryable index propagates: callers must be able to tell a
-/// broken search from one that genuinely found nothing.
-fn fts_matches(
-    conn: &Connection,
-    sql: &str,
-    query: &str,
-    limit: i64,
-) -> Result<Vec<(String, f64)>> {
-    let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query((query, limit))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push((row.get(0)?, row.get(1)?));
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{self, db};
+    use crate::test_support::{db, search_full_text, value};
     use chrono::NaiveDate;
+    use rusqlite::Connection;
 
     fn seed(conn: &Connection, source_id: &str, full_text: &str) {
         conn.execute(
@@ -225,13 +125,12 @@ mod tests {
     }
 
     #[test]
-    fn matches_on_tex_source_and_maps_fields() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+    fn matches_tex_source_versions_and_maps_fields() {
+        let conn = db();
         seed(
             &conn,
             "arxiv:2204.12985",
-            "the manifold hypothesis in latent space",
+            "the manifold hypothesis and vanished kelpie dynamics",
         );
         seed(
             &conn,
@@ -239,6 +138,7 @@ mod tests {
             "unrelated quantum chromodynamics",
         );
 
+        // v1's fields map through, and an absent term finds nothing.
         let hits = search_full_text(&conn, "manifold", 20).unwrap();
         assert_eq!(hits.len(), 1);
         let p = &hits[0];
@@ -249,27 +149,15 @@ mod tests {
         assert_eq!(p.authors, vec!["Ada".to_string()]);
         assert_eq!(p.tags, vec!["ml".to_string()]);
         assert!(p.has_pdf);
-
         assert_eq!(
             search_full_text(&conn, "nonexistentterm", 20)
                 .unwrap()
                 .len(),
             0
         );
-    }
 
-    /// Per-version indexing's user-visible delta: a term only in an OLDER
-    /// version's body still surfaces the paper, hydrated as its latest version
-    /// — exactly how notes-branch hits already behave.
-    #[test]
-    fn old_version_only_match_surfaces_the_paper_as_latest() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed(
-            &conn,
-            "arxiv:2204.12985",
-            "the vanished appendix on kelpie dynamics",
-        );
+        // A v2 body: a term only in v1 still surfaces the paper, hydrated as
+        // its latest version; a term both versions share yields one row.
         conn.execute_batch(
             "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, CATEGORY, HAS_PDF, SOURCE_FK)
              SELECT SOURCE_ID, 2, 'A Title', CATEGORY, HAS_PDF, SOURCE_FK
@@ -279,14 +167,10 @@ mod tests {
              FROM PAPER WHERE SOURCE_ID = 'arxiv:2204.12985' AND VERSION = 2;",
         )
         .unwrap();
-
-        // Only v1's body has the term; the hit hydrates as the latest version.
         let hits = search_full_text(&conn, "kelpie", 20).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "arxiv:2204.12985");
         assert_eq!(hits[0].version, 2);
-
-        // A term both versions share still yields one result, not two.
         let hits = search_full_text(&conn, "version OR dynamics", 20).unwrap();
         assert_eq!(hits.len(), 1);
     }
@@ -295,8 +179,7 @@ mod tests {
     /// many matching version bodies must not crowd another paper out of the cap.
     #[test]
     fn many_version_paper_does_not_crowd_out_another_within_limit() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:1", "ocelot ocelot ocelot");
         seed(
             &conn,
@@ -324,17 +207,36 @@ mod tests {
         assert_eq!(sids, ["arxiv:1", "arxiv:2"]);
     }
 
+    // A root without a version can't be listed, so it must not take a listed one's place.
     #[test]
-    fn matches_on_note_content() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed(&conn, "arxiv:2204.12985", "some tex source");
+    fn a_root_without_a_version_does_not_spend_the_limit() {
+        let conn = db();
+        seed(&conn, "arxiv:1", "one kelpie among many other words");
+        conn.execute_batch(
+            "INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:bare'); \
+             INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
+             SELECT SOURCE_FK, 'n', 'kelpie kelpie' FROM PAPER_ROOTS \
+             WHERE SOURCE_ID = 'arxiv:bare'",
+        )
+        .unwrap();
+        let hits = search_full_text(&conn, "kelpie", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_id, "arxiv:1");
+    }
 
-        // A note whose distinctive term appears in no paper's full text; the
-        // notes_fts AFTER-INSERT trigger indexes it, so the FTS path finds it.
+    /// A note-only term is found through notes_fts; a term the paper and its
+    /// note both carry still yields the paper once.
+    #[test]
+    fn matches_note_content_and_dedupes_a_paper_in_both_indexes() {
+        let conn = db();
+        seed(
+            &conn,
+            "arxiv:2204.12985",
+            "the manifold hypothesis in latent space",
+        );
         conn.execute(
             "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
-             SELECT SOURCE_FK, 'n', 'zephyranthes reminder' \
+             SELECT SOURCE_FK, 'n', 'manifold zephyranthes reminder' \
              FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
             ["arxiv:2204.12985"],
         )
@@ -343,24 +245,6 @@ mod tests {
         let hits = search_full_text(&conn, "zephyranthes", 20).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].source_id, "arxiv:2204.12985");
-    }
-
-    #[test]
-    fn dedupes_paper_matched_in_both_indexes() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        seed(
-            &conn,
-            "arxiv:2204.12985",
-            "the manifold hypothesis in latent space",
-        );
-        conn.execute(
-            "INSERT INTO NOTE (SOURCE_FK, TITLE, NOTE) \
-             SELECT SOURCE_FK, 'n', 'manifold reading notes' \
-             FROM PAPER_ROOTS WHERE SOURCE_ID = ?1",
-            ["arxiv:2204.12985"],
-        )
-        .unwrap();
 
         let hits = search_full_text(&conn, "manifold", 20).unwrap();
         assert_eq!(hits.len(), 1);
@@ -372,8 +256,7 @@ mod tests {
     /// search silently returned nothing for terms all over a TeX corpus.
     #[test]
     fn punctuation_in_a_query_searches_instead_of_raising() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(
             &conn,
             "arxiv:2204.12985",
@@ -406,8 +289,7 @@ mod tests {
     /// empty one raises), so it returns no results rather than erroring.
     #[test]
     fn a_query_with_nothing_to_search_returns_no_results() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:2204.12985", "the manifold hypothesis");
 
         for q in ["", "   ", "-", "%%%", "AND", "OR OR"] {
@@ -424,8 +306,7 @@ mod tests {
     #[test]
     fn a_broken_fts_index_is_an_error_not_an_empty_result() {
         for table in ["papers_fts", "notes_fts"] {
-            let conn = db::open_in_memory().unwrap();
-            storage::init_db(&conn).unwrap();
+            let conn = db();
             conn.execute_batch(&format!("DROP TABLE {table};")).unwrap();
             assert!(
                 search_full_text(&conn, "manifold", 20).is_err(),
@@ -439,8 +320,7 @@ mod tests {
     /// still finds the paper.
     #[test]
     fn column_filter_syntax_is_searched_as_text() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(
             &conn,
             "arxiv:2204.12985",
@@ -458,8 +338,7 @@ mod tests {
     /// Quoted phrases stay phrases, so word order still narrows a search.
     #[test]
     fn quoted_phrase_requires_adjacency() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(
             &conn,
             "arxiv:2204.12985",
@@ -486,12 +365,11 @@ mod tests {
 
     /// The invariant the rewrite rests on: whatever `match_expr` emits parses as
     /// FTS5, for any input at all. An expression FTS5 rejects would surface as
-    /// an error from `fts_matches`, indistinguishable from a broken index, so
+    /// an error, indistinguishable from a broken index, so
     /// pin the invariant at the source: run MATCH directly and unwrap.
     #[test]
     fn every_match_expr_output_parses_as_fts5() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
 
         // Every character FTS5 gives meaning to, plus the ones that broke it.
         let atoms = [
@@ -531,9 +409,7 @@ mod tests {
             for b in atoms {
                 for c in atoms {
                     for raw in [format!("{a}{b}{c}"), format!("{a} {b} {c}")] {
-                        let Some(expr) = match_expr(&raw) else {
-                            continue;
-                        };
+                        let expr = match_expr(&raw);
                         conn.query_row(
                             "SELECT count(*) FROM papers_fts WHERE papers_fts MATCH ?1",
                             [&expr],
@@ -550,43 +426,33 @@ mod tests {
 
     #[test]
     fn match_expr_quotes_terms_and_keeps_operators() {
-        assert_eq!(
-            match_expr("encoder-decoder").unwrap(),
-            "\"encoder-decoder\""
-        );
-        assert_eq!(
-            match_expr("neural networks").unwrap(),
-            "\"neural\" \"networks\""
-        );
-        assert_eq!(match_expr("a OR b").unwrap(), "\"a\" OR \"b\"");
-        assert_eq!(match_expr("dot-product*").unwrap(), "\"dot-product\"*");
-        assert_eq!(match_expr("\"exact phrase\"").unwrap(), "\"exact phrase\"");
+        assert_eq!(match_expr("encoder-decoder"), "\"encoder-decoder\"");
+        assert_eq!(match_expr("neural networks"), "\"neural\" \"networks\"");
+        assert_eq!(match_expr("a OR b"), "\"a\" OR \"b\"");
+        assert_eq!(match_expr("dot-product*"), "\"dot-product\"*");
+        assert_eq!(match_expr("\"exact phrase\""), "\"exact phrase\"");
         // A quote mid-query starts a fresh quoted-phrase term rather than being
         // swallowed into the prior bare word.
+        assert_eq!(match_expr("say \"hi\" now"), "\"say\" \"hi\" \"now\"");
         assert_eq!(
-            match_expr("say \"hi\" now").unwrap(),
-            "\"say\" \"hi\" \"now\""
-        );
-        assert_eq!(
-            match_expr("\"scaled dot-product\"*").unwrap(),
+            match_expr("\"scaled dot-product\"*"),
             "\"scaled dot-product\"*"
         );
-        assert_eq!(match_expr("\"a b\" *").unwrap(), "\"a b\"");
+        assert_eq!(match_expr("\"a b\" *"), "\"a b\"");
         // Dangling and doubled operators would each be a syntax error.
-        assert_eq!(match_expr("a AND").unwrap(), "\"a\"");
-        assert_eq!(match_expr("AND a").unwrap(), "\"a\"");
-        assert_eq!(match_expr("a AND OR b").unwrap(), "\"a\" AND \"b\"");
-        assert_eq!(match_expr(""), None);
-        assert_eq!(match_expr("  -%- "), None);
-        assert_eq!(match_expr("foo\0bar").unwrap(), "\"foobar\"");
+        assert_eq!(match_expr("a AND"), "\"a\"");
+        assert_eq!(match_expr("AND a"), "\"a\"");
+        assert_eq!(match_expr("a AND OR b"), "\"a\" AND \"b\"");
+        assert_eq!(match_expr(""), "\"\"");
+        assert_eq!(match_expr("  -%- "), "\"\"");
+        assert_eq!(match_expr("foo\0bar"), "\"foobar\"");
     }
 
     /// The per-branch LIMIT pushdown must still return the best-scored papers:
     /// the cap counts distinct papers, and bm25 order decides who survives it.
     #[test]
     fn limit_keeps_the_best_scored_papers() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:1", "walrus walrus walrus");
         seed(
             &conn,
@@ -611,8 +477,7 @@ mod tests {
     /// many matching notes must not crowd another matching paper out of the cap.
     #[test]
     fn many_note_paper_does_not_crowd_out_another_within_limit() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:1", "some tex source");
         seed(&conn, "arxiv:2", "other tex source");
         for (sid, n) in [("arxiv:1", 3), ("arxiv:2", 1)] {
@@ -638,8 +503,7 @@ mod tests {
 
     #[test]
     fn notes_fts_stays_in_sync_on_update_and_delete() {
-        let conn = db::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
+        let conn = db();
         seed(&conn, "arxiv:2204.12985", "some tex source");
 
         conn.execute(
@@ -649,13 +513,10 @@ mod tests {
             ["arxiv:2204.12985"],
         )
         .unwrap();
-        let note_sk: i64 = conn
-            .query_row(
-                "SELECT NOTE_SK FROM NOTE WHERE NOTE = 'aardvark reminder'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let note_sk: i64 = value(
+            &conn,
+            "SELECT NOTE_SK FROM NOTE WHERE NOTE = 'aardvark reminder'",
+        );
         assert_eq!(search_full_text(&conn, "aardvark", 20).unwrap().len(), 1);
 
         conn.execute(

@@ -7,6 +7,8 @@ import {
   listNewVersions,
   type NewVersion,
 } from "../../api/versions";
+import { useSources } from "../../hooks/useSources";
+import { sourceLabels } from "../../lib/sources";
 import { ApiError } from "../../api/client";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
@@ -17,7 +19,7 @@ import { SettingGroup, SettingGroupLabel } from "./SettingRow";
 function NewVersionRow({ item }: { item: NewVersion }) {
   const qc = useQueryClient();
   const ackMutation = useMutation({
-    mutationFn: () => ackNewVersion(item.source_fk),
+    mutationFn: () => ackNewVersion(item.source_id),
     onSettled: () => qc.invalidateQueries({ queryKey: ["versions", "new"] }),
   });
 
@@ -51,6 +53,7 @@ function NewVersionRow({ item }: { item: NewVersion }) {
 }
 
 export function VersionMonitorSection() {
+  const sources = useSources();
   const qc = useQueryClient();
   const [lastRun, setLastRun] = useState<{ checked: number; found: number } | null>(null);
 
@@ -75,7 +78,7 @@ export function VersionMonitorSection() {
   return (
     <div>
       <SettingGroupLabel>
-        arXiv version monitoring
+        Version monitoring
         {pending.length > 0 && (
           <span className="ml-2 inline-flex items-center rounded-full bg-accent/15 px-2 py-0.5 text-xs font-medium text-accent">
             {pending.length}
@@ -83,8 +86,8 @@ export function VersionMonitorSection() {
         )}
       </SettingGroupLabel>
       <p className="mb-2.5 text-xs text-muted">
-        Checks your saved arXiv papers for newer versions (stalest first, one
-        polite request per pass) and captures anything new into the library.
+        Checks your saved papers from {sourceLabels(sources, (s) => s.versions, "and")} for
+        newer versions (stalest first, one polite request per pass) and captures anything new into the library.
       </p>
       <SettingGroup block>
         <div className="flex items-center gap-3 py-2">
@@ -116,7 +119,7 @@ export function VersionMonitorSection() {
             {checkMutation.error instanceof ApiError &&
             checkMutation.error.status === 409
               ? "A check is already running."
-              : "Version check failed. arXiv may be unreachable or rate-limiting. Try again in a minute."}
+              : "Version check failed. The source may be unreachable or rate-limiting. Try again in a minute."}
           </p>
         )}
         {isListError && (

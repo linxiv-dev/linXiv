@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Badge } from "../ui/badge";
 import { Spinner } from "../ui/spinner";
 import type { SearchResult } from "../../types/api";
-import { isArxivId, isHttpUrl } from "../../lib/papers";
+import { isHttpUrl } from "../../lib/papers";
 import { errText } from "../../lib/errText";
 import { MathText } from "../../lib/tex";
 import { copyItem, showContextMenu } from "../../lib/contextMenu";
@@ -12,11 +12,13 @@ interface ResultRowProps {
   result: SearchResult;
   /** Library membership — the parent's saved-lookup query is the only source. */
   saved: boolean;
-  onSave: (sourceId: string) => Promise<void>;
+  /** Its source lets the app stream PDFs. */
+  streamsPdf: boolean;
+  onSave: (entryId: string) => Promise<void>;
   onViewPdf: (result: SearchResult, isSaved: boolean) => void;
 }
 
-export function ResultRow({ result, saved, onSave, onViewPdf }: ResultRowProps) {
+export function ResultRow({ result, saved, streamsPdf, onSave, onViewPdf }: ResultRowProps) {
   const [expanded, setExpanded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -32,7 +34,7 @@ export function ResultRow({ result, saved, onSave, onViewPdf }: ResultRowProps) 
     setSaving(true);
     setSaveError(null);
     try {
-      await onSave(result.source_id);
+      await onSave(result.entry_id);
       // `saved` flips via the parent's query before onSave resolves; nothing to
       // track here.
     } catch (err) {
@@ -52,7 +54,7 @@ export function ResultRow({ result, saved, onSave, onViewPdf }: ResultRowProps) 
             action: () => void handleSave(),
             enabled: !saved && !saving,
           },
-          ...(result.paper_url && isArxivId(result.source_id)
+          ...(result.paper_url && streamsPdf
             ? [{ text: "View PDF", action: () => onViewPdf(result, saved) }]
             : result.paper_url && isHttpUrl(result.paper_url)
               ? [
@@ -163,7 +165,7 @@ export function ResultRow({ result, saved, onSave, onViewPdf }: ResultRowProps) 
           </div>
 
           {result.paper_url && (
-            isArxivId(result.source_id) ? (
+            streamsPdf ? (
               <button
                 type="button"
                 className="inline-block mt-2 text-xs text-accent hover:underline"

@@ -1,26 +1,11 @@
 //! Subprocess integration tests for `paper fetch-source` and `paper set-text` via the real clap dispatch.
 //! Both cases resolve before any network await, so neither needs a live connection.
 
-use std::process::Command;
-
-use linxiv_core::models::PaperMetadata;
 use linxiv_core::service::paper as svc_paper;
 use linxiv_core::storage;
 
-fn arxiv_meta(source_id: &str, url: &str) -> PaperMetadata {
-    serde_json::from_value(serde_json::json!({
-        "source_id": source_id,
-        "version": 1,
-        "title": "T",
-        "authors": ["Alice"],
-        "published": "2024-01-01",
-        "summary": "s",
-        "category": "cs.LG",
-        "url": url,
-        "source": "arxiv",
-    }))
-    .unwrap()
-}
+mod common;
+use common::{arxiv_meta, run};
 
 #[test]
 fn fetch_source_via_cli_dispatch() {
@@ -37,7 +22,7 @@ fn fetch_source_via_cli_dispatch() {
     // Already indexed: fetch-source without --force should report indexed: false.
     svc_paper::save_paper_metadata(
         &mut conn,
-        &arxiv_meta("arxiv:already", "http://arxiv.org/pdf/1v1"),
+        &arxiv_meta("arxiv:already", 1, "http://arxiv.org/pdf/1v1"),
         None,
     )
     .unwrap();
@@ -46,29 +31,19 @@ fn fetch_source_via_cli_dispatch() {
     // Abs-only URL: no /pdf/ source URL to derive a tarball from.
     svc_paper::save_paper_metadata(
         &mut conn,
-        &arxiv_meta("arxiv:absonly", "http://arxiv.org/abs/2v1"),
+        &arxiv_meta("arxiv:absonly", 1, "http://arxiv.org/abs/2v1"),
         None,
     )
     .unwrap();
     drop(conn);
 
-    let bin = env!("CARGO_BIN_EXE_linxiv-cli");
-
-    let output = Command::new(bin)
-        .env("LINXIV_DATA_DIR", &dir)
-        .args(["paper", "fetch-source", "arxiv:already"])
-        .output()
-        .expect("failed to run paper fetch-source");
+    let output = run(&dir, &["paper", "fetch-source", "arxiv:already"]);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(output.status.success(), "stderr: {:?}", output.stderr);
     let json: serde_json::Value = serde_json::from_str(&stdout).expect("expected valid JSON");
     assert_eq!(json["indexed"], false);
 
-    let output = Command::new(bin)
-        .env("LINXIV_DATA_DIR", &dir)
-        .args(["paper", "fetch-source", "arxiv:absonly"])
-        .output()
-        .expect("failed to run paper fetch-source");
+    let output = run(&dir, &["paper", "fetch-source", "arxiv:absonly"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let json: serde_json::Value = serde_json::from_str(&stderr).expect("expected valid JSON");
@@ -85,7 +60,7 @@ fn set_text_indexes_a_local_paper() {
 
     let mut conn = storage::open(&dir.join("papers.db")).unwrap();
     storage::init_db(&conn).unwrap();
-    let mut meta = arxiv_meta("local:abc", "");
+    let mut meta = arxiv_meta("local:abc", 1, "");
     meta.url = None;
     svc_paper::save_paper_metadata(&mut conn, &meta, None).unwrap();
     drop(conn);
@@ -95,29 +70,24 @@ fn set_text_indexes_a_local_paper() {
     let empty = dir.join("empty.tex");
     std::fs::write(&empty, "  \n").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_linxiv-cli");
-    let run = |args: &[&str]| {
-        Command::new(bin)
-            .env("LINXIV_DATA_DIR", &dir)
-            .args(args)
-            .output()
-            .expect("failed to run linxiv-cli")
-    };
-
-    let output = run(&["paper", "set-text", "local:abc", body.to_str().unwrap()]);
+    let output = run(
+        &dir,
+        &["paper", "set-text", "local:abc", body.to_str().unwrap()],
+    );
     assert!(output.status.success(), "stderr: {:?}", output.stderr);
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["indexed"], true);
     assert_eq!(json["chars"], 21);
 
     // Empty input never clobbers the indexed body.
-    assert!(
-        !run(&["paper", "set-text", "local:abc", empty.to_str().unwrap()])
-            .status
-            .success()
-    );
+    assert!(!run(
+        &dir,
+        &["paper", "set-text", "local:abc", empty.to_str().unwrap()]
+    )
+    .status
+    .success());
 
-    let output = run(&["paper", "search", "zymurgy"]);
+    let output = run(&dir, &["paper", "search", "zymurgy"]);
     assert!(output.status.success(), "stderr: {:?}", output.stderr);
     assert!(String::from_utf8_lossy(&output.stdout).contains("local:abc"));
 

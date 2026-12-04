@@ -1,56 +1,33 @@
 //! orcid_backfill — fills ORCIDs onto existing authors via paper DOIs.
-//! Adapters: `validate_limit` → `try_begin_backfill` → candidates (own conn)
+//! single flight on `BACKFILL` → candidates (own conn)
 //! → `fetch_orcid_records().await` → `apply_results` (own conn).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use clap::Args;
 use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use tokio::sync::Mutex;
+use ts_rs::TS;
 
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::models::PaperMetadata;
+use crate::op::{pass, register_op, up_to, Host, Op};
 use crate::service::source::orcid_records_for_doi;
 use crate::storage::queries::author::fill_orcid_if_null;
 pub use crate::storage::queries::author::{orcid_backfill_candidates, OrcidCandidate};
-
-pub const DEFAULT_LIMIT: i64 = 20;
-/// Worded once so every surface reports the single-flight refusal identically.
-pub const BUSY_MSG: &str = "an ORCID backfill is already in progress";
 
 /// Pause between distinct DOIs so a pass never bursts CrossRef/OpenAlex,
 /// neither of which is rate-limited by `sources::http` the way arXiv is.
 const INTER_DOI_DELAY: Duration = Duration::from_millis(200);
 
-/// `limit` must be 1..=100; `Validation` (422) otherwise.
-pub fn validate_limit(limit: i64) -> Result<()> {
-    if (1..=100).contains(&limit) {
-        Ok(())
-    } else {
-        Err(CoreError::Validation(
-            "limit must be between 1 and 100".into(),
-        ))
-    }
-}
-
 // ponytail: process-global single flight; a per-Db flag if one process ever
 // serves several libraries.
-static BACKFILL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+pub static BACKFILL: Mutex<()> = Mutex::const_new(());
 
-/// Held for the duration of one pass; releases the single-flight flag on drop.
-pub struct BackfillGuard(());
-impl Drop for BackfillGuard {
-    fn drop(&mut self) {
-        BACKFILL_IN_PROGRESS.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Claim the single-flight slot; `None` while another pass holds it.
-pub fn try_begin_backfill() -> Option<BackfillGuard> {
-    (!BACKFILL_IN_PROGRESS.swap(true, Ordering::SeqCst)).then_some(BackfillGuard(()))
-}
-
-/// Fetch CrossRef then OpenAlex records per distinct DOI, paced by
+/// Fetch the DOI lookups' records per distinct DOI, paced by
 /// `INTER_DOI_DELAY`. Returns records keyed by DOI plus the errored-DOI count.
 pub async fn fetch_orcid_records(
     candidates: &[OrcidCandidate],
@@ -75,7 +52,7 @@ pub async fn fetch_orcid_records(
     (fetched, errored)
 }
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct OrcidBackfillResponse {
     pub checked: usize,
     pub updated: Vec<OrcidCandidate>,
@@ -118,46 +95,55 @@ pub fn apply_results(
     })
 }
 
+/// Fill missing ORCIDs onto DOI-linked authors from the sources that look up DOIs
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/orcid/backfill", verb = backfill, run = backfill, remote = Provider)]
+pub struct OrcidBackfill {
+    /// Random ORCID-less authors to check this pass (1 to 100)
+    #[arg(long, default_value_t = crate::op::twenty())]
+    #[serde(default = "crate::op::twenty")]
+    #[ts(as = "Option<i64>", optional)]
+    pub limit: i64,
+}
+
+/// One paced pass; the network calls run with no DB lock held.
+pub async fn backfill(host: Host, p: OrcidBackfill) -> Result<OrcidBackfillResponse> {
+    let limit = up_to(100, "limit must be", p.limit)?;
+    let (checked, updated, errored) = pass(
+        &host,
+        (&BACKFILL, "an ORCID backfill is already in progress"),
+        move |conn| orcid_backfill_candidates(conn, limit),
+        async |candidates| Ok(fetch_orcid_records(candidates).await),
+        apply_results,
+    )
+    .await?;
+    Ok(OrcidBackfillResponse {
+        checked,
+        updated,
+        errored,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::queries::author::AuthorById;
+    use crate::storage::query::DbStatement;
     use chrono::NaiveDate;
 
     fn meta(authors: &[&str], orcids: Option<Vec<Option<&str>>>) -> PaperMetadata {
         PaperMetadata {
-            source_id: "doi:10.1/x".into(),
-            version: 1,
-            title: "T".into(),
-            authors: authors.iter().map(|s| s.to_string()).collect(),
-            published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-            updated: None,
-            summary: "s".into(),
-            category: None,
-            categories: None,
             doi: Some("10.1/x".into()),
-            journal_ref: None,
-            comment: None,
-            url: None,
-            tags: None,
             source: Some("crossref".into()),
             author_orcids: orcids.map(|v| v.into_iter().map(|o| o.map(String::from)).collect()),
+            ..PaperMetadata::new(
+                "doi:10.1/x",
+                "T",
+                authors.iter().map(|s| s.to_string()).collect(),
+                NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                "s",
+            )
         }
-    }
-
-    #[test]
-    fn validate_limit_accepts_only_1_to_100() {
-        assert!(validate_limit(1).is_ok() && validate_limit(100).is_ok());
-        for bad in [0, 101, -3] {
-            assert!(matches!(validate_limit(bad), Err(CoreError::Validation(_))));
-        }
-    }
-
-    #[test]
-    fn guard_is_single_flight_and_releases_on_drop() {
-        let first = try_begin_backfill().expect("slot free");
-        assert!(try_begin_backfill().is_none());
-        drop(first);
-        assert!(try_begin_backfill().is_some());
     }
 
     #[tokio::test]
@@ -176,41 +162,34 @@ mod tests {
         assert_eq!(match_orcid(&m, "alice cole"), Some("0000-1"));
         assert_eq!(match_orcid(&m, "Bob Stone"), None);
         assert_eq!(match_orcid(&m, "Nobody"), None);
+        // A record with no ORCIDs matches nothing.
+        assert_eq!(
+            match_orcid(&meta(&["Alice Cole"], None), "Alice Cole"),
+            None
+        );
     }
 
-    #[test]
-    fn match_orcid_none_when_record_carries_no_orcids() {
-        let m = meta(&["Alice Cole"], None);
-        assert_eq!(match_orcid(&m, "Alice Cole"), None);
+    fn candidate(author_id: i64, full_name: &str, doi: &str) -> OrcidCandidate {
+        OrcidCandidate {
+            author_id,
+            full_name: full_name.into(),
+            doi: doi.into(),
+        }
     }
 
     #[test]
     fn apply_results_fills_matched_skips_unmatched_and_missing_doi() {
-        use crate::storage::queries::author::create_author;
-        use crate::storage::{db::open_in_memory, init_db};
+        use crate::test_support::create_author;
 
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = crate::test_support::db();
         let alice = create_author(&conn, "Alice Cole", None, None, None).unwrap();
         let bob = create_author(&conn, "Bob Stone", None, None, None).unwrap();
         let ghost = create_author(&conn, "No Doi", None, None, None).unwrap();
 
         let candidates = vec![
-            OrcidCandidate {
-                author_id: alice,
-                full_name: "Alice Cole".into(),
-                doi: "10.1/x".into(),
-            },
-            OrcidCandidate {
-                author_id: bob,
-                full_name: "Bob Stone".into(),
-                doi: "10.1/x".into(),
-            },
-            OrcidCandidate {
-                author_id: ghost,
-                full_name: "No Doi".into(),
-                doi: "10.1/unfetched".into(),
-            },
+            candidate(alice, "Alice Cole", "10.1/x"),
+            candidate(bob, "Bob Stone", "10.1/x"),
+            candidate(ghost, "No Doi", "10.1/unfetched"),
         ];
         let mut fetched = HashMap::new();
         fetched.insert(
@@ -226,14 +205,16 @@ mod tests {
         assert_eq!(updated[0].author_id, alice);
 
         assert_eq!(
-            crate::storage::queries::author::get_author(&conn, alice)
+            AuthorById { author_fk: alice }
+                .row(&conn)
                 .unwrap()
                 .unwrap()
                 .orcid
                 .as_deref(),
             Some("0000-1")
         );
-        assert!(crate::storage::queries::author::get_author(&conn, bob)
+        assert!(AuthorById { author_fk: bob }
+            .row(&conn)
             .unwrap()
             .unwrap()
             .orcid

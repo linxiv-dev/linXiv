@@ -4,9 +4,9 @@ import type {
   BackupInfo,
   ImportReport,
   PreMigrationBackup,
-  StorageBackupBody,
-  StorageImportBody,
-  StorageRestoreBody,
+  StorageBackup,
+  StorageImport,
+  StorageRestore,
 } from "../types/api";
 
 export type { BackupInfo, ImportReport, PreMigrationBackup };
@@ -27,7 +27,7 @@ export async function backupDatabase(): Promise<BackupInfo | null> {
     filters: [{ name: "SQLite database", extensions: ["db"] }],
   });
   if (!destPath) return null;
-  const body: StorageBackupBody = { dest_path: destPath };
+  const body: StorageBackup = { dest_path: destPath };
   return apiFetch<BackupInfo>("/api/storage/backup", {
     method: "POST",
     body: JSON.stringify(body),
@@ -42,7 +42,7 @@ export async function importDatabase(): Promise<ImportReport | null> {
     filters: [{ name: "SQLite database", extensions: ["db"] }],
   });
   if (!srcPath) return null;
-  const body: StorageImportBody = { src_path: srcPath };
+  const body: StorageImport = { src_path: srcPath };
   return apiFetch<ImportReport>("/api/storage/import", {
     method: "POST",
     body: JSON.stringify(body),
@@ -57,7 +57,7 @@ export async function restoreDatabase(): Promise<true | null> {
     filters: [{ name: "SQLite database", extensions: ["db"] }],
   });
   if (!srcPath) return null;
-  const body: StorageRestoreBody = { src_path: srcPath };
+  const body: StorageRestore = { src_path: srcPath };
   await apiFetch("/api/storage/restore", {
     method: "POST",
     body: JSON.stringify(body),

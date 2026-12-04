@@ -14,8 +14,6 @@ import type {
   AuthorWithCount,
   AuthorWithPapers,
   FilterRule,
-  SyncSkipped,
-  SyncedReceipt,
 } from "./generated";
 
 export type {
@@ -24,9 +22,10 @@ export type {
   NoteDetails,
   AnnotationDetails,
   SearchResultOut,
-  ArxivSearchResponse,
-  ArxivFetchResponse,
-  OpenAlexSearchResponse,
+  SourceInfo,
+  QuerySyntax,
+  QueryWord,
+  FetchedPaper,
   SavedPdf,
   MergeCandidates,
   BasicAuthorDetails,
@@ -46,10 +45,11 @@ export type {
   NewVersion,
   OrcidCandidate,
   ImportPreview,
-  ImportPreviewResponse,
+  ProjectImportReply,
+  ExportedFile,
+  OnConflict,
   ImportedProject,
   PaperImportResult,
-  PapersListing,
   PaperVersionMeta,
   PaperVersionsResponse,
   DoiCandidates,
@@ -67,22 +67,17 @@ export type {
   TrashedProjectRow,
   RestoredPaper,
   EditorProjectSummary,
-  ProjectsResponse,
-  CreatedProject,
-  BulkAddReceipt,
+  AddedPapers,
   TagsResponse,
   TagDetail,
-  AuthorsResponse,
   AuthorMergeResponse,
+  AuthorUpdated,
+  DeletedAuthor,
   PaperMetadata,
-  OpenAlexSaveResponse,
-  DoiResolveResponse,
   DoiSaveResponse,
-  NoteListResponse,
-  NoteGetResponse,
   DeletedNote,
-  AnnotationListResponse,
-  CreatedAnnotation,
+  UpdatedAnnotation,
+  DeletedAnnotation,
   ReadingStatusesResponse,
   ReadingStatusReceipt,
   EditorProjectsResponse,
@@ -94,44 +89,36 @@ export type {
   HardDeletedPaper,
   RestoredProject,
   HardDeletedProject,
-  NoteCreateBody,
-  NoteUpdateBody,
-  AnnotationCreateBody,
-  AnnotationUpdateBody,
-  AuthorMergeBody,
-  AuthorUpdateBody,
-  CreateEditorProjectBody,
-  ProjectCreateBody,
-  ProjectUpdateBody,
-  ProjectAddPaperBody,
-  ProjectAddPapersBulkBody,
-  ProjectExportBody,
-  PaperSavedBody,
-  PaperMergeBody,
-  UploadPdfBody,
-  ImportPdfBody,
-  RecognizeBody,
+  NoteCreate,
+  NoteUpdate,
+  AnnotationCreate,
+  AnnotationUpdate,
+  EditorCreate,
+  ProjectCreate,
+  ProjectUpdate,
+  ProjectAddPapers,
+  ProjectExport,
+  ProjectExportBibtex,
+  PaperMerge,
+  PdfAttach,
+  PdfImport,
   RecognizedInput,
-  ImportPdfUrlBody,
-  ImportBibtexBody,
-  ImportPreviewBody,
-  ImportCommitBody,
-  ArxivSearchBody,
-  ArxivFetchBody,
-  OpenAlexSearchBody,
-  OpenAlexSaveBody,
-  DoiResolveBody,
-  DoiSaveBody,
-  FeedDismissBody,
-  FeedRuleCreateBody,
-  StorageBackupBody,
-  StorageRestoreBody,
-  StorageImportBody,
-  OrcidBackfillBody,
-  VersionsCheckBody,
-  VersionsAckBody,
-  ReadingStatusPutBody,
-  EnvPatchBody,
+  PdfImportUrl,
+  BibtexImport,
+  ProjectImport,
+  SourceFetch,
+  DoiSave,
+  FeedDismiss,
+  FeedRuleCreate,
+  StorageBackup,
+  StorageRestore,
+  StorageImport,
+  OrcidBackfill,
+  VersionCheck,
+  VersionAck,
+  ReadingStatusSet,
+  EnvUpdate,
+  SettingsPatch,
   SummaryRow,
   SharedProjectsListing,
   ReceivedListing,
@@ -144,6 +131,7 @@ export type {
   MemberCode,
   InviteMinted,
   MembersListing,
+  MemberRole,
   MemberRow,
   PresenceListing,
   PresenceRow,
@@ -158,12 +146,20 @@ export type {
   ShareSettings,
   SyncRole,
   SyncReason,
-  SyncSkipped,
-  SyncedReceipt,
+  SyncReceipt,
+  JoinReply,
+  ReceivedDetail,
+  ReceivedPaper,
 } from "./generated";
 
 // `PUT /api/papers/sfk/{fk}` body; core names it RepairFields.
 export type { RepairFields as PaperRepairBody } from "./generated";
+
+// Op bodies: the op structs minus their path ids.
+import type { AuthorUpdate, AuthorMerge, ShareInvite } from "./generated";
+export type AuthorUpdateBody = Omit<AuthorUpdate, "author_id">;
+export type AuthorMergeBody = Omit<AuthorMerge, "canonical_id">;
+export type ShareInviteBody = Omit<ShareInvite, "id">;
 
 // History (`/api/history`): change log, per-change diff, restore.
 export type {
@@ -175,7 +171,6 @@ export type {
   FieldChange,
   HistoryDiff,
   RestoredToChange,
-  RestoreBody,
 } from "./generated";
 
 // Frontend names for the generated serializers.
@@ -188,15 +183,15 @@ export type Author = AuthorWithCount;
 export type AuthorDetail = AuthorWithPapers;
 export type FeedFilterRule = FilterRule;
 
-// `POST /api/share/{id}/sync` returns one of two generated shapes
-// (share_sync.rs); the union has no Rust struct of its own.
-export type SyncReceipt = SyncSkipped | SyncedReceipt;
+// The library views' page of papers; the routes return a bare array, the
+// client wraps it so list and search results share one shape.
+export type PapersListing = { papers: Paper[] };
 
 // --- Not generated ---------------------------------------------------------
 
-// `GET /api/settings` returns `UserSettings::all()` — a free-form JSON object
-// seeded from crates/core/assets/default_settings.json, with the mailto env
-// keys overlaid by route/settings.rs. No Rust struct, so the index signature
+// `GET /api/settings` returns `UserSettings::redacted()` — a free-form JSON
+// object seeded from crates/core/assets/default_settings.json, each secret
+// replaced by a `<KEY>_SET` flag, with the mailto env keys overlaid. No Rust struct, so the index signature
 // is honest, not an escape hatch; the keys below are the ones the app reads.
 export interface Settings {
   pdf_save_limit_mb: number;
@@ -209,13 +204,11 @@ export interface Settings {
   home_feed_url?: string;
   rss_cache_retention_days?: number;
   update_check_frequency?: string;
-  /** Overlaid from the process env; set via `PATCH /api/env`. */
-  CROSSREF_MAILTO?: string;
-  OPENALEX_MAILTO?: string;
-  ARXIV_MAILTO?: string;
   /** Self-hosted iroh relay override; empty keeps n0's public relays. */
   p2p_relay_url?: string;
+  /** Write-only: GET returns `p2p_relay_auth_token_SET` instead. */
   p2p_relay_auth_token?: string;
+  p2p_relay_auth_token_SET?: boolean;
   /** If set, refuse to bind the p2p node rather than use n0's relays. */
   p2p_relay_only?: boolean;
   /** Opt-in: tell share members which shared paper you are reading. */
@@ -223,6 +216,8 @@ export interface Settings {
   /** History attribution: actor hex (lowercase) → display name, overriding a
    *  remote node's host-assigned display_name. */
   actor_names?: Record<string, string>;
+  /** Incl. each source's `mailto_key`, overlaid from the process env and set
+   *  via `PATCH /api/env`. */
   [key: string]: unknown;
 }
 
@@ -239,21 +234,28 @@ export interface FeedEntry {
   authors: string[];
   summary: string;
   published: string;
+  source_id: string | null;
+  /** Alias for one release: the bare id of an arXiv entry. */
   arxiv_id: string | null;
   version: number | null;
+  /** Null unless its source lets the app stream PDFs. */
+  pdf_url: string | null;
 }
 
 export interface FeedResponse {
   title: string;
   entries: FeedEntry[];
+  saved_source_ids: string[];
+  /** Alias for one release. */
   saved_arxiv_ids: string[];
 }
 
 // Request-side only: the search form's clause rows. route/search.rs takes them
 // as an untyped `Vec<Map<String, Value>>`.
 export interface Clause {
-  operator: "AND" | "OR" | "AND NOT";
-  field: "all" | "ti" | "au" | "abs";
+  /** `QueryWord` values of the searched source. */
+  operator: string;
+  field: string;
   value: string;
   uid: string;
 }

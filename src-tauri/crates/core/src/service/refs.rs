@@ -4,11 +4,16 @@
 
 use std::fmt;
 
+use clap::Args;
 use rusqlite::Connection;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
+use crate::op::{comma_list, register_op, Op};
 use crate::storage::queries::paper as store;
+use crate::storage::query::DbStatement;
 
 const PREFIX: &str = "linxiv://paper/";
 
@@ -41,7 +46,7 @@ impl fmt::Display for PaperRef {
 }
 
 /// Resolution outcome for one ref.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum RefStatus {
     /// The cited version is the latest stored one.
@@ -55,7 +60,7 @@ pub enum RefStatus {
 }
 
 /// `resolve_refs` row: the input echoed with what the library knows about it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema, TS)]
 pub struct RefResolution {
     pub r#ref: String,
     pub status: RefStatus,
@@ -65,7 +70,7 @@ pub struct RefResolution {
 }
 
 /// `paper_ref` envelope: the handle for one stored version of a paper.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema, TS)]
 pub struct PaperRefOut {
     pub r#ref: String,
     pub source_id: String,
@@ -77,7 +82,8 @@ pub struct PaperRefOut {
 /// `PaperNotFound` when the paper or that version is not stored.
 pub fn paper_ref(conn: &Connection, source_id: &str, version: Option<i64>) -> Result<PaperRefOut> {
     let source_fk = crate::service::paper::resolve_source_fk(conn, source_id)?;
-    let sid = store::get_source_id(conn, source_fk)?
+    let sid = store::RootByFk { source_fk }
+        .scalar::<String>(conn)?
         .ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
     let paper = store::get_paper(conn, &sid, version)?
         .ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
@@ -112,7 +118,11 @@ fn resolve_one(conn: &Connection, r: &str) -> Result<RefResolution> {
         return Ok(out);
     };
     out.status = RefStatus::Unknown;
-    let Some(sid) = store::get_source_id(conn, pr.source_fk)? else {
+    let Some(sid) = store::RootByFk {
+        source_fk: pr.source_fk,
+    }
+    .scalar::<String>(conn)?
+    else {
         return Ok(out);
     };
     // `papers` hides trashed roots, so a trashed paper falls out here as unknown.
@@ -131,6 +141,32 @@ fn resolve_one(conn: &Connection, r: &str) -> Result<RefResolution> {
         RefStatus::Stale
     };
     Ok(out)
+}
+
+/// Citation handle for a saved paper, pinned to a stored version (latest by default).
+/// Paste it into notes; check it later with `ref resolve`.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+#[op(GET "/api/papers/{source_id}/ref", verb = r#ref, run = paper_ref(conn, &p.source_id, p.version), remote = Read)]
+pub struct PaperRefGet {
+    /// Paper source id (e.g. "arxiv:2204.12985").
+    #[serde(alias = "paper_id")]
+    pub source_id: String,
+    /// Stored version to pin (defaults to latest).
+    #[arg(long)]
+    #[serde(default)]
+    pub version: Option<i64>,
+}
+
+/// Verify citation refs: each is current, stale (newer version stored), unknown or malformed.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/refs/resolve", verb = resolve, run = resolve_refs(conn, &p.refs), remote = Read,
+     alias(mcp = resolve_refs))]
+pub struct RefResolve {
+    /// Handles `linxiv://paper/{source_fk}?v={version}`, comma-separated in a query.
+    #[arg(required = true, num_args = 1..)]
+    #[serde(deserialize_with = "comma_list")]
+    pub refs: Vec<String>,
 }
 
 #[cfg(test)]
@@ -183,32 +219,13 @@ mod tests {
         assert!(paper_ref(&conn, "arxiv:A", Some(9)).is_err());
         assert!(paper_ref(&conn, "arxiv:B", None).is_err(), "trashed");
 
-        let refs: Vec<String> = vec![
-            PaperRef {
-                source_fk: a,
-                version: 2,
-            }
-            .to_string(),
-            PaperRef {
-                source_fk: a,
-                version: 1,
-            }
-            .to_string(),
-            PaperRef {
-                source_fk: a,
-                version: 9,
-            }
-            .to_string(),
-            PaperRef {
-                source_fk: a + b + 100,
-                version: 1,
-            }
-            .to_string(),
-            PaperRef {
-                source_fk: b,
-                version: 1,
-            }
-            .to_string(),
+        let r = |source_fk, version| PaperRef { source_fk, version }.to_string();
+        let refs = vec![
+            r(a, 2),
+            r(a, 1),
+            r(a, 9),
+            r(a + b + 100, 1),
+            r(b, 1),
             "nonsense".into(),
         ];
         let out = resolve_refs(&conn, &refs).unwrap();

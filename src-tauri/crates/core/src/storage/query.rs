@@ -1,59 +1,111 @@
-//! Composable WHERE-clause builder. Plan §5.3.
+//! The runner for derived statements.
 
-use rusqlite::types::ToSql;
+use std::convert::Infallible;
 
-/// A SQL predicate fragment plus its bound params. Compose with and/or/not.
-pub struct Q {
-    pub sql: String,
-    pub params: Vec<Box<dyn ToSql>>,
+use rusqlite::types::{FromSql, ToSql, Value};
+use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
+use sea_query::Values;
+use serde::Serialize;
+
+use crate::error::Result;
+use crate::storage::db::list_to_sql;
+
+/// A statement with SQL fixed at compile time, as junc-opt's derives write it.
+pub trait DbStatement {
+    const SQL: &'static str;
+    type Row;
+    fn params(&self) -> Vec<Box<dyn ToSql + '_>>;
+
+    /// What a list is bound as.
+    fn list<T: Serialize>(list: &[T]) -> String {
+        list_to_sql(list)
+    }
+
+    /// Every row.
+    fn rows(&self, conn: &Connection) -> Result<Vec<Self::Row>>
+    where
+        for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
+    {
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        let rows = stmt.query_map(params_from_iter(self.params()), |r| r.try_into())?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The first row, or `None`.
+    fn row(&self, conn: &Connection) -> Result<Option<Self::Row>>
+    where
+        for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
+    {
+        Ok(self.try_row(conn)?)
+    }
+
+    /// [`Self::row`] with SQLite's own error.
+    fn try_row(&self, conn: &Connection) -> rusqlite::Result<Option<Self::Row>>
+    where
+        for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
+    {
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        let row = stmt.query_row(params_from_iter(self.params()), |r| r.try_into());
+        row.optional()
+    }
+
+    /// Every row's first column.
+    fn scalars<T: FromSql>(&self, conn: &Connection) -> Result<Vec<T>> {
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        let rows = stmt.query_map(params_from_iter(self.params()), |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The first row's first column, or `None` without a row.
+    fn scalar<T: FromSql>(&self, conn: &Connection) -> Result<Option<T>> {
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        let row = stmt.query_row(params_from_iter(self.params()), |r| r.get(0));
+        Ok(row.optional()?)
+    }
+
+    /// Runs it; the number of rows changed. Not for a statement that returns rows.
+    fn execute(&self, conn: &Connection) -> Result<usize>
+    where
+        Self: DbStatement<Row = Infallible>,
+    {
+        let mut stmt = conn.prepare_cached(Self::SQL)?;
+        Ok(stmt.execute(params_from_iter(self.params()))?)
+    }
+
+    /// [`Self::execute`]: whether it changed a row.
+    fn changed(&self, conn: &Connection) -> Result<bool>
+    where
+        Self: DbStatement<Row = Infallible>,
+    {
+        Ok(self.execute(conn)? > 0)
+    }
 }
 
-impl Q {
-    /// `Q::new("AUTHOR_FK = ?", author_fk)` — one fragment, one param.
-    pub fn new(sql: impl Into<String>, param: impl ToSql + 'static) -> Self {
-        Q {
-            sql: sql.into(),
-            params: vec![Box::new(param)],
-        }
-    }
+/// A statement whose text varies per call, as junc-opt's `#[dynamic]` writes it.
+pub trait DbCommand {
+    type Row;
+    fn statement(&self) -> (String, Values);
 
-    /// `(self AND other)`.
-    pub fn and(mut self, mut other: Q) -> Q {
-        self.sql = format!("({} AND {})", self.sql, other.sql);
-        self.params.append(&mut other.params);
-        self
-    }
-
-    /// Borrowed params for `conn.execute(&q.sql, q.params_slice())`.
-    pub fn params_slice(&self) -> Vec<&dyn ToSql> {
-        self.params.iter().map(|p| p.as_ref()).collect()
+    /// Every row.
+    fn rows(&self, conn: &Connection) -> Result<Vec<Self::Row>>
+    where
+        for<'r> Self::Row: TryFrom<&'r Row<'r>, Error = rusqlite::Error>,
+    {
+        let (sql, values) = self.statement();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bound(values)?), |r| r.try_into())?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
-/// `col IN (?, ?, …)`. Caller ensures `vals` is non-empty.
-pub fn _in<T: ToSql + 'static>(col: &str, vals: impl IntoIterator<Item = T>) -> Q {
-    let params: Vec<Box<dyn ToSql>> = vals
-        .into_iter()
-        .map(|v| Box::new(v) as Box<dyn ToSql>)
-        .collect();
-    let marks = vec!["?"; params.len()].join(",");
-    Q {
-        sql: format!("{col} IN ({marks})"),
-        params,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compose_and_or_not_and_in() {
-        let q = Q::new("a = ?", 1i64).and(Q::new("b = ?", 2i64));
-        assert_eq!(q.sql, "(a = ? AND b = ?)");
-        assert_eq!(q.params.len(), 2);
-        let q = _in("id", vec![1i64, 2, 3]);
-        assert_eq!(q.sql, "id IN (?,?,?)");
-        assert_eq!(q.params.len(), 3);
-    }
+/// sea-query's values as rusqlite's.
+fn bound(values: Values) -> rusqlite::Result<Vec<Value>> {
+    let each = values.into_iter().map(|value| match value {
+        sea_query::Value::BigInt(n) => Ok(n.into()),
+        sea_query::Value::String(s) => Ok(s.into()),
+        other => Err(rusqlite::Error::ToSqlConversionFailure(
+            format!("can't bind {other:?}").into(),
+        )),
+    });
+    each.collect()
 }

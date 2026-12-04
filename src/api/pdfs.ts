@@ -7,7 +7,7 @@ import type { SavedPdf, SavedPdfListing, DeletedPdf } from "../types/api";
 export type { SavedPdf };
 
 export async function listSavedPdfs(): Promise<SavedPdfListing> {
-  return apiFetch<SavedPdfListing>("/api/pdfs");
+  return apiFetch<SavedPdfListing>("/api/pdfs?limit=200");
 }
 
 export async function deleteSavedPdf(

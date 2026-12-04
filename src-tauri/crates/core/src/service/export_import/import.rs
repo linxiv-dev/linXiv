@@ -12,25 +12,26 @@ use super::dto::{
     ArchivePdf, ArchivePdfName, ImportPreview, ImportedProject, Manifest, OnConflict,
 };
 use crate::error::{CoreError, Result};
-use crate::models::{validate_anchor, AnnotationIn, NoteIn, ProjectIn};
+use crate::models::{validate_anchor, ProjectIn, Status};
+use crate::service::project_ops::ProjectDelete;
 use crate::service::{annotation, note, paper, project};
+use crate::storage::{db::Now, query::DbStatement};
 
 /// `preview_import` over an already-decoded manifest (no DB, no zip).
 pub fn preview_from_manifest(manifest: &Manifest) -> ImportPreview {
     // Archives predating the summary counts store 0; fall back to the array length.
+    let count = |summary: usize, list: usize| {
+        if summary > 0 {
+            summary
+        } else {
+            list
+        }
+    };
     ImportPreview {
         project_name: manifest.project.name.clone(),
         description: manifest.project.description.clone(),
-        paper_count: if manifest.summary.paper_count > 0 {
-            manifest.summary.paper_count
-        } else {
-            manifest.papers.len()
-        },
-        note_count: if manifest.summary.note_count > 0 {
-            manifest.summary.note_count
-        } else {
-            manifest.notes.len()
-        },
+        paper_count: count(manifest.summary.paper_count, manifest.papers.len()),
+        note_count: count(manifest.summary.note_count, manifest.notes.len()),
         // The annotations array is the ground truth at preview time.
         annotation_count: manifest.annotations.len(),
         has_pdfs: manifest.summary.has_pdfs,
@@ -62,7 +63,7 @@ pub fn commit_from_manifest(
             description: manifest.project.description.clone(),
             color,
             tags: manifest.project.tags.clone(),
-            source_fks: Vec::new(),
+            now: Now,
         },
     )?;
     match commit_body(conn, project_fk, manifest, pdfs, on_conflict, pdf_dir) {
@@ -83,12 +84,10 @@ pub fn commit_from_manifest(
         Err(e) => {
             // Trash the partially-built project.
             tracing::warn!("import failed, trashing project {project_fk}: {e}");
-            let _ = project::delete(
-                conn,
-                &project::Project {
-                    project_fk: Some(project_fk),
-                },
-            );
+            let _ = ProjectDelete {
+                project_id: project_fk,
+            }
+            .row(conn);
             Err(CoreError::ProjectImport(e.to_string()))
         }
     }
@@ -108,15 +107,20 @@ fn commit_body(
     let mut resolved: HashMap<String, i64> = HashMap::new();
     for pe in &manifest.papers {
         let source_id = pe.source_id.clone();
-        let source_fk = match paper::get_paper_root(conn, &source_id)? {
+        let source_fk = match (paper::RootById {
+            source_id: &source_id,
+        })
+        .row(conn)?
+        {
             Some(root) => {
-                if root.status == "deleted" {
+                if root.status == Status::Deleted {
                     paper::restore(conn, &paper::PaperRef::source(source_id.clone()))?;
                 }
                 if on_conflict == OnConflict::Overwrite {
                     // Unvalidated: an archive replays already-stored metadata, so it
                     // is not held to the Paper Repair input rules the front doors apply.
-                    paper::repair_paper_unvalidated(conn, root.source_fk, &pe.to_metadata())?;
+                    // No PAPER_REPAIRS row either: one per imported paper would drown it.
+                    paper::repair_paper_unvalidated(conn, root.source_fk, &pe.to_metadata(), None)?;
                 }
                 // UNION the archive paper's tags onto the existing paper so a
                 // merge-import never discards them.
@@ -172,7 +176,7 @@ pub(super) fn import_pdfs(
     if pdfs.is_empty() {
         return Ok(skipped);
     }
-    std::fs::create_dir_all(pdf_dir).map_err(|e| CoreError::Internal(e.to_string()))?;
+    std::fs::create_dir_all(pdf_dir)?;
 
     let known: HashSet<&str> = source_ids.iter().map(String::as_str).collect();
     for entry in pdfs {
@@ -191,7 +195,7 @@ pub(super) fn import_pdfs(
             .next()
             .unwrap_or(&entry.archive_name);
         let dest = pdf_dir.join(basename);
-        std::fs::write(&dest, &entry.bytes).map_err(|e| CoreError::Internal(e.to_string()))?;
+        std::fs::write(&dest, &entry.bytes)?;
         crate::service::files::note_pdf_written(&dest, entry.bytes.len() as u64);
         let dest_str = dest.to_string_lossy().to_string();
 
@@ -234,13 +238,14 @@ fn import_notes(
 
         note::create(
             conn,
-            &NoteIn {
+            &note::NoteCreate {
                 source_fk,
                 title: nd.title.clone(),
                 content: nd.content.clone(),
-                paper_id,
-                project_fk: Some(project_fk),
+                paper_id_fk: paper_id,
+                project_id: Some(project_fk),
                 uuid: nd.uuid.clone(),
+                ..Default::default()
             },
         )?;
     }
@@ -268,28 +273,29 @@ fn import_annotations(
         };
         annotation::create(
             conn,
-            &AnnotationIn {
+            &annotation::AnnotationCreate {
                 source_fk,
                 anchor: ad.anchor.clone(),
                 comment: ad.comment.clone(),
-                project_fk: Some(project_fk),
+                project_id: Some(project_fk),
                 uuid: ad.uuid.clone(),
+                ..Default::default()
             },
         )?;
     }
     Ok(())
 }
 
-/// Parse a `.lxproj` archive (manifest + every `pdfs/*.pdf` entry) and import it.
+/// Parse `.lxproj` bytes (manifest + every `pdfs/*.pdf` entry) and import them.
 /// Returns the import receipt.
 pub fn commit_import(
     conn: &mut Connection,
-    zip_path: &Path,
+    bytes: &[u8],
     on_conflict: OnConflict,
     pdf_dir: &Path,
 ) -> Result<ImportedProject> {
-    let mut archive = open_archive(zip_path)?;
-    let manifest = read_manifest(&mut archive, &zip_path.display().to_string())?;
+    let mut archive = open_archive(bytes)?;
+    let manifest = read_manifest(&mut archive, "archive")?;
 
     // Collect every bundled PDF entry (basename parsing happens in import_pdfs).
     let mut pdfs = Vec::new();
@@ -303,9 +309,7 @@ pub fn commit_import(
             .into_owned();
         if name.starts_with("pdfs/") && name.ends_with(".pdf") {
             let mut bytes = Vec::new();
-            entry
-                .read_to_end(&mut bytes)
-                .map_err(|e| CoreError::Internal(e.to_string()))?;
+            entry.read_to_end(&mut bytes)?;
             pdfs.push(ArchivePdf {
                 archive_name: name,
                 bytes,

@@ -1,23 +1,9 @@
 //! Service layer — orchestration between the surfaces and storage.
-pub mod annotation;
-pub mod author;
-pub mod db_admin;
-pub mod editor_project;
-pub mod export_import;
-pub mod feed;
-pub mod files;
-pub mod note;
-pub mod orcid_backfill;
-pub mod paper;
-pub mod paper_import;
-pub mod paper_merge;
-pub mod project;
-pub mod reading_list;
-pub mod refs;
-pub mod search_state;
-pub mod source;
-pub mod stats;
-pub mod tag;
-pub mod trash;
-pub mod vault;
-pub mod version_monitor;
+
+// Every file here is a module, listed by build.rs.
+include!("../service.mods.rs");
+
+// rustfmt can't see through `include!`.
+#[cfg(rustfmt)]
+#[path = "../service.mods.rs"]
+mod listed;

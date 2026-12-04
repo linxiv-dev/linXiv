@@ -1,167 +1,351 @@
-//! source — the Provider front door for consumers (ADR-0010). Route/CLI/MCP name
-//! a Provider; this dispatches to the Provider's module and hands it its own
-//! configuration, so no consumer passes `data_dir` or `mailto` (or touches a
-//! Provider module).
+//! source: the front door to the source registry (ADR-0010). Consumers name a
+//! source; this hands it its own configuration, so none passes `data_dir` or
+//! `mailto` (or touches a source module).
 //!
 //! The config read lives here rather than in `sources::`, which stays pure DI.
-//! `config::{openalex,crossref}_mailto()` prefer the env var and fall back to
-//! user settings, so the CLI and MCP processes keep the polite pools.
+//! `config::mailto_setting` prefers the env var and falls back to user settings,
+//! so the CLI and MCP processes keep the polite pools.
 //!
 //! Every call here is network I/O: `.await` it with no DB lock held, then commit
 //! through `service::paper::save_paper_metadata`.
+//!
+//! The source ops list, search and fetch over any registered source, and resolve and save
+//! DOIs. `sources::http` makes any failed request a 502 ([`CoreError::Upstream`]); 4xx errors
+//! (not found, bad input) keep theirs.
 
-use crate::config;
+use chrono::NaiveDate;
+use clap::{ArgAction, Args};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
 use crate::error::{CoreError, Result};
-use crate::models::{strip_provider_prefix, PaperMetadata, DOI_ID_PREFIX};
-use crate::sources::{arxiv, crossref, doi_resolve, openalex};
+use crate::models::{DoiSaveResponse, PaperMetadata, SearchResultOut};
+use crate::op::{register_op, up_to, Host, Op};
+use crate::service::import_ops::MAX_PDF_BYTES;
+use crate::service::{files, paper};
+pub use crate::sources::http::pct_decode;
+use crate::sources::http::{self, assert_host_allowed};
+use crate::sources::{doi_resolve, Env, Sort, SourceName};
+use crate::{config, sources};
 
-/// The unknown-source validation error (source rendered single-quoted).
-fn unknown_source(source: &str) -> CoreError {
-    CoreError::Validation(format!(
-        "Unknown source '{source}'. Use 'arxiv', 'crossref', or 'openalex'."
-    ))
+/// Every paper source and what it can do.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/sources", remote = Read,
+     run = Ok(sources::all().iter().map(|s| &**s).collect::<Vec<&sources::Source>>()))]
+pub struct SourceList {}
+
+/// [`SourceFetch`] reply.
+#[derive(Debug, Serialize, JsonSchema, TS)]
+pub struct FetchedPaper {
+    pub paper: SearchResultOut,
+    pub saved: bool,
+    /// Namespaced id, e.g. "arxiv:2204.12985": the stored one when saved, else the fetched one.
+    pub source_id: String,
+    /// Old top-level metadata, kept for one release.
+    #[serde(flatten)]
+    #[ts(skip)]
+    pub old: OldFetchKeys,
 }
 
-/// Fetch full metadata for one paper by id from `source`. Ids may be namespaced
-/// (`arxiv:…`, `openalex:…`, `doi:…`) or bare; a miss is an `Err`, never `None`.
-pub async fn fetch_by_id(source: &str, paper_id: &str) -> Result<PaperMetadata> {
-    match source {
-        "arxiv" => arxiv::fetch_by_id(paper_id, &config::data_dir()).await,
-        "openalex" => openalex::fetch_by_id(paper_id, &config::openalex_mailto()).await,
-        // CrossRef ids are DOIs under the `doi:` namespace. The underlying lookup
-        // separates "no such work" from a transport failure; both become `Err`.
-        "crossref" => {
-            let doi = strip_provider_prefix(paper_id, DOI_ID_PREFIX);
-            crossref::fetch_by_doi_checked(doi, &config::crossref_mailto())
-                .await?
-                .ok_or_else(|| {
-                    CoreError::Validation(format!("CrossRef: no record found for DOI '{paper_id}'"))
-                })
+/// [`PaperMetadata`] without the `source_id` that [`FetchedPaper`] has its own of.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OldFetchKeys {
+    pub version: i64,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub published: NaiveDate,
+    pub updated: Option<NaiveDate>,
+    pub summary: String,
+    pub category: Option<String>,
+    pub categories: Option<Vec<String>>,
+    pub doi: Option<String>,
+    pub journal_ref: Option<String>,
+    pub comment: Option<String>,
+    pub url: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub source: Option<String>,
+    pub author_orcids: Option<Vec<Option<String>>>,
+}
+
+impl From<PaperMetadata> for OldFetchKeys {
+    fn from(m: PaperMetadata) -> Self {
+        // No `..`: a metadata field added before this goes must be decided here.
+        let PaperMetadata {
+            source_id: _,
+            version,
+            title,
+            authors,
+            published,
+            updated,
+            summary,
+            category,
+            categories,
+            doi,
+            journal_ref,
+            comment,
+            url,
+            tags,
+            source,
+            author_orcids,
+        } = m;
+        Self {
+            version,
+            title,
+            authors,
+            published,
+            updated,
+            summary,
+            category,
+            categories,
+            doi,
+            journal_ref,
+            comment,
+            url,
+            tags,
+            source,
+            author_orcids,
         }
-        other => Err(unknown_source(other)),
     }
 }
 
-/// Search `source` by keyword. `sort` is validated by the Provider module, which
-/// refuses a key it cannot honour (no silent drops).
-pub async fn search(
-    source: &str,
-    query: &str,
-    max_results: u32,
-    sort: &str,
-) -> Result<Vec<PaperMetadata>> {
-    match source {
-        "arxiv" => arxiv::search(query, max_results, sort, &config::data_dir()).await,
-        "openalex" => openalex::search(query, max_results, sort, &config::openalex_mailto()).await,
-        "crossref" => {
-            crossref::search_by_title_checked(query, max_results, sort, &config::crossref_mailto())
-                .await
-        }
-        other => Err(unknown_source(other)),
+fn required<'a>(name: &str, value: &'a str) -> Result<&'a str> {
+    match value.trim() {
+        "" => Err(CoreError::Validation(format!("{name} must not be empty"))),
+        v => Ok(v),
     }
 }
 
-/// DOI → metadata via the three-strategy ladder. Outside the per-Provider
-/// dispatch on purpose: one operation spanning several Providers, not a
-/// Provider of its own.
-pub async fn resolve_doi(doi: &str) -> Result<PaperMetadata> {
-    doi_resolve::resolve_doi(doi, &config::data_dir(), &config::crossref_mailto()).await
+fn default_max_results() -> i64 {
+    10
 }
 
-/// Every record CrossRef and OpenAlex hold for one DOI, plus whether either
-/// lookup *failed* (vs. cleanly finding nothing) — the per-DOI step of an ORCID
-/// backfill pass. CrossRef first: `orcid_backfill` takes the first name match.
+fn default_sort() -> String {
+    "relevance".into()
+}
+
+/// Search a source by keyword; read-only (`paper saved` reports library hits).
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/sources/{source}/search", verb = search, run = search, remote = Provider,
+     alias(search), alias("/api/{source}/search"), alias(mcp = search_papers))]
+pub struct SourceSearch {
+    /// Which source.
+    #[arg(long, default_value_t)]
+    #[serde(default)]
+    #[ts(as = "String")]
+    pub source: SourceName,
+    /// Search query.
+    pub query: String,
+    /// Most results, 1 to 100.
+    #[arg(long = "max", default_value_t = default_max_results())]
+    #[serde(default = "default_max_results")]
+    #[ts(as = "Option<i64>", optional)]
+    pub max_results: i64,
+    /// One of the sorts `source list` gives for the source.
+    #[arg(long, default_value_t = default_sort())]
+    #[serde(default = "default_sort")]
+    #[ts(as = "Option<String>", optional)]
+    pub sort: String,
+}
+
+pub async fn search(_: Host, p: SourceSearch) -> Result<Vec<SearchResultOut>> {
+    let query = required("query", &p.query)?;
+    // The value is sent upstream as a u32: a negative would wrap to a huge page.
+    let most = up_to(100, "max_results must be", p.max_results)?;
+    let source = p.source;
+    let search = source
+        .search
+        .as_ref()
+        .ok_or_else(|| CoreError::Validation(format!("{} has no keyword search.", source.label)))?;
+    let sort = Sort::find(search.sorts, &p.sort)
+        .ok_or_else(|| CoreError::Validation(format!("Invalid sort value: {:?}", p.sort)))?;
+    let results = (search.run)(env().ctx(source), query.into(), most as u32, sort).await?;
+    Ok(results.into_iter().map(SearchResultOut::from).collect())
+}
+
+/// Fetch one paper's metadata by id from a source, saving it unless told not to.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/sources/{source}/fetch", verb = fetch, run = fetch, remote = Provider,
+     alias(fetch), alias("/api/{source}/fetch"), alias(mcp = fetch_paper))]
+pub struct SourceFetch {
+    /// Which source.
+    #[arg(long, default_value_t)]
+    #[serde(default)]
+    #[ts(skip)]
+    pub source: SourceName,
+    /// Paper id at the source, e.g. 2204.12985 or W3123456789.
+    #[serde(alias = "paper_id")]
+    pub source_id: String,
+    /// Save to the library (`--no-save` skips it).
+    #[arg(long = "no-save", action = ArgAction::SetFalse)]
+    #[serde(default = "crate::op::yes")]
+    #[ts(optional, as = "Option<bool>")]
+    pub save: bool,
+}
+
+pub async fn fetch(host: Host, p: SourceFetch) -> Result<FetchedPaper> {
+    let id = required("source_id", &p.source_id)?;
+    let meta = env().fetch(p.source, id).await?;
+    let stored = match p.save {
+        // Idempotent (INSERT OR IGNORE): re-fetching a stored paper can't conflict.
+        true => Some(
+            host.db
+                .with(|c| paper::save_paper_metadata(c, &meta, None))?
+                .0,
+        ),
+        false => None,
+    };
+    Ok(fetched(meta, stored))
+}
+
+fn fetched(meta: PaperMetadata, stored: Option<String>) -> FetchedPaper {
+    FetchedPaper {
+        paper: SearchResultOut::from(meta.clone()),
+        saved: stored.is_some(),
+        source_id: stored.unwrap_or_else(|| meta.source_id.clone()),
+        old: meta.into(),
+    }
+}
+
+/// Resolve a DOI to paper metadata without saving it.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/doi/resolve", verb = resolve, run = doi_resolve::resolve_doi(required("doi", &p.doi)?, &env()).await, remote = Provider,
+     alias(mcp = resolve_doi))]
+pub struct DoiResolve {
+    /// The DOI, e.g. 10.1000/xyz.
+    pub doi: String,
+}
+
+/// Resolve a DOI and save the paper; with `pdf_url`, also try that PDF (a miss never fails).
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/doi/save", verb = save, run = save, remote = Provider,
+     alias(mcp = save_doi, without(pdf_url)))]
+#[ts(optional_fields = nullable)]
+pub struct DoiSave {
+    /// The DOI, e.g. 10.1000/xyz.
+    pub doi: String,
+    /// Publisher PDF link to try after the save.
+    #[arg(long)]
+    #[serde(default)]
+    pub pdf_url: Option<String>,
+}
+
+pub async fn save(host: Host, p: DoiSave) -> Result<DoiSaveResponse> {
+    let meta = doi_resolve::resolve_doi(required("doi", &p.doi)?, &env()).await?;
+    let (sid, ver) = host
+        .db
+        .with(|c| paper::save_paper_metadata(c, &meta, None))?;
+    let pdf_saved = match p.pdf_url.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(url) => {
+            let fetched = files::download_pdf(&host.pdf_dir, &sid, ver, url).await;
+            Some(
+                host.db
+                    .with(|c| files::keep_fetched_pdf(c, &sid, ver, fetched)),
+            )
+        }
+    };
+    Ok(DoiSaveResponse {
+        metadata: meta,
+        saved: true,
+        pdf_saved,
+    })
+}
+
+pub(crate) fn env() -> Env {
+    Env {
+        data_dir: config::data_dir(),
+        mailto: config::mailto_setting,
+    }
+}
+
+/// A PDF link's bytes, through the source that serves its host; any other host is
+/// refused, as is a failed status or a body past `MAX_PDF_BYTES` (`TooLarge`).
+pub async fn pdf(url: &str) -> Result<Vec<u8>> {
+    let served = sources::all()
+        .iter()
+        .filter_map(|s| s.pdfs.as_ref())
+        .find(|p| assert_host_allowed(url, p.hosts).is_ok());
+    let Some(p) = served else {
+        let no = format!("no source serves PDFs from {url:?}");
+        return Err(CoreError::BadRequest(no));
+    };
+    let resp = http::ok((p.get)(url.into()).await?, |_| String::new())?;
+    let over = CoreError::TooLarge(String::new());
+    http::read_capped(resp, MAX_PDF_BYTES, over, "").await
+}
+
+/// Every record the DOI lookups hold for one DOI, plus whether any lookup
+/// *failed* (vs. cleanly finding nothing): the per-DOI step of an ORCID backfill
+/// pass. In lookup order: `orcid_backfill` takes the first name match.
 pub async fn orcid_records_for_doi(doi: &str) -> (Vec<PaperMetadata>, bool) {
-    fold_doi_results(
-        crossref::fetch_by_doi_checked(doi, &config::crossref_mailto()).await,
-        openalex::fetch_by_doi(doi, &config::openalex_mailto()).await,
-    )
+    let mut results = Vec::new();
+    for (source, lookup) in sources::by_doi() {
+        results.push((lookup.lookup)(env().ctx(source), doi.into()).await);
+    }
+    fold_doi_results(results)
 }
 
-/// Combine one DOI's two source results into records-to-try + whether either
-/// source failed (vs. a clean not-found).
-fn fold_doi_results(
-    crossref_result: Result<Option<PaperMetadata>>,
-    openalex_result: Result<PaperMetadata>,
-) -> (Vec<PaperMetadata>, bool) {
-    let mut records = Vec::new();
-    let mut errored = false;
-    match crossref_result {
-        Ok(Some(m)) => records.push(m),
-        Ok(None) => {}
-        Err(_) => errored = true,
-    }
-    match openalex_result {
-        Ok(m) => records.push(m),
-        Err(CoreError::OpenAlexNotFound(_)) => {}
-        Err(_) => errored = true,
-    }
+/// Combine one DOI's lookup results into records-to-try + whether any lookup
+/// failed (vs. a clean not-found).
+fn fold_doi_results(results: Vec<Result<Option<PaperMetadata>>>) -> (Vec<PaperMetadata>, bool) {
+    let errored = results.iter().any(|r| r.is_err());
+    let records = results.into_iter().filter_map(|r| r.ok()?).collect();
     (records, errored)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::meta;
 
-    fn meta(source_id: &str) -> PaperMetadata {
-        serde_json::from_value(serde_json::json!({
-            "source_id": source_id,
-            "version": 1,
-            "title": "T",
-            "authors": ["A"],
-            "published": "2024-01-01",
-            "summary": "S",
-        }))
-        .unwrap()
+    /// ORCID backfill takes the first name match, so the order is behaviour.
+    #[test]
+    fn doi_lookups_ask_crossref_before_openalex() {
+        let order = sources::by_doi();
+        let at = |name| order.iter().position(|(s, _)| s.name == name).unwrap();
+        assert!(at("crossref") < at("openalex"));
     }
 
     #[test]
-    fn unknown_source_message_matches_python() {
-        let e = unknown_source("bogus");
-        assert!(matches!(e, CoreError::Validation(_)));
-        assert_eq!(
-            e.to_string(),
-            "Unknown source 'bogus'. Use 'arxiv', 'crossref', or 'openalex'."
-        );
-    }
-
-    #[test]
-    fn fold_both_match_keeps_crossref_then_openalex_order() {
-        let (records, errored) = fold_doi_results(Ok(Some(meta("a"))), Ok(meta("b")));
-        assert_eq!(
-            records
-                .iter()
-                .map(|m| m.source_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["a", "b"]
-        );
+    fn fold_keeps_order_and_counts_errors() {
+        let (records, errored) = fold_doi_results(vec![
+            Ok(Some(meta("a", 1))),
+            Ok(None),
+            Ok(Some(meta("b", 1))),
+        ]);
+        let ids: Vec<_> = records.iter().map(|m| m.source_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
         assert!(!errored);
-    }
 
-    #[test]
-    fn fold_not_found_on_both_is_not_errored() {
-        let (records, errored) =
-            fold_doi_results(Ok(None), Err(CoreError::OpenAlexNotFound("x".into())));
-        assert!(records.is_empty());
-        assert!(!errored);
-    }
-
-    #[test]
-    fn fold_crossref_failure_counts_errored_but_keeps_openalex_match() {
-        let (records, errored) =
-            fold_doi_results(Err(CoreError::Upstream("x".into())), Ok(meta("b")));
+        let failed = || Err(CoreError::Upstream("x".into()));
+        let (records, errored) = fold_doi_results(vec![failed(), Ok(Some(meta("b", 1)))]);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].source_id, "b");
+        assert!(errored);
+        let (records, errored) = fold_doi_results(vec![failed(), failed()]);
+        assert!(records.is_empty());
         assert!(errored);
     }
 
     #[test]
-    fn fold_both_failing_is_errored_once_with_no_records() {
-        let (records, errored) = fold_doi_results(
-            Err(CoreError::Upstream("x".into())),
-            Err(CoreError::OpenAlexHttp("y".into())),
-        );
-        assert!(records.is_empty());
-        assert!(errored);
+    fn fetched_paper_keeps_the_old_top_level_keys() {
+        let meta = meta("arxiv:2204.12985", 1);
+        let mut want = serde_json::to_value(&meta).unwrap();
+        let text = serde_json::to_string(&fetched(meta, None)).unwrap();
+        let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+        want["saved"] = false.into();
+        want["paper"] = got["paper"].clone();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn fetched_paper_source_id_is_namespaced() {
+        let reply = |stored: Option<&str>| {
+            let meta = meta("pubmed:42", 1);
+            let f = fetched(meta, stored.map(String::from));
+            (f.saved, f.source_id)
+        };
+        assert_eq!(reply(None), (false, "pubmed:42".into()));
+        assert_eq!(reply(Some("doi:10.1/x")), (true, "doi:10.1/x".into()));
     }
 }

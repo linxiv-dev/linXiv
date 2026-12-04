@@ -64,7 +64,7 @@ export function MembersSection({ shareId, hosted }: { shareId: string; hosted: b
   const inviteM = useMutation({
     mutationFn: () =>
       inviteMember(shareId, {
-        memberCode: code.trim(),
+        member_code: code.trim(),
         role,
         name: name.trim() || undefined,
       }),

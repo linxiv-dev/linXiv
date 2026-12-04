@@ -1,12 +1,8 @@
 [package]
 name = "linxiv-share"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2021"
 license = "Apache-2.0"
-
-[lib]
-name = "linxiv_share"
-path = "src/lib.rs"
 
 [features]
 auth-keyhive = ["linxiv-p2p/auth-keyhive"]
@@ -18,21 +14,20 @@ linxiv-core = { path = "../core" }
 # version pins the submodule's crate version: a submodule bump that changes
 # the p2p version without updating this spec fails resolution loudly.
 linxiv-p2p = { path = "../p2p", version = "0.2.0" }
-# Pinned to core's version so the `Connection` type unifies to one crate instance.
+# As core pins it: one `Connection` type.
 rusqlite = "0.40"
-# CRDT engine: autosurgeon 0.13 derives Reconcile/Hydrate and requires automerge ^0.11.
+# CRDT engine, as core pins it.
 automerge = "0.11.0"
-autosurgeon = "0.13.0"
+# Live-doc wire messages and the secure-live frames.
 serde = { version = "1", features = ["derive"] }
-# SharedPaper::to_summary_value; preserve_order pins the projection's key order.
 serde_json = { version = "1", features = ["preserve_order"] }
-thiserror = "2"
+autosurgeon = "0.13.0"
 tracing = "0.1"
-# import_shared_project's missing-publish-date fallback (mirrors export_import).
+hex = "0.4"
+# Presence heartbeats are stamped with the wall clock.
 chrono = "0.4"
 # Async runtime: transport.rs's refresh() calls spawn_blocking in production code.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
-chrono = "0.4"

@@ -214,7 +214,7 @@ export default function ProjectsPage() {
   const { data: receivedShares } = useQuery({
     queryKey: ["share", "received"],
     queryFn: listReceived,
-    enabled: sharingAvailable && (data?.projects ?? []).some((p) => p.share_id),
+    enabled: sharingAvailable && (data ?? []).some((p) => p.share_id),
   });
 
   const { data: archivedData } = useQuery({
@@ -223,8 +223,8 @@ export default function ProjectsPage() {
     enabled: !showArchived,
   });
 
-  const projects = data?.projects ?? [];
-  const archivedCount = showArchived ? projects.length : (archivedData?.projects?.length ?? 0);
+  const projects = data ?? [];
+  const archivedCount = showArchived ? projects.length : (archivedData?.length ?? 0);
 
   return (
     <div className="flex flex-col gap-6 p-8 h-full overflow-y-auto">

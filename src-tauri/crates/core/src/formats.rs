@@ -7,13 +7,13 @@
 use std::collections::BTreeSet;
 
 use biblatex::Bibliography;
-use chrono::NaiveDate;
 
 use crate::models::{
-    arxiv_source_id, doi_source_id, local_source_id, strip_provider_prefix, PaperDetails,
-    PaperMetadata, ARXIV_ID_PREFIX, LOCAL_ID_PREFIX, OPENALEX_ID_PREFIX,
+    date_or_unknown, doi_source_id, local_source_id, parse_partial_date, strip_provider_prefix,
+    PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
 };
-use crate::recognize::{recognize, RecognizedInput};
+use crate::recognize;
+use crate::sources::{self, FoundId};
 
 /// `repr()`-style quoting for `!r` error-message parity: single quotes,
 /// switching to double only when the string holds a `'` but no `"`.
@@ -44,7 +44,7 @@ pub fn pyrepr(s: &str) -> String {
 
 /// Append `ext` only when the path has no extension. Shared by the CLI and
 /// MCP export commands.
-pub fn with_default_ext(dest: &str, ext: &str) -> std::path::PathBuf {
+pub fn with_default_ext(dest: &std::path::Path, ext: &str) -> std::path::PathBuf {
     let mut p = std::path::PathBuf::from(dest);
     if p.extension().is_none() {
         p.set_extension(ext);
@@ -66,8 +66,10 @@ pub fn bibtex_export(papers: &[PaperDetails]) -> String {
             .map(|d| d.format("%Y").to_string())
             .unwrap_or_default();
         let authors = p.authors.join(" and ");
-        let bare = strip_provider_prefix(&p.source_id, ARXIV_ID_PREFIX);
-        let eprint = is_arxiv_id(bare).then(|| format!("{bare}v{}", p.version));
+        let eprint = sources::ids().find_map(|(s, ids)| {
+            let bare = strip_provider_prefix(&p.source_id, s.id_prefix);
+            (ids.matches)(bare).then(|| (ids.eprint)(bare, p.version))
+        });
         out.push_str(&format!("@article{{{key}"));
         let mut fields: Vec<(&str, &str)> = vec![("title", p.title.as_str())];
         if !authors.is_empty() {
@@ -83,8 +85,8 @@ pub fn bibtex_export(papers: &[PaperDetails]) -> String {
         if let Some(journal) = p.journal_ref.as_deref().filter(|s| !s.is_empty()) {
             fields.push(("journal", journal));
         }
-        if let Some(eprint) = eprint.as_deref() {
-            fields.extend([("eprint", eprint), ("archivePrefix", "arXiv")]);
+        if let Some((archive, eprint)) = &eprint {
+            fields.extend([("eprint", eprint.as_str()), ("archivePrefix", *archive)]);
         }
         if let Some(url) = p.url.as_deref().filter(|s| !s.is_empty()) {
             fields.push(("url", url));
@@ -142,7 +144,7 @@ pub fn obsidian_export(papers: &[PaperDetails]) -> String {
         let url = paper_url(sid, p.url.as_deref());
         lines.push(format!("## [{title}]({url})"));
         lines.push("".into());
-        if !is_arxiv_id(sid) {
+        if sources::of_bare_id(sid).is_none() {
             lines.push(format!("**Paper-ID:** {sid}"));
         }
         if !authors.is_empty() {
@@ -159,83 +161,20 @@ pub fn obsidian_export(papers: &[PaperDetails]) -> String {
     lines.join("\n")
 }
 
-/// Best URL for a paper: stored url > arXiv abs link > empty.
+/// Best URL for a paper: stored url > its source's page > empty.
 fn paper_url(sid: &str, stored_url: Option<&str>) -> String {
     if let Some(u) = stored_url.filter(|s| !s.is_empty()) {
         return u.to_string();
     }
-    if is_arxiv_id(sid) {
-        return format!("https://arxiv.org/abs/{sid}");
-    }
-    String::new()
-}
-
-/// arXiv id: `^\d{4}\.\d{4,5}(v\d+)?$ | ^[a-z\-]+(\.[A-Z]{2})?/\d{7}(v\d+)?$`.
-/// Single source of truth for `linxiv-cli`'s `validate_arxiv_id` (pub so the CLI has no copy).
-pub fn is_arxiv_id(sid: &str) -> bool {
-    new_style_arxiv(sid) || old_style_arxiv(sid)
-}
-
-fn new_style_arxiv(sid: &str) -> bool {
-    let head = match sid.split_once('v') {
-        Some((h, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => h,
-        Some(_) => return false,
-        None => sid,
-    };
-    let Some((a, b)) = head.split_once('.') else {
-        return false;
-    };
-    a.len() == 4
-        && a.chars().all(|c| c.is_ascii_digit())
-        && (4..=5).contains(&b.len())
-        && b.chars().all(|c| c.is_ascii_digit())
-}
-
-/// Strips an optional `.XX` archive-class suffix (e.g. "math.NT") from a
-/// category part: stripped only when it's exactly 2 uppercase letters.
-fn compute_cat(cat_part: &str) -> &str {
-    match cat_part.rfind('.') {
-        Some(i)
-            if cat_part[i + 1..].len() == 2
-                && cat_part[i + 1..].chars().all(|c| c.is_ascii_uppercase()) =>
-        {
-            &cat_part[..i]
-        }
-        _ => cat_part,
-    }
-}
-
-fn old_style_arxiv(sid: &str) -> bool {
-    let Some((cat_part, rest)) = sid.split_once('/') else {
-        return false;
-    };
-    let cat = compute_cat(cat_part);
-    if cat.is_empty() || !cat.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
-        return false;
-    }
-    // Optional `vN` version suffix, matching the regex's trailing `(v\d+)?`.
-    let num = match rest.split_once('v') {
-        Some((n, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => n,
-        Some(_) => return false,
-        None => rest,
-    };
-    num.len() == 7 && num.chars().all(|c| c.is_ascii_digit())
-}
-
-/// `(root, version)` of an arXiv id: `"2204.12985v3"` -> `("2204.12985", 3)`; no suffix -> v1.
-pub(crate) fn split_arxiv_version(id: &str) -> (String, i64) {
-    match id.rsplit_once('v') {
-        Some((r, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => {
-            (r.to_string(), v.parse().unwrap_or(1))
-        }
-        _ => (id.to_string(), 1),
-    }
+    sources::of_bare_id(sid)
+        .map(|(_, ids)| (ids.page)(sid))
+        .unwrap_or_default()
 }
 
 // ── BibTeX import ────────────────────────────────────────────────────────────
 
 /// Parse BibTeX into `PaperMetadata` (identity per [`identity`]), source "bibtex",
-/// ISO `date` or year→Jan-1 (falling back to 1900-01-01).
+/// ISO `date` (`YYYY[-MM[-DD]]`) or year→Jan-1 (falling back to 1900-01-01).
 pub fn bibtex_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
     let bib = Bibliography::parse(text).map_err(|e| format!("BibTeX parse error: {e}"))?;
     let mut out = Vec::new();
@@ -252,73 +191,56 @@ pub fn bibtex_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
         let summary = field(&entry, "abstract").unwrap_or_default();
         let journal_ref = field(&entry, "journal").or_else(|| field(&entry, "booktitle"));
         let url = field(&entry, "url");
-        let published = parse_published(&entry);
+        let year = entry.get_as::<i64>("year").ok();
+        let year = year.or_else(|| field(&entry, "year")?.parse().ok());
+        let published = field(&entry, "date")
+            .and_then(|s| parse_partial_date(&s))
+            .unwrap_or_else(|| date_or_unknown(year, None, None));
         let (source_id, version) = identity(&entry, &key, doi.as_deref());
         out.push(PaperMetadata {
-            source_id,
             version,
-            title,
-            authors,
-            published,
-            updated: None,
-            summary,
-            category: None,
-            categories: None,
             doi,
             journal_ref,
-            comment: None,
             url,
-            tags: None,
             source: Some("bibtex".into()),
-            author_orcids: None,
+            ..PaperMetadata::new(source_id, title, authors, published, summary)
         });
     }
     Ok(out)
 }
 
-/// `(source_id, version)`, always namespaced (ADR 0002): our own export's
-/// `arxiv:`/`local:`/`openalex:` key > DOI > arXiv eprint/url > `local:<key>`.
+/// `(source_id, version)`, always namespaced (ADR 0002): the paper our own
+/// export's key names > DOI > a source's eprint/url > `local:<key>`.
 fn identity(entry: &biblatex::Entry, key: &str, doi: Option<&str>) -> (String, i64) {
-    let arxiv = field(entry, "eprint")
-        .map(|e| {
-            e.trim_start_matches("arXiv:")
-                .trim_start_matches("arxiv:")
-                .to_string()
-        })
+    if key.starts_with(LOCAL_ID_PREFIX) {
+        return (key.to_string(), 1);
+    }
+    let eprint = field(entry, "eprint").map(|e| {
+        let unlabelled = sources::all().iter().fold(e.as_str(), |e, s| {
+            e.trim_start_matches(&format!("{}:", s.label))
+                .trim_start_matches(s.id_prefix)
+        });
+        unlabelled.to_string()
+    });
+    let named: Vec<FoundId> = eprint
         .into_iter()
         .chain(field(entry, "url"))
-        .find_map(|s| match recognize(&s) {
-            RecognizedInput::ArxivId(id) => Some(id),
-            _ => None,
-        })
-        .or_else(|| {
-            key.strip_prefix(ARXIV_ID_PREFIX)
-                .and_then(unmangle_arxiv_key)
-        });
-    let arxiv_identity = |id: &str| {
-        let (root, version) = split_arxiv_version(id);
-        (arxiv_source_id(&root), version)
-    };
-    match (arxiv, doi) {
-        (Some(id), _) if key.starts_with(ARXIV_ID_PREFIX) => arxiv_identity(&id),
-        _ if key.starts_with(LOCAL_ID_PREFIX) || key.starts_with(OPENALEX_ID_PREFIX) => {
-            (key.to_string(), 1)
+        .filter_map(|s| recognize::source_id(&s))
+        .collect();
+    // The eprint or url still has the version, which the key lost.
+    let own = sources::of_id(key).and_then(|s| match named.iter().find(|n| n.source == s) {
+        Some(n) => Some(n.stored()),
+        None => {
+            let id = (s.id_of_bib_key)(strip_provider_prefix(key, s.id_prefix))?;
+            Some(FoundId { source: s, id }.stored())
         }
-        (_, Some(d)) => (doi_source_id(d), 1),
-        (Some(id), None) => arxiv_identity(&id),
-        (None, None) => (local_source_id(key), 1),
+    });
+    match (own, doi, named.first()) {
+        (Some(own), ..) => own,
+        (_, Some(d), _) => (doi_source_id(d), 1),
+        (_, _, Some(n)) => n.stored(),
+        _ => (local_source_id(key), 1),
     }
-}
-
-/// Undo `bib_key`'s `.`/`/` -> `_` fold: new-style ids had one `.`, old-style a
-/// `/` before the number (`math_NT_0309136` -> `math.NT/0309136`).
-fn unmangle_arxiv_key(bare: &str) -> Option<String> {
-    let dotted = bare.replace('_', ".");
-    let slashed = dotted
-        .rsplit_once('.')
-        .map(|(a, b)| format!("{a}/{b}"))
-        .unwrap_or_default();
-    [dotted, slashed].into_iter().find(|id| is_arxiv_id(id))
 }
 
 /// A scalar field as plain text, or None when absent/empty.
@@ -328,20 +250,6 @@ fn field(entry: &biblatex::Entry, key: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn parse_published(entry: &biblatex::Entry) -> NaiveDate {
-    if let Some(date) =
-        field(entry, "date").and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
-    {
-        return date;
-    }
-    let year = entry
-        .get_as::<i64>("year")
-        .ok()
-        .or_else(|| field(entry, "year").and_then(|s| s.parse::<i64>().ok()));
-    year.and_then(|y| NaiveDate::from_ymd_opt(y as i32, 1, 1))
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1900, 1, 1).unwrap())
 }
 
 /// "Given Last" display name (prefix/suffix folded in).
@@ -362,6 +270,7 @@ fn format_person(p: &biblatex::Person) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
 
     #[test]
     fn pyrepr_matches_python_repr() {
@@ -394,7 +303,6 @@ mod tests {
             has_pdf: false,
             pdf_path: None,
             source: None,
-            full_text: None,
             downloaded_source: false,
             source_fk: 1,
         }
@@ -501,21 +409,13 @@ mod tests {
         let m =
             &bibtex_import("@article{k, title={T}, year = 2017, date = {2017-06-12}}").unwrap()[0];
         assert_eq!(m.published, NaiveDate::from_ymd_opt(2017, 6, 12).unwrap());
-        // a non-ISO date falls back to the year
+        // a date without a day keeps its month
         let m2 =
             &bibtex_import("@article{k, title={T}, year = 2017, date = {2017-06}}").unwrap()[0];
-        assert_eq!(m2.published, NaiveDate::from_ymd_opt(2017, 1, 1).unwrap());
-    }
-
-    #[test]
-    fn arxiv_id_matcher() {
-        assert!(is_arxiv_id("2204.12985"));
-        assert!(is_arxiv_id("2204.12985v3"));
-        assert!(is_arxiv_id("math-ph/0309136"));
-        assert!(is_arxiv_id("math.NT/0309136")); // archive-class suffix
-        assert!(is_arxiv_id("hep-th/9901001v2")); // old-style with version
-        assert!(!is_arxiv_id("math.nt/0309136")); // suffix must be uppercase
-        assert!(!is_arxiv_id("2204.123456")); // suffix too long
-        assert!(!is_arxiv_id("openalex:W123"));
+        assert_eq!(m2.published, NaiveDate::from_ymd_opt(2017, 6, 1).unwrap());
+        // a non-ISO date falls back to the year
+        let m3 =
+            &bibtex_import("@article{k, title={T}, year = 2017, date = {2017/2018}}").unwrap()[0];
+        assert_eq!(m3.published, NaiveDate::from_ymd_opt(2017, 1, 1).unwrap());
     }
 }

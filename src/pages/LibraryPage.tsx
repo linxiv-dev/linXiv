@@ -30,7 +30,9 @@ import { useUrlDialog } from "../hooks/useUrlDialog";
 import { EmptyState } from "../components/ui/empty-state";
 import { errText } from "../lib/errText";
 import { copyItem, showContextMenu } from "../lib/contextMenu";
-import { isArxivPaper, landingUrl } from "../lib/papers";
+import { useSources } from "../hooks/useSources";
+import { landingUrl } from "../lib/papers";
+import { sourceOfId } from "../lib/sources";
 import { openExternalUrl } from "../api/updates";
 
 const PAPER_FETCH_LIMIT = 5000;
@@ -64,6 +66,7 @@ function matchesPaper(paper: Paper, query: string): boolean {
 }
 
 export default function LibraryPage() {
+  const sources = useSources();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
@@ -263,7 +266,7 @@ export default function LibraryPage() {
       const url = landingUrl(paper);
       showContextMenu(e, [
         { text: "Open", action: () => handleNavigate(paper.source_fk) },
-        ...(url && !isArxivPaper(paper)
+        ...(url && !sourceOfId(sources, paper.source_id)?.pdfs
           ? [
               {
                 text: "Open Page",
@@ -288,7 +291,7 @@ export default function LibraryPage() {
         },
       ]);
     },
-    [handleNavigate]
+    [handleNavigate, sources]
   );
 
   // Re-sorting keeps the row count identical, so the browser never clamps
@@ -444,8 +447,8 @@ export default function LibraryPage() {
             <EmptyState
               icon={<FileText size={28} strokeWidth={1.5} />}
               title="Your library is empty"
-              description="Import papers from arXiv to start building your reading library."
-              actionLabel="Import from arXiv"
+              description="Import papers to start building your reading library."
+              actionLabel="Import papers"
               onAction={() => setImportOpen(true)}
             />
           ) : trimmedSearch.length > 0 && filterMode !== "all" ? (
@@ -584,7 +587,7 @@ export default function LibraryPage() {
             <div role="status" aria-label="Loading" className="flex items-center justify-center py-4">
               <LogoMark size={32} className="animate-pulse" />
             </div>
-          ) : !projectsData?.projects?.length ? (
+          ) : !projectsData?.length ? (
             <div className="space-y-2">
               <p className="text-muted text-sm">No projects yet.</p>
               <form
@@ -616,7 +619,7 @@ export default function LibraryPage() {
             </div>
           ) : (
             <div className="space-y-2 max-h-64 overflow-y-auto">
-              {projectsData.projects.map((project) => (
+              {projectsData.map((project) => (
                 <button
                   type="button"
                   key={project.id}
