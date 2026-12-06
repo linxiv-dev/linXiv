@@ -1,3 +1,0 @@
-# Kbuild: the three modules. Read by the kernel build system, not by make directly.
-# uinput.c sits in misc/ because it includes "../input-compat.h", as in the kernel tree.
-obj-m := matrix-keymap.o matrix_keypad.o misc/uinput.o

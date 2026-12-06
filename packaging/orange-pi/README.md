@@ -31,22 +31,6 @@ The base image is pinned by URL and SHA-256 in `build-image.sh`. Bump both
 together after checking a new Armbian release boots. The few packages added
 on top (avahi) come from Debian's archive at build time and are not pinned.
 
-### Handheld keyboard profile
-
-For a handheld whose key matrix is wired to the board's 40-pin header, set
-`HANDHELD` to its profile, `bunchiez40` or `handheld60`:
-
-```bash
-HANDHELD=bunchiez40 packaging/orange-pi/build-image.sh
-```
-
-The image is then `linxiv-orangepizero3w-<profile>-<version>.img.xz`, with a
-device-tree overlay for the keys, keyd for the layers, and the kernel modules
-they need, built by DKMS. Without `HANDHELD` the build is unchanged. What the
-profile adds, what has been checked, and the licences of its files (GPL, kept
-apart from linXiv's Apache-2.0 sources) are in
-[handheld/README.md](handheld/README.md).
-
 ## Flash and first boot
 
 The step-by-step guide for flashing and setting up a board is
