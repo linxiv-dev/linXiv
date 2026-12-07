@@ -3,22 +3,22 @@ import { join as pathJoin } from "@tauri-apps/api/path";
 import { BASE_URL, bytesToBase64, isTauri } from "./client.ts";
 import { libraryFetch } from "../stores/backend.ts";
 import type {
+  BibtexImport,
   BibtexImportReceipt,
-  ImportBibtexBody,
-  ImportCommitBody,
-  ImportPdfBody,
-  ImportPdfUrlBody,
-  ImportPreviewBody,
-  ImportPreviewResponse,
+  ExportedFile,
+  ImportPreview,
   ImportedProject,
-  OkReceipt,
+  OnConflict,
   PaperImportResult,
-  ProjectExportBody,
-  RecognizeBody,
+  PdfImport,
+  PdfImportUrl,
+  ProjectExport,
+  ProjectExportBibtex,
+  ProjectImport,
   RecognizedInput,
 } from "../types/api";
 
-export type { ImportPreviewResponse };
+export type { ImportPreview };
 
 async function fileToBase64(file: File): Promise<string> {
   return bytesToBase64(new Uint8Array(await file.arrayBuffer()));
@@ -67,14 +67,15 @@ export async function exportProject(
       filters: [{ name: "linXiv Project", extensions: ["lxproj"] }],
     });
     if (!destPath) throw pickerCancelled();
-    const body: ProjectExportBody = { include_pdfs: includePdfs, dest_path: destPath };
-    await libraryFetch<OkReceipt>(`/api/projects/${projectId}/export`, {
+    const body: Omit<ProjectExport, "project_id"> = { include_pdfs: includePdfs, dest_path: destPath };
+    await libraryFetch<ExportedFile>(`/api/projects/${projectId}/export`, {
       method: "POST",
       body: JSON.stringify(body),
     });
     return;
   }
-  const body: ProjectExportBody = { include_pdfs: includePdfs };
+  // Browser dev only: no door serves this (every export writes to a dest_path).
+  const body = { include_pdfs: includePdfs };
   const { blob, filename } = await fetchBlob(`${BASE_URL}/api/projects/${projectId}/export`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -83,23 +84,30 @@ export async function exportProject(
   triggerDownload(blob, filename ?? slug);
 }
 
-export async function previewImport(file: File): Promise<ImportPreviewResponse> {
-  const body: ImportPreviewBody = { file_b64: await fileToBase64(file) };
-  return libraryFetch<ImportPreviewResponse>("/api/projects/import/preview", {
+/** POST /api/projects/import: `preview` reads the archive summary only. */
+async function importProject<T>(file: File, preview: boolean, onConflict?: OnConflict): Promise<T> {
+  const body: ProjectImport = { file_b64: await fileToBase64(file), preview, on_conflict: onConflict };
+  return libraryFetch<T>("/api/projects/import", {
     method: "POST",
     body: JSON.stringify(body),
   });
 }
 
+export async function previewImport(file: File): Promise<ImportPreview> {
+  return importProject<ImportPreview>(file, true);
+}
+
 export async function commitImport(
   file: File,
-  onConflict: "merge" | "overwrite" = "merge"
+  onConflict: OnConflict = "merge"
 ): Promise<ImportedProject> {
-  const body: ImportCommitBody = {
-    file_b64: await fileToBase64(file),
-    on_conflict: onConflict,
-  };
-  return libraryFetch<ImportedProject>("/api/projects/import/commit", {
+  return importProject<ImportedProject>(file, false, onConflict);
+}
+
+/** Writes a text export to `destPath` (POST; the default extension is added). */
+async function exportText(projectId: number, fmt: string, destPath: string): Promise<ExportedFile> {
+  const body: Omit<ProjectExportBibtex, "project_id"> = { dest_path: destPath };
+  return libraryFetch<ExportedFile>(`/api/projects/${projectId}/export/${fmt}`, {
     method: "POST",
     body: JSON.stringify(body),
   });
@@ -113,7 +121,7 @@ export async function exportBibtex(projectId: number, projectName?: string): Pro
       filters: [{ name: "BibTeX", extensions: ["bib"] }],
     });
     if (!destPath) throw pickerCancelled();
-    await libraryFetch<OkReceipt>(`/api/projects/${projectId}/export/bibtex?dest_path=${encodeURIComponent(destPath)}`);
+    await exportText(projectId, "bibtex", destPath);
     return;
   }
   const { blob } = await fetchBlob(`${BASE_URL}/api/projects/${projectId}/export/bibtex`);
@@ -128,7 +136,7 @@ export async function exportZotero(projectId: number, projectName?: string): Pro
       filters: [{ name: "CSL JSON", extensions: ["json"] }],
     });
     if (!destPath) throw pickerCancelled();
-    await libraryFetch<OkReceipt>(`/api/projects/${projectId}/export/zotero?dest_path=${encodeURIComponent(destPath)}`);
+    await exportText(projectId, "zotero", destPath);
     return;
   }
   const { blob } = await fetchBlob(`${BASE_URL}/api/projects/${projectId}/export/zotero`);
@@ -142,7 +150,7 @@ export async function exportObsidian(projectId: number, projectName?: string): P
     const destDir = Array.isArray(picked) ? picked[0] : picked;
     if (!destDir) throw pickerCancelled();
     const destPath = await pathJoin(destDir, slug);
-    await libraryFetch<OkReceipt>(`/api/projects/${projectId}/export/obsidian?dest_path=${encodeURIComponent(destPath)}`);
+    await exportText(projectId, "obsidian", destPath);
     return;
   }
   const { blob } = await fetchBlob(`${BASE_URL}/api/projects/${projectId}/export/obsidian`);
@@ -151,11 +159,9 @@ export async function exportObsidian(projectId: number, projectName?: string): P
 
 /** Classify a pasted string (arXiv link/id, DOI, direct PDF URL). Pure, no network on the backend. */
 export async function recognizePaperInput(input: string): Promise<RecognizedInput> {
-  const body: RecognizeBody = { input };
-  return libraryFetch<RecognizedInput>("/api/papers/import/recognize", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+  return libraryFetch<RecognizedInput>(
+    `/api/papers/import/recognize?input=${encodeURIComponent(input)}`
+  );
 }
 
 /** Fetch a direct PDF URL server-side (SSRF/size guarded) and import it. */
@@ -163,7 +169,7 @@ export async function importPdfUrl(
   url: string,
   projectId?: number
 ): Promise<PaperImportResult> {
-  const body: ImportPdfUrlBody = projectId
+  const body: PdfImportUrl = projectId
     ? { url, project_id: projectId }
     : { url };
   return libraryFetch<PaperImportResult>("/api/papers/import/pdf-url", {
@@ -177,7 +183,7 @@ export async function importBibtex(
   projectId?: number
 ): Promise<BibtexImportReceipt> {
   const file_b64 = await fileToBase64(file);
-  const body: ImportBibtexBody = projectId
+  const body: BibtexImport = projectId
     ? { file_b64, project_id: projectId }
     : { file_b64 };
   return libraryFetch<BibtexImportReceipt>("/api/papers/import/bibtex", {
@@ -190,14 +196,9 @@ export async function importPdf(
   file: File,
   projectId?: number
 ): Promise<PaperImportResult> {
-  const path = projectId
-    ? `/api/papers/import/pdf?project_id=${projectId}`
-    : "/api/papers/import/pdf";
-  const body: ImportPdfBody = {
-    file_b64: await fileToBase64(file),
-    filename: file.name,
-  };
-  return libraryFetch<PaperImportResult>(path, {
+  const file_b64 = await fileToBase64(file);
+  const body: PdfImport = projectId ? { file_b64, project_id: projectId } : { file_b64 };
+  return libraryFetch<PaperImportResult>("/api/papers/import/pdf", {
     method: "POST",
     body: JSON.stringify(body),
   });

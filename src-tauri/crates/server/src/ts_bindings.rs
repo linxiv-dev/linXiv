@@ -1,7 +1,8 @@
 //! Test-only generator and drift check for the checked-in `src/types/generated.ts`
 //! (regen: `npm run types:gen`). Lives here: it sees every wire type.
 
-use ts_rs::{Config, TS};
+use linxiv_core::op::TsDecls;
+use ts_rs::Config;
 
 /// `i64` → `number`, not ts-rs's default `bigint` (the wire is JSON; ids stay below 2^53).
 fn cfg() -> Config {
@@ -15,9 +16,8 @@ const HEADER: &str = "\
 // single Rust struct live in ./api.ts.
 ";
 
-/// `export type X = ...;` for one `TS` type, blank-line separated.
-fn decl<T: TS + ?Sized>() -> String {
-    format!("\nexport {}\n", pretty(T::decl(&cfg())))
+fn export(decl: String) -> String {
+    format!("\nexport {}\n", pretty(decl))
 }
 
 /// Break ts-rs's one-line object body to one member per line so a drifted
@@ -79,225 +79,38 @@ fn pretty(decl: String) -> String {
     out
 }
 
-/// The full contents of `src/types/generated.ts`.
+/// The full contents of `src/types/generated.ts`, sorted by name.
 pub(crate) fn render() -> String {
-    use linxiv_core::models::*;
-    let mut out = String::from(HEADER);
-    out.push_str(&decl::<PaperDetails>());
-    out.push_str(&decl::<SearchResultOut>());
-    out.push_str(&decl::<ArxivSearchResponse>());
-    out.push_str(&decl::<ArxivFetchResponse>());
-    out.push_str(&decl::<OpenAlexSearchResponse>());
-    out.push_str(&decl::<Status>());
-    out.push_str(&decl::<ProjectOut>());
-    out.push_str(&decl::<NoteDetails>());
-    out.push_str(&decl::<AnnotationDetails>());
-    out.push_str(&decl::<BasicAuthorDetails>());
-    out.push_str(&decl::<AuthorWithCount>());
-    out.push_str(&decl::<AuthorPaperPreview>());
-    out.push_str(&decl::<AuthorWithPapers>());
-    out.push_str(&decl::<linxiv_core::service::stats::Stats>());
-    out.push_str(&decl::<
-        linxiv_core::storage::queries::paper::DoiVersionCandidate,
-    >());
-    out.push_str(&decl::<linxiv_core::service::paper::FullTextReceipt>());
-    out.push_str(&decl::<linxiv_core::service::paper::SetFullTextBody>());
-    out.push_str(&decl::<linxiv_core::service::project::PaperMembershipReceipt>());
-    out.push_str(&decl::<
-        linxiv_core::service::paper_import::BibtexImportReceipt,
-    >());
-    out.push_str(&decl::<linxiv_core::service::paper_merge::MergeReceipt>());
-    out.push_str(&decl::<linxiv_core::storage::queries::rss::FilterField>());
-    out.push_str(&decl::<linxiv_core::storage::queries::rss::FilterAction>());
-    out.push_str(&decl::<linxiv_core::storage::queries::rss::FilterRule>());
-    out.push_str(&decl::<linxiv_core::graph::GraphPaper>());
-    out.push_str(&decl::<linxiv_core::graph::GraphAuthor>());
-    out.push_str(&decl::<linxiv_core::graph::GraphTag>());
-    out.push_str(&decl::<linxiv_core::graph::GraphEdge>());
-    out.push_str(&decl::<linxiv_core::graph::GraphProject>());
-    out.push_str(&decl::<linxiv_core::graph::GraphView>());
-    out.push_str(&decl::<TagWithCount>());
-    out.push_str(&decl::<
-        linxiv_core::storage::queries::version_check::NewVersion,
-    >());
-    out.push_str(&decl::<linxiv_core::storage::queries::author::OrcidCandidate>());
-    out.push_str(&decl::<linxiv_core::service::export_import::ImportPreview>());
-    out.push_str(&decl::<linxiv_core::storage::backup::BackupInfo>());
-    out.push_str(&decl::<linxiv_core::storage::backup::PreMigrationBackup>());
-    out.push_str(&decl::<linxiv_core::storage::ImportReport>());
-    out.push_str(&decl::<linxiv_core::service::paper::DeletedPaperDetails>());
-    out.push_str(&decl::<linxiv_core::service::trash::TrashedProjectRow>());
-    out.push_str(&decl::<linxiv_core::service::trash::RestoredPaper>());
-    out.push_str(&decl::<
-        linxiv_core::service::editor_project::EditorProjectSummary,
-    >());
-    out.push_str(&decl::<linxiv_core::service::files::SavedPdf>());
-    out.push_str(&decl::<linxiv_core::service::author::MergeCandidates>());
-    // papers / uploads / pdfs route group
-    out.push_str(&decl::<linxiv_core::service::paper::PapersListing>());
-    out.push_str(&decl::<
-        linxiv_core::storage::queries::paper::PaperVersionMeta,
-    >());
-    out.push_str(&decl::<linxiv_core::service::paper::PaperVersionsResponse>());
-    out.push_str(&decl::<linxiv_core::service::paper::DoiCandidates>());
-    out.push_str(&decl::<linxiv_core::service::paper::FullTextPending>());
-    out.push_str(&decl::<crate::route::papers::FullTextDiffResponse>());
-    out.push_str(&decl::<crate::route::papers::DiffHunk>());
-    out.push_str(&decl::<linxiv_core::service::paper::SavedSourceIds>());
-    out.push_str(&decl::<linxiv_core::service::paper::DeletedPaperReceipt>());
-    out.push_str(&decl::<linxiv_core::service::project::RemovedFromProjects>());
-    out.push_str(&decl::<OkReceipt>());
-    out.push_str(&decl::<linxiv_core::service::paper_import::PaperImportResult>());
-    out.push_str(&decl::<
-        linxiv_core::service::export_import::ImportPreviewResponse,
-    >());
-    out.push_str(&decl::<linxiv_core::service::export_import::ImportedProject>());
-    out.push_str(&decl::<linxiv_core::service::files::SavedPdfListing>());
-    out.push_str(&decl::<linxiv_core::service::files::DeletedPdf>());
-    // Library-organization route group (route/{projects,tags,authors}.rs).
-    out.push_str(&decl::<ProjectsResponse>());
-    out.push_str(&decl::<CreatedProject>());
-    out.push_str(&decl::<linxiv_core::service::project::BulkAddReceipt>());
-    out.push_str(&decl::<linxiv_core::service::tag::TagsResponse>());
-    out.push_str(&decl::<linxiv_core::service::tag::TagDetail>());
-    out.push_str(&decl::<AuthorsResponse>());
-    out.push_str(&decl::<AuthorMergeResponse>());
-    // sources/notes/reading-status/annotations route envelopes
-    out.push_str(&decl::<PaperMetadata>());
-    out.push_str(&decl::<OpenAlexSaveResponse>());
-    out.push_str(&decl::<DoiResolveResponse>());
-    out.push_str(&decl::<DoiSaveResponse>());
-    out.push_str(&decl::<linxiv_core::service::note::NoteListResponse>());
-    out.push_str(&decl::<linxiv_core::service::note::NoteGetResponse>());
-    out.push_str(&decl::<linxiv_core::service::note::DeletedNote>());
-    out.push_str(&decl::<
-        linxiv_core::service::annotation::AnnotationListResponse,
-    >());
-    out.push_str(&decl::<linxiv_core::service::annotation::CreatedAnnotation>());
-    out.push_str(&decl::<
-        linxiv_core::service::reading_list::ReadingStatusesResponse,
-    >());
-    out.push_str(&decl::<
-        linxiv_core::service::reading_list::ReadingStatusReceipt,
-    >());
-    // small-route envelopes: editor / search / versions / feed / orcid / trash
-    out.push_str(&decl::<
-        linxiv_core::service::editor_project::EditorProjectsResponse,
-    >());
-    out.push_str(&decl::<
-        linxiv_core::service::search_state::SearchHistoryResponse,
-    >());
-    out.push_str(&decl::<
-        linxiv_core::service::version_monitor::VersionCheckResponse,
-    >());
-    out.push_str(&decl::<
-        linxiv_core::service::version_monitor::NewVersionsResponse,
-    >());
-    out.push_str(&decl::<linxiv_core::service::feed::FeedRulesResponse>());
-    out.push_str(&decl::<linxiv_core::service::feed::CreatedFeedRule>());
-    out.push_str(&decl::<
-        linxiv_core::service::orcid_backfill::OrcidBackfillResponse,
-    >());
-    out.push_str(&decl::<linxiv_core::service::trash::HardDeletedPaper>());
-    out.push_str(&decl::<linxiv_core::service::trash::RestoredProject>());
-    out.push_str(&decl::<linxiv_core::service::trash::HardDeletedProject>());
-    // Request bodies — the shapes the frontend SENDS, from the route files'
-    // `parse_body` structs. Share's bodies stay hand-parsed (bespoke per-field
-    // 422 contract); SearchStateBody and the free-form settings patch carry
-    // untyped JSON and stay hand-written in src/types/api.ts.
-    out.push_str(&decl::<crate::route::papers::PaperSavedBody>());
-    out.push_str(&decl::<crate::route::papers::PaperMergeBody>());
-    out.push_str(&decl::<linxiv_core::service::paper::RepairFields>());
-    out.push_str(&decl::<crate::route::versions::VersionsCheckBody>());
-    out.push_str(&decl::<crate::route::versions::VersionsAckBody>());
-    out.push_str(&decl::<crate::route::uploads::UploadPdfBody>());
-    out.push_str(&decl::<crate::route::uploads::ImportPdfBody>());
-    out.push_str(&decl::<crate::route::uploads::RecognizeBody>());
-    out.push_str(&decl::<crate::route::uploads::ImportPdfUrlBody>());
-    out.push_str(&decl::<linxiv_core::recognize::RecognizedInput>());
-    out.push_str(&decl::<crate::route::uploads::ImportBibtexBody>());
-    out.push_str(&decl::<crate::route::uploads::ImportPreviewBody>());
-    out.push_str(&decl::<crate::route::uploads::ImportCommitBody>());
-    out.push_str(&decl::<crate::route::orcid::OrcidBackfillBody>());
-    out.push_str(&decl::<crate::route::tags::TagCreateBody>());
-    out.push_str(&decl::<crate::route::tags::PaperTagsBody>());
-    out.push_str(&decl::<crate::route::storage::StorageBackupBody>());
-    out.push_str(&decl::<crate::route::storage::StorageRestoreBody>());
-    out.push_str(&decl::<crate::route::storage::StorageImportBody>());
-    out.push_str(&decl::<crate::route::sources::ArxivSearchBody>());
-    out.push_str(&decl::<crate::route::sources::ArxivFetchBody>());
-    out.push_str(&decl::<crate::route::sources::OpenAlexSearchBody>());
-    out.push_str(&decl::<crate::route::sources::OpenAlexSaveBody>());
-    out.push_str(&decl::<crate::route::sources::CrossrefSearchBody>());
-    out.push_str(&decl::<crate::route::sources::DoiResolveBody>());
-    out.push_str(&decl::<crate::route::sources::DoiSaveBody>());
-    out.push_str(&decl::<crate::route::feed::FeedDismissBody>());
-    out.push_str(&decl::<crate::route::feed::FeedRuleCreateBody>());
-    out.push_str(&decl::<crate::route::editor::CreateEditorProjectBody>());
-    out.push_str(&decl::<crate::route::settings::EnvPatchBody>());
-    out.push_str(&decl::<crate::route::notes::NoteCreateBody>());
-    out.push_str(&decl::<crate::route::notes::NoteUpdateBody>());
-    out.push_str(&decl::<crate::route::authors::AuthorUpdateBody>());
-    out.push_str(&decl::<crate::route::authors::AuthorMergeBody>());
-    out.push_str(&decl::<crate::route::annotations::AnnotationCreateBody>());
-    out.push_str(&decl::<crate::route::annotations::AnnotationUpdateBody>());
-    out.push_str(&decl::<crate::route::reading_status::ReadingStatusPutBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectCreateBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectUpdateBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectAddPaperBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectAddPapersBulkBody>());
-    out.push_str(&decl::<crate::route::projects::ProjectExportBody>());
-    // Editor vault filesystem RPC (route/editor.rs) — request op + response.
-    out.push_str(&decl::<linxiv_core::service::vault::FsOp>());
-    out.push_str(&decl::<linxiv_core::service::vault::DirEntry>());
-    out.push_str(&decl::<linxiv_core::service::vault::FsResult>());
-    // Share dispatcher response envelopes (route/share.rs + share_sync.rs) —
-    // reachable since the generator moved to this crate. ReceivedDetail and
-    // JoinedSummary/JoinPending stay hand-written (untyped `Vec<Value>`
-    // papers / literal-typed union).
-    out.push_str(&decl::<crate::route::share::SummaryRow>());
-    out.push_str(&decl::<crate::route::share::SharedProjectsListing>());
-    out.push_str(&decl::<crate::route::share::ReceivedListing>());
-    out.push_str(&decl::<crate::route::share::ImportedReceipt>());
-    out.push_str(&decl::<crate::route::share::UnpublishedReceipt>());
-    out.push_str(&decl::<crate::route::share::LeftReceipt>());
-    out.push_str(&decl::<crate::route::share::UnlinkedReceipt>());
-    out.push_str(&decl::<crate::route::share::PublishedReceipt>());
-    out.push_str(&decl::<crate::route::share::TicketMinted>());
-    out.push_str(&decl::<crate::route::share::MemberCode>());
-    out.push_str(&decl::<crate::route::share::InviteMinted>());
-    out.push_str(&decl::<crate::route::share::MemberRow>());
-    out.push_str(&decl::<crate::route::share::MembersListing>());
-    out.push_str(&decl::<crate::route::share::PresenceListing>());
-    out.push_str(&decl::<crate::route::share::PresenceRow>());
-    out.push_str(&decl::<crate::route::share::PresenceUpdate>());
-    out.push_str(&decl::<crate::route::share::RoleChanged>());
-    out.push_str(&decl::<crate::route::share::AdminTransferred>());
-    out.push_str(&decl::<crate::route::share::RevokedReceipt>());
-    out.push_str(&decl::<crate::route::share::RekeyedReceipt>());
-    out.push_str(&decl::<crate::route::share::RemovedReceipt>());
-    out.push_str(&decl::<crate::route::share::SharedPdfSaved>());
-    out.push_str(&decl::<crate::share_sync::SyncDirection>());
-    out.push_str(&decl::<crate::share_sync::ShareSettings>());
-    out.push_str(&decl::<crate::route::history::DeviceActor>());
-    out.push_str(&decl::<crate::route::history::ChangeRow>());
-    out.push_str(&decl::<crate::route::history::Timeline>());
-    out.push_str(&decl::<crate::route::history::PaperChange>());
-    out.push_str(&decl::<crate::route::history::EntryChange>());
-    out.push_str(&decl::<crate::route::history::FieldChange>());
-    out.push_str(&decl::<crate::route::history::HistoryDiff>());
-    out.push_str(&decl::<crate::route::history::RestoredToChange>());
-    out.push_str(&decl::<crate::route::history::RestoreBody>());
-    out.push_str(&decl::<crate::share_sync::SyncRole>());
-    out.push_str(&decl::<crate::share_sync::SyncReason>());
-    out.push_str(&decl::<crate::share_sync::SyncSkipped>());
-    out.push_str(&decl::<crate::share_sync::SyncedReceipt>());
-    // Remote Query Mode: the api/api_remote request, the invoke rejection
-    // client.ts maps to its ApiError class, and the remote failure union.
-    out.push_str(&decl::<crate::route::ApiRequest>());
-    out.push_str(&decl::<crate::route::ApiError>());
-    out.push_str(&decl::<crate::remote_query::RemoteError>());
-    out
+    let mut out = TsDecls::new(cfg());
+    for op in linxiv_core::op::OPS.iter() {
+        (op.ts)(&mut out);
+    }
+    // Live docs are served by the hand-written `route::live` dispatcher, not an
+    // op, so their types are the ones the op registry cannot reach.
+    out.add::<crate::route::live::LiveSource>();
+    out.add::<crate::route::live::LiveRow>();
+    out.add::<crate::route::live::LiveStored>();
+    out.add::<crate::route::live::LiveListing>();
+    out.add::<crate::route::live::LiveHostBody>();
+    out.add::<crate::route::live::LiveJoinBody>();
+    out.add::<crate::route::live::LiveOpened>();
+    out.add::<crate::route::live::LiveTicket>();
+    out.add::<crate::route::live::LiveClosed>();
+    out.add::<crate::route::live::LiveSyncBody>();
+    out.add::<crate::route::live::LiveCursorBody>();
+    out.add::<crate::route::live::LiveCursorSent>();
+    out.add::<crate::route::live::LiveCursorRow>();
+    out.add::<crate::route::live::LiveSynced>();
+    // The envelope around every call: the request the api commands take, their
+    // rejection, and why a Remote Query failed.
+    out.add::<crate::route::ApiRequest>();
+    out.add::<crate::route::ApiError>();
+    out.add::<crate::remote_query::RemoteError>();
+    let mut text = String::from(HEADER);
+    for decl in out.decls.into_values() {
+        text.push_str(&export(decl));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -323,18 +136,20 @@ mod tests {
         }
         // Report the first differing line, not two full files: `assert_eq!` on
         // the whole of generated.ts prints an unreadable escaped blob.
-        let (n, checked_in, generated) = have
+        let n = have
             .lines()
-            .map(Some)
-            .chain(std::iter::repeat(None))
-            .zip(want.lines().map(Some).chain(std::iter::repeat(None)))
-            .enumerate()
-            .find(|(_, (a, b))| a != b)
-            .map(|(i, (a, b))| (i + 1, a.unwrap_or("<eof>"), b.unwrap_or("<eof>")))
-            .expect("contents differ, so some line differs");
+            .zip(want.lines())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| have.lines().count().min(want.lines().count()));
+        fn at(text: &str, n: usize) -> &str {
+            text.lines().nth(n).unwrap_or("<eof>")
+        }
         panic!(
             "src/types/generated.ts is stale — run `npm run types:gen`\n\
-             line {n}:\n  checked in: {checked_in}\n  generated:  {generated}"
+             line {}:\n  checked in: {}\n  generated:  {}",
+            n + 1,
+            at(&have, n),
+            at(&want, n)
         );
     }
 }

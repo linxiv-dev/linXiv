@@ -1,6 +1,11 @@
 //! Paper storage queries, split by concern. The public API is flat
 //! (`storage::queries::paper::X`) via the re-exports below.
 
+/// A version of 0 is unset.
+fn given(version: Option<i64>) -> Option<i64> {
+    version.filter(|v| *v != 0)
+}
+
 mod fts;
 mod merge;
 mod pdf;
@@ -9,28 +14,17 @@ mod roots;
 mod trash;
 mod write;
 
-pub use fts::{
-    full_text_backfill_candidates, full_text_backfill_count, get_full_text, has_full_text,
-    set_full_text,
-};
-pub use merge::{merge_paper_roots, merge_plan, MergePlan, MergeStats, VersionAction};
-pub use pdf::{
-    mark_pdf_saved, pdf_path_for_source, pdf_path_for_version, set_has_pdf, set_pdf_path,
-};
-pub(in crate::storage::queries) use read::row_to_paper;
+pub use fts::{set_full_text, HasFullText, StoredText};
+pub use merge::{merge_paper_roots, merge_plan, MergeStats, VersionAction};
+pub use pdf::{mark_pdf_saved, pdf_path_for_source, pdf_path_for_version, set_pdf_path, HasPdf};
 pub use read::{
-    existing_source_ids, find_doi_version_candidates, get_all_versions, get_categories, get_paper,
-    get_paper_by_id, get_papers_by_json_tag, get_papers_by_source_fks, list_papers,
-    list_papers_sorted, list_pdf_papers, version_meta, DoiVersionCandidate, PaperSort,
-    PaperVersionMeta, PAPER_COLUMNS_NO_TEXT,
+    get_paper, DoiVersionCandidate, PaperById, PaperSort, PaperVersionMeta, PapersOfRoots,
+    PapersTagged,
 };
-pub use roots::{
-    active_source_fks, ensure_paper_root, get_paper_root, get_source_id, source_fks_by_id,
-    source_ids_by_fk, PaperRoot,
-};
+pub use roots::{ensure_paper_root, FksOfIds, RootByFk, RootById};
 pub use trash::{
-    deleted_source_ids, hard_delete_paper, is_paper_deleted, list_deleted_papers, restore_paper,
-    soft_delete_paper, DeletedPaper,
+    hard_delete_paper, is_paper_deleted, restore_paper, soft_delete_paper, DeletedIds,
+    DeletedPaperDetails, DeletedPapers,
 };
 pub(crate) use write::write_paper_version_in_tx;
 pub use write::{
@@ -70,22 +64,20 @@ mod testutil {
 
     pub(super) fn meta(source_id: &str, version: i64) -> PaperMetadata {
         PaperMetadata {
-            source_id: source_id.into(),
             version,
-            title: "T".into(),
-            authors: vec!["Alice".into(), "Bob".into()],
-            published: NaiveDate::from_ymd_opt(2024, 3, 5).unwrap(),
-            updated: None,
-            summary: "sum".into(),
             category: Some("cs.LG".into()),
             categories: Some(vec!["cs.LG".into(), "cs.AI".into()]),
             doi: Some("10.1/x".into()),
-            journal_ref: None,
-            comment: None,
             url: Some("http://x".into()),
             tags: Some(vec!["ml".into()]),
             source: Some("arxiv".into()),
-            author_orcids: None,
+            ..PaperMetadata::new(
+                source_id,
+                "T",
+                vec!["Alice".into(), "Bob".into()],
+                NaiveDate::from_ymd_opt(2024, 3, 5).unwrap(),
+                "sum",
+            )
         }
     }
 

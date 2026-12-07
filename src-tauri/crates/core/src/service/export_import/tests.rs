@@ -6,8 +6,9 @@ use super::export::build_manifest;
 use super::import::{commit_from_manifest, import_pdfs, preview_from_manifest};
 use super::*;
 use crate::error::CoreError;
-use crate::models::{AnnotationIn, NoteIn, PaperMetadata, ProjectIn, Status};
+use crate::models::{PaperMetadata, ProjectIn, Status};
 use crate::service::{annotation, note, paper, project};
+use crate::storage::query::{DbCommand, DbStatement};
 use crate::test_support::db;
 use chrono::{NaiveDate, Utc};
 use rusqlite::Connection;
@@ -15,21 +16,36 @@ use rusqlite::Connection;
 // ── ArchivePdfName (pins the exact legacy import-loop behavior) ─────────
 
 #[test]
-fn archive_pdf_name_display() {
-    let n = ArchivePdfName {
+fn archive_pdf_name_reads_and_round_trips() {
+    let one = ArchivePdfName {
         source_id: "2204.12985".into(),
         version: 1,
     };
-    assert_eq!(n.to_string(), "pdfs/2204.12985_v1.pdf");
-}
-
-#[test]
-fn archive_pdf_name_parse_skips_and_accepts_like_import_loop() {
+    assert_eq!(one.to_string(), "pdfs/2204.12985_v1.pdf");
+    // Property-style: parse(display(n)) == n. Includes source_ids that
+    // themselves contain "_v" — rfind splits on the LAST "_v", which is
+    // always the encoded `_v{version}` suffix.
+    for sid in [
+        "2204.12985",
+        "arxiv:1",
+        "foo_v2_bar",
+        "a_v",
+        "_v",
+        "x_v5",
+        "",
+    ] {
+        for version in [0, 1, 7, 12, 130] {
+            let n = ArchivePdfName {
+                source_id: sid.into(),
+                version,
+            };
+            assert_eq!(ArchivePdfName::parse_entry(&n.to_string()), Some(n));
+        }
+    }
     // Skipped: non-.pdf suffix, stem without "_v".
     assert_eq!(ArchivePdfName::parse_entry("pdfs/a_v1.txt"), None);
     assert_eq!(ArchivePdfName::parse_entry("pdfs/av1.pdf"), None);
-    // Accepted regardless of directory prefix — only the basename is
-    // parsed (the `pdfs/` filter lives at the zip layer).
+    // Accepted regardless of directory prefix — only the basename is parsed.
     for path in [
         "pdfs/a_v2.pdf",
         "other/a_v2.pdf",
@@ -58,48 +74,21 @@ fn archive_pdf_name_parse_skips_and_accepts_like_import_loop() {
     );
 }
 
-#[test]
-fn archive_pdf_name_round_trips() {
-    // Property-style: parse(display(n)) == n. Includes source_ids that
-    // themselves contain "_v" — rfind splits on the LAST "_v", which is
-    // always the encoded `_v{version}` suffix.
-    for sid in [
-        "2204.12985",
-        "arxiv:1",
-        "foo_v2_bar",
-        "a_v",
-        "_v",
-        "x_v5",
-        "",
-    ] {
-        for version in [0, 1, 7, 12, 130] {
-            let n = ArchivePdfName {
-                source_id: sid.into(),
-                version,
-            };
-            assert_eq!(ArchivePdfName::parse_entry(&n.to_string()), Some(n));
-        }
-    }
-}
-
 fn meta(source_id: &str, version: i64, title: &str, tags: &[&str]) -> PaperMetadata {
     PaperMetadata {
-        source_id: source_id.into(),
         version,
-        title: title.into(),
-        authors: vec!["Alice".into()],
-        published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-        updated: None,
-        summary: "sum".into(),
         category: Some("cs.LG".into()),
         categories: Some(vec!["cs.LG".into()]),
-        doi: None,
-        journal_ref: None,
-        comment: None,
         url: Some("http://x".into()),
         tags: (!tags.is_empty()).then(|| tags.iter().map(|t| t.to_string()).collect()),
         source: Some("arxiv".into()),
-        author_orcids: None,
+        ..PaperMetadata::new(
+            source_id,
+            title,
+            vec!["Alice".into()],
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            "sum",
+        )
     }
 }
 
@@ -109,18 +98,13 @@ fn paper_entry(source_id: &str, version: i64, title: &str, tags: &[&str]) -> Pap
         version,
         title: title.into(),
         authors: vec!["Bob".into()],
-        author_orcids: vec![],
         published: NaiveDate::from_ymd_opt(2023, 5, 5),
-        updated: None,
         summary: "s".into(),
         category: Some("cs.AI".into()),
         categories: vec!["cs.AI".into()],
-        doi: None,
-        journal_ref: None,
-        comment: None,
-        url: None,
         tags: tags.iter().map(|t| t.to_string()).collect(),
         source: Some("arxiv".into()),
+        ..Default::default()
     }
 }
 
@@ -142,6 +126,65 @@ fn base_manifest(name: &str, papers: Vec<PaperEntry>, notes: Vec<NoteEntry>) -> 
     }
 }
 
+fn new_project(conn: &mut Connection, name: &str, color: Option<i32>, tags: &[&str]) -> i64 {
+    let tags = tags.iter().map(|t| t.to_string()).collect();
+    let p = ProjectIn {
+        name: name.into(),
+        description: "d".into(),
+        color,
+        tags,
+        now: Default::default(),
+    };
+    project::create(conn, &p).unwrap()
+}
+
+/// Merge-commits `m` with no PDFs; returns the new project id.
+fn commit(conn: &mut Connection, m: &Manifest) -> i64 {
+    let tmp = tempfile::tempdir().unwrap();
+    commit_from_manifest(conn, m, &[], OnConflict::Merge, tmp.path())
+        .unwrap()
+        .project_id
+}
+
+fn share_id_after_commit(conn: &mut Connection, m: &Manifest) -> Option<String> {
+    let pid = commit(conn, m);
+    project::get_required(conn, pid).unwrap().share_id
+}
+
+fn latest(conn: &Connection, source_id: &str) -> crate::models::PaperDetails {
+    paper::get(conn, &paper::PaperRef::source(source_id.into()))
+        .unwrap()
+        .unwrap()
+}
+
+fn v1_id(conn: &Connection, source_id: &str) -> i64 {
+    let r = paper::PaperRef::Source {
+        source_id: source_id.into(),
+        version: Some(1),
+    };
+    paper::get(conn, &r).unwrap().unwrap().paper_id
+}
+
+fn project_notes(conn: &Connection, pid: i64) -> Vec<crate::models::NoteDetails> {
+    let project_id = Some(pid);
+    note::NoteList {
+        source_id: None,
+        project_id,
+    }
+    .rows(conn)
+    .unwrap()
+}
+
+fn project_annotations(conn: &Connection, pid: i64) -> Vec<crate::models::AnnotationDetails> {
+    let project_id = Some(pid);
+    annotation::AnnotationList {
+        source_id: None,
+        project_id,
+    }
+    .rows(conn)
+    .unwrap()
+}
+
 const ANCHOR: &str = r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##;
 
 #[test]
@@ -152,25 +195,16 @@ fn build_and_commit_round_trip_annotations() {
     // Seed a paper + project + a project-scoped annotation on it.
     paper::save_paper_metadata(&mut conn, &meta("arxiv:1", 1, "P", &[]), None).unwrap();
     let fk1 = paper::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
-    let pid = project::create(
-        &mut conn,
-        &ProjectIn {
-            name: "Proj".into(),
-            description: "d".into(),
-            color: None,
-            tags: vec![],
-            source_fks: vec![fk1],
-        },
-    )
-    .unwrap();
+    let pid = new_project(&mut conn, "Proj", None, &[]);
+    crate::storage::queries::project::add_papers(&conn, pid, &[fk1]).unwrap();
     annotation::create(
         &conn,
-        &AnnotationIn {
+        &annotation::AnnotationCreate {
             source_fk: fk1,
             anchor: ANCHOR.into(),
             comment: "hi".into(),
-            project_fk: Some(pid),
-            uuid: None,
+            project_id: Some(pid),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -184,17 +218,8 @@ fn build_and_commit_round_trip_annotations() {
 
     // Commit into a fresh DB and confirm the annotation lands project-scoped.
     let mut conn2 = db();
-    let new_pid = commit_from_manifest(&mut conn2, &m, &[], OnConflict::Merge, tmp.path())
-        .unwrap()
-        .project_id;
-    let anns = annotation::get_many(
-        &conn2,
-        &annotation::Annotations {
-            project_fk: Some(new_pid),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let new_pid = commit(&mut conn2, &m);
+    let anns = project_annotations(&conn2, new_pid);
     assert_eq!(anns.len(), 1);
     assert_eq!(anns[0].anchor, ANCHOR);
     assert_eq!(anns[0].comment, "hi");
@@ -215,38 +240,20 @@ fn build_manifest_round_trips_project_papers_notes_and_pdfs() {
     std::fs::write(pdf_dir.join("arxiv_1v1.pdf"), b"PDFBYTES").unwrap();
     paper::set_pdf_path(&conn, "arxiv:1", "arxiv_1v1.pdf", Some(1)).unwrap();
 
-    let pid = project::create(
-        &mut conn,
-        &ProjectIn {
-            name: "My Proj".into(),
-            description: "d".into(),
-            color: Some(0x00ff00),
-            tags: vec!["t".into()],
-            source_fks: vec![fk1, fk2],
-        },
-    )
-    .unwrap();
+    let pid = new_project(&mut conn, "My Proj", Some(0x00ff00), &["t"]);
+    crate::storage::queries::project::add_papers(&conn, pid, &[fk1, fk2]).unwrap();
 
     // A note pinned to arxiv:1 v1.
-    let pid_v1 = paper::get(
-        &conn,
-        &paper::PaperRef::Source {
-            source_id: "arxiv:1".into(),
-            version: Some(1),
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .paper_id;
+    let pid_v1 = v1_id(&conn, "arxiv:1");
     note::create(
         &conn,
-        &NoteIn {
+        &note::NoteCreate {
             source_fk: fk1,
             title: "n".into(),
             content: "body".into(),
-            paper_id: Some(pid_v1),
-            project_fk: Some(pid),
-            uuid: None,
+            paper_id_fk: Some(pid_v1),
+            project_id: Some(pid),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -324,23 +331,14 @@ fn commit_creates_project_links_papers_notes_and_writes_pdf() {
         .project_id;
 
     // Project created with tags + colour from the manifest.
-    let got = project::get(
-        &conn,
-        &project::Project {
-            project_fk: Some(pid),
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let got = project::get_required(&conn, pid).unwrap();
     assert_eq!(got.name, "Imported");
     assert_eq!(got.project_tags, vec!["imported"]);
     assert_eq!(got.color, Some(0x00ff00));
     assert_eq!(got.source_fks.len(), 1, "paper linked to the new project");
 
     // Paper metadata saved.
-    let p = paper::get(&conn, &paper::PaperRef::source("arxiv:1".into()))
-        .unwrap()
-        .unwrap();
+    let p = latest(&conn, "arxiv:1");
     assert_eq!(p.title, "New Paper");
 
     // PDF written under the archive basename + recorded on the paper.
@@ -353,14 +351,7 @@ fn commit_creates_project_links_papers_notes_and_writes_pdf() {
     assert!(p.has_pdf);
 
     // Note imported and pinned.
-    let notes = note::get_many(
-        &conn,
-        &note::Notes {
-            project_fk: Some(pid),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let notes = project_notes(&conn, pid);
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].title, "note");
     assert!(notes[0].paper_id_fk.is_some());
@@ -369,7 +360,6 @@ fn commit_creates_project_links_papers_notes_and_writes_pdf() {
 #[test]
 fn commit_skips_notes_and_annotations_naming_unlisted_papers() {
     let mut conn = db();
-    let tmp = tempfile::tempdir().unwrap();
 
     // One real paper; the note and annotation both name a paper the manifest
     // doesn't carry — they must be silently dropped, not fail the import.
@@ -391,27 +381,11 @@ fn commit_skips_notes_and_annotations_naming_unlisted_papers() {
         uuid: None,
     }];
 
-    let pid = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
-        .unwrap()
-        .project_id;
+    let pid = commit(&mut conn, &manifest);
 
-    let notes = note::get_many(
-        &conn,
-        &note::Notes {
-            project_fk: Some(pid),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let notes = project_notes(&conn, pid);
     assert!(notes.is_empty(), "note on unlisted paper must be skipped");
-    let anns = annotation::get_many(
-        &conn,
-        &annotation::Annotations {
-            project_fk: Some(pid),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let anns = project_annotations(&conn, pid);
     assert!(
         anns.is_empty(),
         "annotation on unlisted paper must be skipped"
@@ -427,44 +401,22 @@ fn commit_merge_keeps_existing_metadata_overwrite_replaces_it() {
         vec![],
     );
 
-    // MERGE: pre-existing paper keeps its stored title, still gets linked.
-    {
+    // MERGE keeps the stored title; OVERWRITE repairs it from the archive. Both
+    // still link the paper to the imported project.
+    for (on_conflict, want) in [
+        (OnConflict::Merge, "Stored Title"),
+        (OnConflict::Overwrite, "Archive Title"),
+    ] {
         let mut conn = db();
         paper::save_paper_metadata(&mut conn, &meta("arxiv:1", 1, "Stored Title", &[]), None)
             .unwrap();
-        let pid = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
+        let pid = commit_from_manifest(&mut conn, &manifest, &[], on_conflict, tmp.path())
             .unwrap()
             .project_id;
-        let p = paper::get(&conn, &paper::PaperRef::source("arxiv:1".into()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(p.title, "Stored Title", "merge does not overwrite metadata");
+        assert_eq!(latest(&conn, "arxiv:1").title, want, "{on_conflict:?}");
         assert_eq!(
-            project::get(
-                &conn,
-                &project::Project {
-                    project_fk: Some(pid)
-                }
-            )
-            .unwrap()
-            .unwrap()
-            .source_fks
-            .len(),
+            project::get_required(&conn, pid).unwrap().source_fks.len(),
             1
-        );
-    }
-    // OVERWRITE: stored paper is repaired to the archive's title.
-    {
-        let mut conn = db();
-        paper::save_paper_metadata(&mut conn, &meta("arxiv:1", 1, "Stored Title", &[]), None)
-            .unwrap();
-        commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Overwrite, tmp.path()).unwrap();
-        let p = paper::get(&conn, &paper::PaperRef::source("arxiv:1".into()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            p.title, "Archive Title",
-            "overwrite repairs metadata from the archive"
         );
     }
 }
@@ -472,13 +424,12 @@ fn commit_merge_keeps_existing_metadata_overwrite_replaces_it() {
 #[test]
 fn commit_restores_soft_deleted_paper_on_merge() {
     let mut conn = db();
-    let tmp = tempfile::tempdir().unwrap();
     paper::save_paper_metadata(&mut conn, &meta("arxiv:1", 1, "T", &[]), None).unwrap();
     paper::delete(&mut conn, &paper::PaperRef::source("arxiv:1".into())).unwrap();
     assert!(crate::storage::queries::paper::is_paper_deleted(&conn, "arxiv:1").unwrap());
 
     let manifest = base_manifest("P", vec![paper_entry("arxiv:1", 1, "T", &[])], vec![]);
-    commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path()).unwrap();
+    commit(&mut conn, &manifest);
     assert!(
         !crate::storage::queries::paper::is_paper_deleted(&conn, "arxiv:1").unwrap(),
         "import restored the trashed paper"
@@ -502,22 +453,21 @@ fn commit_rolls_back_project_when_a_paper_cannot_be_linked() {
     assert!(matches!(err, CoreError::ProjectImport(_)));
 
     // The project must NOT survive as active — it was trashed.
-    let active = project::get_many(
-        &conn,
-        &project::Projects {
-            status: Some(Status::Active),
-            ..Default::default()
-        },
-    )
+    let active = project::Projects {
+        status: Some(Status::Active),
+        ..Default::default()
+    }
+    .rows(&conn)
     .unwrap();
     assert!(
         active.iter().all(|p| p.name != "Doomed"),
         "failed import leaves no active project"
     );
     // It IS present in trash.
-    let trashed = project::list_deleted(&conn).unwrap();
+    use crate::storage::query::DbStatement;
+    let trashed = crate::service::trash::TrashedProjects.rows(&conn).unwrap();
     assert!(
-        trashed.iter().any(|p| p.name == "Doomed"),
+        trashed.iter().any(|p| p.project.name == "Doomed"),
         "rolled-back project is in trash"
     );
 }
@@ -591,38 +541,26 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
     let pdf_path = export_pdf_dir.join("arxiv_1v1.pdf");
     std::fs::write(&pdf_path, b"PDFCONTENT").unwrap();
     paper::set_pdf_path(&conn, "arxiv:1", pdf_path.to_str().unwrap(), Some(1)).unwrap();
-    paper::set_has_pdf(&conn, "arxiv:1", 1, true).unwrap();
-
-    let pid = project::create(
-        &mut conn,
-        &ProjectIn {
-            name: "Round Trip".into(),
-            description: "d".into(),
-            color: Some(0x00ff00),
-            tags: vec!["t".into()],
-            source_fks: vec![fk1],
-        },
-    )
+    paper::HasPdf {
+        source_id: "arxiv:1",
+        version: 1,
+        has_pdf: true,
+    }
+    .execute(&conn)
     .unwrap();
-    let pv1 = paper::get(
-        &conn,
-        &paper::PaperRef::Source {
-            source_id: "arxiv:1".into(),
-            version: Some(1),
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .paper_id;
+
+    let pid = new_project(&mut conn, "Round Trip", Some(0x00ff00), &["t"]);
+    crate::storage::queries::project::add_papers(&conn, pid, &[fk1]).unwrap();
+    let pv1 = v1_id(&conn, "arxiv:1");
     note::create(
         &conn,
-        &NoteIn {
+        &note::NoteCreate {
             source_fk: fk1,
             title: "n".into(),
             content: "body".into(),
-            paper_id: Some(pv1),
-            project_fk: Some(pid),
-            uuid: None,
+            paper_id_fk: Some(pv1),
+            project_id: Some(pid),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -634,7 +572,8 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
     assert!(written.is_file());
 
     // Preview without touching the DB.
-    let preview = preview_import(&written).unwrap();
+    let bytes = std::fs::read(&written).unwrap();
+    let preview = preview_import(&bytes).unwrap();
     assert_eq!(preview.project_name, "Round Trip");
     assert_eq!(preview.paper_count, 1);
     assert_eq!(preview.note_count, 1);
@@ -643,24 +582,15 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
     // Commit into a FRESH db + fresh pdf dir.
     let mut conn2 = db();
     let import_pdf_dir = tmp.path().join("import_pdfs");
-    let new_pid = commit_import(&mut conn2, &written, OnConflict::Merge, &import_pdf_dir)
+    let new_pid = commit_import(&mut conn2, &bytes, OnConflict::Merge, &import_pdf_dir)
         .unwrap()
         .project_id;
 
-    let proj = project::get(
-        &conn2,
-        &project::Project {
-            project_fk: Some(new_pid),
-        },
-    )
-    .unwrap()
-    .unwrap();
+    let proj = project::get_required(&conn2, new_pid).unwrap();
     assert_eq!(proj.name, "Round Trip");
     assert_eq!(proj.source_fks.len(), 1);
 
-    let p = paper::get(&conn2, &paper::PaperRef::source("arxiv:1".into()))
-        .unwrap()
-        .unwrap();
+    let p = latest(&conn2, "arxiv:1");
     assert_eq!(p.title, "Paper One");
     assert!(p.has_pdf);
 
@@ -673,25 +603,11 @@ fn zip_export_then_import_round_trips_to_a_fresh_db() {
         Some(imported_pdf.to_string_lossy().as_ref())
     );
 
-    let notes = note::get_many(
-        &conn2,
-        &note::Notes {
-            project_fk: Some(new_pid),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let notes = project_notes(&conn2, new_pid);
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].title, "n");
     assert!(notes[0].paper_id_fk.is_some());
-    let orig = note::get_many(
-        &conn,
-        &note::Notes {
-            project_fk: Some(pid),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let orig = project_notes(&conn, pid);
     assert_eq!(notes[0].uuid, orig[0].uuid);
     assert_eq!(notes[0].uuid.len(), 36);
 }
@@ -706,17 +622,8 @@ fn build_and_commit_round_trip_author_orcids() {
     m.author_orcids = Some(vec![Some("0000-0001".into()), None]);
     paper::save_paper_metadata(&mut conn, &m, None).unwrap();
     let fk1 = paper::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
-    let pid = project::create(
-        &mut conn,
-        &ProjectIn {
-            name: "Proj".into(),
-            description: "d".into(),
-            color: None,
-            tags: vec![],
-            source_fks: vec![fk1],
-        },
-    )
-    .unwrap();
+    let pid = new_project(&mut conn, "Proj", None, &[]);
+    crate::storage::queries::project::add_papers(&conn, pid, &[fk1]).unwrap();
 
     let (manifest, _) = build_manifest(&conn, pid, false, tmp.path()).unwrap();
     assert_eq!(manifest.papers.len(), 1);
@@ -727,7 +634,7 @@ fn build_and_commit_round_trip_author_orcids() {
 
     // Commit into a fresh DB and confirm AUTHOR_ORCID lands (fill-if-null).
     let mut conn2 = db();
-    commit_from_manifest(&mut conn2, &manifest, &[], OnConflict::Merge, tmp.path()).unwrap();
+    commit(&mut conn2, &manifest);
     fn orcid(conn: &Connection, name: &str) -> Option<String> {
         conn.query_row(
             "SELECT AUTHOR_ORCID FROM AUTHOR WHERE AUTHOR_FULL_NAME = ?",
@@ -743,19 +650,15 @@ fn build_and_commit_round_trip_author_orcids() {
 #[test]
 fn commit_merge_unions_tags_onto_existing_paper() {
     let mut conn = db();
-    let tmp = tempfile::tempdir().unwrap();
 
     // Pre-existing paper carries tag A.
     paper::save_paper_metadata(&mut conn, &meta("arxiv:1", 1, "T", &["A"]), None).unwrap();
 
     // Merge-import the same paper carrying tag B.
     let manifest = base_manifest("P", vec![paper_entry("arxiv:1", 1, "T", &["B"])], vec![]);
-    commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path()).unwrap();
+    commit(&mut conn, &manifest);
 
-    let p = paper::get(&conn, &paper::PaperRef::source("arxiv:1".into()))
-        .unwrap()
-        .unwrap();
-    let mut tags = p.tags.clone();
+    let mut tags = latest(&conn, "arxiv:1").tags;
     tags.sort();
     assert_eq!(
         tags,
@@ -810,102 +713,40 @@ fn valid_share_id_rejects_everything_that_could_escape_share_dir() {
 }
 
 #[test]
-fn commit_adopts_valid_share_id() {
-    let mut conn = db();
-    let tmp = tempfile::tempdir().unwrap();
-
-    let share_id = "3f2b8c1a-9d4e-4f6a-8b2c-1d5e7f9a0b3c";
-    let mut manifest = base_manifest("P", vec![paper_entry("arxiv:1", 1, "T", &[])], vec![]);
-    manifest.project.share_id = Some(share_id.into());
-
-    let pid = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
-        .unwrap()
-        .project_id;
-
-    let proj = project::get(
-        &conn,
-        &project::Project {
-            project_fk: Some(pid),
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        proj.share_id,
-        Some(share_id.into()),
-        "share_id adopted from manifest"
-    );
-}
-
-#[test]
-fn commit_rejects_invalid_share_id() {
-    let mut conn = db();
-    let tmp = tempfile::tempdir().unwrap();
-
+fn commit_adopts_only_a_valid_share_id() {
+    let valid = "3f2b8c1a-9d4e-4f6a-8b2c-1d5e7f9a0b3c";
     // Traversal, absolute, and dotfile share_ids must NOT be adopted.
-    let invalid_ids = vec!["../evil", "/etc/passwd", ".hidden"];
-    for invalid_id in invalid_ids {
+    for (given, want) in [
+        (valid, Some(valid)),
+        ("../evil", None),
+        ("/etc/passwd", None),
+        (".hidden", None),
+    ] {
+        let mut conn = db();
         let mut manifest = base_manifest("P", vec![paper_entry("arxiv:1", 1, "T", &[])], vec![]);
-        manifest.project.share_id = Some(invalid_id.into());
-
-        let pid = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
-            .unwrap()
-            .project_id;
-        let proj = project::get(
-            &conn,
-            &project::Project {
-                project_fk: Some(pid),
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            proj.share_id, None,
-            "invalid share_id '{}' rejected",
-            invalid_id
-        );
+        manifest.project.share_id = Some(given.into());
+        let got = share_id_after_commit(&mut conn, &manifest);
+        assert_eq!(got.as_deref(), want, "{given:?}");
     }
 }
 
 #[test]
 fn commit_rejects_duplicate_share_id() {
     let mut conn = db();
-    let tmp = tempfile::tempdir().unwrap();
-
     let share_id = "7a1c4e2d-6b3f-4a8e-9c0d-2e5f7a9b1c4d";
     let mut manifest = base_manifest("P1", vec![paper_entry("arxiv:1", 1, "T", &[])], vec![]);
     manifest.project.share_id = Some(share_id.into());
 
     // First import claims the share_id.
-    let pid1 = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
-        .unwrap()
-        .project_id;
-    let proj1 = project::get(
-        &conn,
-        &project::Project {
-            project_fk: Some(pid1),
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(proj1.share_id, Some(share_id.into()));
+    let first = share_id_after_commit(&mut conn, &manifest);
+    assert_eq!(first, Some(share_id.into()));
 
     // Second import with the same manifest (same share_id): adopt fails on the
     // live claimant, the import still succeeds, and the project has no share_id.
     manifest.project.name = "P2".into();
-    let pid2 = commit_from_manifest(&mut conn, &manifest, &[], OnConflict::Merge, tmp.path())
-        .unwrap()
-        .project_id;
-    let proj2 = project::get(
-        &conn,
-        &project::Project {
-            project_fk: Some(pid2),
-        },
-    )
-    .unwrap()
-    .unwrap();
     assert_eq!(
-        proj2.share_id, None,
+        share_id_after_commit(&mut conn, &manifest),
+        None,
         "second project does not claim the duplicate share_id"
     );
 }

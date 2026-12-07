@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <entry>
+    <id>http://arxiv.org/abs/2204.00001v1</id>
+    <id>http://arxiv.org/abs/2204.12985v2</id>
+    <published>2022-04-<b>27</b>T17:59:01Z</published>
+    <title>Odd <i>Paper</i></title>
+    <author><name>Alice <b>Smith</b></name></author>
+    <link title="pdf" href="http://arxiv.org/pdf/2204.12985v2?a=1&amp;b=2"/>
+    <link title="doi" href="10.1/one"/>
+    <arxiv:doi/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2301.00123v1</id>
+    <published>2023-01-01T00:00:00Z</published>
+    <title>Plain</title>
+  </entry>
+</feed>

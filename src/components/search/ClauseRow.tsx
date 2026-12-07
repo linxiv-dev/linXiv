@@ -1,7 +1,8 @@
 import { useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import type { Clause } from "../../types/api";
+import { queryWord } from "../../lib/search";
+import type { Clause, QuerySyntax } from "../../types/api";
 
 interface ClauseRowProps {
   clause: Clause;
@@ -9,18 +10,10 @@ interface ClauseRowProps {
   onRemove: () => void;
   onSubmit: () => void;
   isFirst: boolean;
-  showFieldSelector?: boolean;
+  syntax: QuerySyntax;
   suggestions?: string[];
   onSuggestionQuery?: (prefix: string) => void;
 }
-
-const OPERATORS: Clause["operator"][] = ["AND", "OR", "AND NOT"];
-const FIELDS: { value: Clause["field"]; label: string }[] = [
-  { value: "all", label: "All fields" },
-  { value: "ti", label: "Title" },
-  { value: "au", label: "Author" },
-  { value: "abs", label: "Abstract" },
-];
 
 const selectBase = [
   "h-[30px] rounded-md px-2 text-sm transition-colors cursor-pointer",
@@ -35,7 +28,7 @@ export function ClauseRow({
   onRemove,
   onSubmit,
   isFirst,
-  showFieldSelector = true,
+  syntax,
   suggestions = [],
   onSuggestionQuery,
 }: ClauseRowProps) {
@@ -66,30 +59,25 @@ export function ClauseRow({
       <select
         className={selectBase}
         style={{ width: 96, visibility: isFirst ? "hidden" : "visible" }}
-        value={clause.operator}
-        onChange={(e) =>
-          onChange({ ...clause, operator: e.target.value as Clause["operator"] })
-        }
+        value={queryWord(syntax.operators, clause.operator)?.value}
+        onChange={(e) => onChange({ ...clause, operator: e.target.value })}
         aria-label="Boolean operator"
       >
-        {OPERATORS.map((op) => (
-          <option key={op} value={op}>
-            {op}
+        {syntax.operators.map(({ value, label }) => (
+          <option key={value} value={value}>
+            {label}
           </option>
         ))}
       </select>
 
-      {/* Field selector — only meaningful for arXiv; hidden for other sources */}
       <select
         className={selectBase}
-        style={{ width: 120, visibility: showFieldSelector ? "visible" : "hidden" }}
-        value={clause.field}
-        onChange={(e) =>
-          onChange({ ...clause, field: e.target.value as Clause["field"] })
-        }
+        style={{ width: 120 }}
+        value={queryWord(syntax.fields, clause.field)?.value}
+        onChange={(e) => onChange({ ...clause, field: e.target.value })}
         aria-label="Search field"
       >
-        {FIELDS.map(({ value, label }) => (
+        {syntax.fields.map(({ value, label }) => (
           <option key={value} value={value}>
             {label}
           </option>

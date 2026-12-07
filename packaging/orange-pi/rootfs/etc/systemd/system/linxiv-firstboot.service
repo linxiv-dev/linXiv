@@ -1,0 +1,14 @@
+[Unit]
+Description=Generate linXiv node secrets on first boot
+ConditionPathExists=|!/etc/linxiv/node.env
+ConditionPathExists=|/boot/linxiv.env
+After=systemd-random-seed.service
+Before=linxiv.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/linxiv/firstboot.sh
+
+[Install]
+WantedBy=multi-user.target

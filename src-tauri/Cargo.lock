@@ -118,7 +118,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -129,7 +129,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1783,7 +1783,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2074,7 +2074,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3881,6 +3881,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "junc-opt"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rusqlite",
+ "schemars 1.2.1",
+ "sea-query",
+ "serde",
+ "syn 2.0.117",
+ "ts-rs",
+]
+
+[[package]]
 name = "keyboard-types"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4044,6 +4058,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "linkme"
+version = "0.3.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e83272d46373fb8decca684579ac3e7c8f3d71d4cc3aa693df8759e260ae41cf"
+dependencies = [
+ "linkme-impl",
+]
+
+[[package]]
+name = "linkme-impl"
+version = "0.3.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d59e20403c7d08fe62b4376edfe5c7fb2ef1e6b1465379686d0f21c8df444b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4051,9 +4085,8 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "linxiv-app"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
- "futures-util",
  "gtk",
  "iroh",
  "linxiv-core",
@@ -4063,7 +4096,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "serde_with",
  "tauri",
  "tauri-build",
  "tauri-plugin-deep-link",
@@ -4076,39 +4109,49 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
- "tracing-subscriber",
  "url",
  "winreg 0.52.0",
 ]
 
 [[package]]
 name = "linxiv-cli"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
- "anyhow",
  "clap",
  "linxiv-core",
  "rusqlite",
- "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "linxiv-core"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
+ "automerge",
+ "autosurgeon",
+ "axum-core",
  "base64 0.22.1",
  "biblatex",
+ "bytes",
  "chrono",
+ "clap",
  "directories",
  "flate2",
+ "http",
+ "junc-opt",
+ "linkme",
  "pdfium-render",
+ "percent-encoding",
  "quick-xml 0.40.1",
  "reqwest 0.12.28",
  "rusqlite",
+ "schemars 1.2.1",
+ "sea-query",
  "serde",
  "serde_json",
+ "serde_urlencoded",
+ "serde_with",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -4124,24 +4167,20 @@ dependencies = [
 
 [[package]]
 name = "linxiv-mcp"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "anyhow",
- "chrono",
+ "clap",
  "linxiv-core",
  "rmcp",
- "rusqlite",
- "schemars 1.2.1",
- "serde",
  "serde_json",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "linxiv-migrate"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "linxiv-core",
@@ -4177,29 +4216,35 @@ dependencies = [
 
 [[package]]
 name = "linxiv-server"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
- "anyhow",
  "argon2",
  "automerge",
  "axum",
  "base64 0.22.1",
  "chrono",
+ "clap",
+ "derive-where",
+ "derive_more 2.1.1",
  "futures-util",
  "getrandom 0.3.4",
+ "hex",
+ "http-body-util",
  "iroh",
  "keyring",
  "linxiv-core",
+ "linxiv-mcp",
  "linxiv-p2p",
  "linxiv-share",
  "rusqlite",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
+ "serde_with",
  "tempfile",
  "tokio",
  "tower",
  "tower-http",
- "tracing-subscriber",
  "ts-rs",
  "wiremock",
  "zbus 4.4.0",
@@ -4207,18 +4252,18 @@ dependencies = [
 
 [[package]]
 name = "linxiv-share"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "automerge",
  "autosurgeon",
  "chrono",
+ "hex",
  "linxiv-core",
  "linxiv-p2p",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]
@@ -4403,7 +4448,7 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "thiserror 2.0.18",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4738,7 +4783,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6238,18 +6283,27 @@ checksum = "f00a32c3b81b7b254076a65abd5ab2551209146713ba38f73818657e865e9433"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "futures",
+ "http",
+ "http-body",
+ "http-body-util",
  "pastey",
  "pin-project-lite",
+ "rand 0.10.1",
  "rmcp-macros",
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "sse-stream",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tower-service",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -6334,7 +6388,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6392,7 +6446,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6520,6 +6574,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "sea-query"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "546040c653a705e60ec65ecd3191a809603734bebbc225775916dea9ae409b31"
+
+[[package]]
 name = "secret-service"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6581,7 +6641,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6986,7 +7046,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7099,6 +7159,19 @@ dependencies = [
  "js-sys",
  "rsqlite-vfs",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "sse-stream"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -7767,7 +7840,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8231,7 +8304,7 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "thiserror 2.0.18",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8253,6 +8326,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "756050066659291d47a554a9f558125db17428b073c5ffce1daf5dcb0f7231d8"
 dependencies = [
  "chrono",
+ "serde_json",
  "thiserror 2.0.18",
  "ts-rs-macros",
 ]
@@ -8295,7 +8369,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8815,7 +8889,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8836,7 +8910,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "raw-window-handle",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "windows-version",
 ]
 

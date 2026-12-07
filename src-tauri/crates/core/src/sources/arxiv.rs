@@ -1,332 +1,481 @@
-//! arXiv provider: quick-xml Atom parse of export.arxiv.org, normalized into
+//! arXiv provider: the Atom feeds of export.arxiv.org, normalized into
 //! `models::PaperMetadata`. Plan §5.4.
-//!
-//! Field mapping:
-//!   <id>                       -> source_id/version via `parse_arxiv_id`
-//!   <title>                    -> title (whitespace-collapsed)
-//!   <author><name>             -> authors
-//!   <published>/<updated>      -> published / updated (date only)
-//!   <summary>                  -> summary
-//!   <arxiv:primary_category>   -> category   (term attr)
-//!   <category term=..>         -> categories
-//!   <arxiv:doi> | link@doi     -> doi        (bare arxiv:doi preferred)
-//!   <arxiv:journal_ref>        -> journal_ref
-//!   <arxiv:comment>            -> comment
-//!   <link title="pdf">         -> url
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use chrono::NaiveDate;
+use junc_opt::GET;
+use serde::Deserialize;
 
 use crate::error::{CoreError, Result};
-use crate::models::{arxiv_source_id, strip_namespace, PaperMetadata};
-use crate::service::version_monitor::MAX_VERSION_CHECK_BATCH;
+use crate::models::{date_of, parse_date, strip_namespace, strip_provider_prefix, PaperMetadata};
+use crate::sources::http::{self, ApiCommand};
+use crate::sources::{
+    arxiv_downloads, host_of, reply, returned_429, words, Block, Ctx, DoiIssuer, FullText,
+    HostPolicy, Ids, Pdfs, QuerySyntax, QueryWord, Required, Search, Sort, Source, Versions,
+    SOURCES,
+};
 use tracing::warn;
 
 // ---------------------------------------------------------------------------
-// parse_arxiv_id
+// Ids
 // ---------------------------------------------------------------------------
+
+/// The namespace every arXiv `source_id` carries. Identity, not provenance:
+/// `PAPER_META.PROVIDER` is blank on some import paths and defaults to `'arxiv'`
+/// for rows predating the column, so it cannot answer "is this an arXiv paper".
+const ARXIV_ID_PREFIX: &str = "arxiv:";
+
+/// arXiv id: `^\d{4}\.\d{4,5}(v\d+)?$ | ^[a-z\-]+(\.[A-Z]{2})?/\d{7}(v\d+)?$`.
+fn is_arxiv_id(sid: &str) -> bool {
+    new_style(sid) || old_style(sid)
+}
+
+fn new_style(sid: &str) -> bool {
+    let Some((a, b)) = unversioned(sid).and_then(|head| head.split_once('.')) else {
+        return false;
+    };
+    a.len() == 4 && digits(a) && (4..=5).contains(&b.len()) && digits(b)
+}
+
+fn old_style(sid: &str) -> bool {
+    let Some((cat_part, rest)) = sid.split_once('/') else {
+        return false;
+    };
+    // An optional `.XX` archive class ("math.NT"): exactly 2 uppercase letters.
+    let class = |s: &&str| s.len() == 2 && s.chars().all(|c| c.is_ascii_uppercase());
+    let split = cat_part.rsplit_once('.').filter(|(_, s)| class(s));
+    let cat = split.map_or(cat_part, |(cat, _)| cat);
+    if cat.is_empty() || !cat.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+        return false;
+    }
+    unversioned(rest).is_some_and(|num| num.len() == 7 && digits(num))
+}
+
+/// `sid` without the regex's trailing `(v\d+)?`; `None` if a `v` has no digits after it.
+fn unversioned(sid: &str) -> Option<&str> {
+    sid.split_once('v').map_or(Some(sid), |(head, v)| {
+        (!v.is_empty() && digits(v)).then_some(head)
+    })
+}
+
+fn digits(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn leading_digits(b: &[u8]) -> usize {
+    b.iter().take_while(|c| c.is_ascii_digit()).count()
+}
+
+/// Length of a `\d{4}\.\d{4,5}` at the start of `b`.
+fn new_style_len(b: &[u8]) -> Option<usize> {
+    let tail = leading_digits(b.get(5..)?).min(5);
+    (leading_digits(b) >= 4 && b[4] == b'.' && tail >= 4).then_some(5 + tail)
+}
+
+/// Length (bytes) of an arXiv id at the start of `b`, or None.
+fn match_scanned(b: &[u8]) -> Option<usize> {
+    let end = new_style_len(b)?;
+    // Only consume `v` if followed by \d+.
+    let version = b[end..].strip_prefix(b"v").map_or(0, leading_digits);
+    Some(end + if version > 0 { version + 1 } else { 0 })
+}
 
 /// Split `".../abs/2204.12985v4"` -> `("arxiv:2204.12985", 4)`; old-style
 /// `hep-th/9901001v1` too. A trailing `v<digits>` is the version (default 1).
-pub fn parse_arxiv_id(entry_id: &str) -> (String, i64) {
-    // Strip URL prefix by finding the last /abs/ or /pdf/ and taking everything after.
-    // If neither is present, fall back to the current rsplit behavior for bare ids.
-    let raw = if let Some((_, after_abs)) = entry_id.rsplit_once("/abs/") {
-        after_abs
-    } else if let Some((_, after_pdf)) = entry_id.rsplit_once("/pdf/") {
-        after_pdf
-    } else {
-        entry_id.rsplit('/').next().unwrap_or(entry_id)
-    };
-
-    if let Some(vpos) = raw.rfind('v') {
-        let (base, vpart) = raw.split_at(vpos);
-        let digits = &vpart[1..];
-        if !base.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(v) = digits.parse::<i64>() {
-                return (arxiv_source_id(base), v);
-            }
-        }
-    }
-    (arxiv_source_id(raw), 1)
+fn parse_arxiv_id(entry_id: &str) -> (String, i64) {
+    let raw = ["/abs/", "/pdf/", "/"]
+        .into_iter()
+        .find_map(|at| entry_id.rsplit_once(at))
+        .map_or(entry_id, |(_, id)| id);
+    let (bare, version) = split_version(raw);
+    (format!("{ARXIV_ID_PREFIX}{bare}"), version)
 }
 
 // ---------------------------------------------------------------------------
 // Atom parse
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Entry {
-    entry_id: String,
+    id: String,
     title: String,
     summary: String,
     published: String,
     updated: String,
-    authors: Vec<String>,
-    categories: Vec<String>,
-    category: Option<String>,
-    doi_bare: Option<String>,
-    doi_link: Option<String>,
+    author: Vec<Author>,
+    category: Vec<Category>,
+    primary_category: Option<Category>,
+    doi: Option<String>,
+    link: Vec<Link>,
     journal_ref: Option<String>,
     comment: Option<String>,
-    url: Option<String>,
 }
 
-/// Local part of a (possibly `arxiv:`-prefixed) qualified name.
-pub(crate) fn local(name: &[u8]) -> &[u8] {
-    match name.iter().position(|&b| b == b':') {
-        Some(i) => &name[i + 1..],
-        None => name,
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Author {
+    name: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Category {
+    #[serde(rename = "@term")]
+    term: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    #[serde(rename = "@title")]
+    title: Option<String>,
+    #[serde(rename = "@href")]
+    href: Option<String>,
+}
+
+impl Entry {
+    /// The target of its last link with that title.
+    fn link(&self, title: &str) -> Option<String> {
+        let mut links = self.link.iter().rev();
+        links
+            .find(|l| l.title.as_deref() == Some(title))?
+            .href
+            .clone()
     }
 }
 
-pub(crate) fn attr(e: &BytesStart, key: &[u8]) -> Option<String> {
-    e.attributes()
-        .flatten()
-        .find(|a| a.key.as_ref() == key)
-        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
-}
-
-fn parse_date(s: &str) -> Result<chrono::NaiveDate> {
-    let prefix = s.get(..10).unwrap_or(s);
-    chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d")
-        .map_err(|e| CoreError::Upstream(format!("arXiv bad date {s:?}: {e}")))
-}
-
 fn finalize(b: Entry) -> Result<PaperMetadata> {
-    let (source_id, version) = parse_arxiv_id(&b.entry_id);
+    let (source_id, version) = parse_arxiv_id(&b.id);
+    let (pdf, doi) = (b.link("pdf"), b.link("doi"));
+    // The calendar day as written, not in UTC.
+    let day = |time: &str| {
+        let day = parse_date(time.get(..10).unwrap_or(time));
+        day.map_err(|e| CoreError::Upstream(format!("arXiv bad date {time:?}: {e}")))
+    };
     Ok(PaperMetadata {
-        source_id,
         version,
-        title: b.title.split_whitespace().collect::<Vec<_>>().join(" "),
-        authors: b.authors,
-        published: parse_date(&b.published)?,
-        updated: if b.updated.trim().is_empty() {
-            None
-        } else {
-            Some(parse_date(&b.updated)?)
-        },
-        summary: b.summary.trim().to_string(),
-        category: b.category,
-        categories: Some(b.categories),
-        doi: b.doi_bare.or(b.doi_link),
+        updated: (!b.updated.is_empty())
+            .then(|| day(&b.updated))
+            .transpose()?,
+        category: b.primary_category.and_then(|c| c.term),
+        categories: Some(b.category.into_iter().filter_map(|c| c.term).collect()),
+        doi: b.doi.or(doi),
         journal_ref: b.journal_ref,
         comment: b.comment,
-        url: b.url,
-        tags: None,
-        source: Some("arxiv".to_string()),
-        author_orcids: None,
+        url: pdf,
+        ..PaperMetadata::new(
+            source_id,
+            words(&b.title),
+            b.author.into_iter().flat_map(|a| a.name).collect(),
+            day(&b.published)?,
+            b.summary,
+        )
     })
 }
 
 /// Parse an arXiv Atom feed into one `PaperMetadata` per `<entry>`.
-/// Pure + sync — the highest-risk parser, fixture-tested below.
-pub fn parse_atom(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
-    let mut reader = Reader::from_reader(xml);
-    let mut buf = Vec::new();
+fn parse_atom(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
     let mut out = Vec::new();
-    let mut cur: Option<Entry> = None;
-    let mut in_author = false;
-    let mut text = String::new();
     let mut last_err: Option<CoreError> = None;
-
-    loop {
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| CoreError::Upstream(format!("arXiv XML parse: {e}")))?;
-        match ev {
-            Event::Start(e) | Event::Empty(e) => {
-                let name = e.name();
-                let n = name.as_ref();
-                let l = local(n);
-                if l == b"entry" {
-                    cur = Some(Entry::default());
-                } else if let Some(b) = cur.as_mut() {
-                    match l {
-                        // primary_category/category/link carry data in attributes (Start or Empty tags)
-                        b"primary_category" => b.category = attr(&e, b"term"),
-                        b"category" => {
-                            if let Some(t) = attr(&e, b"term") {
-                                b.categories.push(t);
-                            }
-                        }
-                        b"link" => match attr(&e, b"title").as_deref() {
-                            Some("pdf") => b.url = attr(&e, b"href"),
-                            Some("doi") => b.doi_link = attr(&e, b"href"),
-                            _ => {}
-                        },
-                        b"author" => in_author = true,
-                        _ => {}
-                    }
-                }
-                text.clear();
+    let bad = |e: String| CoreError::Upstream(format!("arXiv XML parse: {e}"));
+    for entry in reply::elements(xml, &["entry"]) {
+        let entry: Result<Entry> = entry.map_err(bad)?.read().map_err(|e| bad(e.to_string()));
+        let id = entry.as_ref().map_or("", |e| &e.id).to_string();
+        match entry.and_then(finalize) {
+            Ok(metadata) => out.push(metadata),
+            Err(e) => {
+                warn!("Skipping malformed arXiv entry {id:?}: {e}");
+                last_err = Some(e);
             }
-            Event::Text(e) => {
-                if cur.is_some() {
-                    match e.decode() {
-                        Ok(t) => text.push_str(&t),
-                        Err(err) => {
-                            warn!("arXiv XML text decode failed: {}", err);
-                        }
-                    }
-                }
-            }
-            // quick-xml emits entities (`&amp;`, `&#38;`) as their own events.
-            Event::GeneralRef(e) => {
-                if cur.is_some() {
-                    match e.resolve_char_ref() {
-                        Ok(Some(c)) => text.push(c),
-                        Ok(None) => match e.decode() {
-                            Ok(name) => match quick_xml::escape::resolve_predefined_entity(&name) {
-                                Some(s) => text.push_str(s),
-                                None => warn!("Unknown XML entity: &{};", name),
-                            },
-                            Err(err) => warn!("arXiv XML entity decode failed: {}", err),
-                        },
-                        Err(err) => warn!("arXiv XML char ref resolution failed: {}", err),
-                    }
-                }
-            }
-            Event::End(e) => {
-                let name = e.name();
-                let n = name.as_ref();
-                let l = local(n);
-                if let Some(b) = cur.as_mut() {
-                    if in_author && l == b"name" {
-                        b.authors.push(text.trim().to_string());
-                    } else if l == b"author" {
-                        in_author = false;
-                    } else {
-                        match l {
-                            b"id" => b.entry_id = text.trim().to_string(),
-                            b"title" => b.title = text.clone(),
-                            b"published" => b.published = text.trim().to_string(),
-                            b"updated" => b.updated = text.trim().to_string(),
-                            b"summary" => b.summary = text.clone(),
-                            b"journal_ref" => b.journal_ref = Some(text.trim().to_string()),
-                            b"comment" => b.comment = Some(text.trim().to_string()),
-                            b"doi" => b.doi_bare = Some(text.trim().to_string()),
-                            _ => {}
-                        }
-                    }
-                }
-                if l == b"entry" {
-                    if let Some(b) = cur.take() {
-                        let entry_id = b.entry_id.clone();
-                        match finalize(b) {
-                            Ok(metadata) => out.push(metadata),
-                            Err(e) => {
-                                warn!("Skipping malformed arXiv entry {entry_id:?}: {}", e);
-                                last_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    if out.is_empty() {
-        if let Some(e) = last_err {
-            return Err(e);
         }
     }
-    Ok(out)
+    last_err.filter(|_| out.is_empty()).map_or(Ok(out), Err)
 }
 
 // ---------------------------------------------------------------------------
 // Network fetch
 // ---------------------------------------------------------------------------
 
-const QUERY_URL: &str = "https://export.arxiv.org/api/query";
+/// Most ids one `id_list` query takes.
+const MAX_ID_LIST: usize = 100;
 
-/// (sortBy, sortOrder) for the public sort keys.
-fn sort_params(sort: &str) -> Result<(&'static str, &'static str)> {
-    Ok(match sort {
-        "relevance" => ("relevance", "descending"),
-        "newest" => ("submittedDate", "descending"),
-        "oldest" => ("submittedDate", "ascending"),
-        "lastUpdated" => ("lastUpdatedDate", "descending"),
-        other => return Err(CoreError::Validation(format!("unknown sort {other:?}"))),
+/// The API, at the polite mirror.
+const API: &str = "https://export.arxiv.org";
+/// Its hosts; subdomains count, and a refused link's error prints the list.
+pub(super) const HOSTS: &[&str] = &["arxiv.org", "ar5iv.labs.arxiv.org", host_of(API)];
+
+#[derive(GET, Default)]
+#[endpoint(GET "/api/query", host = API)]
+struct Query {
+    search_query: Option<String>,
+    id_list: Option<String>,
+    start: Option<u32>,
+    max_results: Option<usize>,
+    #[serde(rename = "sortBy")]
+    sort_by: Option<&'static str>,
+    #[serde(rename = "sortOrder")]
+    sort_order: Option<&'static str>,
+}
+
+#[linkme::distributed_slice(SOURCES)]
+static ARXIV: Source = Source {
+    mailto_key: Some("ARXIV_MAILTO"),
+    search: Some(Search {
+        sorts: SORTS,
+        syntax: Some(SYNTAX),
+        run: |cx, query, max, sort| Box::pin(search(cx, query, max, sort)),
+    }),
+    versions: Some(Versions {
+        max_batch: MAX_ID_LIST,
+        latest: |cx, ids| Box::pin(fetch_by_ids(cx, ids)),
+    }),
+    // TeX source, whose URL is the PDF link with `/pdf/` swapped for `/src/`.
+    full_text: Some(FullText {
+        url_marker: arxiv_downloads::PDF_MARKER,
+        fetch: |cx, url| Box::pin(arxiv_downloads::fetch_source_text(cx, url)),
+    }),
+    doi_issuer: Some(DoiIssuer {
+        prefix: "10.48550/arXiv.",
+        id: doi_id,
+    }),
+    ids: Some(Ids {
+        matches: is_arxiv_id,
+        split_version,
+        hosts: HOSTS,
+        in_path,
+        page: |id| format!("https://arxiv.org/abs/{id}"),
+        eprint: |id, version| ("arXiv", format!("{id}v{version}")),
+        date: id_date,
+        in_text,
+    }),
+    id_of_bib_key,
+    feed_summary,
+    s2_key: Some("ArXiv"),
+    pdfs: Some(Pdfs {
+        hosts: HOSTS,
+        link: |id, version| format!("https://arxiv.org/pdf/{id}v{version}"),
+        get: |url| Box::pin(arxiv_downloads::get_pdf(url)),
+    }),
+    host_policy: Some(POLICY),
+    ..Source::new(Required {
+        name: "arxiv",
+        label: "arXiv",
+        rank: 10,
+        id_prefix: ARXIV_ID_PREFIX,
+        canonical_id,
+        fetch: |cx, id| Box::pin(fetch_by_id(cx, id)),
+    })
+};
+
+const POLICY: HostPolicy = HostPolicy {
+    // The polite mirror.
+    mirror: Some(host_of(API)),
+    user_agent: http::USER_AGENT,
+    rate_limited,
+    // A 403 is a deliberate block on this client's User-Agent; retrying deepens it.
+    // ponytail: fixed 60 min ceiling; a block that outlives it re-probes hourly.
+    blocked: Some(Block {
+        wait: Duration::from_secs(60 * 60),
+        message: "arXiv is refusing this app's User-Agent (HTTP 403). Set your arXiv \
+                  contact email in Settings; if this persists, contact arXiv support at \
+                  http://arxiv.org/support/general_help",
+    }),
+    // Plan §5.4 pins 7 s to avoid an arXiv ban-risk regression.
+    hosts: HOSTS,
+    spacing: Duration::from_secs(7),
+    ..HostPolicy::DEFAULT
+};
+
+fn canonical_id(id: &str) -> Result<String> {
+    let bare = strip_provider_prefix(id, ARXIV_ID_PREFIX);
+    let invalid = || CoreError::Validation(format!("Invalid arXiv ID format: '{id}'"));
+    is_arxiv_id(bare)
+        .then(|| bare.to_string())
+        .ok_or_else(invalid)
+}
+
+/// Drops `arXiv:...v1 Announce Type: new\nAbstract: `.
+fn feed_summary(summary: &str) -> &str {
+    match summary
+        .strip_prefix("arXiv:")
+        .and_then(|rest| rest.split_once("Abstract:"))
+    {
+        Some((head, body)) if head.contains("Announce Type:") => body.trim_start(),
+        _ => summary,
+    }
+}
+
+/// New-style ids had one `.`, old-style a `/` before the number
+/// (`math_NT_0309136` -> `math.NT/0309136`).
+fn id_of_bib_key(key: &str) -> Option<String> {
+    let dotted = key.replace('_', ".");
+    let slashed = dotted
+        .rsplit_once('.')
+        .map(|(a, b)| format!("{a}/{b}"))
+        .unwrap_or_default();
+    [dotted, slashed].into_iter().find(|id| is_arxiv_id(id))
+}
+
+/// `"2204.12985v3"` -> `("2204.12985", 3)`; no suffix -> v1.
+fn split_version(id: &str) -> (String, i64) {
+    let split = id.rsplit_once('v');
+    let split = split.filter(|(bare, v)| !bare.is_empty() && digits(v));
+    match split.and_then(|(bare, v)| Some((bare, v.parse().ok()?))) {
+        Some((bare, version)) => (bare.to_string(), version),
+        None => (id.to_string(), 1),
+    }
+}
+
+/// From an `/abs/…`, `/pdf/…(.pdf)`, or `/html/…` path.
+fn in_path(path: &str) -> Option<String> {
+    let (section, id) = path.trim_start_matches('/').split_once('/')?;
+    if !matches!(section, "abs" | "pdf" | "html") {
+        return None;
+    }
+    let id = id.trim_end_matches('/');
+    let id = id.strip_suffix(".pdf").unwrap_or(id);
+    is_arxiv_id(id).then(|| id.to_string())
+}
+
+/// A new-style id (`YYMM.NNNNN`) encodes submission year+month in its first
+/// 4 digits (scheme started 0704, so YY -> 20YY); day unknown, lands on the 1st.
+fn id_date(id: &str) -> Option<NaiveDate> {
+    let digits = id.get(..4)?;
+    let yymm: i64 = digits.parse().ok().filter(|_| !digits.starts_with('+'))?;
+    date_of(2000 + yymm / 100, Some(yymm % 100), None)
+}
+
+/// `arXiv:` then a new-style id, case-insensitive.
+fn in_text(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices("arxiv:").find_map(|(i, label)| {
+        let rest = &lower[i + label.len()..];
+        Some(rest[..match_scanned(rest.as_bytes())?].to_string())
     })
 }
 
-async fn body(resp: reqwest::Response) -> Result<String> {
-    resp.text()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("arXiv read body: {e}")))
-}
-
-/// Query export.arxiv.org and parse the Atom feed.
-pub async fn search(
-    query: &str,
-    max_results: u32,
-    sort: &str,
-    data_dir: &Path,
-) -> Result<Vec<PaperMetadata>> {
-    let (sort_by, sort_order) = sort_params(sort)?;
-    let mut url = reqwest::Url::parse(QUERY_URL).expect("static URL");
-    url.query_pairs_mut()
-        .append_pair("search_query", query)
-        .append_pair("start", "0")
-        .append_pair("max_results", &max_results.to_string())
-        .append_pair("sortBy", sort_by)
-        .append_pair("sortOrder", sort_order);
-    let resp = crate::sources::http::arxiv_get(url.as_str(), data_dir).await?;
-    parse_atom(body(resp).await?.as_bytes())
-}
-
-/// Strip the `arxiv:` prefix, fetch by id_list; `ArxivNotFound` on an empty feed.
-pub async fn fetch_by_id(source_id: &str, data_dir: &Path) -> Result<PaperMetadata> {
-    let bare = strip_namespace(source_id);
-    if bare.is_empty() {
-        return Err(CoreError::Validation(format!(
-            "source_id '{source_id}' resolves to an empty arXiv ID."
-        )));
+/// New-style `\d{4}\.\d{4,5}` first, else old-style `category/number`.
+fn doi_id(rest: &str) -> Option<String> {
+    let b = rest.as_bytes();
+    if let Some(end) = new_style_len(b) {
+        return Some(rest[..end].to_string());
     }
-    let mut url = reqwest::Url::parse(QUERY_URL).expect("static URL");
-    url.query_pairs_mut().append_pair("id_list", &bare);
-    let resp = crate::sources::http::arxiv_get(url.as_str(), data_dir).await?;
-    parse_atom(body(resp).await?.as_bytes())?
+
+    // old-style: [A-Za-z-]+/\d+
+    let (cat, tail) = rest.split_once('/')?;
+    let cat_ok = !cat.is_empty() && cat.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-');
+    let digits = leading_digits(tail.as_bytes());
+    (cat_ok && digits > 0).then(|| rest[..cat.len() + 1 + digits].to_string())
+}
+
+/// Per arXiv's guidance, a 429 whose body says "Rate exceeded" means the API is
+/// down for everyone, not that this client tripped its own limit.
+fn rate_limited(source: &Source, body: &str) -> String {
+    const NUDGE: &str = "Setting your arXiv contact email in Settings helps arXiv \
+         tell botted traffic from real users; optional, but encouraged.";
+    if body.contains("Rate exceeded") {
+        format!("arXiv API is temporarily unavailable for all users, retry later. {NUDGE}")
+    } else {
+        format!("{} {NUDGE}", returned_429(source, body))
+    }
+}
+
+const SORTS: &[Sort] = &[
+    Sort::new(["relevance", "Relevance", "relevance", "descending"]),
+    Sort::new(["newest", "Newest", "submittedDate", "descending"]),
+    Sort::new(["oldest", "Oldest", "submittedDate", "ascending"]),
+    Sort::new([
+        "lastUpdated",
+        "Last updated",
+        "lastUpdatedDate",
+        "descending",
+    ]),
+];
+
+const fn word(value: &'static str, label: &'static str, text: &'static str) -> QueryWord {
+    QueryWord { value, label, text }
+}
+
+const SYNTAX: QuerySyntax = QuerySyntax {
+    fields: &[
+        word("all", "All fields", ""),
+        word("ti", "Title", "ti:"),
+        word("au", "Author", "au:"),
+        word("abs", "Abstract", "abs:"),
+    ],
+    operators: &[
+        word("AND", "AND", "AND"),
+        word("OR", "OR", "OR"),
+        word("AND NOT", "AND NOT", "ANDNOT"),
+    ],
+};
+
+/// Paced GET at arXiv's hosts.
+pub(super) async fn get(url: &str, data_dir: &Path) -> Result<reqwest::Response> {
+    http::source_get(&POLICY, url, &[], data_dir).await
+}
+
+/// Ask export.arxiv.org and parse the Atom feed.
+async fn query(request: Query, cx: Ctx) -> Result<Vec<PaperMetadata>> {
+    let resp = http::send(&request, &cx).await?;
+    parse_atom(&http::body(resp, "arXiv").await?)
+}
+
+/// Search arXiv.
+async fn search(
+    cx: Ctx,
+    search_query: String,
+    max_results: u32,
+    sort: &'static Sort,
+) -> Result<Vec<PaperMetadata>> {
+    let request = Query {
+        search_query: Some(search_query),
+        start: Some(0),
+        max_results: Some(max_results as usize),
+        sort_by: Some(sort.by),
+        sort_order: Some(sort.order),
+        ..Default::default()
+    };
+    query(request, cx).await
+}
+
+/// One paper by canonical id; `NotFound` on an empty feed.
+async fn fetch_by_id(cx: Ctx, id: String) -> Result<PaperMetadata> {
+    let request = Query {
+        id_list: Some(id.clone()),
+        ..Default::default()
+    };
+    query(request, cx)
+        .await?
         .into_iter()
         .next()
-        .ok_or_else(|| CoreError::ArxivNotFound(format!("Paper '{source_id}' not found on arXiv.")))
+        .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on arXiv.")))
 }
 
-/// id_list for a batch query: cap at `MAX_VERSION_CHECK_BATCH`, strip namespaces,
+/// id_list for a batch query: cap at `MAX_ID_LIST`, strip namespaces,
 /// drop empties, join with commas. `None` when none survive.
 fn prepare_id_list(source_ids: &[String]) -> Option<(String, usize)> {
     let bare: Vec<String> = source_ids
         .iter()
-        .take(MAX_VERSION_CHECK_BATCH as usize)
+        .take(MAX_ID_LIST)
         .map(|s| strip_namespace(s))
         .filter(|s| !s.is_empty())
         .collect();
-    if bare.is_empty() {
-        None
-    } else {
-        let count = bare.len();
-        Some((bare.join(","), count))
-    }
+    (!bare.is_empty()).then(|| (bare.join(","), bare.len()))
 }
 
 /// Fetch metadata for many ids in ONE rate-limited request. Ids arXiv doesn't
 /// recognize are simply absent — the caller matches results back by `source_id`.
-pub async fn fetch_by_ids(source_ids: &[String], data_dir: &Path) -> Result<Vec<PaperMetadata>> {
-    let (id_list, count) = match prepare_id_list(source_ids) {
-        Some(pair) => pair,
-        None => return Ok(Vec::new()),
+async fn fetch_by_ids(cx: Ctx, source_ids: Vec<String>) -> Result<Vec<PaperMetadata>> {
+    let Some((id_list, count)) = prepare_id_list(&source_ids) else {
+        return Ok(Vec::new());
     };
-    let mut url = reqwest::Url::parse(QUERY_URL).expect("static URL");
-    url.query_pairs_mut()
-        .append_pair("id_list", &id_list)
-        .append_pair("max_results", &count.to_string());
-    let resp = crate::sources::http::arxiv_get(url.as_str(), data_dir).await?;
-    parse_atom(body(resp).await?.as_bytes())
+    let request = Query {
+        id_list: Some(id_list),
+        max_results: Some(count),
+        ..Default::default()
+    };
+    query(request, cx).await
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +485,6 @@ pub async fn fetch_by_ids(source_ids: &[String], data_dir: &Path) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
 
     // fixtures live in testdata/arxiv/, whitespace inside is load-bearing —
     // never run a formatter over them.
@@ -355,36 +503,63 @@ mod tests {
     const ATOM_ALL_BAD: &[u8] = include_bytes!("testdata/arxiv/atom_all_bad.xml");
 
     #[test]
+    fn rate_limited_tells_a_service_wide_outage() {
+        // Both variants nudge toward setting the contact email.
+        for (body, text) in [
+            ("Rate exceeded", "all users"),
+            ("<html>slow down</html>", "retry in 60s"),
+            ("", "retry in 60s"),
+        ] {
+            let told = rate_limited(&ARXIV, body);
+            assert!(told.contains(text), "{told}");
+            assert!(told.contains("arXiv contact email in Settings"), "{told}");
+        }
+    }
+
+    /// Easing these risks an arXiv ban.
+    #[test]
+    fn its_limits_stay_as_agreed() {
+        assert_eq!(POLICY.spacing, Duration::from_secs(7));
+        assert_eq!(http::COOLDOWN, Duration::from_secs(60));
+        let block = POLICY.blocked.expect("a 403 blocks the client");
+        assert_eq!(block.wait, Duration::from_secs(3600));
+    }
+
+    #[test]
     fn parse_arxiv_id_matches_python_cases() {
-        assert_eq!(
-            parse_arxiv_id("http://arxiv.org/abs/2204.12985v4"),
-            ("arxiv:2204.12985".into(), 4)
-        );
-        assert_eq!(
-            parse_arxiv_id("https://arxiv.org/abs/2204.12985v2"),
-            ("arxiv:2204.12985".into(), 2)
-        );
-        assert_eq!(
-            parse_arxiv_id("2204.12985v3"),
-            ("arxiv:2204.12985".into(), 3)
-        );
-        // no version -> default 1
-        assert_eq!(parse_arxiv_id("2204.12985"), ("arxiv:2204.12985".into(), 1));
-        // five+ digit id
-        assert_eq!(
-            parse_arxiv_id("http://arxiv.org/abs/2204.123456v1"),
-            ("arxiv:2204.123456".into(), 1)
-        );
-        // old-style id with archive prefix
-        assert_eq!(
-            parse_arxiv_id("http://arxiv.org/abs/hep-th/9901001v1"),
-            ("arxiv:hep-th/9901001".into(), 1)
-        );
-        // /pdf/ URL fallback
-        assert_eq!(
-            parse_arxiv_id("http://arxiv.org/pdf/2204.12985v4"),
-            ("arxiv:2204.12985".into(), 4)
-        );
+        for (entry, id, version) in [
+            ("http://arxiv.org/abs/2204.12985v4", "2204.12985", 4),
+            ("https://arxiv.org/abs/2204.12985v2", "2204.12985", 2),
+            ("2204.12985v3", "2204.12985", 3),
+            // no version -> default 1
+            ("2204.12985", "2204.12985", 1),
+            // five+ digit id
+            ("http://arxiv.org/abs/2204.123456v1", "2204.123456", 1),
+            // old-style id with archive prefix
+            ("http://arxiv.org/abs/hep-th/9901001v1", "hep-th/9901001", 1),
+            // /pdf/ URL fallback
+            ("http://arxiv.org/pdf/2204.12985v4", "2204.12985", 4),
+        ] {
+            assert_eq!(parse_arxiv_id(entry), (format!("arxiv:{id}"), version));
+        }
+    }
+
+    #[test]
+    fn its_dois_give_the_id() {
+        let id = |doi: &str| crate::sources::of_doi(doi).map(|(_, id)| id);
+        for (doi, want) in [
+            ("10.48550/arXiv.2204.12985", "2204.12985"),
+            // case-insensitive prefix.
+            ("10.48550/ARXIV.2204.12985", "2204.12985"),
+            // old-style category/number id.
+            ("10.48550/arXiv.hep-th/9901001", "hep-th/9901001"),
+            // a 5th minor digit is greedily taken.
+            ("10.48550/arXiv.2101.00001", "2101.00001"),
+        ] {
+            assert_eq!(id(doi).as_deref(), Some(want), "{doi}");
+        }
+        assert!(id("10.1000/xyz123").is_none());
+        assert!(id("").is_none());
     }
 
     #[test]
@@ -428,12 +603,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_atom_empty_feed_yields_no_entries() {
-        // drives fetch_by_id's ArxivNotFound branch.
-        assert!(parse_atom(ATOM_EMPTY).unwrap().is_empty());
-    }
-
-    #[test]
     fn parse_atom_multi_entry_no_cross_contamination() {
         let papers = parse_atom(ATOM_TWO).unwrap();
         assert_eq!(papers.len(), 2);
@@ -458,63 +627,131 @@ mod tests {
     }
 
     #[test]
-    fn sort_params_rejects_unknown_sort() {
-        assert!(sort_params("relevance").is_ok());
-        assert!(sort_params("bogus").is_err());
+    fn prepare_id_list_strips_drops_empties_and_joins() {
+        let list = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            prepare_id_list(&ids)
+        };
+        let one = Some(("2204.12985".to_string(), 1));
+        assert_eq!(list(&["arxiv:2204.12985"]), one);
+        assert_eq!(list(&["arxiv:2204.12985", ""]), one);
+        assert_eq!(
+            list(&["arxiv:2204.12985", "arxiv:2301.00123"]),
+            Some(("2204.12985,2301.00123".to_string(), 2))
+        );
+        assert_eq!(list(&[]), None);
+        assert_eq!(list(&["", ""]), None);
     }
 
     #[test]
-    fn prepare_id_list_strips_namespace() {
-        let input = vec!["arxiv:2204.12985".to_string()];
-        let (ids, count) = prepare_id_list(&input).unwrap();
-        assert_eq!(ids, "2204.12985");
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn prepare_id_list_filters_empty() {
-        let input = vec!["arxiv:2204.12985".to_string(), "".to_string()];
-        let (ids, count) = prepare_id_list(&input).unwrap();
-        assert_eq!(ids, "2204.12985");
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn prepare_id_list_joins_with_comma() {
-        let input = vec![
-            "arxiv:2204.12985".to_string(),
-            "arxiv:2301.00123".to_string(),
-        ];
-        let (ids, count) = prepare_id_list(&input).unwrap();
-        assert_eq!(ids, "2204.12985,2301.00123");
-        assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn prepare_id_list_empty_input_returns_none() {
-        let input: Vec<String> = vec![];
-        assert!(prepare_id_list(&input).is_none());
-    }
-
-    #[test]
-    fn prepare_id_list_all_empty_returns_none() {
-        let input = vec!["".to_string(), "".to_string()];
-        assert!(prepare_id_list(&input).is_none());
-    }
-
-    #[test]
-    fn parse_atom_skips_malformed_entries_returns_good_ones() {
+    fn parse_atom_skips_malformed_entries_and_errs_when_none_is_good() {
         let papers = parse_atom(ATOM_MIXED_GOOD_BAD).unwrap();
         assert_eq!(papers.len(), 1);
         let p = &papers[0];
         assert_eq!(p.source_id, "arxiv:2204.12985");
         assert_eq!(p.title, "Good Paper");
         assert_eq!(p.authors, vec!["Alice Smith"]);
+        // No entries is none found (fetch_by_id's NotFound); only bad ones is an error.
+        assert!(parse_atom(ATOM_EMPTY).unwrap().is_empty());
+        assert!(parse_atom(ATOM_ALL_BAD).is_err());
     }
 
     #[test]
-    fn parse_atom_all_entries_fail_returns_error() {
-        let result = parse_atom(ATOM_ALL_BAD);
-        assert!(result.is_err());
+    fn parse_atom_keeps_an_odd_entry() {
+        let papers = parse_atom(include_bytes!("testdata/arxiv/atom_odd_entry.xml")).unwrap();
+        let [odd, plain] = &papers[..] else {
+            panic!("{papers:?}")
+        };
+        assert_eq!(
+            (odd.source_id.as_str(), odd.version),
+            ("arxiv:2204.12985", 2)
+        );
+        assert_eq!(odd.title, "Odd Paper");
+        assert_eq!(odd.authors, ["Alice Smith"]);
+        assert_eq!(odd.published.to_string(), "2022-04-27");
+        let pdf = "http://arxiv.org/pdf/2204.12985v2?a=1&b=2";
+        assert_eq!(odd.url.as_deref(), Some(pdf));
+        assert_eq!(odd.doi.as_deref(), Some("10.1/one"));
+        assert_eq!(plain.title, "Plain");
+        assert!(parse_atom(b"<feed><entry></b></feed>").is_err());
+    }
+
+    #[test]
+    fn parse_atom_takes_the_day_as_written() {
+        let papers = parse_atom(
+            br#"<feed><entry><id>http://arxiv.org/abs/2204.12985v1</id>
+            <published>2022-04-27T23:30:00-05:00</published>
+            <updated>2022-04-28</updated></entry></feed>"#,
+        )
+        .unwrap();
+        assert_eq!(papers[0].published.to_string(), "2022-04-27");
+        assert_eq!(papers[0].updated.unwrap().to_string(), "2022-04-28");
+    }
+
+    #[test]
+    fn arxiv_id_matcher() {
+        assert!(is_arxiv_id("2204.12985"));
+        assert!(is_arxiv_id("2204.12985v3"));
+        assert!(is_arxiv_id("math-ph/0309136"));
+        assert!(is_arxiv_id("math.NT/0309136")); // archive-class suffix
+        assert!(is_arxiv_id("hep-th/9901001v2")); // old-style with version
+        assert!(!is_arxiv_id("math.nt/0309136")); // suffix must be uppercase
+        assert!(!is_arxiv_id("2204.123456")); // suffix too long
+        assert!(!is_arxiv_id("openalex:W123"));
+    }
+
+    #[test]
+    fn arxiv_scanner() {
+        for (text, want) in [
+            ("arXiv:2411.10406v2", Some("2411.10406v2")),
+            ("arXiv:2204.12985", Some("2204.12985")),
+            ("arxiv:2204.12985v1", Some("2204.12985v1")),
+            (
+                "Submitted to arXiv:2411.10406v2 for review",
+                Some("2411.10406v2"),
+            ),
+            ("No arXiv ID here.", None),
+            ("arXiv:2204.12345v1", Some("2204.12345v1")),
+        ] {
+            assert_eq!(in_text(text).as_deref(), want, "{text}");
+        }
+    }
+
+    /// The scan's id goes to `canonical_id`, which takes a lowercase `v` only.
+    #[test]
+    fn a_scanned_version_is_lowercase() {
+        let id = in_text("arXiv:2411.10406V2 [cs]").unwrap();
+        assert_eq!(id, "2411.10406v2");
+        assert!(canonical_id(&id).is_ok());
+    }
+
+    #[test]
+    fn new_style_ids_carry_a_date() {
+        let april = |y| NaiveDate::from_ymd_opt(y, 4, 1);
+        assert_eq!(id_date("2604.21547v1"), april(2026));
+        assert_eq!(id_date("0704.0001"), april(2007));
+        assert_eq!(id_date("bad"), None);
+    }
+
+    #[test]
+    fn feed_summary_only_drops_real_boilerplate() {
+        assert_eq!(
+            feed_summary("arXiv:2401.12345v1 Announce Type: new\nAbstract: Body text."),
+            "Body text."
+        );
+        assert_eq!(
+            feed_summary("arXiv:2401.12345v1 Announce Type: replace-cross\nAbstract: X."),
+            "X."
+        );
+        // No "Announce Type:" -> not our boilerplate, left untouched.
+        assert_eq!(
+            feed_summary("arXiv preprint, Abstract: foo"),
+            "arXiv preprint, Abstract: foo"
+        );
+        // Doesn't start with "arXiv:" -> untouched.
+        assert_eq!(
+            feed_summary("Abstract: CDATA body."),
+            "Abstract: CDATA body."
+        );
     }
 }

@@ -1,44 +1,54 @@
 //! Soft/hard delete and the trash lifecycle over PAPER_ROOTS.
 
 use chrono::{NaiveDate, NaiveDateTime};
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use junc_opt::{FromRow, Select};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::storage::db::{bool_from_sql, date_from_sql, list_from_sql, transaction};
+use crate::models::Status;
+use crate::storage::db::{date_from_sql, list_from_sql, timestamp_from_sql, transaction};
+use crate::storage::query::DbStatement;
 
-use super::fts::refresh_fts;
-use super::roots::opt_ts;
+use super::fts::{refresh_fts, UnindexedLineage};
+use super::roots::{DeletedRoot, NewStatus, RootStatus};
 
-/// Latest-version PDF_PATH for a paper (helper for the delete fns).
-fn latest_pdf_path(tx: &Transaction, source_id: &str) -> Result<Option<String>> {
-    Ok(tx
-        .query_row(
-            "SELECT PDF_PATH FROM PAPER_META WHERE PAPER_ID IN \
-             (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ? ORDER BY VERSION DESC LIMIT 1)",
-            [source_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
+/// Which of the ids are soft-deleted.
+#[derive(Select)]
+#[table("PAPER_ROOTS")]
+#[columns("SOURCE_ID")]
+#[filter("STATUS = 'deleted'")]
+pub struct DeletedIds<'a> {
+    #[column("SOURCE_ID")]
+    pub source_ids: &'a [String],
+}
+
+#[derive(Select)]
+#[table("deleted_papers")]
+#[row(DeletedPaperDetails)]
+#[order_by("deleted_at DESC")]
+pub struct DeletedPapers;
+
+/// Latest-version PDF_PATH for a paper.
+#[derive(Select)]
+#[table("PAPER_META")]
+#[columns("PDF_PATH")]
+#[filter(
+    "PAPER_ID IN (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = :source_id \
+     ORDER BY VERSION DESC LIMIT 1)"
+)]
+struct LatestPdf<'a> {
+    source_id: &'a str,
 }
 
 /// STATUS='deleted', drop the FTS entry. Returns the stored PDF_PATH so the
 /// caller can unlink the file (filesystem side-effects are service-layer).
 pub fn soft_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Option<String>> {
     transaction(conn, |tx| {
-        let path = latest_pdf_path(tx, source_id)?;
-        tx.execute(
-            "DELETE FROM papers_fts \
-             WHERE rowid IN (SELECT PAPER_ID FROM PAPER \
-                             WHERE SOURCE_FK = (SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = ?))",
-            [source_id],
-        )?;
-        tx.execute(
-            "UPDATE PAPER_ROOTS SET STATUS = 'deleted', DELETED_AT = datetime('now'), \
-             UPDATED_AT = datetime('now') WHERE SOURCE_ID = ?",
-            [source_id],
-        )?;
+        let path = LatestPdf { source_id }.scalar(tx)?.flatten();
+        UnindexedLineage { source_id }.execute(tx)?;
+        let status = Status::Deleted;
+        NewStatus { source_id, status }.execute(tx)?;
         Ok(path)
     })
 }
@@ -47,21 +57,11 @@ pub fn soft_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Optio
 /// `soft_delete_paper` dropped. Returns the stored PDF_PATH (the file may be gone).
 pub fn restore_paper(conn: &mut Connection, source_id: &str) -> Result<Option<String>> {
     transaction(conn, |tx| {
-        let path: Option<Option<String>> = tx
-            .query_row(
-                "SELECT PDF_PATH FROM PAPER_META WHERE PAPER_ID IN \
-                 (SELECT PAPER_ID FROM PAPER WHERE SOURCE_ID = ? ORDER BY VERSION DESC LIMIT 1)",
-                [source_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        tx.execute(
-            "UPDATE PAPER_ROOTS SET STATUS = 'active', DELETED_AT = NULL, \
-             UPDATED_AT = datetime('now') WHERE SOURCE_ID = ?",
-            [source_id],
-        )?;
+        let path = LatestPdf { source_id }.scalar(tx)?.flatten();
+        let status = Status::Active;
+        NewStatus { source_id, status }.execute(tx)?;
         refresh_fts(tx, source_id)?;
-        Ok(path.flatten())
+        Ok(path)
     })
 }
 
@@ -70,106 +70,51 @@ pub fn restore_paper(conn: &mut Connection, source_id: &str) -> Result<Option<St
 /// PDF_PATH for the caller to unlink.
 pub fn hard_delete_paper(conn: &mut Connection, source_id: &str) -> Result<Option<String>> {
     transaction(conn, |tx| {
-        let path = latest_pdf_path(tx, source_id)?;
+        let path = LatestPdf { source_id }.scalar(tx)?.flatten();
         // Before the root goes: the FTS delete resolves rowids through the
         // root's SOURCE_FK.
-        tx.execute(
-            "DELETE FROM papers_fts \
-             WHERE rowid IN (SELECT PAPER_ID FROM PAPER \
-                             WHERE SOURCE_FK = (SELECT SOURCE_FK FROM PAPER_ROOTS WHERE SOURCE_ID = ?))",
-            [source_id],
-        )?;
-        tx.execute("DELETE FROM PAPER_ROOTS WHERE SOURCE_ID = ?", [source_id])?;
+        UnindexedLineage { source_id }.execute(tx)?;
+        DeletedRoot { source_id }.execute(tx)?;
         Ok(path)
     })
 }
 
 /// True if a PAPER_ROOTS row exists with STATUS='deleted'.
 pub fn is_paper_deleted(conn: &Connection, source_id: &str) -> Result<bool> {
-    let row: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM PAPER_ROOTS WHERE SOURCE_ID = ? AND STATUS = 'deleted'",
-            [source_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(row.is_some())
+    let root = RootStatus { source_id }.row(conn)?;
+    Ok(root.is_some_and(|(_, status)| status == Status::Deleted))
 }
 
-/// Which of `source_ids` are soft-deleted — the batched sibling of
-/// [`is_paper_deleted`] for callers checking many ids (e.g. share import).
-/// Chunked like the other bulk id queries; unknown ids are simply absent.
-pub fn deleted_source_ids(
-    conn: &Connection,
-    source_ids: &[String],
-) -> Result<std::collections::HashSet<String>> {
-    let mut out = std::collections::HashSet::new();
-    for chunk in source_ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT SOURCE_ID FROM PAPER_ROOTS WHERE STATUS = 'deleted' \
-             AND SOURCE_ID IN ({placeholders})"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| r.get::<_, String>(0))?;
-        for row in rows {
-            out.insert(row?);
-        }
-    }
-    Ok(out)
-}
-
-/// A soft-deleted paper from the `deleted_papers` view. Local struct (no model;
-/// models.rs out of scope this phase).
-#[derive(Debug, Clone, Serialize)]
-pub struct DeletedPaper {
+/// A soft-deleted paper; the service fills in its project memberships.
+#[derive(Debug, Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("deleted_papers")]
+pub struct DeletedPaperDetails {
     pub source_fk: i64,
     pub source_id: String,
-    pub deleted_at: Option<NaiveDateTime>,
     pub title: String,
+    #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
+    #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
+    #[from_sql(timestamp_from_sql)]
+    pub deleted_at: Option<NaiveDateTime>,
     pub pdf_path: Option<String>,
     pub had_pdf: bool,
-}
-
-/// All soft-deleted papers, newest-deleted first.
-pub fn list_deleted_papers(conn: &Connection) -> Result<Vec<DeletedPaper>> {
-    let mut stmt = conn.prepare("SELECT * FROM deleted_papers ORDER BY deleted_at DESC")?;
-    let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let authors = row
-            .get::<_, Option<String>>("authors")?
-            .map_or(Ok(Vec::new()), |s| list_from_sql(&s))?;
-        let published = row
-            .get::<_, Option<String>>("published")?
-            .as_deref()
-            .map(date_from_sql)
-            .transpose()?;
-        out.push(DeletedPaper {
-            source_fk: row.get("source_fk")?,
-            source_id: row.get("source_id")?,
-            deleted_at: opt_ts(row.get::<_, Option<String>>("deleted_at")?)?,
-            title: row.get("title")?,
-            authors,
-            published,
-            pdf_path: row.get("pdf_path")?,
-            had_pdf: bool_from_sql(row.get::<_, i64>("had_pdf")?),
-        });
-    }
-    Ok(out)
+    #[skip]
+    pub project_fks: Vec<i64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::testutil::{count, meta};
     use super::super::*;
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::models::Status;
+    use crate::storage::query::DbStatement;
+    use crate::test_support::db;
 
     #[test]
     fn soft_delete_restore_and_hard_delete() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = db();
         // Two versions with text: every delete path must clear the whole
         // lineage's FTS rows, not just one.
         save_paper_metadata(&mut conn, &meta("arxiv:d", 1), None).unwrap();
@@ -189,10 +134,16 @@ mod tests {
             ),
             0
         );
-        assert_eq!(list_deleted_papers(&conn).unwrap().len(), 1);
+        assert_eq!(DeletedPapers.rows(&conn).unwrap().len(), 1);
         assert_eq!(
-            get_paper_root(&conn, "arxiv:d").unwrap().unwrap().status,
-            "deleted"
+            RootById {
+                source_id: "arxiv:d"
+            }
+            .row(&conn)
+            .unwrap()
+            .unwrap()
+            .status,
+            Status::Deleted
         );
 
         // Restore: active again, both versions' FTS rows rebuilt from stored
@@ -211,7 +162,12 @@ mod tests {
 
         // Hard delete: root gone, children cascade-deleted, FTS gone.
         hard_delete_paper(&mut conn, "arxiv:d").unwrap();
-        assert!(get_paper_root(&conn, "arxiv:d").unwrap().is_none());
+        assert!(RootById {
+            source_id: "arxiv:d"
+        }
+        .row(&conn)
+        .unwrap()
+        .is_none());
         assert_eq!(
             count(
                 &conn,
@@ -232,26 +188,19 @@ mod tests {
             ),
             0
         );
-    }
 
-    #[test]
-    fn deleted_source_ids_matches_per_id_checks() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        // `DeletedIds` answers a batch of ids from the same stored status.
         save_paper_metadata(&mut conn, &meta("arxiv:kept", 1), None).unwrap();
         save_paper_metadata(&mut conn, &meta("arxiv:gone", 1), None).unwrap();
         soft_delete_paper(&mut conn, "arxiv:gone").unwrap();
-
-        let found = deleted_source_ids(
-            &conn,
-            &[
-                "arxiv:kept".into(),    // active -> absent
-                "arxiv:gone".into(),    // trashed -> present
-                "arxiv:unknown".into(), // never saved -> absent
-            ],
-        )
-        .unwrap();
-        assert_eq!(found, ["arxiv:gone".to_string()].into_iter().collect());
-        assert!(deleted_source_ids(&conn, &[]).unwrap().is_empty());
+        let ids = [
+            "arxiv:kept".into(),    // active -> absent
+            "arxiv:gone".into(),    // trashed -> present
+            "arxiv:unknown".into(), // never saved -> absent
+        ];
+        let found = DeletedIds { source_ids: &ids };
+        assert_eq!(found.scalars::<String>(&conn).unwrap(), ["arxiv:gone"]);
+        let none = DeletedIds { source_ids: &[] };
+        assert!(none.scalars::<String>(&conn).unwrap().is_empty());
     }
 }

@@ -6,22 +6,40 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+
+use junc_opt::FromRow;
 
 use crate::error::{CoreError, Result};
+
+/// What a PDF's first bytes are.
+pub const PDF_MAGIC: &[u8; 4] = b"%PDF";
+
+/// Writes `path` whole (with its directory): a temp sibling is renamed over it. The
+/// pid and a count keep two writers apart.
+pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
 
 /// Managed PDF location for a (paper_id, version): `<pdf_dir>/<safe_id>v<n>.pdf`.
 fn pdf_file(pdf_dir: &Path, paper_id: &str, version: i64) -> PathBuf {
     pdf_dir.join(crate::service::paper::pdf_on_disk_name(paper_id, version))
 }
 
-/// "Where is this paper's PDF" wire envelope — `pdf path`/`pdf download` (CLI),
-/// `get_pdf_path`/`download_pdf` (MCP), and `GET /api/papers/{id}/pdf-path` all
-/// emit this shape.
-#[derive(Debug, serde::Serialize)]
+/// Where a paper's PDF is on disk: `pdf path` and `pdf download` reply.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct PdfLocation {
     pub source_id: String,
     pub version: i64,
-    pub path: Option<PathBuf>,
+    pub path: PathBuf,
 }
 
 /// Local path to a paper's PDF if the file is actually present, else `None`. Checks
@@ -45,9 +63,13 @@ pub fn pdf_path(
 /// Cached size of every managed `*.pdf` per `pdf_dir`, keyed by the dir path as the
 /// caller spells it. Lazily seeded by a full walk, then kept current by the write/
 /// delete seams. Per-file, not a running delta, so overlapping writes can't double-count.
-static PDF_STORAGE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<PathBuf, HashMap<std::ffi::OsString, u64>>>,
-> = std::sync::LazyLock::new(Default::default);
+type PdfCache = HashMap<PathBuf, HashMap<std::ffi::OsString, u64>>;
+
+static PDF_STORAGE: LazyLock<Mutex<PdfCache>> = LazyLock::new(Default::default);
+
+fn pdf_cache() -> MutexGuard<'static, PdfCache> {
+    PDF_STORAGE.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// The full scan behind the cache: name → size of all `*.pdf` files directly in
 /// `pdf_dir`, empty if the dir is absent. Files that vanish mid-scan are skipped.
@@ -64,11 +86,6 @@ pub(crate) fn walk_pdf_files(pdf_dir: &Path) -> HashMap<std::ffi::OsString, u64>
     )
 }
 
-#[cfg(test)]
-fn walk_pdf_storage_bytes(pdf_dir: &Path) -> u64 {
-    walk_pdf_files(pdf_dir).values().sum()
-}
-
 /// Total bytes of all managed `*.pdf` files in `pdf_dir` — the basis of the
 /// `pdf_save_limit_mb` cap. Sums `PDF_STORAGE`, walking the dir to seed it when
 /// the entry is absent (first read, or after a rename dropped it).
@@ -78,7 +95,7 @@ fn walk_pdf_storage_bytes(pdf_dir: &Path) -> u64 {
 /// library) drift the total until the next seeding walk; move it into the DB if
 /// cross-process accuracy ever matters.
 pub fn pdf_storage_bytes(pdf_dir: &Path) -> u64 {
-    let mut cache = PDF_STORAGE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut cache = pdf_cache();
     cache
         .entry(pdf_dir.to_path_buf())
         .or_insert_with(|| walk_pdf_files(pdf_dir))
@@ -95,22 +112,14 @@ pub fn note_pdf_written(dest: &Path, size: u64) {
     if !name.to_string_lossy().ends_with(".pdf") {
         return;
     }
-    if let Some(files) = PDF_STORAGE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_mut(dir)
-    {
+    if let Some(files) = pdf_cache().get_mut(dir) {
         files.insert(name.to_os_string(), size);
     }
 }
 
 /// Forget `name` from `pdf_dir`'s cache after a managed delete.
 fn forget_pdf(pdf_dir: &Path, name: &std::ffi::OsStr) {
-    if let Some(files) = PDF_STORAGE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_mut(pdf_dir)
-    {
+    if let Some(files) = pdf_cache().get_mut(pdf_dir) {
         files.remove(name);
     }
 }
@@ -133,7 +142,7 @@ pub fn remove_pdf_counted(path: &Path) {
 pub fn rename_pdf_counted(pdf_dir: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)?;
     let stat_size = std::fs::metadata(to).ok().map(|m| m.len());
-    let mut cache = PDF_STORAGE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut cache = pdf_cache();
     let mut old_size = None;
     if let (Some(files), Some(name)) = (cache.get_mut(pdf_dir), from.file_name()) {
         old_size = files.remove(name);
@@ -159,60 +168,49 @@ pub fn rename_pdf_counted(pdf_dir: &Path, from: &Path, to: &Path) -> std::io::Re
     Ok(())
 }
 
-/// `pdf_storage_bytes` in MB.
-pub fn pdf_storage_mb(pdf_dir: &Path) -> f64 {
-    pdf_storage_bytes(pdf_dir) as f64 / (1024.0 * 1024.0)
-}
-
-/// `GET /api/pdfs` envelope — CLI `pdf list` and MCP `list_pdfs` emit the same shape.
-#[derive(Debug, serde::Serialize, ts_rs::TS)]
+/// `pdf list` reply.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct SavedPdfListing {
     pub pdfs: Vec<SavedPdf>,
 }
 
-/// Delete-saved-PDF receipt — `DELETE /api/pdfs/{id}` (route/pdfs.rs).
-#[derive(Debug, serde::Serialize, ts_rs::TS)]
+/// `pdf delete` reply.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct DeletedPdf {
+    pub source_id: String,
     pub deleted: bool,
+    /// Old name of `source_id`, kept for one release.
+    #[ts(skip)]
+    pub paper_id: String,
 }
 
 /// One row of the saved-PDF list — paper identity plus on-disk file size.
-#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("latest_papers")]
 pub struct SavedPdf {
     pub source_id: String,
     pub source_fk: i64,
     pub title: String,
-    /// The paper's latest version, from `list_pdf_papers`.
+    /// The paper's latest version, from `PdfList`.
     pub version: i64,
+    #[skip]
     pub size_bytes: u64,
+    #[serde(skip)]
+    pub pdf_path: Option<String>,
 }
 
-/// Saved-PDF listing rows from `paper::list_pdf_papers` output: stat each paper's
+/// Saved-PDF listing rows from `PdfList` output: stat each paper's
 /// on-disk PDF (dropping rows whose file is missing), sorted size desc then source_id
-/// asc. Uncapped here; the route and MCP cap at 200, the CLI lists everything.
-pub fn saved_pdf_sizes(pdf_dir: &Path, papers: Vec<crate::models::PaperDetails>) -> Vec<SavedPdf> {
-    let mut out: Vec<SavedPdf> = Vec::new();
-    for p in papers {
-        let Some(path) = pdf_path(pdf_dir, &p.source_id, p.version, p.pdf_path.as_deref()) else {
-            continue;
-        };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        out.push(SavedPdf {
-            source_id: p.source_id,
-            source_fk: p.source_fk,
-            title: p.title,
-            version: p.version,
-            size_bytes: meta.len(),
-        });
-    }
-    out.sort_by(|a, b| {
-        b.size_bytes
-            .cmp(&a.size_bytes)
-            .then_with(|| a.source_id.cmp(&b.source_id))
+/// asc. Uncapped; `pdf list` takes an optional limit.
+pub fn saved_pdf_sizes(pdf_dir: &Path, mut pdfs: Vec<SavedPdf>) -> Vec<SavedPdf> {
+    pdfs.retain_mut(|p| {
+        let path = pdf_path(pdf_dir, &p.source_id, p.version, p.pdf_path.as_deref());
+        let meta = path.and_then(|path| std::fs::metadata(path).ok());
+        p.size_bytes = meta.as_ref().map_or(0, |m| m.len());
+        meta.is_some()
     });
-    out
+    pdfs.sort_by(|a, b| (b.size_bytes, &a.source_id).cmp(&(a.size_bytes, &b.source_id)));
+    pdfs
 }
 
 /// SECURITY BOUNDARY: deletes `path` only if it resolves inside the managed `pdf_dir`.
@@ -255,7 +253,7 @@ pub fn delete_pdf(pdf_dir: &Path, path: &str) -> bool {
 
 /// Resolve the managed dest under the DI'd `pdf_dir`, then hand the fetch and its
 /// SSRF/size guards to `sources::download::download_pdf`.
-/// `max_total_bytes` is the `pdf_save_limit_mb` TOTAL-storage cap: the downloader gets
+/// The `pdf_save_limit_mb` setting is the TOTAL-storage cap: the downloader gets
 /// whatever the PDFs already in `pdf_dir` leave of it, capped again by that module's
 /// fixed per-download ceiling. An existing dest is returned as-is, never quota-blocked.
 pub async fn download_pdf(
@@ -263,8 +261,8 @@ pub async fn download_pdf(
     paper_id: &str,
     version: i64,
     url: &str,
-    max_total_bytes: u64,
 ) -> Result<PathBuf> {
+    let max_total_bytes = crate::config::UserSettings::load()?.pdf_save_limit_bytes();
     let dest = pdf_file(pdf_dir, paper_id, version);
     if dest.exists() {
         return Ok(dest); // idempotent re-return (mirrors sources::download) — no quota check
@@ -272,7 +270,7 @@ pub async fn download_pdf(
     let existing = pdf_storage_bytes(pdf_dir);
     let remaining = max_total_bytes.saturating_sub(existing);
     if remaining == 0 {
-        return Err(CoreError::PdfTooLarge(format!(
+        return Err(CoreError::TooLarge(format!(
             "PDF storage is full: {existing} bytes already saved of the {max_total_bytes} byte total limit (pdf_save_limit_mb)."
         )));
     }
@@ -301,7 +299,7 @@ pub fn keep_fetched_pdf(
     let is_pdf = std::fs::File::open(&path)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
         .is_ok()
-        && &magic == b"%PDF";
+        && &magic == PDF_MAGIC;
     let saved = is_pdf
         && crate::service::paper::mark_pdf_saved(conn, source_id, &path.to_string_lossy(), version)
             .is_ok();
@@ -323,17 +321,17 @@ mod tests {
         p
     }
 
-    /// Wire-shape pin: `{"source_id", "version", "path"}`, path nullable.
+    /// Wire-shape pin: `{"source_id", "version", "path"}`.
     #[test]
     fn pdf_location_wire_shape() {
         let loc = PdfLocation {
             source_id: "arxiv:1".into(),
             version: 2,
-            path: None,
+            path: "/p/a.pdf".into(),
         };
         assert_eq!(
             serde_json::to_string(&loc).unwrap(),
-            r#"{"source_id":"arxiv:1","version":2,"path":null}"#
+            r#"{"source_id":"arxiv:1","version":2,"path":"/p/a.pdf"}"#
         );
     }
 
@@ -368,31 +366,17 @@ mod tests {
         assert!(pdf_path(pdf_dir, "math.GT/0309136", 2, None).is_some());
     }
 
-    #[test]
-    fn pdf_storage_mb_sums_only_pdfs() {
-        let dir = tempfile::tempdir().unwrap();
-        let pdf_dir = dir.path();
-
-        // Missing dir → 0.0.
-        assert_eq!(pdf_storage_mb(&pdf_dir.join("nope")), 0.0);
-
-        // Empty dir → 0.0 (own dir: the total is cached per dir on first read).
-        assert_eq!(pdf_storage_mb(tempfile::tempdir().unwrap().path()), 0.0);
-
-        // 1 + 0.5 MiB of pdf, plus a non-pdf that must be ignored.
-        write_pdf(pdf_dir, "a v1.pdf", 1024 * 1024);
-        write_pdf(pdf_dir, "bv1.pdf", 512 * 1024);
-        write_pdf(pdf_dir, "notes.txt", 9_000_000);
-        let mb = pdf_storage_mb(pdf_dir);
-        assert!((mb - 1.5).abs() < 1e-9, "expected ~1.5 MB, got {mb}");
-    }
-
     /// The cached total walks once, then tracks the service add/delete seams
     /// without re-walking — proven by an out-of-band file the cache must not see.
     #[test]
-    fn pdf_storage_total_tracks_service_mutations_without_rewalk() {
+    fn pdf_storage_total_sums_pdfs_and_tracks_service_mutations() {
         let dir = tempfile::tempdir().unwrap();
         let pdf_dir = dir.path();
+        let walk = || walk_pdf_files(pdf_dir).values().sum::<u64>();
+        // Missing and empty dirs count 0; a non-PDF file is ignored.
+        assert_eq!(pdf_storage_bytes(&pdf_dir.join("nope")), 0);
+        assert_eq!(pdf_storage_bytes(tempfile::tempdir().unwrap().path()), 0);
+        write_pdf(pdf_dir, "notes.txt", 9_000_000);
         let a = write_pdf(pdf_dir, "av1.pdf", 100);
         write_pdf(pdf_dir, "bv1.pdf", 50);
 
@@ -402,7 +386,7 @@ mod tests {
         // Delete through the service seam → decrement, still equal to a fresh walk.
         assert!(delete_pdf(pdf_dir, a.to_str().unwrap()));
         assert_eq!(pdf_storage_bytes(pdf_dir), 50);
-        assert_eq!(pdf_storage_bytes(pdf_dir), walk_pdf_storage_bytes(pdf_dir));
+        assert_eq!(pdf_storage_bytes(pdf_dir), walk());
 
         // Write seam, then the counted remove (import rollback) → same.
         let c = write_pdf(pdf_dir, "cv1.pdf", 30);
@@ -414,13 +398,13 @@ mod tests {
         assert_eq!(pdf_storage_bytes(pdf_dir), 80);
         remove_pdf_counted(&c);
         assert_eq!(pdf_storage_bytes(pdf_dir), 50);
-        assert_eq!(pdf_storage_bytes(pdf_dir), walk_pdf_storage_bytes(pdf_dir));
+        assert_eq!(pdf_storage_bytes(pdf_dir), walk());
 
         // An out-of-band file is invisible to the cache (no re-walk happens)…
         write_pdf(pdf_dir, "sneakyv1.pdf", 7);
         assert_eq!(pdf_storage_bytes(pdf_dir), 50);
         // …which is exactly the ponytail drift ceiling: a fresh walk sees it.
-        assert_eq!(walk_pdf_storage_bytes(pdf_dir), 57);
+        assert_eq!(walk(), 57);
     }
 
     #[test]
@@ -452,46 +436,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_pdf_returns_managed_dest_when_present() {
-        // A file already at the managed (pdf_dir, paper_id, version) dest → returned with no
-        // network call, proving the dest mapping. The network happy-path lives in
-        // sources::download's wiremock tests; the public-IP SSRF guard rejects loopback, so a
-        // wiremock host can't drive the real guarded download without weakening that guard.
-        let dir = tempfile::tempdir().unwrap();
-        let pdf_dir = dir.path();
-        let body = b"%PDF-1.7 ok".to_vec();
-        fs::write(pdf_dir.join("2204.00001v3.pdf"), &body).unwrap();
-        let out = download_pdf(
-            pdf_dir,
-            "2204.00001",
-            3,
-            "http://example.com/x.pdf",
-            1024 * 1024 * 1024,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out, pdf_dir.join("2204.00001v3.pdf"));
-        assert_eq!(fs::read(&out).unwrap(), body);
-    }
-
-    #[tokio::test]
     async fn download_pdf_rejects_when_total_storage_full_before_any_network() {
-        // Existing PDFs already meet the pdf_save_limit_mb quota → early PdfTooLarge,
+        // Existing PDFs already meet the pdf_save_limit_mb quota → early TooLarge,
         // proven offline: the unresolvable URL would error differently if fetched.
+        // The limit counts whole MiB: 1 MiB, met by a 1 MiB seed.
         let dir = tempfile::tempdir().unwrap();
-        let pdf_dir = dir.path();
-        write_pdf(pdf_dir, "seedv1.pdf", 100);
-        let err = download_pdf(
-            pdf_dir,
-            "2204.00003",
-            1,
-            "http://example.invalid/x.pdf",
-            100,
+        let _env = crate::test_support::data_dir_at(dir.path()).await;
+        fs::write(
+            dir.path().join(crate::config::USER_SETTINGS_FILE),
+            r#"{"pdf_save_limit_mb": 1}"#,
         )
-        .await
-        .unwrap_err();
+        .unwrap();
+        let pdf_dir = dir.path();
+        write_pdf(pdf_dir, "seedv1.pdf", 1024 * 1024);
+        let err = download_pdf(pdf_dir, "2204.00003", 1, "http://example.invalid/x.pdf")
+            .await
+            .unwrap_err();
         assert!(
-            matches!(err, crate::error::CoreError::PdfTooLarge(ref m) if m.contains("full")),
+            matches!(err, crate::error::CoreError::TooLarge(ref m) if m.contains("full")),
             "expected storage-full rejection, got {err}"
         );
         assert!(!pdf_dir.join("2204.00003v1.pdf").exists());
@@ -499,15 +461,10 @@ mod tests {
         // An already-downloaded dest is still returned even at a full quota.
         let body = b"%PDF-1.7 ok".to_vec();
         fs::write(pdf_dir.join("2204.00004v1.pdf"), &body).unwrap();
-        let out = download_pdf(
-            pdf_dir,
-            "2204.00004",
-            1,
-            "http://example.invalid/x.pdf",
-            100,
-        )
-        .await
-        .unwrap();
+        let out = download_pdf(pdf_dir, "2204.00004", 1, "http://example.invalid/x.pdf")
+            .await
+            .unwrap();
+        assert_eq!(out, pdf_dir.join("2204.00004v1.pdf"));
         assert_eq!(fs::read(&out).unwrap(), body);
     }
 
@@ -557,9 +514,10 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::data_dir_at(dir.path()).await;
         let pdf_dir = dir.path();
         let url = format!("{}/evil.pdf", server.uri());
-        let err = download_pdf(pdf_dir, "2204.00002", 1, &url, 1024 * 1024 * 1024)
+        let err = download_pdf(pdf_dir, "2204.00002", 1, &url)
             .await
             .unwrap_err();
         assert!(

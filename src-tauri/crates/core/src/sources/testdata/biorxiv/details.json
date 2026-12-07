@@ -1,0 +1,4 @@
+{"messages": [{"status": "ok"}], "collection": [
+ {"title": "A test preprint", "authors": "Doe, J. E.; Roe, R.", "doi": "10.1101/2020.01.02.000001", "date": "2020-01-03", "version": "1", "category": "systems biology", "abstract": "First.", "server": "bioRxiv"},
+ {"title": "A test preprint, revised", "authors": "Doe, J. E.; Roe, R.", "doi": "10.1101/2020.01.02.000001", "date": "2020-02-04", "version": "2", "category": "systems biology", "abstract": "Second.", "server": "bioRxiv"}
+]}

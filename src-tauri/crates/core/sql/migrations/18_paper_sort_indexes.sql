@@ -5,6 +5,6 @@ CREATE INDEX IF NOT EXISTS idx_paper_meta_published ON PAPER_META (PUBLISHED);
 -- idx_paper_source_fk_version (left prefix); no single-column index here.
 CREATE INDEX IF NOT EXISTS idx_paper_title_nocase ON PAPER (TITLE COLLATE NOCASE);
 -- Oldest-first leads with the undated-sinking term, so it needs the expression
--- itself indexed; column order and direction must match `PaperSort::order_by`.
+-- itself indexed; column order and direction must match `PaperList`'s order.
 CREATE INDEX IF NOT EXISTS idx_paper_meta_published_dated
     ON PAPER_META ((PUBLISHED > '0001-01-01') DESC, PUBLISHED);

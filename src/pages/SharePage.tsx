@@ -97,7 +97,7 @@ export default function SharePage() {
       const res = await joinShare(t);
       if (!alive.current) return;
       setJoinInput("");
-      if (res.pending) setJoinPending(res.reason);
+      if ("pending" in res) setJoinPending(res.reason);
       queryClient.invalidateQueries({ queryKey: ["share", "received"] });
     } catch (e) {
       if (!alive.current) return;

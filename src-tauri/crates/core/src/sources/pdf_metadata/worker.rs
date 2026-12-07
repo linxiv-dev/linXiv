@@ -1,6 +1,7 @@
 //! Subprocess boundary — a native libpdfium crash kills the worker, not the app.
 //! Temp-file handoff, spawn/timeout process management, and the JSON IPC record.
 
+use std::io::{Read, Write};
 use std::path::Path;
 
 use super::extract::{extract_pdf_metadata, pdfium_lib_path, Extracted};
@@ -15,23 +16,26 @@ const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 fn sweep_stale_pdfmeta_temps() {
     static SWEPT: std::sync::Once = std::sync::Once::new();
     SWEPT.call_once(|| {
-        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
-            let now = std::time::SystemTime::now();
-            let one_hour = std::time::Duration::from_secs(3600);
-            for entry in entries.flatten() {
-                if let Ok(metadata) = entry.metadata() {
-                    if let Ok(name) = entry.file_name().into_string() {
-                        if name.starts_with("linxiv-pdfmeta-") && name.ends_with(".pdf") {
-                            if let Ok(modified) = metadata.modified() {
-                                if let Ok(elapsed) = now.duration_since(modified) {
-                                    if elapsed > one_hour {
-                                        let _ = std::fs::remove_file(entry.path());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        let one_hour = std::time::Duration::from_secs(3600);
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with("linxiv-pdfmeta-") || !name.ends_with(".pdf") {
+                continue;
+            }
+            let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            if now
+                .duration_since(modified)
+                .is_ok_and(|elapsed| elapsed > one_hour)
+            {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     });
@@ -60,21 +64,11 @@ pub fn extract_pdf_metadata_json(bytes: &[u8]) -> String {
 /// Locate the worker (the CLI, which links this crate): `LINXIV_PDF_WORKER` env,
 /// else `linxiv-cli`/`linxiv` next to the current exe; a broken path degrades to in-process.
 fn pdf_worker_path() -> Option<std::path::PathBuf> {
-    let env_var = std::env::var_os("LINXIV_PDF_WORKER");
-    let env_set = env_var.is_some();
-    let candidates: Vec<std::path::PathBuf> = match env_var {
-        Some(p) => vec![p.into()],
-        None => {
-            let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-            let exe = if cfg!(windows) { ".exe" } else { "" };
-            vec![
-                dir.join(format!("linxiv-cli{exe}")),
-                dir.join(format!("linxiv{exe}")),
-            ]
+    if let Some(p) = std::env::var_os("LINXIV_PDF_WORKER") {
+        let p = std::path::PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
         }
-    };
-    let result = candidates.into_iter().find(|p| p.is_file());
-    if result.is_none() && env_set {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             tracing::warn!(
@@ -82,8 +76,14 @@ fn pdf_worker_path() -> Option<std::path::PathBuf> {
                  falling back to in-process extraction"
             )
         });
+        return None;
     }
-    result
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    [format!("linxiv-cli{exe}"), format!("linxiv{exe}")]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
 }
 
 /// Spawn `worker pdf-meta <tmp>` on a temp copy of `bytes`. None on any failure
@@ -94,28 +94,24 @@ fn extract_via_worker(
     timeout: std::time::Duration,
 ) -> Option<Extracted> {
     sweep_stale_pdfmeta_temps();
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "linxiv-pdfmeta-{}-{}.pdf",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_result = opts.open(&tmp).and_then(|mut f| f.write_all(bytes));
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    let result = run_worker(worker, &tmp, timeout);
-    let _ = std::fs::remove_file(&tmp);
-    result
+    let mut tmp = tempfile::Builder::new();
+    let mut tmp = tmp
+        .prefix("linxiv-pdfmeta-")
+        .suffix(".pdf")
+        .tempfile()
+        .ok()?;
+    tmp.write_all(bytes).ok()?;
+    run_worker(worker, &tmp.into_temp_path(), timeout)
+}
+
+/// Read up to 1 MB of a child's pipe on its own thread, so a full pipe can't
+/// block the wait loop.
+fn drain(pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = pipe.take(1_000_000).read_to_string(&mut out);
+        out
+    })
 }
 
 fn run_worker(worker: &Path, pdf: &Path, timeout: std::time::Duration) -> Option<Extracted> {
@@ -148,20 +144,8 @@ fn run_worker(worker: &Path, pdf: &Path, timeout: std::time::Duration) -> Option
         }
     };
 
-    let stdout = child.stdout.take().expect("stdout piped above");
-    let stderr = child.stderr.take().expect("stderr piped above");
-    let reader = std::thread::spawn(move || {
-        let mut out = String::new();
-        use std::io::Read;
-        let _ = stdout.take(1_000_000).read_to_string(&mut out);
-        out
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut err = String::new();
-        use std::io::Read;
-        let _ = stderr.take(1_000_000).read_to_string(&mut err);
-        err
-    });
+    let reader = drain(child.stdout.take().expect("stdout piped above"));
+    let stderr_reader = drain(child.stderr.take().expect("stderr piped above"));
 
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
