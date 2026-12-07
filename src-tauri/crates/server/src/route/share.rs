@@ -2345,9 +2345,11 @@ async fn shared_pdf(host: Host, p: SharePdf) -> Result<SharedPdfSaved, CoreError
 
 /// Serve a `/api/share/live` request through the hand-written live dispatcher.
 ///
-/// The caller is [`crate::route::reply`], this process's own app instance, and
-/// the [`ShareState`] it reaches comes from that instance's host — a Remote
-/// Query peer's host carries none, so live docs never answer off-device.
+/// The caller is [`crate::route::reply`], this process's own app instance. A
+/// Remote Query peer never reaches here: `reply` 404s a remote host on a live
+/// path, and `remote_query::deny_reason` refuses the group by name first. Do
+/// not read the [`ShareState`] as the guard — a peer's host can carry one;
+/// the remote refusal is what closes the door.
 pub(crate) async fn dispatch_live(
     host: linxiv_core::op::Host,
     req: crate::route::ApiRequest,
