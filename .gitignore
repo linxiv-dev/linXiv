@@ -79,3 +79,7 @@ src-tauri/vendor/pdfium/
 scratchpad-wf/
 scratchpad-wf5/
 
+# local API-change notes (docs TODO: "Breaking changes go in
+# api-snapshots/API-CHANGES.md (local, git-excluded)")
+api-snapshots/
+
