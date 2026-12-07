@@ -140,6 +140,11 @@ pub struct ShareNode {
     secure: secure::SecureDocs,
     #[cfg(feature = "sync-beelay")]
     secure_wake: Arc<tokio::sync::Notify>,
+    // Encrypted live docs whose saved copy will not open, warned about once
+    // per doc: reads and the pump ask every few seconds, and the log should
+    // say so without repeating it.
+    #[cfg(feature = "sync-beelay")]
+    unopenable_warned: std::sync::Mutex<std::collections::HashSet<String>>,
     // Key-store key, also sealing encrypted live docs at rest.
     #[cfg(feature = "sync-beelay")]
     dek: Option<[u8; 32]>,
@@ -207,6 +212,8 @@ impl ShareNode {
             secure: Default::default(),
             #[cfg(feature = "sync-beelay")]
             secure_wake: Default::default(),
+            #[cfg(feature = "sync-beelay")]
+            unopenable_warned: Default::default(),
             #[cfg(feature = "sync-beelay")]
             dek: _dek,
         };
@@ -817,38 +824,46 @@ impl ShareNode {
     }
 
     /// Reads a live doc's text document: the encrypted engine's when the doc
-    /// is one, the registry's otherwise. `None` if unknown.
-    fn live_doc_read<R>(&self, id: &str, f: impl FnOnce(&Automerge) -> R) -> Option<R> {
+    /// is one, the registry's otherwise. `None` if unknown. An encrypted doc
+    /// whose saved copy will not open is an error, not an empty read: the
+    /// registry copy of one is only a placeholder naming the share.
+    fn live_doc_read<R>(&self, id: &str, f: impl FnOnce(&Automerge) -> R) -> Result<Option<R>> {
         #[cfg(feature = "sync-beelay")]
-        if let Some(doc) = self.secure_doc(id) {
-            return Some(doc.live.read(f));
+        if let Some(doc) = self.secure_doc(id)? {
+            return Ok(Some(doc.live.read(f)));
         }
-        self.inner.read_doc(id, f)
+        Ok(self.inner.read_doc(id, f))
     }
 
     /// Edits a live doc's text document and gets the change on its way to
-    /// peers.
-    fn live_doc_edit<R>(&self, id: &str, f: impl FnOnce(&mut Automerge) -> R) -> Option<R> {
+    /// peers. An encrypted doc whose saved copy will not open is refused,
+    /// not edited through the placeholder.
+    fn live_doc_edit<R>(&self, id: &str, f: impl FnOnce(&mut Automerge) -> R) -> Result<Option<R>> {
         #[cfg(feature = "sync-beelay")]
-        if let Some(doc) = self.secure_doc(id) {
+        if let Some(doc) = self.secure_doc(id)? {
             let out = doc.live.edit(f);
             doc.touched();
             self.secure_wake.notify_one();
             // Other editors on this device wait on the cursor rev.
             self.live_rev.send_modify(|n| *n = n.wrapping_add(1));
-            return Some(out);
+            return Ok(Some(out));
         }
-        self.inner.with_doc(id, f)
+        Ok(self.inner.with_doc(id, f))
     }
 
     /// Sends an ephemeral payload to a live doc's peers, sealed when the doc
-    /// is encrypted.
+    /// is encrypted. An encrypted doc whose saved copy will not open drops
+    /// it rather than send its traffic on the plain lane.
     fn live_doc_send(&self, id: &str, bytes: Vec<u8>) {
         #[cfg(feature = "sync-beelay")]
-        if let Some(doc) = self.secure_doc(id) {
-            doc.queue(bytes);
-            self.secure_wake.notify_one();
-            return;
+        match self.secure_doc(id) {
+            Ok(Some(doc)) => {
+                doc.queue(bytes);
+                self.secure_wake.notify_one();
+                return;
+            }
+            Err(_) => return,
+            Ok(None) => {}
         }
         self.inner.live_send(id, bytes);
     }
@@ -862,7 +877,7 @@ impl ShareNode {
                     cursors: self.live_cursors_in(id, doc),
                     ..live_read(doc)?
                 })
-            })
+            })?
             .ok_or_else(|| ShareError::NotFound(id.to_string()))??;
         Ok(self.live_stamp(id, state))
     }
@@ -881,7 +896,7 @@ impl ShareNode {
             ..state
         };
         #[cfg(feature = "sync-beelay")]
-        if let Some(doc) = self.secure_doc(id) {
+        if let Ok(Some(doc)) = self.secure_doc(id) {
             return LiveState {
                 // Members in the conversation, not sessions on the pipe.
                 peers: doc.live.peers().len(),
@@ -931,21 +946,24 @@ impl ShareNode {
     pub fn live_set_cursor(&self, id: &str, selection: Option<(u32, u32)>) -> Result<()> {
         use automerge::ReadDoc;
         self.live_known(id)?;
-        let ends = selection.and_then(|(anchor, focus)| {
-            self.live_doc_read(id, |doc| {
-                let (obj, text) = live_text(doc)?;
-                let pin = |utf16: u32| {
-                    let index = utf16_to_index(&text, utf16);
-                    let position = if index >= text.chars().count() {
-                        automerge::CursorPosition::End
-                    } else {
-                        automerge::CursorPosition::Index(index)
+        let mut ends = None;
+        if let Some((anchor, focus)) = selection {
+            ends = self
+                .live_doc_read(id, |doc| {
+                    let (obj, text) = live_text(doc)?;
+                    let pin = |utf16: u32| {
+                        let index = utf16_to_index(&text, utf16);
+                        let position = if index >= text.chars().count() {
+                            automerge::CursorPosition::End
+                        } else {
+                            automerge::CursorPosition::Index(index)
+                        };
+                        Some(doc.get_cursor(&obj, position, None).ok()?.to_string())
                     };
-                    Some(doc.get_cursor(&obj, position, None).ok()?.to_string())
-                };
-                Some((pin(anchor)?, pin(focus)?))
-            })?
-        });
+                    Some((pin(anchor)?, pin(focus)?))
+                })?
+                .flatten();
+        }
         let wire = CursorWire {
             peer: self.endpoint_id(),
             anchor: ends.as_ref().map(|e| e.0.clone()),
@@ -968,10 +986,12 @@ impl ShareNode {
             return;
         }
         // An encrypted doc takes cursors only from its sealed lane, where
-        // the sender is verified (transport/secure.rs).
+        // the sender is verified (transport/secure.rs) — even when its saved
+        // copy will not open here.
         #[cfg(feature = "sync-beelay")]
-        if self.secure_doc(&msg.project_id).is_some() {
-            return;
+        match self.secure_doc(&msg.project_id) {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {}
         }
         let Ok(wire) = serde_json::from_slice::<CursorWire>(&msg.bytes) else {
             return;
@@ -1036,10 +1056,14 @@ impl ShareNode {
             return Err(ShareError::RoleConflict);
         }
         #[cfg(feature = "sync-beelay")]
-        if self.secure_doc(id).is_some_and(|doc| !doc.can_edit()) {
-            // A viewer (or a role not looked up yet): peers would discard it.
-            return Err(ShareError::RoleConflict);
+        if let Ok(Some(doc)) = self.secure_doc(id) {
+            if !doc.can_edit() {
+                // A viewer (or a role not looked up yet): peers would discard it.
+                return Err(ShareError::RoleConflict);
+            }
         }
+        // An encrypted doc whose saved copy will not open is refused by
+        // live_doc_edit, not edited through the placeholder.
         let state = self
             .live_doc_edit(id, |doc| {
                 let own = live_write(doc, text, base)?;
@@ -1048,7 +1072,7 @@ impl ShareNode {
                     cursors: self.live_cursors_in(id, doc),
                     ..live_read(doc)?
                 })
-            })
+            })?
             .ok_or_else(|| ShareError::NotFound(id.to_string()))??;
         Ok(self.live_stamp(id, state))
     }
@@ -2312,6 +2336,54 @@ mod tests {
                 b"x".to_vec()
             );
             assert!(plain.unseal_doc(&sealed).is_none());
+        }
+
+        /// A hosted encrypted doc whose saved copy will not open (the key-store
+        /// key is gone or changed, or the file is corrupt) is refused, not
+        /// started empty: reads and edits fail, and the pump's sweep leaves the
+        /// copy on disk alone instead of sealing an empty doc over it (W2-2).
+        #[tokio::test]
+        async fn hosted_doc_with_unopenable_copy_fails_closed() {
+            use automerge::transaction::Transactable;
+            let dir = tempfile::tempdir().unwrap();
+            let share = dir.path().to_path_buf();
+            let node = ShareNode::bind_inner(
+                share.clone(),
+                &dir.path().join("p2p"),
+                true,
+                None,
+                Some(test_key(9)),
+            )
+            .await
+            .unwrap();
+            let id = format!("live-{}", "ab".repeat(16));
+            // A placeholder naming a share, registered as live_host_secure
+            // leaves it, with its hosted file beside it.
+            let mut placeholder = Automerge::new();
+            placeholder
+                .transact(|tx| tx.put(automerge::ROOT, "secure", "7"))
+                .unwrap();
+            node.inner.register(id.clone(), placeholder.clone());
+            std::fs::create_dir_all(live_dir(&share)).unwrap();
+            std::fs::write(live_path(&share, &id, "automerge"), placeholder.save()).unwrap();
+            // The saved copy exists but will not open: the first byte is
+            // neither the plaintext marker nor the sealed marker.
+            let sdoc = live_path(&share, &id, "sdoc");
+            std::fs::write(&sdoc, [2u8, 3, 4]).unwrap();
+
+            let broken = "saved copy will not open";
+            assert!(
+                matches!(node.live_state(&id), Err(ShareError::Transport(m)) if m.contains(broken)),
+                "{:?}",
+                node.live_state(&id)
+            );
+            assert!(matches!(
+                node.live_edit(&id, "x", &[]),
+                Err(ShareError::Transport(m)) if m.contains(broken)
+            ));
+            // The pump's sweep must not seal an empty doc over the copy.
+            node.live_secure_flush(true).await;
+            assert_eq!(std::fs::read(&sdoc).unwrap(), [2u8, 3, 4]);
         }
 
         /// An encrypted live doc on an e2ee share: the member reads it and,

@@ -92,32 +92,56 @@ fn marker(doc: &Automerge) -> Option<String> {
 
 impl ShareNode {
     /// The engine for an encrypted live doc, created on first use from the
-    /// placeholder (and the saved copy, if any). `None` for a plain doc.
-    pub(super) fn secure_doc(&self, id: &str) -> Option<Arc<SecureDoc>> {
-        let identity = self.auth_identity.as_ref()?;
+    /// placeholder (and the saved copy, if any). `Ok(None)` for a plain doc
+    /// or an unknown id. `Err` when the doc is encrypted but its saved copy
+    /// will not open (the key-store key is gone or changed, or the file is
+    /// corrupt): an empty engine would serve empty text, and the next sweep
+    /// would seal it over the copy that is still there — so the doc is
+    /// refused instead, and the copy is left alone.
+    pub(super) fn secure_doc(&self, id: &str) -> Result<Option<Arc<SecureDoc>>> {
+        let Some(identity) = self.auth_identity.as_ref() else {
+            return Ok(None);
+        };
         let mut docs = self.secure.lock().unwrap();
         if let Some(doc) = docs.get(id) {
-            return Some(doc.clone());
+            return Ok(Some(doc.clone()));
         }
         if !valid_live_id(id) {
-            return None;
+            return Ok(None);
         }
-        let share = self.inner.read_doc(id, marker)??;
-        let saved = std::fs::read(live_path(&self.share_dir, id, "sdoc"))
-            .ok()
-            .and_then(|bytes| self.unseal_doc(&bytes))
-            .and_then(|bytes| Automerge::load(&bytes).ok());
-        let doc = Arc::new(SecureDoc::new(SecureLive::new(
-            identity,
-            &share,
-            id,
-            saved.unwrap_or_default(),
-        )));
+        let Some(share) = self.inner.read_doc(id, marker).flatten() else {
+            return Ok(None);
+        };
+        let path = live_path(&self.share_dir, id, "sdoc");
+        let saved = match std::fs::read(&path) {
+            Ok(bytes) => match self
+                .unseal_doc(&bytes)
+                .and_then(|b| Automerge::load(&b).ok())
+            {
+                Some(doc) => doc,
+                None => {
+                    let mut warned = self.unopenable_warned.lock().unwrap();
+                    if warned.insert(id.to_string()) {
+                        tracing::warn!(
+                            "encrypted live doc {id}: saved copy will not open; \
+                             not hosting it until it does"
+                        );
+                    }
+                    return Err(ShareError::Transport(format!(
+                        "encrypted live doc {id}: saved copy will not open"
+                    )));
+                }
+            },
+            // No copy yet: a fresh host writes it on the first sweep, and an
+            // empty engine is what a new doc starts as.
+            Err(_) => Automerge::default(),
+        };
+        let doc = Arc::new(SecureDoc::new(SecureLive::new(identity, &share, id, saved)));
         docs.insert(id.to_string(), doc.clone());
         drop(docs);
         // Have the pump introduce us.
         self.secure_wake.notify_one();
-        Some(doc)
+        Ok(Some(doc))
     }
 
     pub(super) fn seal_doc(&self, plain: &[u8]) -> Vec<u8> {
@@ -166,7 +190,7 @@ impl ShareNode {
             &placeholder.save(),
         )?;
         self.inner.register(id.clone(), placeholder);
-        self.secure_doc(&id)
+        self.secure_doc(&id)?
             .ok_or_else(|| ShareError::NotFound(id.clone()))?;
         Ok(id)
     }
@@ -187,7 +211,13 @@ impl ShareNode {
         if !msg.is_remote() || !is_sealed(&msg.bytes) {
             return;
         }
-        let (Some(doc), Ok(beelay)) = (self.secure_doc(&msg.project_id), self.beelay()) else {
+        // A doc whose saved copy will not open takes no frames here: its
+        // engine never starts, so nothing is served and nothing is saved
+        // over the copy (secure_doc has said so, once).
+        let Ok(Some(doc)) = self.secure_doc(&msg.project_id) else {
+            return;
+        };
+        let Ok(beelay) = self.beelay() else {
             return;
         };
         let out = doc.live.receive(beelay.auth(), &msg.bytes).await;
