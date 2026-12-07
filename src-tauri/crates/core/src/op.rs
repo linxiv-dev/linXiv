@@ -655,10 +655,17 @@ const NEITHER: &str = "give path or file_b64";
 
 impl FileIn {
     /// The bytes, or 413 `too_large` when the size is past `max`, checked first
-    /// (base64 gives an upper bound).
+    /// (base64 gives an upper bound). A remote caller's `path` is refused
+    /// before the stat, so the server's filesystem gives up nothing: a
+    /// missing path and one over the limit answer the same.
     pub fn read_within(&self, host: &Host, max: u64, too_large: &str) -> Result<Vec<u8>> {
         let size = match (&self.path, &self.file_b64) {
             (_, Some(b)) => (b.len() / 4 * 3) as u64,
+            (Some(_), None) if host.remote => {
+                return Err(CoreError::BadRequest(
+                    "a remote caller must send file_b64, not a path".into(),
+                ))
+            }
             (Some(p), None) => std::fs::metadata(p)
                 .map_err(at_path(p, CoreError::BadRequest))?
                 .len(),
@@ -1055,5 +1062,35 @@ mod tests {
     #[test]
     fn ops_never_share_a_route_cli_leaf_or_tool() {
         assert_eq!(claimed_twice(), None);
+    }
+
+    /// A remote caller's `path` is refused before the filesystem is touched, so
+    /// a missing path and one over the limit answer identically: the server's
+    /// file layout is not an oracle (W1-2). `read()` alone would still refuse
+    /// it, but only after `read_within` had already stat'ed the path.
+    #[test]
+    fn remote_paths_are_refused_before_the_stat() {
+        let host = Host::new(Arc::new(Db::deferred()), PathBuf::new(), PathBuf::new()).remote();
+        let refused = "a remote caller must send file_b64, not a path";
+        let present = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        // A path that does not exist, and one that does (big enough to pass any
+        // size cap): both must answer the same refusal, not an io error or 413.
+        for path in [PathBuf::from("/no/such/file/anywhere"), present.clone()] {
+            let file = FileIn {
+                path: Some(path),
+                file_b64: None,
+            };
+            // max is huge: the present file passes the size cap, so before the
+            // fix it would reach read()'s refusal only after the stat.
+            let err = file.read_within(&host, u64::MAX, "too big").unwrap_err();
+            assert_eq!(err.to_string(), refused);
+        }
+        // A local caller is untouched by the guard.
+        let local = Host::new(Arc::new(Db::deferred()), PathBuf::new(), PathBuf::new());
+        let file = FileIn {
+            path: Some(present),
+            file_b64: None,
+        };
+        assert!(file.read_within(&local, u64::MAX, "too big").is_ok());
     }
 }
