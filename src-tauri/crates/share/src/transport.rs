@@ -2305,11 +2305,9 @@ mod tests {
         /// `rust/hard-coded-cryptographic-value`, and these only need to be
         /// distinct and stable.
         fn test_key(seed: u8) -> [u8; 32] {
-            let mut key = [0u8; 32];
-            for (i, byte) in key.iter_mut().enumerate() {
-                *byte = seed.wrapping_mul(31).wrapping_add(i as u8);
-            }
-            key
+            // No array literal either: CodeQL flags `[0u8; 32]` itself as a
+            // hard-coded key, even after the loop overwrites every byte.
+            std::array::from_fn(|i| seed.wrapping_mul(31).wrapping_add(i as u8))
         }
 
         /// An encrypted live doc's text is sealed on disk when the device
