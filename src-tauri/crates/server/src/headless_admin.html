@@ -301,6 +301,28 @@ async function api(path, opts = {}) {
 
 function text(el, s) { el.textContent = s; }
 
+// Clear `id`'s table body and hand it back.
+function table(id) {
+  const tb = $(id);
+  tb.replaceChildren();
+  return tb;
+}
+
+// Say why a table has no rows, spanning its columns.
+function emptyRow(tb, colSpan, note) {
+  const tr = tb.insertRow();
+  const td = tr.insertCell();
+  td.colSpan = colSpan;
+  td.className = "muted";
+  text(td, note);
+}
+
+const jsonBody = (method, body) => ({
+  method,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
 async function loadStatus() {
   const s = await api("/api/status");
   const dl = $("status");
@@ -316,11 +338,7 @@ async function loadStatus() {
 }
 
 function postMember(body) {
-  return api("/api/admin/relay/members", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  return api("/api/admin/relay/members", jsonBody("POST", body));
 }
 
 // Last members payload, so the attribution table can label known actors.
@@ -424,11 +442,7 @@ const SETTING_FIELDS = [
 ];
 
 function patchJson(path, body) {
-  return api(path, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  return api(path, jsonBody("PATCH", body));
 }
 
 async function loadSettings() {
@@ -492,16 +506,8 @@ async function loadSettings() {
 
 async function loadActors() {
   const { actors } = await api("/api/admin/actors");
-  const tb = $("actors");
-  tb.replaceChildren();
-  if (!actors.length) {
-    const tr = tb.insertRow();
-    const td = tr.insertCell();
-    td.colSpan = 4;
-    td.className = "muted";
-    text(td, "no changes journaled yet");
-    return;
-  }
+  const tb = table("actors");
+  if (!actors.length) return emptyRow(tb, 4, "no changes journaled yet");
   for (const a of actors) {
     const tr = tb.insertRow();
     const idCell = tr.insertCell();
@@ -542,16 +548,8 @@ async function loadNodeAddress() {
 
 async function loadTransfers() {
   const { entries } = await api("/api/admin/transfers");
-  const tb = $("transfers");
-  tb.replaceChildren();
-  if (!entries.length) {
-    const tr = tb.insertRow();
-    const td = tr.insertCell();
-    td.colSpan = 4;
-    td.className = "muted";
-    text(td, "no transfers yet");
-    return;
-  }
+  const tb = table("transfers");
+  if (!entries.length) return emptyRow(tb, 4, "no transfers yet");
   for (const e of entries.slice().reverse()) { // newest first
     const tr = tb.insertRow();
     text(tr.insertCell(), String(e.seq));
@@ -567,16 +565,8 @@ async function loadTransfers() {
 
 async function loadLog() {
   const { entries } = await api("/api/admin/relay/log");
-  const tb = $("log");
-  tb.replaceChildren();
-  if (!entries.length) {
-    const tr = tb.insertRow();
-    const td = tr.insertCell();
-    td.colSpan = 5;
-    td.className = "muted";
-    text(td, "no entries yet");
-    return;
-  }
+  const tb = table("log");
+  if (!entries.length) return emptyRow(tb, 5, "no entries yet");
   for (const e of entries.slice().reverse()) { // newest first
     const tr = tb.insertRow();
     text(tr.insertCell(), String(e.seq));
@@ -671,12 +661,9 @@ $("db-import-form").onsubmit = async e => {
   btn.disabled = true;
   dbStatus(mode === "merge" ? "merging…" : "replacing…");
   try {
-    const body = { file_b64: await toBase64(file), mode };
-    const out = await api("/api/admin/db/import", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const out = await api("/api/admin/db/import", jsonBody("POST", {
+      file_b64: await toBase64(file), mode,
+    }));
     dbStatus(out.report ? reportLine(out.report) : "Replaced this node's library with " + file.name + ".");
     $("db-file").value = "";
     refreshAll();

@@ -3,219 +3,207 @@
 
 use std::collections::HashSet;
 
-use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use junc_opt::{Delete, FromRow, Select, Update};
+use rusqlite::Connection;
 
-use crate::error::{CoreError, Result};
-use crate::models::{AuthorPaperPreview, AuthorWithCount, BasicAuthorDetails};
-use crate::storage::db;
+use crate::error::Result;
+use crate::models::{AuthorPaperPreview, BasicAuthorDetails};
+use crate::storage::db::{self, list_from_sql};
+use crate::storage::query::DbStatement;
 
-// The four name/ORCID columns are all nullable -> only the FK isn't Option.
-fn row_to_basic(row: &Row) -> rusqlite::Result<BasicAuthorDetails> {
-    Ok(BasicAuthorDetails {
-        author_id: row.get("AUTHOR_FK")?,
-        orcid: row.get("AUTHOR_ORCID")?,
-        full_name: row.get("AUTHOR_FULL_NAME")?,
-        first_name: row.get("AUTHOR_FIRST")?,
-        last_name: row.get("AUTHOR_LAST")?,
-    })
+#[derive(Select)]
+#[table("AUTHOR")]
+#[row(BasicAuthorDetails)]
+pub struct AuthorById {
+    pub author_fk: i64,
+}
+
+/// The author, or "Author N not found".
+pub fn author_by_id(conn: &Connection, author_fk: i64) -> Result<BasicAuthorDetails> {
+    let found = AuthorById { author_fk }.row(conn)?;
+    found.ok_or_else(|| crate::op::not_found("author", &author_fk))
+}
+
+#[derive(Select)]
+#[table("PAPER_TO_AUTHOR")]
+#[columns("PAPER_ID", "AUTHOR_INDEX", "AUTHOR.AUTHOR_ORCID")]
+#[row((i64, Option<i64>, Option<String>))]
+#[join("AUTHOR", "AUTHOR.AUTHOR_FK", "PAPER_TO_AUTHOR.AUTHOR_FK")]
+#[order_by("PAPER_ID", "AUTHOR_INDEX IS NULL", "AUTHOR_INDEX")]
+struct OrcidsOfPapers<'a> {
+    #[column("PAPER_ID")]
+    paper_ids: &'a [i64],
+}
+
+#[derive(Select)]
+#[table("latest_papers")]
+#[row(AuthorPaperPreview)]
+#[filter(
+    "source_fk IN (SELECT p.SOURCE_FK FROM PAPER p \
+     JOIN PAPER_TO_AUTHOR pta ON pta.PAPER_ID = p.PAPER_ID WHERE pta.AUTHOR_FK = :author_fk)"
+)]
+#[order_by("title IS NULL", "title")]
+pub struct PapersOfAuthor {
+    pub author_fk: i64,
+}
+
+#[derive(Select)]
+#[table("AUTHOR")]
+#[row(BasicAuthorDetails)]
+#[filter(
+    "AUTHOR_FK != :author_fk AND AUTHOR_ORCID = \
+     (SELECT own.AUTHOR_ORCID FROM AUTHOR own WHERE own.AUTHOR_FK = :author_fk)"
+)]
+pub struct SharingOrcid {
+    pub author_fk: i64,
+}
+
+#[derive(Select)]
+#[table("AUTHOR")]
+#[row(BasicAuthorDetails)]
+#[filter(
+    "AUTHOR_FK != :author_fk AND AUTHOR_FULL_NAME = \
+     (SELECT own.AUTHOR_FULL_NAME FROM AUTHOR own WHERE own.AUTHOR_FK = :author_fk) \
+     COLLATE NOCASE"
+)]
+#[order_by("AUTHOR_FK")]
+pub struct SharingName {
+    pub author_fk: i64,
+}
+
+#[derive(Select)]
+#[table("AUTHOR")]
+#[row(OrcidCandidate)]
+#[join("PAPER_TO_AUTHOR", "PAPER_TO_AUTHOR.AUTHOR_FK", "AUTHOR.AUTHOR_FK")]
+#[join("latest_papers", "latest_papers.paper_id", "PAPER_TO_AUTHOR.PAPER_ID")]
+#[filter("AUTHOR_ORCID IS NULL AND AUTHOR_FULL_NAME IS NOT NULL AND doi != ''")]
+#[order_by("RANDOM()")]
+struct OrcidCandidates;
+
+#[derive(Select)]
+#[table("AUTHOR")]
+#[columns("AUTHOR_FK", "AUTHOR_FULL_NAME")]
+#[row((i64, Option<String>))]
+struct NamesOfAuthors<'a> {
+    #[column("AUTHOR_FK")]
+    author_fks: &'a [i64],
+}
+
+#[derive(FromRow)]
+#[table("PAPER_META")]
+struct PaperAuthors {
+    paper_id: i64,
+    #[from_sql(list_from_sql)]
+    authors: Vec<String>,
+}
+
+#[derive(Select)]
+#[table("PAPER_META")]
+#[row(PaperAuthors)]
+#[filter(
+    "PAPER_ID IN (SELECT PAPER_ID FROM PAPER_TO_AUTHOR \
+     WHERE AUTHOR_FK IN (SELECT value FROM json_each(:author_fks)))"
+)]
+struct MetaOfAuthors<'a> {
+    author_fks: &'a [i64],
+}
+
+/// Distinct paper roots linked to this author, regardless of paper status.
+#[derive(Select)]
+#[table("PAPER_TO_AUTHOR")]
+#[columns("COUNT(DISTINCT PAPER.SOURCE_FK)")]
+#[join("PAPER", "PAPER.PAPER_ID", "PAPER_TO_AUTHOR.PAPER_ID")]
+pub struct LinkedPapers {
+    pub author_fk: i64,
+}
+
+#[derive(Update)]
+#[table("AUTHOR")]
+#[filter("AUTHOR_ORCID IS NULL")]
+struct FoundOrcid<'a> {
+    #[key]
+    author_fk: i64,
+    author_orcid: &'a str,
+}
+
+#[derive(Delete)]
+#[table("AUTHOR")]
+struct DeletedAuthors<'a> {
+    #[column("AUTHOR_FK")]
+    author_fks: &'a [i64],
+}
+
+#[derive(Update)]
+#[table("PAPER_META")]
+struct NewAuthors<'a> {
+    #[key]
+    paper_id: i64,
+    authors: &'a [String],
+}
+
+/// All but the first of a paper's links to any of these authors.
+#[derive(Delete)]
+#[table("PAPER_TO_AUTHOR")]
+#[filter(
+    "PTA_FK NOT IN (SELECT MIN(PTA_FK) FROM PAPER_TO_AUTHOR \
+     WHERE AUTHOR_FK IN (SELECT value FROM json_each(:author_fks)) GROUP BY PAPER_ID)"
+)]
+struct DoubleLinks {
+    #[column("AUTHOR_FK")]
+    author_fks: Vec<i64>,
+}
+
+#[derive(Update)]
+#[table("PAPER_TO_AUTHOR")]
+struct Repointed<'a> {
+    author_fk: i64,
+    #[key]
+    #[column("AUTHOR_FK")]
+    dups: &'a [i64],
 }
 
 // ── reads ─────────────────────────────────────────────────────────────────
 
-/// One author by FK, or None.
-pub fn get_author(conn: &Connection, author_id: i64) -> Result<Option<BasicAuthorDetails>> {
-    Ok(conn
-        .query_row(
-            "SELECT AUTHOR_FK, AUTHOR_ORCID, AUTHOR_FULL_NAME, AUTHOR_FIRST, AUTHOR_LAST \
-             FROM AUTHOR WHERE AUTHOR_FK = ?",
-            params![author_id],
-            row_to_basic,
-        )
-        .optional()?)
-}
-
-/// `name` Some -> exact match under
-/// COLLATE NOCASE; None -> every author ordered by full name.
-pub fn get_many(conn: &Connection, name: Option<&str>) -> Result<Vec<BasicAuthorDetails>> {
-    let (sql, p): (&str, Vec<Value>) = match name {
-        Some(n) => (
-            "SELECT AUTHOR_FK, AUTHOR_ORCID, AUTHOR_FULL_NAME, AUTHOR_FIRST, AUTHOR_LAST \
-             FROM AUTHOR WHERE AUTHOR_FULL_NAME = ? COLLATE NOCASE",
-            vec![Value::Text(n.to_string())],
-        ),
-        None => (
-            "SELECT AUTHOR_FK, AUTHOR_ORCID, AUTHOR_FULL_NAME, AUTHOR_FIRST, AUTHOR_LAST \
-             FROM AUTHOR ORDER BY AUTHOR_FULL_NAME",
-            vec![],
-        ),
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params_from_iter(&p), row_to_basic)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
-/// One author by exact ORCID (binary match, like the Rust `==` scan it replaced).
-/// Ties broken by full name to mirror the old find-first-in-`get_many` order.
-pub fn get_author_by_orcid(conn: &Connection, orcid: &str) -> Result<Option<BasicAuthorDetails>> {
-    Ok(conn
-        .query_row(
-            "SELECT AUTHOR_FK, AUTHOR_ORCID, AUTHOR_FULL_NAME, AUTHOR_FIRST, AUTHOR_LAST \
-             FROM AUTHOR WHERE AUTHOR_ORCID = ? ORDER BY AUTHOR_FULL_NAME LIMIT 1",
-            params![orcid],
-            row_to_basic,
-        )
-        .optional()?)
-}
-
-/// Authors of one paper, ordered by their stored AUTHOR_INDEX.
-pub fn get_paper_authors(conn: &Connection, paper_id: i64) -> Result<Vec<BasicAuthorDetails>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.AUTHOR_FK, a.AUTHOR_ORCID, a.AUTHOR_FULL_NAME, a.AUTHOR_FIRST, a.AUTHOR_LAST \
-         FROM AUTHOR a \
-         JOIN PAPER_TO_AUTHOR pta ON pta.AUTHOR_FK = a.AUTHOR_FK \
-         WHERE pta.PAPER_ID = ? ORDER BY pta.AUTHOR_INDEX",
-    )?;
-    let rows = stmt.query_map(params![paper_id], row_to_basic)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
 /// Each paper's author ORCIDs, index-aligned with the authors list, keyed by
-/// PAPER_ID — the batched sibling of `get_paper_authors`. ORCIDs are placed
-/// at their stored AUTHOR_INDEX: a repeated author only keeps its first link
+/// PAPER_ID. ORCIDs are placed at their stored AUTHOR_INDEX: a repeated author only keeps its first link
 /// row (the unique link index), so the repeat's position reads `None` — the
 /// first occurrence already carries that author's ORCID. Link-less papers
-/// are absent; chunked under SQLite's bound-variable limit.
+/// are absent.
 pub fn paper_author_orcids(
     conn: &Connection,
     paper_ids: &[i64],
 ) -> Result<std::collections::HashMap<i64, Vec<Option<String>>>> {
     let mut by_paper: std::collections::HashMap<i64, Vec<Option<String>>> =
         std::collections::HashMap::new();
-    for chunk in paper_ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT pta.PAPER_ID, pta.AUTHOR_INDEX, a.AUTHOR_ORCID \
-             FROM AUTHOR a \
-             JOIN PAPER_TO_AUTHOR pta ON pta.AUTHOR_FK = a.AUTHOR_FK \
-             WHERE pta.PAPER_ID IN ({placeholders}) \
-             ORDER BY pta.PAPER_ID, (pta.AUTHOR_INDEX IS NULL), pta.AUTHOR_INDEX"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (pid, idx, orcid) = row?;
-            let v = by_paper.entry(pid).or_default();
-            match idx {
-                // Placement by stored index keeps alignment when a repeated
-                // author's later link row was dropped at insert.
-                Some(i) if i >= 0 => {
-                    let i = i as usize;
-                    if v.len() <= i {
-                        v.resize(i + 1, None);
-                    }
-                    v[i] = orcid;
+    for (pid, idx, orcid) in (OrcidsOfPapers { paper_ids }).rows(conn)? {
+        let v = by_paper.entry(pid).or_default();
+        match idx {
+            // Placement by stored index keeps alignment when a repeated
+            // author's later link row was dropped at insert.
+            Some(i) if i >= 0 => {
+                let i = i as usize;
+                if v.len() <= i {
+                    v.resize(i + 1, None);
                 }
-                // NULL-index rows (manual links) sort last, so they append
-                // past the indexed range instead of colliding with slot 0..m.
-                _ => v.push(orcid),
+                v[i] = orcid;
             }
+            // NULL-index rows (manual links) sort last, so they append
+            // past the indexed range instead of colliding with slot 0..m.
+            _ => v.push(orcid),
         }
     }
     Ok(by_paper)
 }
 
-/// Authors with their distinct
-/// active-paper count (from the `author_paper_counts` view), `>= min_papers`,
-/// ordered last-then-first with NULLs last.
-pub fn list_with_paper_count(conn: &Connection, min_papers: i64) -> Result<Vec<AuthorWithCount>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.AUTHOR_FK, a.AUTHOR_FULL_NAME, a.AUTHOR_FIRST, a.AUTHOR_LAST, a.AUTHOR_ORCID, \
-                apc.paper_count AS paper_count \
-         FROM AUTHOR a \
-         JOIN author_paper_counts apc ON apc.author_fk = a.AUTHOR_FK \
-         WHERE apc.paper_count >= ? \
-         ORDER BY (a.AUTHOR_LAST IS NULL), a.AUTHOR_LAST, \
-                  (a.AUTHOR_FIRST IS NULL), a.AUTHOR_FIRST",
-    )?;
-    let rows = stmt.query_map(params![min_papers], |row| {
-        Ok(AuthorWithCount {
-            base: row_to_basic(row)?,
-            paper_count: row.get("paper_count")?,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
-/// Latest-version active papers linked
-/// to an author, resolved via PAPER_ROOTS so a stale PAPER_TO_AUTHOR version does
-/// not hide a newer version. Ordered by title with NULLs last.
-pub fn get_paper_previews(conn: &Connection, author_id: i64) -> Result<Vec<AuthorPaperPreview>> {
-    let mut stmt = conn.prepare(
-        "SELECT lp.paper_id, lp.source_id, lp.source_fk, lp.version, lp.title \
-         FROM latest_papers lp \
-         WHERE lp.source_fk IN ( \
-             SELECT DISTINCT p.SOURCE_FK FROM PAPER p \
-             JOIN PAPER_TO_AUTHOR pta ON pta.PAPER_ID = p.PAPER_ID \
-             WHERE pta.AUTHOR_FK = ? \
-         ) \
-         ORDER BY (lp.title IS NULL), lp.title",
-    )?;
-    let rows = stmt.query_map(params![author_id], |row| {
-        Ok(AuthorPaperPreview {
-            paper_id: row.get("paper_id")?,
-            source_id: row.get("source_id")?,
-            source_fk: row.get("source_fk")?,
-            version: row.get("version")?,
-            title: row.get("title")?,
-        })
-    })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
-/// Distinct paper roots linked to this author, regardless of paper status.
-pub fn count_paper_links(conn: &Connection, author_id: i64) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(DISTINCT p.SOURCE_FK) \
-         FROM PAPER_TO_AUTHOR pta \
-         JOIN PAPER p ON p.PAPER_ID = pta.PAPER_ID \
-         WHERE pta.AUTHOR_FK = ?",
-        params![author_id],
-        |r| r.get(0),
-    )?)
-}
-
-/// Other authors sharing `author_id`'s ORCID — a same-ORCID match is a near-certain
-/// duplicate. Empty if the author has no ORCID (NULL never equals NULL in SQL).
-pub fn orcid_merge_candidates(
-    conn: &Connection,
-    author_id: i64,
-) -> Result<Vec<BasicAuthorDetails>> {
-    let mut stmt = conn.prepare(
-        "SELECT b.AUTHOR_FK, b.AUTHOR_ORCID, b.AUTHOR_FULL_NAME, b.AUTHOR_FIRST, b.AUTHOR_LAST \
-         FROM AUTHOR b, AUTHOR a \
-         WHERE a.AUTHOR_FK = ? AND b.AUTHOR_FK != a.AUTHOR_FK AND b.AUTHOR_ORCID = a.AUTHOR_ORCID",
-    )?;
-    let rows = stmt.query_map(params![author_id], row_to_basic)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
 /// An ORCID-less author linked to a DOI-bearing paper, for `service::orcid_backfill`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema, ts_rs::TS, FromRow)]
+#[table("AUTHOR")]
 pub struct OrcidCandidate {
+    #[column("AUTHOR_FK")]
     pub author_id: i64,
+    #[column("AUTHOR_FULL_NAME")]
     pub full_name: String,
+    #[column("latest_papers.doi")]
     pub doi: String,
 }
 
@@ -224,148 +212,24 @@ pub struct OrcidCandidate {
 /// multi-DOI author, which DOI) so repeated passes don't wedge on one pair.
 // ponytail: full scan + RANDOM(), upgrade to a last-attempted-at column if slow.
 pub fn orcid_backfill_candidates(conn: &Connection, limit: i64) -> Result<Vec<OrcidCandidate>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.AUTHOR_FK, a.AUTHOR_FULL_NAME, lp.doi \
-         FROM AUTHOR a \
-         JOIN PAPER_TO_AUTHOR pta ON pta.AUTHOR_FK = a.AUTHOR_FK \
-         JOIN latest_papers lp ON lp.paper_id = pta.PAPER_ID \
-         WHERE a.AUTHOR_ORCID IS NULL AND lp.doi IS NOT NULL AND lp.doi != '' \
-         ORDER BY RANDOM()",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(OrcidCandidate {
-            author_id: r.get(0)?,
-            full_name: r.get(1)?,
-            doi: r.get(2)?,
-        })
-    })?;
     // De-dupe to one (randomly-ordered) row per author, then cap at `limit`.
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for row in rows {
-        let cand = row?;
-        if seen.insert(cand.author_id) {
-            out.push(cand);
-            if out.len() as i64 >= limit {
-                break;
-            }
-        }
-    }
-    Ok(out)
+    let mut seen = HashSet::new();
+    let mut found = OrcidCandidates.rows(conn)?;
+    found.retain(|candidate| seen.insert(candidate.author_id));
+    found.truncate(limit.max(1) as usize);
+    Ok(found)
 }
 
 // ── writes ────────────────────────────────────────────────────────────────
 
 /// Set `AUTHOR_ORCID` only if it's currently NULL — never overwrites a
 /// manually-set or already-harvested value. Returns whether a row changed.
-pub fn fill_orcid_if_null(conn: &Connection, author_id: i64, orcid: &str) -> Result<bool> {
-    let changed = conn.execute(
-        "UPDATE AUTHOR SET AUTHOR_ORCID = ? WHERE AUTHOR_FK = ? AND AUTHOR_ORCID IS NULL",
-        params![orcid, author_id],
-    )?;
-    Ok(changed > 0)
-}
-
-/// Plain INSERT (no dedup; the full-name index is non-unique by design).
-/// Returns the new AUTHOR_FK.
-pub fn create_author(
-    conn: &Connection,
-    full_name: &str,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    orcid: Option<&str>,
-) -> Result<i64> {
-    conn.execute(
-        "INSERT INTO AUTHOR (AUTHOR_FULL_NAME, AUTHOR_FIRST, AUTHOR_LAST, AUTHOR_ORCID) \
-         VALUES (?, ?, ?, ?)",
-        params![full_name, first_name, last_name, orcid],
-    )?;
-    Ok(conn.last_insert_rowid())
-}
-
-/// Set only the provided fields; an empty string is treated as "not given" and
-/// skipped. No provided field -> no-op.
-pub fn update_author(
-    conn: &Connection,
-    author_id: i64,
-    full_name: Option<&str>,
-    first_name: Option<&str>,
-    last_name: Option<&str>,
-    orcid: Option<&str>,
-) -> Result<()> {
-    let mut sets: Vec<&str> = Vec::new();
-    let mut p: Vec<Value> = Vec::new();
-    for (col, val) in [
-        ("AUTHOR_FULL_NAME", full_name),
-        ("AUTHOR_FIRST", first_name),
-        ("AUTHOR_LAST", last_name),
-        ("AUTHOR_ORCID", orcid),
-    ] {
-        if let Some(v) = val.filter(|s| !s.is_empty()) {
-            sets.push(col);
-            p.push(Value::Text(v.to_string()));
-        }
-    }
-    if sets.is_empty() {
-        return Ok(());
-    }
-    let assigns = sets
-        .iter()
-        .map(|c| format!("{c} = ?"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    p.push(Value::Integer(author_id));
-    conn.execute(
-        &format!("UPDATE AUTHOR SET {assigns} WHERE AUTHOR_FK = ?"),
-        params_from_iter(&p),
-    )?;
-    Ok(())
-}
-
-/// Delete the AUTHOR row by FK. Fails on the FK constraint while the author is
-/// still linked via PAPER_TO_AUTHOR, so callers unlink (or merge) first.
-pub fn delete_author(conn: &Connection, author_id: i64) -> Result<()> {
-    conn.execute("DELETE FROM AUTHOR WHERE AUTHOR_FK = ?", params![author_id])?;
-    Ok(())
-}
-
-/// Link row + optional author_index (order within the paper). Idempotent:
-/// the (PAPER_ID, AUTHOR_FK) unique index makes a re-link a silent no-op.
-pub fn link_author_to_paper(
-    conn: &Connection,
-    author_fk: i64,
-    paper_id: i64,
-    author_index: Option<i64>,
-) -> Result<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO PAPER_TO_AUTHOR (PAPER_ID, AUTHOR_FK, AUTHOR_INDEX) \
-         VALUES (?, ?, ?)",
-        params![paper_id, author_fk, author_index],
-    )?;
-    Ok(())
-}
-
-/// Delete the author's link rows for
-/// every stored version of the paper's root (link rows are per-version, the
-/// caller addresses any one version's id). Returns `false` when `paper_id`
-/// doesn't resolve to an active paper, so the route can 404.
-pub fn unlink_author_from_paper(conn: &Connection, author_fk: i64, paper_id: i64) -> Result<bool> {
-    let source_id: Option<String> = conn
-        .query_row(
-            "SELECT source_id FROM papers WHERE paper_id = ?",
-            params![paper_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(source_id) = source_id else {
-        return Ok(false);
+pub fn fill_orcid_if_null(conn: &Connection, author_fk: i64, orcid: &str) -> Result<bool> {
+    let found = FoundOrcid {
+        author_fk,
+        author_orcid: orcid,
     };
-    conn.execute(
-        "DELETE FROM PAPER_TO_AUTHOR WHERE AUTHOR_FK = ?1 AND PAPER_ID IN \
-         (SELECT paper_id FROM papers WHERE source_id = ?2)",
-        params![author_fk, source_id],
-    )?;
-    Ok(true)
+    found.changed(conn)
 }
 
 /// Merge `dup_ids` into `canonical_id` in one transaction: resync
@@ -382,59 +246,29 @@ pub fn merge_authors(
         .copied()
         .filter(|&d| d != canonical_id)
         .collect();
-    let placeholders = vec!["?"; dups.len()].join(",");
     db::transaction(conn, |tx| {
-        let canonical_row: Option<Option<String>> = tx
-            .query_row(
-                "SELECT AUTHOR_FULL_NAME FROM AUTHOR WHERE AUTHOR_FK = ?",
-                params![canonical_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(canonical_name) = canonical_row else {
-            return Err(CoreError::NotFound(format!(
-                "author {canonical_id} not found"
-            )));
-        };
+        let canonical_name = author_by_id(tx, canonical_id)?.full_name;
         if dups.is_empty() {
             return Ok(Vec::new());
         }
-        let dup_names: Vec<String> = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT AUTHOR_FULL_NAME FROM AUTHOR WHERE AUTHOR_FK IN ({placeholders})"
-            ))?;
-            let rows = stmt.query_map(params_from_iter(dups.iter().copied()), |r| {
-                r.get::<_, Option<String>>(0)
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect()
-        };
-        let affected_papers: Vec<i64> = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT DISTINCT PAPER_ID FROM PAPER_TO_AUTHOR WHERE AUTHOR_FK IN ({placeholders})"
-            ))?;
-            let rows = stmt.query_map(params_from_iter(dups.iter().copied()), |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let dup_names_lower: HashSet<String> = dup_names.iter().map(|d| d.to_lowercase()).collect();
+        let author_fks = &dups[..];
+        let existing = NamesOfAuthors { author_fks }.rows(tx)?;
+        let dup_names_lower: HashSet<String> = existing
+            .iter()
+            .filter_map(|(_, name)| name.as_deref())
+            .map(str::to_lowercase)
+            .collect();
         let canonical_lower = canonical_name.as_deref().map(str::to_lowercase);
-        let mut select_meta = tx.prepare("SELECT AUTHORS FROM PAPER_META WHERE PAPER_ID = ?")?;
-        let mut update_meta = tx.prepare("UPDATE PAPER_META SET AUTHORS = ? WHERE PAPER_ID = ?")?;
-        for pid in &affected_papers {
-            let authors_json: Option<String> = select_meta
-                .query_row(params![pid], |r| r.get(0))
-                .optional()?
-                .flatten();
-            let Some(authors_json) = authors_json else {
+        for meta in (MetaOfAuthors { author_fks }).rows(tx)? {
+            // NULL authors stay NULL.
+            if meta.authors.is_empty() {
                 continue;
-            };
+            }
             // Replace duplicate names with the canonical name, or drop them if the
             // canonical author has no name; then de-dupe case-insensitively.
             let mut merged: Vec<String> = Vec::new();
             let mut merged_lower: HashSet<String> = HashSet::new();
-            for name in db::list_from_sql(&authors_json)? {
+            for name in meta.authors {
                 let name_lower = name.to_lowercase();
                 let (resolved, resolved_lower) = if dup_names_lower.contains(&name_lower) {
                     let (Some(cn), Some(cl)) = (&canonical_name, &canonical_lower) else {
@@ -448,52 +282,88 @@ pub fn merge_authors(
                     merged.push(resolved);
                 }
             }
-            update_meta.execute(params![db::list_to_sql(&merged), pid])?;
+            NewAuthors {
+                paper_id: meta.paper_id,
+                authors: &merged,
+            }
+            .execute(tx)?;
         }
         // Collapse double-links BEFORE re-pointing: the unique
         // (PAPER_ID, AUTHOR_FK) index rejects an UPDATE that would land two
         // rows on the same pair, so keep the lowest PTA_FK per paper across
         // canonical + dups and drop the rest first.
-        let all_placeholders = vec!["?"; dups.len() + 1].join(", ");
-        tx.execute(
-            &format!(
-                "DELETE FROM PAPER_TO_AUTHOR WHERE AUTHOR_FK IN ({all_placeholders}) \
-                 AND PTA_FK NOT IN (\
-                     SELECT MIN(PTA_FK) FROM PAPER_TO_AUTHOR \
-                      WHERE AUTHOR_FK IN ({all_placeholders}) GROUP BY PAPER_ID)"
-            ),
-            params_from_iter(
-                std::iter::once(canonical_id)
-                    .chain(dups.iter().copied())
-                    .chain(std::iter::once(canonical_id))
-                    .chain(dups.iter().copied()),
-            ),
-        )?;
-        tx.execute(
-            &format!(
-                "UPDATE PAPER_TO_AUTHOR SET AUTHOR_FK = ? WHERE AUTHOR_FK IN ({placeholders})"
-            ),
-            params_from_iter(std::iter::once(canonical_id).chain(dups.iter().copied())),
-        )?;
-        let existing_dups: Vec<i64> = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT AUTHOR_FK FROM AUTHOR WHERE AUTHOR_FK IN ({placeholders})"
-            ))?;
-            let rows = stmt.query_map(params_from_iter(dups.iter().copied()), |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        tx.execute(
-            &format!("DELETE FROM AUTHOR WHERE AUTHOR_FK IN ({placeholders})"),
-            params_from_iter(dups.iter().copied()),
-        )?;
-        Ok(existing_dups)
+        DoubleLinks {
+            author_fks: [author_fks, &[canonical_id]].concat(),
+        }
+        .execute(tx)?;
+        Repointed {
+            author_fk: canonical_id,
+            dups: author_fks,
+        }
+        .execute(tx)?;
+        DeletedAuthors { author_fks }.execute(tx)?;
+        Ok(existing.into_iter().map(|(fk, _)| fk).collect())
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{db::open_in_memory, init_db};
+    use crate::service::author::{
+        AuthorDelete, AuthorLinkPaper, AuthorUnlinkPaper, AuthorUpdate, DeletedAuthor,
+    };
+    use crate::test_support::create_author;
+
+    fn link_author_to_paper(
+        conn: &Connection,
+        author_id: i64,
+        paper_id: i64,
+        author_index: Option<i64>,
+    ) -> Result<()> {
+        let link = AuthorLinkPaper {
+            author_id,
+            paper_id,
+            author_index,
+        };
+        link.execute(conn).map(drop)
+    }
+
+    fn unlink_author_from_paper(conn: &Connection, author_id: i64, paper_id: i64) -> Result<bool> {
+        let link = AuthorUnlinkPaper {
+            author_id,
+            paper_id,
+        };
+        link.changed(conn)
+    }
+
+    fn delete_author(conn: &Connection, author_id: i64) -> Result<Option<DeletedAuthor>> {
+        AuthorDelete { author_id }.row(conn)
+    }
+    use crate::service::author::AuthorList;
+    use crate::test_support::db as fresh;
+    use rusqlite::params;
+
+    /// One active root + PAPER version + its PAPER_META with `doi`; returns PAPER_ID.
+    fn paper_with_doi(conn: &Connection, source_id: &str, doi: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)",
+            [source_id],
+        )
+        .unwrap();
+        let fk = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES (?, 1, 'T', ?)",
+            params![source_id, fk],
+        )
+        .unwrap();
+        let pid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED, DOI) VALUES (?, '2024-01-01', ?)",
+            params![pid, doi],
+        )
+        .unwrap();
+        pid
+    }
 
     // Seeds one active paper root with two authors linked, returns (paper_id, a1, a2).
     fn seed(conn: &Connection) -> (i64, i64, i64) {
@@ -527,61 +397,72 @@ mod tests {
 
     #[test]
     fn create_get_and_update() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = fresh();
         let id = create_author(&conn, "Jane Doe", None, None, None).unwrap();
         assert!(id > 0);
 
-        let a = get_author(&conn, id).unwrap().unwrap();
+        let a = AuthorById { author_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(a.full_name.as_deref(), Some("Jane Doe"));
         assert_eq!(a.first_name, None);
 
         // empty string skipped; only orcid + last applied.
-        update_author(&conn, id, Some(""), None, Some("Doe"), Some("0000-2")).unwrap();
-        let a = get_author(&conn, id).unwrap().unwrap();
+        let mut patch = AuthorUpdate {
+            author_id: id,
+            full_name: Some("".into()),
+            first_name: None,
+            last_name: Some("Doe".into()),
+            orcid: Some("0000-2".into()),
+        };
+        patch.execute(&conn).unwrap();
+        let a = AuthorById { author_fk: id }.row(&conn).unwrap().unwrap();
         assert_eq!(a.full_name.as_deref(), Some("Jane Doe")); // unchanged
         assert_eq!(a.last_name.as_deref(), Some("Doe"));
         assert_eq!(a.orcid.as_deref(), Some("0000-2"));
 
         // no-op update leaves the row intact.
-        update_author(&conn, id, None, None, None, None).unwrap();
+        (patch.full_name, patch.last_name, patch.orcid) = (None, None, None);
+        patch.execute(&conn).unwrap();
         assert_eq!(
-            get_author(&conn, id).unwrap().unwrap().last_name.as_deref(),
+            AuthorById { author_fk: id }
+                .row(&conn)
+                .unwrap()
+                .unwrap()
+                .last_name
+                .as_deref(),
             Some("Doe")
         );
 
-        assert!(get_author(&conn, 9999).unwrap().is_none());
+        assert!(AuthorById { author_fk: 9999 }.row(&conn).unwrap().is_none());
     }
 
     #[test]
-    fn get_many_by_name_and_all() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        seed(&conn);
-        // all, ordered by full name -> Alice before Bob.
-        let all = get_many(&conn, None).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].full_name.as_deref(), Some("Alice Cole"));
-        // exact match under NOCASE.
-        let hit = get_many(&conn, Some("bob stone")).unwrap();
-        assert_eq!(hit.len(), 1);
-        assert_eq!(hit[0].full_name.as_deref(), Some("Bob Stone"));
-        assert!(get_many(&conn, Some("nobody")).unwrap().is_empty());
+    fn merge_candidates_match_the_same_name_or_orcid_only() {
+        let conn = fresh();
+        let (_, bob, alice) = seed(&conn); // bob: no ORCID; alice: "0000-1"
+        let name_twin = create_author(&conn, "BOB stone", None, None, None).unwrap();
+        let orcid_twin = create_author(&conn, "A. Cole", None, None, Some("0000-1")).unwrap();
+        let ids = |rows: Vec<BasicAuthorDetails>| -> Vec<i64> {
+            rows.iter().map(|a| a.author_id).collect()
+        };
+
+        assert_eq!(
+            ids((SharingName { author_fk: bob }).rows(&conn).unwrap()),
+            [name_twin]
+        );
+        assert!(ids((SharingName { author_fk: alice }).rows(&conn).unwrap()).is_empty());
+        assert_eq!(
+            ids((SharingOrcid { author_fk: alice }).rows(&conn).unwrap()),
+            [orcid_twin]
+        );
+        assert!(ids((SharingOrcid { author_fk: bob }).rows(&conn).unwrap()).is_empty());
     }
 
     #[test]
     fn paper_authors_previews_and_counts() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let conn = fresh();
         let (pid, a1, a2) = seed(&conn);
 
-        // get_paper_authors ordered by AUTHOR_INDEX -> Bob(0) then Alice(1).
-        let pa = get_paper_authors(&conn, pid).unwrap();
-        assert_eq!(pa.len(), 2);
-        assert_eq!(pa[0].full_name.as_deref(), Some("Bob Stone"));
-        assert_eq!(pa[1].full_name.as_deref(), Some("Alice Cole"));
-
-        // paper_author_orcids: same AUTHOR_INDEX order, keyed by paper; an id
+        // paper_author_orcids: in AUTHOR_INDEX order, keyed by paper; an id
         // with no link rows is absent.
         let orcids = paper_author_orcids(&conn, &[pid, 9_999]).unwrap();
         assert_eq!(orcids.len(), 1);
@@ -601,42 +482,37 @@ mod tests {
         assert_eq!(dup[&pid], vec![None, None, Some("0000-1".to_string())]);
 
         // previews: the one active latest paper.
-        let prev = get_paper_previews(&conn, a1).unwrap();
+        let prev = (PapersOfAuthor { author_fk: a1 }).rows(&conn).unwrap();
         assert_eq!(prev.len(), 1);
         assert_eq!(prev[0].source_id, "arxiv:1");
         assert_eq!(prev[0].version, 1);
         assert_eq!(prev[0].title.as_deref(), Some("T1"));
 
         // counts.
-        assert_eq!(count_paper_links(&conn, a1).unwrap(), 1);
-        assert_eq!(count_paper_links(&conn, 9999).unwrap(), 0);
+        assert_eq!(
+            LinkedPapers { author_fk: a1 }.scalar(&conn).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            LinkedPapers { author_fk: 9999 }.scalar(&conn).unwrap(),
+            Some(0)
+        );
 
         // list_with_paper_count: both have 1 active paper; ordered by last name.
-        let withc = list_with_paper_count(&conn, 1).unwrap();
+        let withc = AuthorList { min_papers: 1 }.rows(&conn).unwrap();
         assert_eq!(withc.len(), 2);
         assert_eq!(withc[0].base.last_name.as_deref(), Some("Cole")); // Cole < Stone
         assert_eq!(withc[0].paper_count, 1);
         // min_papers above the max drops everyone.
-        assert!(list_with_paper_count(&conn, 2).unwrap().is_empty());
+        assert!(AuthorList { min_papers: 2 }.rows(&conn).unwrap().is_empty());
 
-        let _ = a2;
-    }
-
-    #[test]
-    fn list_with_paper_count_zero_count_authors_only_at_min_zero() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (_pid, a1, a2) = seed(&conn);
-        // Trash the only paper: both authors keep their links but count 0.
+        // Trashing the only paper leaves zero-count authors, surfaced only at min=0.
         conn.execute("UPDATE PAPER_ROOTS SET STATUS = 'deleted'", [])
             .unwrap();
         // Link-less orphan, the shape hard delete leaves behind (ADR-0009).
         let ghost = create_author(&conn, "Ghost Author", None, None, None).unwrap();
-
-        // min_papers=1 (the UI default) hides all of them...
-        assert!(list_with_paper_count(&conn, 1).unwrap().is_empty());
-        // ...min_papers=0 (CLI) still surfaces every author, count 0.
-        let all = list_with_paper_count(&conn, 0).unwrap();
+        assert!(AuthorList { min_papers: 1 }.rows(&conn).unwrap().is_empty());
+        let all = AuthorList { min_papers: 0 }.rows(&conn).unwrap();
         let ids: HashSet<i64> = all.iter().map(|a| a.base.author_id).collect();
         assert_eq!(ids, HashSet::from([a1, a2, ghost]));
         assert!(all.iter().all(|a| a.paper_count == 0));
@@ -644,9 +520,8 @@ mod tests {
 
     #[test]
     fn unlink_and_delete() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (pid, a1, _a2) = seed(&conn);
+        let conn = fresh();
+        let (pid, a1, a2) = seed(&conn);
 
         // A second version of the same root: one unlink call must cover both.
         conn.execute(
@@ -665,32 +540,30 @@ mod tests {
 
         assert!(!unlink_author_from_paper(&conn, a1, 99_999).unwrap()); // unknown paper → false
         assert!(unlink_author_from_paper(&conn, a1, pid_v2).unwrap()); // any version's id works
-        assert_eq!(count_paper_links(&conn, a1).unwrap(), 0);
-        assert_eq!(get_paper_authors(&conn, pid).unwrap().len(), 1); // only Alice left
+        assert_eq!(
+            LinkedPapers { author_fk: a1 }.scalar(&conn).unwrap(),
+            Some(0)
+        );
+        let left = "SELECT COUNT(*) FROM PAPER_TO_AUTHOR WHERE PAPER_ID = ?";
+        let left: i64 = conn.query_row(left, [pid], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1); // only Alice
 
         delete_author(&conn, a1).unwrap();
-        assert!(get_author(&conn, a1).unwrap().is_none());
-    }
+        assert!(AuthorById { author_fk: a1 }.row(&conn).unwrap().is_none());
 
-    #[test]
-    fn delete_author_still_linked_is_an_error() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (_pid, a1, _a2) = seed(&conn); // a1 still linked via PAPER_TO_AUTHOR
-
-        assert!(delete_author(&conn, a1).is_err());
-        assert!(get_author(&conn, a1).unwrap().is_some()); // row survives the failed delete
+        // Alice is still linked, so deleting her is refused and keeps the row.
+        assert!(delete_author(&conn, a2).is_err());
+        assert!(AuthorById { author_fk: a2 }.row(&conn).unwrap().is_some());
     }
 
     #[test]
     fn merge_resyncs_paper_meta_authors_case_insensitively() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = fresh();
         let (pid, a1, a2) = seed(&conn); // a1 = Bob Stone, a2 = Alice Cole
         conn.execute(
             "UPDATE PAPER_META SET AUTHORS = ? WHERE PAPER_ID = ?",
             params![
-                db::list_to_sql(&[
+                db::list_to_sql::<String>(&[
                     "Bob Stone".to_string(),
                     "alice cole".to_string(), // case variant of the duplicate
                     "Someone Else".to_string(),
@@ -709,7 +582,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let authors = db::list_from_sql(&authors_json).unwrap();
+        let authors: Vec<String> = db::list_from_sql(authors_json.as_str().into()).unwrap();
         assert_eq!(
             authors,
             vec!["Bob Stone".to_string(), "Someone Else".to_string()]
@@ -718,44 +591,15 @@ mod tests {
 
     #[test]
     fn merge_errors_when_canonical_author_missing() {
-        let mut conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
+        let mut conn = fresh();
         let (_pid, _a1, a2) = seed(&conn);
         assert!(merge_authors(&mut conn, 9999, &[a2]).is_err());
     }
 
     #[test]
-    fn orcid_merge_candidates_matches_same_orcid_only() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let (_pid, bob, alice) = seed(&conn); // bob: no orcid, alice: "0000-1"
-        let twin = create_author(&conn, "A. Cole", None, None, Some("0000-1")).unwrap();
-
-        // Alice's twin shares her ORCID -> candidate; Bob has none -> no candidates.
-        let candidates = orcid_merge_candidates(&conn, alice).unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].author_id, twin);
-        assert!(orcid_merge_candidates(&conn, bob).unwrap().is_empty());
-    }
-
-    #[test]
     fn orcid_backfill_candidates_and_fill_if_null() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES ('arxiv:1')", [])
-            .unwrap();
-        let fk = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES ('arxiv:1', 1, 'T1', ?)",
-            params![fk],
-        )
-        .unwrap();
-        let pid = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED, DOI) VALUES (?, '2024-01-01', '10.1/x')",
-            params![pid],
-        )
-        .unwrap();
+        let conn = fresh();
+        let pid = paper_with_doi(&conn, "arxiv:1", "10.1/x");
 
         let no_orcid = create_author(&conn, "Bob Stone", None, None, None).unwrap();
         let has_orcid = create_author(&conn, "Alice Cole", None, None, Some("0000-1")).unwrap();
@@ -773,81 +617,49 @@ mod tests {
 
         assert!(fill_orcid_if_null(&conn, no_orcid, "0000-9").unwrap());
         assert_eq!(
-            get_author(&conn, no_orcid)
-                .unwrap()
-                .unwrap()
-                .orcid
-                .as_deref(),
+            AuthorById {
+                author_fk: no_orcid
+            }
+            .row(&conn)
+            .unwrap()
+            .unwrap()
+            .orcid
+            .as_deref(),
             Some("0000-9")
         );
         // Already-filled orcid is never overwritten.
         assert!(!fill_orcid_if_null(&conn, no_orcid, "0000-8").unwrap());
         assert_eq!(
-            get_author(&conn, no_orcid)
-                .unwrap()
-                .unwrap()
-                .orcid
-                .as_deref(),
+            AuthorById {
+                author_fk: no_orcid
+            }
+            .row(&conn)
+            .unwrap()
+            .unwrap()
+            .orcid
+            .as_deref(),
             Some("0000-9")
         );
     }
 
     #[test]
-    fn orcid_backfill_candidates_dedupes_multi_doi_author_to_one_row() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        let paper = |sid: &str, doi: &str| -> i64 {
-            conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)", [sid])
-                .unwrap();
-            let fk = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES (?, 1, 'T', ?)",
-                params![sid, fk],
-            )
-            .unwrap();
-            let pid = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED, DOI) VALUES (?, '2024-01-01', ?)",
-                params![pid, doi],
-            )
-            .unwrap();
-            pid
-        };
-        let pid_a = paper("arxiv:a", "10.1/a");
-        let pid_b = paper("arxiv:b", "10.1/b");
-
+    fn orcid_backfill_candidates_dedupe_authors_and_respect_the_limit() {
+        let conn = fresh();
+        let pid_a = paper_with_doi(&conn, "arxiv:a", "10.1/a");
+        let pid_b = paper_with_doi(&conn, "arxiv:b", "10.1/b");
         let author = create_author(&conn, "Bob Stone", None, None, None).unwrap();
         link_author_to_paper(&conn, author, pid_a, Some(0)).unwrap();
         link_author_to_paper(&conn, author, pid_b, Some(0)).unwrap();
 
-        // Two DOI-bearing papers for the same author -> exactly one candidate
-        // row, carrying one of the two DOIs (never both, never neither).
+        // Two DOI-bearing papers for one author -> one row, with one of the DOIs.
         let candidates = orcid_backfill_candidates(&conn, 10).unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].author_id, author);
         assert!(["10.1/a", "10.1/b"].contains(&candidates[0].doi.as_str()));
-    }
 
-    #[test]
-    fn orcid_backfill_candidates_respects_limit() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
-        for i in 0..5 {
-            let sid = format!("arxiv:{i}");
-            conn.execute("INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?)", [&sid])
-                .unwrap();
-            let fk = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO PAPER (SOURCE_ID, VERSION, TITLE, SOURCE_FK) VALUES (?, 1, 'T', ?)",
-                params![sid, fk],
-            )
-            .unwrap();
-            let pid = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO PAPER_META (PAPER_ID, PUBLISHED, DOI) VALUES (?, '2024-01-01', ?)",
-                params![pid, format!("10.1/{i}")],
-            )
-            .unwrap();
+        // Four more authors, each on one DOI paper.
+        for i in 0..4 {
+            let pid = paper_with_doi(&conn, &format!("arxiv:x{i}"), &format!("10.1/x{i}"));
             let author = create_author(&conn, &format!("Author {i}"), None, None, None).unwrap();
             link_author_to_paper(&conn, author, pid, Some(0)).unwrap();
         }

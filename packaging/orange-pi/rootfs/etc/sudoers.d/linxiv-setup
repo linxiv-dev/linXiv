@@ -1,0 +1,4 @@
+# linXiv: the headless setup account may run the first-login setup as root,
+# exactly as written (no other arguments), and nothing else. Removed with the
+# account when the setup finishes (see sshd_config.d/20-linxiv-setup.conf).
+setup ALL=(root) NOPASSWD: /usr/local/bin/linxiv-admin setup

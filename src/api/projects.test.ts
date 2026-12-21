@@ -7,7 +7,7 @@ let posted: { url: string; ids: string[] }[] = [];
 let fail: (url: string, ids: string[]) => string[] | null = () => [];
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const body = JSON.parse(init?.body as string);
-  if (url === "/api/projects") return Response.json({ project: { id: 7, name: body.name } });
+  if (url === "/api/projects") return Response.json({ id: 7, name: body.name });
   posted.push({ url, ids: body.source_ids });
   const failed = fail(url, body.source_ids);
   if (failed === null) return Response.json({ detail: "boom" }, { status: 500 });

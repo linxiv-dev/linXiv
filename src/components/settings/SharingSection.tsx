@@ -3,6 +3,7 @@ import { useNavigate } from "react-router";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { reconnectRelay, setReading, shareErrText, sharingAvailable } from "../../api/share";
 import { getSettings, updateSettings } from "../../api/settings";
+import { relayUpdates } from "../../lib/relaySettings";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Toggle } from "../ui/toggle";
@@ -16,26 +17,29 @@ export function SharingSection() {
   const { data: settings, isLoading } = useQuery({ queryKey: ["settings"], queryFn: getSettings });
 
   const [relayUrl, setRelayUrl] = useState("");
+  // The stored token is redacted on read, so the field only ever holds a new
+  // one; blank keeps the stored token unless the user asked to clear it.
   const [relayToken, setRelayToken] = useState("");
+  const [clearToken, setClearToken] = useState(false);
   const [relayOnly, setRelayOnly] = useState(false);
   const [populated, setPopulated] = useState(false);
   if (settings && !populated) {
     setRelayUrl(settings.p2p_relay_url ?? "");
-    setRelayToken(settings.p2p_relay_auth_token ?? "");
     setRelayOnly(settings.p2p_relay_only === true);
     setPopulated(true);
   }
+  const tokenStored = settings?.p2p_relay_auth_token_SET === true && !clearToken;
 
   // Persists the fields above, then rebinds the p2p node against them —
   // no app restart needed (route/share.rs::reconnect_relay).
   const reconnectMutation = useMutation({
     mutationFn: async () => {
-      await updateSettings({
-        p2p_relay_url: relayUrl.trim(),
-        p2p_relay_auth_token: relayToken.trim(),
-        p2p_relay_only: relayOnly,
-      });
+      await updateSettings(relayUpdates(relayUrl, relayToken, clearToken, relayOnly));
       await reconnectRelay();
+    },
+    onSuccess: () => {
+      setRelayToken("");
+      setClearToken(false);
     },
   });
 
@@ -94,16 +98,28 @@ export function SharingSection() {
         </SettingRow>
         <SettingRow
           label="Relay auth token"
-          description="Bearer token for a relay configured with shared_token access. Optional."
+          description={
+            clearToken
+              ? "The saved token will be removed when you apply relay changes."
+              : "Bearer token for a relay configured with shared_token access. Optional."
+          }
         >
           <Input
             type="password"
             value={relayToken}
-            onChange={(e) => setRelayToken(e.target.value)}
-            placeholder="(optional)"
+            onChange={(e) => {
+              setRelayToken(e.target.value);
+              if (e.target.value) setClearToken(false);
+            }}
+            placeholder={tokenStored ? "Saved; type to replace" : "(optional)"}
             aria-label="Relay auth token"
             style={{ width: 240 }}
           />
+          {tokenStored && !relayToken && (
+            <Button size="sm" onClick={() => setClearToken(true)}>
+              Clear
+            </Button>
+          )}
         </SettingRow>
         <SettingRow
           label="Only use this relay"

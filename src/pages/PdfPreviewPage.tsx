@@ -3,14 +3,15 @@ import { useLocation, useNavigate } from "react-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Document, Page, pdfjs } from "react-pdf";
 import type { PDFDocumentProxy } from "pdfjs-dist";
-import { fetchArxiv } from "../api/search";
+import { fetchSource } from "../api/search";
 import { getPdfProxyUrl, uploadPdf } from "../api/papers";
 import { Button } from "../components/ui/button";
 import { Spinner } from "../components/ui/spinner";
 import { LogoMark } from "../components/ui/logo-mark";
 import { pdfDocumentOptions, estPageHeight, PAGE_INSET } from "../lib/pdfOptions";
-import type { SearchResult } from "../types/api";
-import { isArxivId } from "../lib/papers";
+import type { SearchResult, SourceInfo } from "../types/api";
+import { useSources } from "../hooks/useSources";
+import { bareId, sourceOfId } from "../lib/sources";
 import { MathText } from "../lib/tex";
 import { invalidatePaperMutationQueries } from "../lib/paperMutations";
 import { errText } from "../lib/errText";
@@ -26,7 +27,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = new URL(
  * a full SearchResult; StorageSection's saved-PDF rows only have these fields. */
 export type PdfPreviewResult = Pick<
   SearchResult,
-  "source_id" | "title" | "version" | "paper_url"
+  "entry_id" | "title" | "version" | "paper_url"
 >;
 
 interface PdfPreviewState {
@@ -40,7 +41,7 @@ function isValidPdfPreviewState(state: unknown): state is PdfPreviewState {
   if (!s.result || typeof s.result !== "object") return false;
   const r = s.result as Record<string, unknown>;
   return (
-    typeof r.source_id === "string" &&
+    typeof r.entry_id === "string" &&
     typeof r.title === "string" &&
     typeof r.paper_url === "string" &&
     typeof s.isSaved === "boolean"
@@ -52,6 +53,7 @@ export default function PdfPreviewPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
+  const sources = useSources();
 
   const state = isValidPdfPreviewState(location.state) ? location.state : null;
   const [saved, setSaved] = useState(state?.isSaved ?? false);
@@ -72,12 +74,12 @@ export default function PdfPreviewPage() {
   }, []);
 
   const saveMutation = useMutation({
-    mutationFn: async (sourceId: string) => {
-      const result = await fetchArxiv(sourceId, true);
+    mutationFn: async ({ source, id }: { source: SourceInfo; id: string }) => {
+      const result = await fetchSource(source.name, bareId(source, id));
       if (pdfDocRef.current) {
         try {
           const bytes = await pdfDocRef.current.getData();
-          await uploadPdf(sourceId, bytes);
+          await uploadPdf(id, bytes);
         } catch (e) {
           console.error("PDF attach failed (non-fatal):", e);
         }
@@ -110,6 +112,7 @@ export default function PdfPreviewPage() {
   }
 
   const { result } = state;
+  const source = sourceOfId(sources, result.entry_id);
   const pdfSrc = useProxy ? getPdfProxyUrl(result.paper_url) : result.paper_url;
 
   return (
@@ -128,7 +131,7 @@ export default function PdfPreviewPage() {
           <MathText forceInline>{result.title}</MathText>
         </h1>
 
-        {isArxivId(result.source_id) && (
+        {source && (
           saved ? (
             <span
               className="text-xs px-2 py-0.5 rounded-full font-medium text-success"
@@ -143,7 +146,7 @@ export default function PdfPreviewPage() {
               variant="primary"
               size="sm"
               disabled={saveMutation.isPending}
-              onClick={() => saveMutation.mutate(result.source_id)}
+              onClick={() => saveMutation.mutate({ source, id: result.entry_id })}
             >
               {saveMutation.isPending ? (
                 <span className="flex items-center gap-1.5">

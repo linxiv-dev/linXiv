@@ -1,29 +1,44 @@
-//! arxiv_downloads — stream the PDF / TeX-source tarball and extract `.tex` text.
-//! Plan §5.4. Fetches lean on `http::arxiv_get` for pacing + the host guard;
-//! dest dirs are DI params. Three size ceilings bound upstream cost:
-//! `MAX_DOWNLOAD_BYTES` (streamed body), `MAX_DECOMPRESSED_BYTES` (gzip output),
+//! arxiv_downloads — fetch a PDF (mirror first) or the TeX-source tarball's `.tex` text.
+//! Plan §5.4. Fetches lean on `arxiv::get` for pacing + the host guard;
+//! the tarball goes to a temp dir. Three size ceilings bound upstream cost:
+//! `download::MAX_PDF_BYTES` (streamed body), `MAX_DECOMPRESSED_BYTES` (gzip output),
 //! `MAX_TEX_BYTES` (TeX kept). Only the first is untested: the host guard
 //! keeps a loopback wiremock off the download path.
 
-use std::collections::HashSet;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use tar::Archive;
-use tokio::io::AsyncWriteExt;
 
 use crate::error::{CoreError, Result};
-use crate::sources::http;
+use crate::sources::{arxiv, download::MAX_PDF_BYTES, http, Ctx};
 
 // ---------------------------------------------------------------------------
 // URL / filename helpers
 // ---------------------------------------------------------------------------
 
-/// Rewrite an arXiv `/pdf/` URL to its `/src/` (TeX tarball) sibling.
-fn pdf_to_src(url: &str) -> String {
-    url.replace("/pdf/", "/src/")
+/// Host of the free public arXiv mirror on Google Cloud Storage (`gs://arxiv-dataset`).
+const GCS_HOSTS: &[&str] = &["storage.googleapis.com"];
+/// Cap the GCS mirror attempt so a mirror that connects but hangs pre-headers
+/// (unbounded by the connect timeout) degrades to arXiv inside the proxy budget.
+const GCS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Fetch an arXiv PDF, preferring the free GCS mirror (doesn't count against arXiv's
+/// rate limit); on any miss fall back to the arXiv host. Both hops are host-guarded.
+pub async fn get_pdf(pdf_url: String) -> Result<reqwest::Response> {
+    if let Some(gcs) = gcs_pdf_url(&pdf_url) {
+        let get = async { http::ok(http::get_guarded(&gcs, GCS_HOSTS).await?, |_| String::new()) };
+        if let Ok(Ok(resp)) = tokio::time::timeout(GCS_ATTEMPT_TIMEOUT, get).await {
+            return Ok(resp);
+        }
+    }
+    http::get_guarded(&pdf_url, arxiv::HOSTS).await
 }
+
+/// The path segment an arXiv PDF link carries.
+pub(crate) const PDF_MARKER: &str = "/pdf/";
 
 /// Map an arXiv `…/pdf/<id>v<n>` URL to its object on the free public GCS
 /// mirror (`gs://arxiv-dataset`), so a PDF view skips arXiv's rate limit.
@@ -31,8 +46,8 @@ fn pdf_to_src(url: &str) -> String {
 pub(crate) fn gcs_pdf_url(pdf_url: &str) -> Option<String> {
     // Only an arXiv-hosted URL may be mapped onto the mirror; otherwise the proxy
     // would fetch an attacker-chosen storage.googleapis.com object.
-    http::assert_host_allowed(pdf_url, http::ARXIV_HOSTS).ok()?;
-    let after = pdf_url.split_once("/pdf/")?.1;
+    http::assert_host_allowed(pdf_url, arxiv::HOSTS).ok()?;
+    let after = pdf_url.split_once(PDF_MARKER)?.1;
     let after = after
         .split(['?', '#'])
         .next()
@@ -92,12 +107,9 @@ pub fn default_filename(id_or_url: &str, extension: &str) -> String {
 /// `\%` (escaped percent) is preserved.
 fn strip_line_comment(line: &str) -> &str {
     let b = line.as_bytes();
-    for i in 0..b.len() {
-        if b[i] == b'%' && (i == 0 || b[i - 1] != b'\\') {
-            return &line[..i];
-        }
-    }
-    line
+    line.match_indices('%')
+        .find(|&(i, _)| i == 0 || b[i - 1] != b'\\')
+        .map_or(line, |(i, _)| &line[..i])
 }
 
 /// The boilerplate commands removed wholesale (`\cmd{...}`). The required `{`
@@ -117,44 +129,25 @@ const TEX_COMMANDS: &[&str] = &[
 /// Remove `\<cmd>{...}` for each command in `TEX_COMMANDS`, the `{...}` running
 /// to the first `}`. A `\cmd` not followed by `{` is left untouched.
 fn strip_commands(s: &str) -> String {
-    let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    'outer: while i < b.len() {
-        if b[i] == b'\\' {
-            for cmd in TEX_COMMANDS {
-                let start = i + 1;
-                let end = start + cmd.len();
-                if end < b.len() && b[end] == b'{' && &s[start..end] == *cmd {
-                    if let Some(rel) = s[end + 1..].find('}') {
-                        i = end + 1 + rel + 1; // skip the whole `\cmd{...}`
-                        continue 'outer;
-                    }
-                }
+    let mut rest = s;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let removed = TEX_COMMANDS.iter().find_map(|cmd| {
+            let body = tail.strip_prefix(cmd)?.strip_prefix('{')?;
+            Some(cmd.len() + 3 + body.find('}')?)
+        });
+        match removed {
+            Some(len) => rest = &rest[at + len..],
+            None => {
+                out.push('\\');
+                rest = tail;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
+    out.push_str(rest);
     out
-}
-
-/// Append `text` to `out` with each line's TeX comment removed.
-fn push_stripped_lines(out: &mut String, text: &str) {
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str(strip_line_comment(line));
-    }
-}
-
-/// Remove TeX comments then boilerplate commands.
-pub fn strip_tex_noise(text: &str) -> String {
-    let mut no_comments = String::with_capacity(text.len());
-    push_stripped_lines(&mut no_comments, text);
-    strip_commands(&no_comments)
 }
 
 // ---------------------------------------------------------------------------
@@ -180,17 +173,8 @@ const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Extract TeX source from a `.tar.gz`: `.tex` members only, root files before
 /// nested (stable sort by `/` depth), unsafe paths skipped; noise-stripped
-/// concat. Any tar/io error -> `""`. Kept members are read whole (bounded
-/// by `MAX_DECOMPRESSED_BYTES`) before the sort; `MAX_TEX_BYTES` caps output.
-pub fn extract_source(tarpath: &Path) -> String {
-    extract_source_inner(tarpath).unwrap_or_default()
-}
-
-fn extract_source_inner(tarpath: &Path) -> Result<String> {
-    extract_capped(tarpath, MAX_DECOMPRESSED_BYTES, MAX_TEX_BYTES)
-}
-
-/// `extract_source_inner` with both ceilings injected, so the bomb guards can be
+/// concat. Kept members are read whole (bounded by `max_decompressed`) before the
+/// sort; `max_tex` caps output. Both ceilings are injected, so the bomb guards can be
 /// exercised at kilobyte scale instead of allocating the real 256 MiB.
 fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result<String> {
     let file = std::fs::File::open(tarpath)
@@ -223,9 +207,6 @@ fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result
         tex.push((name, bytes));
     }
 
-    if tex.is_empty() {
-        return Ok(String::new());
-    }
     tex.sort_by_key(|(name, _)| name.matches('/').count()); // stable: root first
 
     // Comment-strip each member straight into one pre-sized buffer, separators
@@ -245,7 +226,13 @@ fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result
             clean.push_str("\n\n");
         }
         first = false;
-        push_stripped_lines(&mut clean, &String::from_utf8_lossy(&bytes[..take]));
+        let text = String::from_utf8_lossy(&bytes[..take]);
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                clean.push('\n');
+            }
+            clean.push_str(strip_line_comment(line));
+        }
     }
     Ok(strip_commands(&clean))
 }
@@ -254,154 +241,32 @@ fn extract_capped(tarpath: &Path, max_decompressed: u64, max_tex: u64) -> Result
 // PDF / source download  (async, streamed)
 // ---------------------------------------------------------------------------
 
-/// Ceiling on a streamed download, counted on bytes actually written (never
-/// trusting `Content-Length`) so a hostile response can't fill the disk.
-/// Matches `sources::download::MAX_PDF_BYTES` (200 MiB).
-const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
-
-/// Stream `arxiv_get(url)` to `dest_dir/<filename>` atomically (tmp -> rename),
-/// refusing a body past `max_bytes`; the partial file is best-effort removed.
-async fn stream_to(
-    url: &str,
-    dest_dir: &Path,
-    filename: &str,
-    data_dir: &Path,
-    max_bytes: u64,
-) -> Result<PathBuf> {
-    tokio::fs::create_dir_all(dest_dir)
-        .await
-        .map_err(|e| CoreError::Internal(format!("mkdir {dest_dir:?}: {e}")))?;
-
-    let dest = dest_dir.join(filename);
-    let tmp = dest_dir.join(format!(".{filename}.{}.part", uuid::Uuid::new_v4()));
-    let out = stream_to_tmp(url, &tmp, &dest, data_dir, max_bytes).await;
-    if out.is_err() {
-        if let Err(e) = tokio::fs::remove_file(&tmp).await {
-            tracing::warn!("failed to remove partial download {tmp:?}: {e}");
-        }
-    }
-    out
-}
-
-async fn stream_to_tmp(
-    url: &str,
-    tmp: &Path,
-    dest: &Path,
-    data_dir: &Path,
-    max_bytes: u64,
-) -> Result<PathBuf> {
-    let mut resp = http::arxiv_get(url, data_dir).await?;
-    if !resp.status().is_success() {
-        return Err(CoreError::Upstream(format!(
-            "GET {url:?} -> HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
-
-    let mut file = tokio::fs::File::create(tmp)
-        .await
-        .map_err(|e| CoreError::Internal(format!("create {tmp:?}: {e}")))?;
-    // chunk() streams the body without pulling in a `futures` Stream dependency.
-    let mut written: u64 = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("stream {url:?}: {e}")))?
-    {
-        written += chunk.len() as u64;
-        if written > max_bytes {
-            return Err(CoreError::Upstream(format!(
-                "{url:?} exceeds the {max_bytes} byte download limit"
-            )));
-        }
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| CoreError::Internal(format!("write {tmp:?}: {e}")))?;
-    }
-    file.flush()
-        .await
-        .map_err(|e| CoreError::Internal(format!("flush {tmp:?}: {e}")))?;
-    drop(file);
-    tokio::fs::rename(tmp, dest)
-        .await
-        .map_err(|e| CoreError::Internal(format!("rename -> {dest:?}: {e}")))?;
-    Ok(dest.to_path_buf())
-}
-
-/// Download a paper's PDF into `dest_dir`. `pdf_url` is the arXiv PDF URL
-/// (`arxiv_get` rewrites the host to `export.arxiv.org`). Returns the path.
-pub async fn download_pdf(pdf_url: &str, dest_dir: &Path, data_dir: &Path) -> Result<PathBuf> {
-    let filename = default_filename(pdf_url, "pdf");
-    stream_to(pdf_url, dest_dir, &filename, data_dir, MAX_DOWNLOAD_BYTES).await
-}
-
-/// Download a paper's TeX-source tarball into `dest_dir`. Derived from the PDF
-/// URL by `/pdf/`->`/src/`. Returns the path written.
-pub async fn download_source(pdf_url: &str, dest_dir: &Path, data_dir: &Path) -> Result<PathBuf> {
-    let src_url = pdf_to_src(pdf_url);
-    let filename = default_filename(pdf_url, "tar.gz");
-    stream_to(&src_url, dest_dir, &filename, data_dir, MAX_DOWNLOAD_BYTES).await
-}
-
 /// Fetch a paper's arXiv TeX source and return the extracted, noise-stripped
 /// text; the tarball lives in a temp dir deleted before return. An empty string
 /// means no usable `.tex` (a PDF-only submission): no full text, not an error.
-pub async fn fetch_source_text(pdf_url: &str, data_dir: &Path) -> Result<String> {
+pub async fn fetch_source_text(cx: Ctx, pdf_url: String) -> Result<String> {
     let scratch = tempfile::tempdir()
         .map_err(|e| CoreError::Internal(format!("create temp dir for TeX source: {e}")))?;
-    let tarball = download_source(pdf_url, scratch.path(), data_dir).await?;
+    // The TeX tarball is the PDF's `/src/` sibling.
+    let url = pdf_url.replace(PDF_MARKER, "/src/");
+    let resp = http::ok(arxiv::get(&url, &cx.data_dir).await?, |r| {
+        format!("GET {url:?} -> HTTP {}", r.status().as_u16())
+    })?;
+    let over = CoreError::Upstream(format!(
+        "{url:?} exceeds the {MAX_PDF_BYTES} byte download limit"
+    ));
+    let tarball = scratch.path().join(default_filename(&pdf_url, "tar.gz"));
+    let reading = format!("stream {url:?}");
+    http::save_body(resp, &tarball, MAX_PDF_BYTES, over, &reading).await?;
     // Gunzip + tar walk is CPU-bound and can inflate to MAX_DECOMPRESSED_BYTES,
     // so keep it off the async worker; `scratch` is moved in and drops here.
     tokio::task::spawn_blocking(move || {
-        let text = extract_source(&tarball);
+        let text = extract_capped(&tarball, MAX_DECOMPRESSED_BYTES, MAX_TEX_BYTES);
         drop(scratch);
-        text
+        text.unwrap_or_default()
     })
     .await
     .map_err(|e| CoreError::Internal(format!("extract TeX source: {e}")))
-}
-
-// ---------------------------------------------------------------------------
-// PDF housekeeping  (sync FS)
-// ---------------------------------------------------------------------------
-
-/// Absolute path without requiring the file to exist.
-fn abs(p: &Path) -> PathBuf {
-    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
-/// Delete each `*.pdf` (any case) in `dir` whose absolute path is not in
-/// `keep`; one locked by a viewer is skipped. Returns the paths deleted.
-pub fn cleanup_pdfs(dir: &Path, keep: &HashSet<PathBuf>) -> Result<Vec<PathBuf>> {
-    let keep_abs: HashSet<PathBuf> = keep.iter().map(|p| abs(p)).collect();
-    let mut deleted = Vec::new();
-    let read = std::fs::read_dir(dir)
-        .map_err(|e| CoreError::Internal(format!("read_dir {dir:?}: {e}")))?;
-    for entry in read {
-        let entry = entry.map_err(|e| CoreError::Internal(format!("dir entry: {e}")))?;
-        let path = entry.path();
-        let is_pdf = path
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("pdf"))
-            .unwrap_or(false);
-        if !is_pdf || keep_abs.contains(&abs(&path)) {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            deleted.push(path);
-        }
-    }
-    Ok(deleted)
-}
-
-/// Total byte size of the existing files among `paths`.
-pub fn saved_pdfs_size(paths: &HashSet<PathBuf>) -> u64 {
-    paths
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +277,7 @@ mod tests {
     use super::*;
     use flate2::write::GzEncoder;
     use flate2::Compression;
+    use std::path::PathBuf;
 
     fn make_tarball(files: &[(&str, &str)]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -437,30 +303,21 @@ mod tests {
         p
     }
 
-    // -- default_filename / pdf_to_src --------------------------------------
+    // -- default_filename ---------------------------------------------------
 
     #[test]
-    fn default_filename_stem_and_extension() {
-        assert_eq!(
-            default_filename("http://arxiv.org/abs/2204.12985v4", "pdf"),
-            "2204.12985v4.pdf"
-        );
+    fn default_filename_takes_the_tail_and_sanitizes_it() {
+        for (id, ext, want) in [
+            (
+                "http://arxiv.org/abs/2204.12985v4",
+                "pdf",
+                "2204.12985v4.pdf",
+            ),
+            ("http://arxiv.org/abs/bad id:here", "pdf", "bad_id_here.pdf"),
+        ] {
+            assert_eq!(default_filename(id, ext), want, "{id}");
+        }
         assert!(default_filename("x/2204.12985v4", "tar.gz").ends_with(".tar.gz"));
-    }
-
-    #[test]
-    fn default_filename_sanitizes_unsafe_chars() {
-        let out = default_filename("http://arxiv.org/abs/bad id:here", "pdf");
-        assert!(!out.contains(' '));
-        assert!(!out.contains(':'));
-        assert_eq!(out, "bad_id_here.pdf");
-    }
-
-    #[test]
-    fn pdf_to_src_rewrite() {
-        let out = pdf_to_src("https://arxiv.org/pdf/2204.12985v4");
-        assert!(out.contains("/src/"));
-        assert!(!out.contains("/pdf/"));
     }
 
     #[test]
@@ -493,42 +350,70 @@ mod tests {
         assert_eq!(gcs_pdf_url("https://example.com/foo.pdf"), None);
     }
 
-    // -- strip_tex_noise ----------------------------------------------------
+    fn extract_source(tarpath: &Path) -> String {
+        extract_capped(tarpath, MAX_DECOMPRESSED_BYTES, MAX_TEX_BYTES).unwrap_or_default()
+    }
 
-    #[test]
-    fn strips_comment_keeps_next_line() {
-        let out = strip_tex_noise("some text % this is a comment\nnext line");
-        assert!(!out.contains("this is a comment"));
-        assert!(out.contains("next line"));
+    // -- what extract_source strips -----------------------------------------
+
+    fn strip(text: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        extract_source(&write_tarball(dir.path(), "x.tar.gz", &[("x.tex", text)]))
+    }
+
+    /// A link with no host is refused by name, before any request.
+    #[tokio::test]
+    async fn source_text_is_asked_for_at_src() {
+        let dir = tempfile::tempdir().unwrap();
+        let cx = Ctx {
+            data_dir: dir.path().to_path_buf(),
+            mailto: None,
+        };
+        let refused = fetch_source_text(cx, "/pdf/2204.12985v4".into()).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(r#""/src/2204.12985v4""#), "{refused}");
     }
 
     #[test]
-    fn preserves_escaped_percent() {
-        assert!(strip_tex_noise(r"50\% of the time").contains(r"50\%"));
-    }
-
-    #[test]
-    fn removes_boilerplate_commands() {
-        assert!(!strip_tex_noise(r"\usepackage{amsmath} some text").contains(r"\usepackage"));
-        assert!(strip_tex_noise(r"\usepackage{amsmath} some text").contains("some text"));
-        assert!(!strip_tex_noise(r"\documentclass{article} rest").contains(r"\documentclass"));
-        assert!(!strip_tex_noise(r"See \cite{smith2020} for details.").contains(r"\cite"));
-        assert!(!strip_tex_noise(r"\label{fig:main} caption").contains(r"\label"));
-        assert!(!strip_tex_noise(r"Figure \ref{fig:main} shows").contains(r"\ref"));
-        assert!(!strip_tex_noise(r"\input{sections/intro} rest").contains(r"\input"));
-        assert!(!strip_tex_noise(r"\include{appendix} content").contains(r"\include"));
-        let bib = strip_tex_noise(r"\bibliographystyle{plain}\bibliography{refs}");
-        assert!(!bib.contains(r"\bibliographystyle"));
-        assert!(!bib.contains(r"\bibliography"));
-    }
-
-    #[test]
-    fn keeps_surrounding_prose() {
-        let out = strip_tex_noise(r"See \cite{smith2020} for details.");
-        assert!(out.contains("See"));
-        assert!(out.contains("for details."));
+    fn strips_tex_noise_and_keeps_the_prose() {
+        for (tex, gone, kept) in [
+            (
+                "some text % this is a comment\nnext line",
+                &["this is a comment"][..],
+                &["next line"][..],
+            ),
+            (r"50\% of the time", &[], &[r"50\%"]),
+            (
+                r"\usepackage{amsmath} some text",
+                &[r"\usepackage"],
+                &["some text"],
+            ),
+            (r"\documentclass{article} rest", &[r"\documentclass"], &[]),
+            (
+                r"See \cite{smith2020} for details.",
+                &[r"\cite"],
+                &["See", "for details."],
+            ),
+            (r"\label{fig:main} caption", &[r"\label"], &[]),
+            (r"Figure \ref{fig:main} shows", &[r"\ref"], &[]),
+            (r"\input{sections/intro} rest", &[r"\input"], &[]),
+            (r"\include{appendix} content", &[r"\include"], &[]),
+            (
+                r"\bibliographystyle{plain}\bibliography{refs}",
+                &[r"\bibliographystyle", r"\bibliography"],
+                &[],
+            ),
+        ] {
+            let out = strip(tex);
+            for gone in gone {
+                assert!(!out.contains(gone), "{tex:?} kept {gone:?}: {out:?}");
+            }
+            for kept in kept {
+                assert!(out.contains(kept), "{tex:?} lost {kept:?}: {out:?}");
+            }
+        }
         let prose = "This is a normal paragraph about deep learning.";
-        assert_eq!(strip_tex_noise(prose), prose);
+        assert_eq!(strip(prose), prose);
     }
 
     // -- member_is_safe (PATH-GUARD) ---------------------------------------
@@ -545,57 +430,32 @@ mod tests {
     // -- extract_source -----------------------------------------------------
 
     #[test]
-    fn extract_returns_tex_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(
-            dir.path(),
-            "src.tar.gz",
-            &[("main.tex", "Hello world in TeX.")],
-        );
-        assert!(extract_source(&p).contains("Hello world in TeX."));
-    }
-
-    #[test]
-    fn extract_strips_comments() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(
-            dir.path(),
-            "src.tar.gz",
-            &[("main.tex", "content % inline comment\nnext line")],
-        );
-        let out = extract_source(&p);
-        assert!(!out.contains("inline comment"));
-        assert!(out.contains("next line"));
-    }
-
-    #[test]
-    fn extract_root_before_nested_and_concatenates() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(
-            dir.path(),
-            "src.tar.gz",
-            &[("subdir/section.tex", "NESTED"), ("main.tex", "ROOT")],
-        );
-        let out = extract_source(&p);
-        assert_eq!(out, "ROOT\n\nNESTED");
-    }
-
-    #[test]
-    fn extract_member_boundary_comment_does_not_eat_next_member() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(
-            dir.path(),
-            "src.tar.gz",
-            &[("main.tex", "ROOT % trailing"), ("z.tex", "NEXT")],
-        );
-        assert_eq!(extract_source(&p), "ROOT \n\nNEXT");
+    fn extract_orders_members_without_crossing_a_comment() {
+        for (files, want) in [
+            (
+                [("subdir/section.tex", "NESTED"), ("main.tex", "ROOT")],
+                "ROOT\n\nNESTED",
+            ),
+            (
+                [("main.tex", "ROOT % trailing"), ("z.tex", "NEXT")],
+                "ROOT \n\nNEXT",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = write_tarball(dir.path(), "src.tar.gz", &files);
+            assert_eq!(extract_source(&p), want);
+        }
     }
 
     #[test]
     fn extract_empty_when_no_tex() {
         let dir = tempfile::tempdir().unwrap();
-        let p = write_tarball(dir.path(), "src.tar.gz", &[("readme.txt", "no tex here")]);
-        assert_eq!(extract_source(&p), "");
+        let no_tex = write_tarball(dir.path(), "src.tar.gz", &[("readme.txt", "no tex here")]);
+        assert_eq!(extract_source(&no_tex), "");
+        // A corrupt archive degrades the same way.
+        let bad = dir.path().join("bad.tar.gz");
+        std::fs::write(&bad, b"this is not a tarball").unwrap();
+        assert_eq!(extract_source(&bad), "");
     }
 
     // Both ceilings are exercised through `extract_capped` at kilobyte scale.
@@ -642,55 +502,5 @@ mod tests {
             err.to_string().contains("tar entry"),
             "expected the capped reader to cut the tar walk short, got {err}"
         );
-    }
-
-    #[test]
-    fn extract_empty_for_corrupt_tar() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("bad.tar.gz");
-        std::fs::write(&p, b"this is not a tarball").unwrap();
-        assert_eq!(extract_source(&p), "");
-    }
-
-    // -- cleanup_pdfs / saved_pdfs_size ------------------------------------
-
-    #[test]
-    fn cleanup_deletes_unkept_pdfs_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join("old.pdf");
-        let keep = dir.path().join("keep.pdf");
-        let txt = dir.path().join("readme.txt");
-        std::fs::write(&old, b"data").unwrap();
-        std::fs::write(&keep, b"data").unwrap();
-        std::fs::write(&txt, b"hello").unwrap();
-
-        let keep_set: HashSet<PathBuf> = [keep.clone()].into_iter().collect();
-        let deleted = cleanup_pdfs(dir.path(), &keep_set).unwrap();
-        assert_eq!(deleted, vec![old.clone()]);
-        assert!(!old.exists());
-        assert!(keep.exists());
-        assert!(txt.exists()); // non-pdf untouched
-    }
-
-    #[test]
-    fn cleanup_empty_keep_deletes_all_pdfs() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.pdf"), b"x").unwrap();
-        std::fs::write(dir.path().join("b.pdf"), b"x").unwrap();
-        let deleted = cleanup_pdfs(dir.path(), &HashSet::new()).unwrap();
-        assert_eq!(deleted.len(), 2);
-    }
-
-    #[test]
-    fn saved_size_sums_existing_skips_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.pdf");
-        let b = dir.path().join("b.pdf");
-        std::fs::write(&a, b"12345").unwrap(); // 5
-        std::fs::write(&b, b"1234567890").unwrap(); // 10
-        let missing = dir.path().join("ghost.pdf");
-        let set: HashSet<PathBuf> = [a, b, missing].into_iter().collect();
-        assert_eq!(saved_pdfs_size(&set), 15);
-        assert_eq!(saved_pdfs_size(&HashSet::new()), 0);
     }
 }

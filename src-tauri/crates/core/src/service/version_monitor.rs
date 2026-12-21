@@ -1,90 +1,81 @@
-//! version_monitor — polling for new arXiv versions, separate from the
+//! version_monitor — polling sources for new versions, separate from the
 //! opportunistic capture that happens on refetch. Each pass checks the stalest N
-//! saved arXiv papers (tracked per-root in VERSION_CHECK) and records any version
+//! saved papers of sources that have versions (tracked per-root in VERSION_CHECK) and records any version
 //! newer than the max already stored via the EXISTING write path
 //! (`write_paper_version_in_tx`, what `save_paper_metadata` wraps).
 //!
-//! Each adapter (route, CLI, MCP) runs one pass as `try_begin_check` →
-//! `stale_candidates` → one batched `fetch_latest` → `apply_results`.
+//! The `version check` op runs one pass as single flight on `CHECK` →
+//! `stale_candidates` → one `fetch_latest` → `apply_results`.
 //! Everything but that one network hop is sync + unit-testable offline.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
+use clap::Args;
+use junc_opt::{Select, Update};
 use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use tokio::sync::Mutex;
+use ts_rs::TS;
 
-use crate::config;
 use crate::error::{CoreError, Result};
-use crate::models::{OkReceipt, PaperMetadata};
+use crate::models::{OkReceipt, PaperMetadata, Status};
+use crate::op::{register_op, up_to, Host, Op};
+use crate::service::paper::{resolve_source_fk, GivenId};
+use crate::service::source::env;
+use crate::sources;
 use crate::storage::db::transaction;
 use crate::storage::queries::paper as store;
-pub use crate::storage::queries::version_check::{
-    ack, list_new_versions, record_check, stale_candidates, Candidate, NewVersion,
-    MAX_VERSION_CHECK_BATCH,
-};
+use crate::storage::queries::version_check;
+pub use crate::storage::queries::version_check::{Candidate, NewVersion, MAX_VERSION_CHECK_BATCH};
+use crate::storage::query::DbStatement;
 
-/// Papers polled per pass when the caller gives no limit.
-pub const DEFAULT_LIMIT: i64 = 20;
-
-/// Busy message shared by every surface when a pass is already running.
-pub const CHECK_BUSY_MSG: &str = "version check already in progress";
-
-/// A pass polls 1..=MAX_VERSION_CHECK_BATCH papers; anything else is a 422.
-pub fn validate_limit(limit: i64) -> Result<i64> {
-    if !(1..=MAX_VERSION_CHECK_BATCH).contains(&limit) {
-        return Err(CoreError::Validation(format!(
-            "limit must be between 1 and {MAX_VERSION_CHECK_BATCH}"
-        )));
-    }
-    Ok(limit)
-}
-
-static CHECK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-
-/// Held for the duration of one pass; the single-flight flag clears on Drop.
-pub struct CheckGuard(());
-
-impl Drop for CheckGuard {
-    fn drop(&mut self) {
-        CHECK_IN_PROGRESS.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Claim the single-flight slot; `None` while another pass is running.
 // ponytail: process-wide flag, per-DB slot if one process ever serves several DBs.
-pub fn try_begin_check() -> Option<CheckGuard> {
-    (!CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst)).then_some(CheckGuard(()))
-}
+pub static CHECK: Mutex<()> = Mutex::const_new(());
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct VersionCheckResponse {
     pub checked: usize,
     pub new_versions: Vec<NewVersion>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
-pub struct NewVersionsResponse {
-    pub new_versions: Vec<NewVersion>,
+/// The stalest `limit` papers of the sources that have versions.
+pub fn stale_candidates(conn: &Connection, limit: i64) -> Result<Vec<Candidate>> {
+    let prefixes: Vec<&str> = sources::all()
+        .iter()
+        .filter(|s| s.versions.is_some())
+        .map(|s| s.id_prefix)
+        .collect();
+    version_check::stale_candidates(conn, limit, &prefixes)
 }
 
-/// Latest arXiv metadata for the candidates in ONE rate-limited request (none
-/// when there are no candidates). Batched and arXiv-only, so it stays outside the
-/// per-Provider dispatch (ADR-0010). Hold no DB lock across it.
+/// Newest metadata for the candidates, one request per source batch. Hold no DB
+/// lock across it.
 pub async fn fetch_latest(candidates: &[Candidate]) -> Result<Vec<PaperMetadata>> {
-    if candidates.is_empty() {
-        return Ok(vec![]);
+    let mut fetched = Vec::new();
+    for source in sources::all() {
+        let Some(versions) = &source.versions else {
+            continue;
+        };
+        let ids: Vec<String> = candidates
+            .iter()
+            .map(|c| &c.source_id)
+            .filter(|id| sources::of_id(id) == Some(*source))
+            .cloned()
+            .collect();
+        for batch in ids.chunks(versions.max_batch) {
+            fetched.extend((versions.latest)(env().ctx(*source), batch.to_vec()).await?);
+        }
     }
-    let ids: Vec<String> = candidates.iter().map(|c| c.source_id.clone()).collect();
-    crate::sources::arxiv::fetch_by_ids(&ids, &config::data_dir()).await
+    Ok(fetched)
 }
 
-/// Clear one paper's new-version flag; `NotFound` (404) when nothing was flagged.
-pub fn ack_flagged(conn: &Connection, source_fk: i64) -> Result<OkReceipt> {
-    if !ack(conn, source_fk)? {
-        return Err(CoreError::NotFound(
-            "no new version flagged for this paper".into(),
-        ));
+/// Record a check of `source_fk`, with the version it found (`None`: nothing new).
+fn record_check(conn: &Connection, source_fk: i64, new_version: Option<i64>) -> Result<()> {
+    version_check::Check {
+        source_fk,
+        new_version,
     }
-    Ok(OkReceipt { ok: true })
+    .execute(conn)
+    .map(drop)
 }
 
 /// Process one candidate: for active, resolvable roots save any newer version and
@@ -95,10 +86,14 @@ fn process_candidate(
     cand: &Candidate,
     fetched: &[PaperMetadata],
 ) -> Result<Option<NewVersion>> {
-    let Some(root) = store::get_paper_root(conn, &cand.source_id)? else {
+    let Some(root) = store::RootById {
+        source_id: &cand.source_id,
+    }
+    .row(conn)?
+    else {
         return Ok(None);
     };
-    if root.status != "active" {
+    if root.status != Status::Active {
         return Ok(None);
     }
     let newer = fetched
@@ -144,9 +139,86 @@ pub fn apply_results(
     Ok(found)
 }
 
+/// Poll sources for new versions of the stalest saved papers
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/versions/check", verb = check, run = check, remote = Provider,
+     alias(versions, check), alias(mcp = check_versions))]
+pub struct VersionCheck {
+    /// Papers to poll in this pass (1 to 100)
+    #[arg(long, default_value_t = crate::op::twenty())]
+    #[serde(default = "crate::op::twenty")]
+    #[ts(as = "Option<i64>", optional)]
+    pub limit: i64,
+}
+
+/// One pass: candidates, the source calls with no DB lock held, then apply.
+pub async fn check(host: Host, p: VersionCheck) -> Result<VersionCheckResponse> {
+    let limit = up_to(MAX_VERSION_CHECK_BATCH, "limit must be", p.limit)?;
+    let (checked, new_versions, ()) = crate::op::pass(
+        &host,
+        (&CHECK, "version check already in progress"),
+        move |conn| stale_candidates(conn, limit),
+        async |candidates| Ok((fetch_latest(candidates).await?, ())),
+        |conn, candidates, fetched: &Vec<_>| apply_results(conn, candidates, fetched),
+    )
+    .await?;
+    Ok(VersionCheckResponse {
+        checked,
+        new_versions,
+    })
+}
+
+/// List papers with an unacknowledged new version
+#[derive(Op, Select, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/versions/new", verb = new, remote = Read,
+     reply = NewVersionsResponse { new_versions },
+     alias(versions, new), alias(mcp = list_new_versions))]
+#[table("VERSION_CHECK")]
+#[row(NewVersion)]
+#[join("PAPER_ROOTS", "PAPER_ROOTS.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
+#[join("PAPER", "PAPER.SOURCE_FK", "VERSION_CHECK.SOURCE_FK")]
+#[filter("PAPER.VERSION = NEW_VERSION AND STATUS = :active")]
+#[bind(active = Status::Active)]
+#[order_by("LAST_CHECKED_AT DESC")]
+#[limit(100)]
+pub struct VersionNew {}
+
+/// Clear the new-version flag on one paper
+#[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/versions/ack", verb = ack, remote = Write,
+     check = resolve_source_fk(conn, &p.source_id.0).map(drop), reply = OkReceipt { ok: true },
+     missing = CoreError::NotFound("no new version flagged for this paper".into()),
+     alias(versions, ack), alias(mcp = ack_version))]
+#[table("VERSION_CHECK")]
+#[set("NEW_VERSION", "NULL")]
+#[filter("NEW_VERSION IS NOT NULL")]
+pub struct VersionAck {
+    /// Paper source id (e.g. arxiv:2204.12985).
+    #[serde(alias = "paper_id")]
+    #[column("SOURCE_FK")]
+    #[first_of("PAPER_ROOTS.SOURCE_ID")]
+    pub source_id: GivenId,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_versions_take_no_params() {
+        let decl = <VersionNew as ts_rs::TS>::decl(&ts_rs::Config::default());
+        assert_eq!(decl, "type VersionNew = Record<symbol, never>;");
+        assert!(!<VersionNew as DbStatement>::SQL.contains("'active'"));
+    }
+
+    fn ack(conn: &Connection, source_id: &str) -> bool {
+        let source_id = GivenId(source_id.into());
+        VersionAck { source_id }.execute(conn).unwrap() > 0
+    }
+
+    fn new_listed(conn: &Connection) -> Result<Vec<NewVersion>> {
+        VersionNew {}.rows(conn)
+    }
     use crate::test_support::{db, meta};
 
     fn save(conn: &mut Connection, source_id: &str, version: i64) {
@@ -154,7 +226,8 @@ mod tests {
     }
 
     fn fk(conn: &Connection, source_id: &str) -> i64 {
-        store::get_paper_root(conn, source_id)
+        store::RootById { source_id }
+            .row(conn)
             .unwrap()
             .unwrap()
             .source_fk
@@ -208,9 +281,16 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].source_id, "arxiv:up");
         assert_eq!(found[0].version, 2);
-        assert_eq!(store::get_all_versions(&conn, "arxiv:up").unwrap().len(), 2);
         assert_eq!(
-            store::get_all_versions(&conn, "arxiv:same").unwrap().len(),
+            crate::test_support::get_all_versions(&conn, "arxiv:up")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            crate::test_support::get_all_versions(&conn, "arxiv:same")
+                .unwrap()
+                .len(),
             1
         );
 
@@ -221,16 +301,16 @@ mod tests {
         assert_eq!(next[0].source_id, "arxiv:fresh");
 
         // The discovery is listed until acked; a later no-news pass keeps it.
-        let listed = list_new_versions(&conn).unwrap();
+        let listed = new_listed(&conn).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].source_id, "arxiv:up");
         assert_eq!(listed[0].version, 2);
         record_check(&conn, fk(&conn, "arxiv:up"), None).unwrap();
-        assert_eq!(list_new_versions(&conn).unwrap().len(), 1);
+        assert_eq!(new_listed(&conn).unwrap().len(), 1);
 
-        assert!(ack(&conn, fk(&conn, "arxiv:up")).unwrap());
-        assert!(list_new_versions(&conn).unwrap().is_empty());
-        assert!(!ack(&conn, fk(&conn, "arxiv:up")).unwrap());
+        assert!(ack(&conn, "arxiv:up"));
+        assert!(new_listed(&conn).unwrap().is_empty());
+        assert!(!ack(&conn, "arxiv:up"));
     }
 
     #[test]
@@ -260,18 +340,25 @@ mod tests {
 
     #[test]
     fn limit_validation_and_single_flight_guard() {
-        assert!(validate_limit(0).is_err());
-        assert!(validate_limit(MAX_VERSION_CHECK_BATCH + 1).is_err());
-        assert_eq!(validate_limit(DEFAULT_LIMIT).unwrap(), DEFAULT_LIMIT);
+        let checked = |limit| up_to(MAX_VERSION_CHECK_BATCH, "", limit);
+        assert!(checked(0).is_err());
+        assert!(checked(MAX_VERSION_CHECK_BATCH + 1).is_err());
+        assert_eq!(checked(crate::op::twenty()).unwrap(), crate::op::twenty());
 
-        let first = try_begin_check().expect("slot free");
-        assert!(try_begin_check().is_none(), "second claim while held");
+        let first = crate::op::single_flight(&CHECK, "busy").expect("slot free");
+        assert!(
+            crate::op::single_flight(&CHECK, "busy").is_err(),
+            "second claim while held"
+        );
         drop(first);
-        assert!(try_begin_check().is_some(), "slot released on drop");
+        assert!(
+            crate::op::single_flight(&CHECK, "busy").is_ok(),
+            "slot released on drop"
+        );
     }
 
     /// Real transaction, not just careful ordering: if the second write in the
-    /// pair (record_check) fails, the first (the version save) is rolled back
+    /// pair (the Check insert) fails, the first (the version save) is rolled back
     /// too, instead of being left committed with the flag never set.
     #[test]
     fn save_and_record_check_are_one_atomic_transaction() {
@@ -288,6 +375,11 @@ mod tests {
         assert!(result.is_err());
 
         // The version write ran first but must not have survived the rollback.
-        assert_eq!(store::get_all_versions(&conn, "arxiv:x").unwrap().len(), 1);
+        assert_eq!(
+            crate::test_support::get_all_versions(&conn, "arxiv:x")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

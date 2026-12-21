@@ -1,0 +1,729 @@
+#!/usr/bin/env bash
+# linxiv-admin: day-to-day administration of a linXiv node from the board's
+# own shell. With no arguments (and on every interactive login, via
+# /etc/profile.d/zz-linxiv-admin.sh) it opens a menu; every menu entry is also
+# a subcommand, so the same actions script over `ssh board sudo linxiv-admin`.
+set -uo pipefail
+. /usr/local/lib/linxiv/common.sh
+. /usr/local/lib/linxiv/admin-node.sh
+. /usr/local/lib/linxiv/admin-device.sh
+
+PROG=linxiv-admin
+SELF=/usr/local/bin/linxiv-admin
+RELEASES=$LINXIV_OPT/releases
+KEEP_RELEASES=3
+KEEP_SNAPSHOTS=3
+BUNDLE_NAME_RE='^linxiv-node-[A-Za-z0-9._+-]+$'
+
+usage() {
+    cat <<EOF
+Usage: $PROG [command]          (no command: the admin menu)
+
+Node
+  status                     health, version, relay, admin URLs
+  url                        where the web admin page is
+  token                      print the API token (the admin page asks for it)
+  node-address               the Node Address peers dial (needs a relay)
+  logs [-f]                  node, health-check and update log
+  restart                    restart the node
+
+Remote Query Mode
+  members                    list who may reach this node, and their roles
+  member add ID [ROLE] [NAME]   allow a peer (ROLE: none, read, read-write)
+  member role|name ID VALUE  change a member's role or name
+  member actors ID [ACTOR...]   set the actor ids journaled as that member
+  member remove ID           remove a member
+  access-log [N]             relay access log, newest first
+  transfers [N]              PDF transfer log, newest first
+  actors                     who changed the library, by actor
+
+Settings
+  settings                   list the node's settings
+  set KEY [VALUE]            change one (secrets are asked for, never passed)
+  relay URL | relay default  set or clear the relay, then reconnect (asks for its token)
+
+Database
+  backup                     snapshot to $LINXIV_DATA_DIR/backups
+  import FILE merge|replace  load a database file (replace asks to confirm)
+
+Updates
+  update BUNDLE              install a linxiv-node-*.tar.gz, roll back if unhealthy
+  rollback [--restore-db]    switch back to the previous release (and its database)
+  releases                   list installed releases
+
+Device
+  users                      list the people who can log in
+  user add NAME [--admin]    add one (the password is prompted for)
+  user passwd NAME           change a password
+  user admin NAME on|off     allow or stop sudo and linxiv-admin
+  user remove NAME [--delete-home]
+  hostname [NAME]            show or change the device name (NAME.local)
+  timezone [ZONE]            show or change the timezone
+  setup [--force]            the first-login setup (opens on the console, or ssh setup@)
+  wifi                       network and Wi-Fi settings (armbian-config)
+  reboot                     reboot the board
+
+Most commands need root; run as a normal admin user, $PROG re-runs itself
+with sudo. Typing \`help\` at the shell shows a short version of this.
+EOF
+}
+
+# Inside the update unit, --pipe sends output only to the terminal that
+# started it, which may be gone (that's why it is a unit). Copy each line to
+# the journal too, so `linxiv-admin logs` can say what happened.
+journal() { [ -n "${LINXIV_UPDATE_WORKER:-}" ] && logger -t linxiv-update -- "$*" 2>/dev/null; true; }
+die() { echo "$PROG: $*" >&2; journal "error: $*"; exit 1; }
+say() { echo "[$PROG] $*"; journal "$*"; }
+
+# Prompts that work in both the menu (whiptail) and on a plain command line.
+# LINXIV_UI=tui while the menu or the setup runs. Answers come back on stdout.
+# ask_secret reads with the echo off, from whiptail or /dev/tty.
+ask_secret() {
+    if [ "${LINXIV_UI:-}" = tui ]; then
+        box --cancel-button Back --passwordbox "$1" 9 64
+    else
+        local v
+        # IFS= keeps leading and trailing spaces, as whiptail does.
+        IFS= read -rsp "$1: " v </dev/tty || return 1
+        echo >&2
+        printf '%s' "$v"
+    fi
+}
+tell() {
+    if [ "${LINXIV_UI:-}" = tui ]; then box --msgbox "$1" 10 64; else echo "$1" >&2; fi
+}
+confirm() {
+    if [ "${LINXIV_UI:-}" = tui ]; then
+        box --defaultno --yesno "$1" 14 70
+    else
+        local r
+        read -rp "$1 [y/N] " r </dev/tty || return 1
+        [[ $r == [yY]* ]]
+    fi
+}
+
+need_root() {
+    [ "$(id -u)" = 0 ] && return 0
+    command -v sudo >/dev/null || die "must run as root"
+    exec sudo -- "$SELF" "$@"
+}
+
+operator_home() { getent passwd "$(operator)" | cut -d: -f6; }
+
+# A file root is about to install or load must belong to root or to the admin
+# running this: anyone else could have planted it (or a symlink to some
+# root-only file) for an admin to pick up. Prints the resolved path.
+trusted_file() {
+    local f owner
+    f=$(realpath -e -- "$1" 2>/dev/null) || { echo "no such file: $1" >&2; return 1; }
+    [ -f "$f" ] || { echo "$1 is not a regular file" >&2; return 1; }
+    owner=$(stat -c %U -- "$f")
+    [ "$owner" = root ] || [ "$owner" = "$(operator)" ] \
+        || { echo "$f belongs to $owner, not you or root; copy it into your own home first" >&2; return 1; }
+    echo "$f"
+}
+
+# Anything that stops the node or swaps its files holds this, so two admin
+# sessions can't interleave and the health check (which takes the same lock)
+# can't restart the node halfway through.
+take_lock() {
+    exec 9>"$LINXIV_LOCK"
+    # A health probe holds it for a few seconds every 30s; wait that out.
+    flock -w 20 9 || die "another $PROG operation is running; try again when it finishes"
+}
+
+# --- read-only views ---------------------------------------------------------
+
+cmd_status() {
+    local s
+    echo "Service:  $(systemctl is-active linxiv.service) (release $(linxiv_current_release))"
+    if s=$(linxiv_api /api/status); then
+        jq -r '"Version:  \(.version)
+Uptime:   \(.uptime_secs / 60 | floor) min
+Peer:     \(if .node_bound then "bound, endpoint \(.endpoint_id)" else "not bound" end)
+Relay:    \(.relay)
+Shares:   \(.hosted_shares // "?") hosted, \(.received_shares // "?") received
+Synced:   \(.last_synced_at // "never")"' <<<"$s"
+    else
+        echo "API:      not answering on $LINXIV_LOCAL (try: $PROG logs)"
+    fi
+    echo "Admin:"
+    linxiv_admin_urls | sed 's/^/          /'
+}
+
+cmd_url() { linxiv_admin_urls; }
+
+cmd_token() {
+    linxiv_token || die "no token yet: $LINXIV_ENV_FILE is created on first boot"
+}
+
+cmd_node_address() {
+    local out
+    out=$(linxiv_api /api/admin/node-address) \
+        || die "no Node Address: it needs a relay set (see: $PROG relay)"
+    jq -r .node_address <<<"$out"
+}
+
+# OR-ed field matches (`+`): `-t` alongside `-u` would intersect, and the
+# update's logger lines are found by tag, since journald can't always tie a
+# short-lived logger process back to its unit.
+cmd_logs() {
+    journalctl _SYSTEMD_UNIT=linxiv.service + UNIT=linxiv.service \
+        + _SYSTEMD_UNIT=linxiv-health.service \
+        + SYSLOG_IDENTIFIER=linxiv-update + UNIT=linxiv-update.service \
+        --no-pager -n 200 "$@"
+}
+
+cmd_releases() {
+    local cur d
+    cur=$(linxiv_current_release)
+    for d in "$RELEASES"/*/; do
+        d=$(basename "$d")
+        if [ "$d" = "$cur" ]; then echo "* $d"; else echo "  $d"; fi
+    done
+}
+
+# --- actions -----------------------------------------------------------------
+
+cmd_restart() {
+    take_lock
+    systemctl restart linxiv.service || die "systemctl restart failed; see: $PROG logs"
+    say "restarted; waiting for the API"
+    linxiv_wait_healthy 180 && say "healthy" || die "not answering after 3 min; see: $PROG logs"
+}
+
+cmd_backup() {
+    local dest
+    dest=$(linxiv_snapshot manual) || die "backup failed (is the node running?)"
+    say "saved $dest ($(du -h "$dest" | cut -f1))"
+    # backups/ is readable by the linxiv user only, so plain scp can't fetch it.
+    say "copy it off the board: ssh $(linxiv_mdns_name) sudo cat $dest > $(basename "$dest")"
+    say "also keep a copy of $LINXIV_ENV_FILE: without its passphrase the node's identity is lost"
+}
+
+# relay URL | relay default. The relay token is not an argument (that would
+# put it in `ps`, shell history and sudo's log): it's asked for on a terminal,
+# or read from the first line of stdin otherwise, e.g.
+#   printf '%s\n' "$TOKEN" | ssh board sudo linxiv-admin relay URL
+cmd_relay() {
+    local url=${1:-} token=""
+    [ -n "$url" ] && [ $# -le 1 ] \
+        || die "usage: $PROG relay URL | $PROG relay default   (the token is asked for, not passed)"
+    if [ "$url" = default ]; then
+        url=""
+    elif [ -t 0 ]; then
+        token=$(ask_secret "Relay auth token for $url (empty if it has none)") || return 1
+    else
+        IFS= read -r token || token=""
+    fi
+    RELAY_TOKEN=$token jq -nc --arg u "$url" \
+        '{updates: {p2p_relay_url: $u, p2p_relay_auth_token: env.RELAY_TOKEN}}' \
+        | linxiv_api_json /api/settings PATCH >/dev/null || die "settings update failed"
+    linxiv_api /api/share/relay/reconnect -X POST >/dev/null || die "relay reconnect failed"
+    # A first-boot preset leaves LINXIV_P2P_RELAY_* in node.env, and the node
+    # re-seeds the relay from them whenever the setting is blank, so
+    # `relay default` would quietly revert on the next restart. The setting is
+    # the source of truth from here on.
+    if [ -n "$(linxiv_env_get LINXIV_P2P_RELAY_URL 2>/dev/null)" ]; then
+        linxiv_env_unset LINXIV_P2P_RELAY_URL
+        linxiv_env_unset LINXIV_P2P_RELAY_TOKEN
+        say "removed the first-boot relay preset from $LINXIV_ENV_FILE"
+    fi
+    say "relay set to ${url:-iroh public relays}"
+}
+
+cmd_wifi() {
+    command -v armbian-config >/dev/null || die "armbian-config is not installed"
+    echo "Changing Wi-Fi over a Wi-Fi SSH session will drop it. If the board"
+    echo "does not come back, fix it over the serial console."
+    armbian-config
+}
+
+cmd_reboot() { systemctl reboot; }
+
+# --- database snapshots and restore -------------------------------------------
+
+# Snapshot for an update. Through the running node when it answers (the
+# library is single-writer, so nothing else may open papers.db while it runs).
+# A node that is down is exactly when a fixed build is needed, so then: stop
+# the unit and copy the files, WAL included.
+update_snapshot() {
+    local label=$1 dest db=$LINXIV_DATA_DIR/papers.db
+    if linxiv_api /api/status >/dev/null 2>&1; then
+        linxiv_snapshot "$label"
+        return
+    fi
+    [ -f "$db" ] || { echo "none"; return 0; } # nothing to protect yet
+    systemctl stop linxiv.service || return 1
+    dest="$LINXIV_DATA_DIR/backups/$label-$(date +%F-%H%M%S).db"
+    install -d -o linxiv -g linxiv -m 0750 "$LINXIV_DATA_DIR/backups"
+    cp -p "$db" "$dest" || return 1
+    if [ -f "$db-wal" ]; then cp -p "$db-wal" "$dest-wal" || return 1; fi
+    echo "$dest"
+}
+
+# Puts a snapshot back as papers.db, with the node stopped. Builds the new file
+# beside the old one first and only then swaps names, so a full card or a power
+# cut leaves either the old database or the restored one, never neither.
+# Returns non-zero, with the live files untouched, if it can't.
+restore_snapshot() {
+    local snap=$1 db=$LINXIV_DATA_DIR/papers.db stamp need avail f
+    [ -s "$snap" ] || { say "snapshot $snap is missing or empty" >&2; return 1; }
+    need=$(du -cb "$snap" "$snap-wal" 2>/dev/null | tail -n1 | cut -f1)
+    avail=$(df --output=avail -B1 "$LINXIV_DATA_DIR" | tail -n1)
+    [ "$avail" -gt $((need + 64 * 1024 * 1024)) ] \
+        || { say "not enough free space to restore $snap" >&2; return 1; }
+    systemctl stop linxiv.service
+    systemctl -q is-active linxiv.service && { say "the node would not stop" >&2; return 1; }
+
+    rm -f "$db.restore" "$db.restore-wal"
+    install -o linxiv -g linxiv -m 0640 "$snap" "$db.restore" || { rm -f "$db.restore"; return 1; }
+    if [ -f "$snap-wal" ]; then
+        install -o linxiv -g linxiv -m 0640 "$snap-wal" "$db.restore-wal" \
+            || { rm -f "$db.restore" "$db.restore-wal"; return 1; }
+    fi
+    sync "$db.restore"
+
+    stamp=$(date +%F-%H%M%S)
+    for f in "$db" "$db-wal" "$db-shm"; do
+        if [ -e "$f" ]; then mv "$f" "$f.failed-update-$stamp" || return 1; fi
+    done
+    mv "$db.restore" "$db" || return 1
+    if [ -f "$db.restore-wal" ]; then mv "$db.restore-wal" "$db-wal" || return 1; fi
+    sync "$LINXIV_DATA_DIR"
+    say "database restored from $snap (the replaced one is kept as papers.db.failed-update-$stamp)"
+}
+
+# Newest KEEP_SNAPSHOTS pre-update snapshots stay; the SD card is small.
+prune_snapshots() {
+    ls -1t "$LINXIV_DATA_DIR"/backups/pre-update-*.db 2>/dev/null \
+        | tail -n +$((KEEP_SNAPSHOTS + 1)) | while read -r old; do
+        rm -f "$old" "$old-wal" && say "pruned snapshot $(basename "$old")"
+    done
+}
+
+# --- releases -------------------------------------------------------------------
+
+switch_release() {
+    ln -sfn "$RELEASES/$1" "$LINXIV_OPT/current.new"
+    mv -T "$LINXIV_OPT/current.new" "$LINXIV_OPT/current"
+}
+
+# Keep the running release, the rollback target, and the most recently
+# installed others, up to KEEP_RELEASES in all. Sorted by install time
+# (touched on install), not the build time tar restores.
+prune_releases() {
+    local keep_cur keep_prev
+    keep_cur=$(linxiv_current_release)
+    keep_prev=$(basename "$(readlink -f "$LINXIV_OPT/previous" 2>/dev/null)")
+    ls -1t "$RELEASES" | grep -vxF -e "$keep_cur" -e "$keep_prev" \
+        | tail -n +$((KEEP_RELEASES - 1)) | while read -r old; do
+        rm -rf "${RELEASES:?}/$old" && say "pruned release $old"
+    done
+}
+
+# e_machine 0xB7 (EM_AARCH64) in a little-endian 64-bit ELF header. No `file`
+# on a minimal image, so read the bytes.
+is_aarch64_elf() {
+    local h
+    h=$(od -An -tx1 -N20 "$1" 2>/dev/null | tr -d ' \n')
+    # magic, ELFCLASS64, little-endian, then e_machine at offset 18
+    [ "${h:0:8}" = 7f454c46 ] && [ "${h:8:4}" = 0201 ] && [ "${h:36:4}" = b700 ]
+}
+
+# Unpacks and checks a bundle into $UPDATE_WORK; prints the release name.
+# The tarball is untrusted input unpacked by root: only plain files,
+# directories and symlinks, one top-level directory with a sane name, no
+# absolute or `..` paths, and it has to fit on the card with room to spare.
+unpack_bundle() {
+    local bundle=$1 listing names top size avail
+    listing=$(tar -tvzf "$bundle" 2>/dev/null) || die "not a readable tar.gz: $bundle"
+    names=$(tar -tzf "$bundle")
+    if awk '{print substr($1, 1, 1)}' <<<"$listing" | grep -qv '^[-dl]$'; then
+        die "$bundle contains device nodes, FIFOs or hard links; refusing"
+    fi
+    grep -qE '(^/|(^|/)\.\.(/|$))' <<<"$names" && die "$bundle has absolute or .. paths; refusing"
+    top=$(cut -d/ -f1 <<<"$names" | sort -u)
+    [ -n "$top" ] && [ "$(wc -l <<<"$top")" = 1 ] && grep -qE "$BUNDLE_NAME_RE" <<<"$top" \
+        || die "$bundle must hold exactly one linxiv-node-<version>/ directory"
+    size=$(awk '{s += $3} END {print s + 0}' <<<"$listing")
+    avail=$(df --output=avail -B1 "$RELEASES" | tail -n1)
+    [ "$avail" -gt $((size + 128 * 1024 * 1024)) ] || die "not enough space on the card for $bundle"
+
+    tar -xzf "$bundle" -C "$UPDATE_WORK" --no-same-owner --no-same-permissions \
+        || die "could not unpack $bundle"
+    chmod -R u=rwX,go=rX "$UPDATE_WORK/$top"
+    [ -f "$UPDATE_WORK/$top/bin/linxiv-headless" ] && [ -f "$UPDATE_WORK/$top/lib/libpdfium.so" ] \
+        || die "$bundle is not a linxiv-node bundle (no bin/linxiv-headless or lib/libpdfium.so)"
+    chmod 0755 "$UPDATE_WORK/$top"/bin/*
+    is_aarch64_elf "$UPDATE_WORK/$top/bin/linxiv-headless" || die "bundle binary is not an arm64 Linux executable"
+    echo "$top"
+}
+
+cmd_update() {
+    local bundle=${1:-}
+    [ -n "$bundle" ] || die "usage: $PROG update linxiv-node-<version>-arm64.tar.gz"
+    bundle=$(trusted_file "$bundle") || exit 1
+    # An update runs for minutes. As a child of an SSH session, a dropped
+    # connection or Ctrl-C would kill it between switching the binary and the
+    # health verdict, skipping the rollback. As its own systemd unit it
+    # finishes regardless; --pipe still streams its output here. The fixed
+    # unit name also stops two updates running at once.
+    if [ -z "${LINXIV_UPDATE_WORKER:-}" ]; then
+        systemctl -q is-active linxiv-update.service && die "an update is already running ($PROG logs)"
+        exec systemd-run --unit=linxiv-update --description="linXiv node update" \
+            --wait --pipe --collect --quiet --setenv=LINXIV_UPDATE_WORKER=1 \
+            "$SELF" update "$bundle"
+    fi
+    trap '' HUP INT PIPE
+    do_update "$bundle"
+}
+
+do_update() {
+    local bundle=$1 ver prev snap old_previous
+    take_lock
+    # Global, not local: the EXIT trap runs after this function has returned.
+    # Unpacked beside the releases so installing one is a rename, not a copy.
+    UPDATE_WORK=$(mktemp -d "$RELEASES/.incoming.XXXXXX")
+    trap 'rm -rf "${UPDATE_WORK:-}"' EXIT
+    ver=$(unpack_bundle "$bundle") || exit 1
+    prev=$(linxiv_current_release)
+    [ "$ver" != "$prev" ] || die "$ver is already the running release"
+
+    snap=$(update_snapshot "pre-update-$ver") \
+        || die "could not snapshot the database; not updating"
+    say "snapshot: $snap"
+
+    old_previous=$(readlink "$LINXIV_OPT/previous" 2>/dev/null || true)
+    rm -rf "${RELEASES:?}/$ver"
+    mv "$UPDATE_WORK/$ver" "$RELEASES/$ver" || die "could not install $ver"
+    chown -R root:root "$RELEASES/$ver"
+    touch "$RELEASES/$ver"
+    ln -sfn "$RELEASES/$prev" "$LINXIV_OPT/previous"
+    switch_release "$ver"
+    say "switched $prev -> $ver; restarting"
+    systemctl restart linxiv.service
+
+    # /api/status answering means migrations ran and the router is up.
+    if linxiv_wait_healthy 300; then
+        say "healthy on $ver"
+        prune_releases
+        prune_snapshots
+        return 0
+    fi
+
+    # A new build that boots but never answers is exactly the failure a
+    # restart loop cannot fix, so undo the whole update: binary and database
+    # (the new build may already have migrated the schema forward).
+    say "$ver did not come healthy in 5 min; rolling back to $prev" >&2
+    journalctl -u linxiv.service -n 30 --no-pager >&2
+    systemctl stop linxiv.service
+    if [ "$snap" != none ] && ! restore_snapshot "$snap"; then
+        # Starting either build now would open whatever is left, possibly a
+        # fresh empty library that looks healthy. Stop and say so instead.
+        switch_release "$prev"
+        die "could not restore $snap; the node is left STOPPED on $prev with the database as $ver left it. Free space, then: $PROG rollback --restore-db"
+    fi
+    switch_release "$prev"
+    # Drop the failed build and put the rollback target back where it was, so
+    # a later `rollback` doesn't land on the release that just failed.
+    rm -rf "${RELEASES:?}/$ver"
+    if [ -n "$old_previous" ]; then ln -sfn "$old_previous" "$LINXIV_OPT/previous"; else rm -f "$LINXIV_OPT/previous"; fi
+    systemctl start linxiv.service
+    if linxiv_wait_healthy 180; then say "back on $prev"; else say "$prev is not answering either; see: $PROG logs" >&2; fi
+    return 1
+}
+
+cmd_rollback() {
+    local restore_db=0 prev cur snap
+    [ "${1:-}" = --restore-db ] && restore_db=1
+    take_lock
+    prev=$(basename "$(readlink -f "$LINXIV_OPT/previous" 2>/dev/null)")
+    cur=$(linxiv_current_release)
+    [ -n "$prev" ] && [ -d "$RELEASES/$prev" ] && [ "$prev" != "$cur" ] \
+        || die "no previous release to roll back to"
+    if [ "$restore_db" = 1 ]; then
+        # Taken just before $cur was installed: the schema $prev understands.
+        snap=$(ls -1t "$LINXIV_DATA_DIR"/backups/pre-update-"$cur"-*.db 2>/dev/null | head -n1)
+        [ -n "$snap" ] || die "no pre-update snapshot for $cur in $LINXIV_DATA_DIR/backups"
+        say "restoring the database from $snap (changes since that update are lost)"
+        restore_snapshot "$snap" || die "restore failed; nothing was switched"
+    else
+        echo "Rolling back $cur -> $prev without touching the database. If $prev"
+        echo "refuses the database $cur migrated, run: $PROG rollback --restore-db"
+    fi
+    ln -sfn "$RELEASES/$cur" "$LINXIV_OPT/previous"
+    switch_release "$prev"
+    systemctl restart linxiv.service || die "systemctl restart failed; see: $PROG logs"
+    linxiv_wait_healthy 180 && say "healthy on $prev" || die "$prev is not answering after 3 min; see: $PROG logs"
+}
+
+# --- menu --------------------------------------------------------------------
+
+pause() { read -rp $'\nPress Enter to go back. ' _ </dev/tty; }
+
+box() { whiptail --title "linXiv admin: $(linxiv_mdns_name)" "$@" 3>&1 1>&2 2>&3; }
+
+# Runs a command in a subshell and waits: a failing one prints its error and
+# comes back to the menu instead of `die` closing the whole menu.
+run() { clear; ("$@"); pause; }
+# Long tables page instead of scrolling off a small console.
+view() { clear; ("$@") 2>&1 | less -RS +g; }
+
+menu_text() {
+    printf 'Node: %s, release %s\nAdmin page: %s\n' \
+        "$(systemctl is-active linxiv.service)" "$(linxiv_current_release)" \
+        "$(linxiv_admin_urls | head -n1)"
+}
+
+pick_member() {
+    local out args=()
+    out=$(linxiv_api /api/admin/relay/members) || { tell "Could not read the member list."; return 1; }
+    while IFS=$'\t' read -r id role name; do
+        args+=("$id" "$role ${name}")
+    done < <(jq -r '.members[] | [.id, .role, (.name // "")] | @tsv' <<<"$out")
+    [ ${#args[@]} -gt 0 ] || { tell "There are no members yet."; return 1; }
+    box --menu "Which member?" 20 110 10 "${args[@]}"
+}
+
+pick_role() {
+    box --menu "Role for this member:" 12 60 3 \
+        none "listed, but denied" read "may search and read" read-write "may also change the library"
+}
+
+pick_user() {
+    local args=() u
+    for u in $(human_users); do args+=("$u" "$(is_admin "$u" && echo admin || echo user)"); done
+    [ ${#args[@]} -gt 0 ] || { tell "There are no users."; return 1; }
+    box --menu "${1:-Which user?}" 18 60 8 "${args[@]}"
+}
+
+menu_node() {
+    local c
+    while c=$(box --cancel-button Back --menu "Node" 18 70 8 \
+        status   "Status and health" \
+        access   "Admin page and API token" \
+        address  "Node Address (for peers to dial)" \
+        logs     "Node log" \
+        restart  "Restart the node"); do
+        case $c in
+            status) run cmd_status ;;
+            access)
+                clear
+                (
+                    echo "Open in a browser on this network:"
+                    linxiv_admin_urls | sed 's/^/  /'
+                    echo
+                    echo "API token (paste it into the admin page when it asks):"
+                    echo "  $(cmd_token)"
+                )
+                pause ;;
+            address) run cmd_node_address ;;
+            logs) clear; cmd_logs | less -R +G ;;
+            restart) run cmd_restart ;;
+        esac
+    done
+}
+
+menu_members() {
+    local c id role name actors
+    while c=$(box --cancel-button Back --menu "Remote Query Mode: who may reach this node" 20 76 9 \
+        list     "List members" \
+        add      "Add a member" \
+        role     "Change a member's role" \
+        name     "Rename a member" \
+        actors   "Set a member's actor ids" \
+        remove   "Remove a member" \
+        access   "Relay access log" \
+        transfer "PDF transfer log" \
+        changes  "Library changes by actor"); do
+        case $c in
+            list) view cmd_members ;;
+            add)
+                id=$(box --inputbox "The peer's endpoint id (hex, from its Node Address or the relay access log):" 10 76) || continue
+                role=$(pick_role) || continue
+                name=$(box --inputbox "A name for this member (optional):" 9 60) || continue
+                run cmd_member add "$id" "$role" "$name" ;;
+            role) id=$(pick_member) && role=$(pick_role) && run cmd_member role "$id" "$role" ;;
+            name) id=$(pick_member) && name=$(box --inputbox "New name:" 9 60) && run cmd_member name "$id" "$name" ;;
+            actors)
+                id=$(pick_member) || continue
+                actors=$(box --inputbox "Actor ids journaled as this member, space-separated (empty for none):" 10 76) || continue
+                local -a ids=()
+                read -ra ids <<<"$actors"
+                run cmd_member actors "$id" "${ids[@]}" ;;
+            remove) id=$(pick_member) && box --defaultno --yesno "Remove $id?" 8 76 && run cmd_member remove "$id" ;;
+            access) view cmd_access_log 200 ;;
+            transfer) view cmd_transfers 200 ;;
+            changes) view cmd_actors ;;
+        esac
+    done
+}
+
+menu_settings() {
+    local c args=() s key kind cur v out
+    while :; do
+        out=$(linxiv_api /api/settings 2>/dev/null) || out='{}'
+        args=()
+        for s in "${LINXIV_SETTINGS[@]}"; do
+            key=${s%%:*} kind=${s#*:}
+            case $kind in
+                password) cur=$(jq -r --arg k "$key" 'if .[$k + "_SET"] then "(set)" else "(not set)" end' <<<"$out") ;;
+                secret) cur=$(jq -r --arg k "$key" 'if .[$k + "_SET"] then "(set)" else "(not set)" end' <<<"$out") ;;
+                *) cur=$(jq -r --arg k "$key" 'if has($k) and .[$k] != null then .[$k] | tostring else "(not set)" end' <<<"$out") ;;
+            esac
+            args+=("$key" "${cur:0:40}")
+        done
+        args+=(relay-default "Clear the relay (iroh's public relays)")
+        c=$(box --cancel-button Back --menu "Settings. Pick one to change it." 24 78 15 "${args[@]}") || return
+        [ "$c" = relay-default ] && { run cmd_relay default; continue; }
+        kind=$(setting_kind "$c")
+        case $kind in
+            bool)
+                if box --yesno "Turn $c on?" 8 50; then v=true; else v=false; fi
+                run cmd_set "$c" "$v" ;;
+            password | secret) run cmd_set "$c" ;;
+            *)
+                # Not pre-filled: whiptail's arguments are visible in /proc,
+                # and a URL can carry a token. The menu line shows the value.
+                v=$(box --inputbox "New value for $c (Esc to cancel):" 9 70) || continue
+                run cmd_set "$c" "$v" ;;
+        esac
+    done
+}
+
+menu_database() {
+    local c f mode
+    while c=$(box --cancel-button Back --menu "Database" 14 70 4 \
+        backup "Back up now (to $LINXIV_DATA_DIR/backups)" \
+        merge  "Import a database file: add what's missing" \
+        replace "Import a database file: replace the whole library"); do
+        case $c in
+            backup) run cmd_backup ;;
+            merge | replace)
+                f=$(ls -1t "$(operator_home)"/*.db /root/*.db 2>/dev/null | head -n1)
+                f=$(box --inputbox "Path to the .db file on this device (copy it over with scp, or from a USB stick):" 10 76 "$f") || continue
+                mode=$c
+                run cmd_import "$f" "$mode" ;;
+        esac
+    done
+}
+
+menu_updates() {
+    local c f
+    while c=$(box --cancel-button Back --menu "Updates" 14 70 4 \
+        update   "Install an update bundle" \
+        rollback "Roll back to the previous release" \
+        releases "Installed releases"); do
+        case $c in
+            update)
+                f=$(ls -1t "$(operator_home)"/linxiv-node-*.tar.gz /root/linxiv-node-*.tar.gz 2>/dev/null | head -n1)
+                f=$(box --inputbox "Path to a linxiv-node-*.tar.gz bundle (copy it over with scp first):" 9 76 "$f") || continue
+                run cmd_update "$f" ;;
+            rollback)
+                box --yesno "Roll back to the previous release?" 8 50 || continue
+                if box --defaultno --yesno "Also restore the database from before the current release was installed? Changes since then are lost." 10 64; then
+                    run cmd_rollback --restore-db
+                else
+                    run cmd_rollback
+                fi ;;
+            releases) run cmd_releases ;;
+        esac
+    done
+}
+
+menu_users() {
+    local c u name
+    while c=$(box --cancel-button Back --menu "People who can log in to this device" 17 70 7 \
+        list   "List users" \
+        add    "Add a user" \
+        passwd "Change a password" \
+        admin  "Make a user an admin, or not" \
+        remove "Remove a user"); do
+        case $c in
+            list) run cmd_users ;;
+            add)
+                name=$(box --inputbox "User name:" 9 60) || continue
+                name=$(accept_name user "$name") || continue
+                if box --defaultno --yesno "Make $name an admin? Admins can use sudo and this menu." 9 60; then
+                    run cmd_user add "$name" --admin
+                else
+                    run cmd_user add "$name"
+                fi ;;
+            passwd) u=$(pick_user "Change whose password?") && run cmd_user passwd "$u" ;;
+            admin)
+                u=$(pick_user "Which user?") || continue
+                if box --yesno "Should $u be an admin?" 8 50; then run cmd_user admin "$u" on; else run cmd_user admin "$u" off; fi ;;
+            remove)
+                u=$(pick_user "Remove which user?") || continue
+                box --defaultno --yesno "Remove $u? They can no longer log in." 8 60 || continue
+                if box --defaultno --yesno "Also delete /home/$u and everything in it?" 8 60; then
+                    run cmd_user remove "$u" --delete-home
+                else
+                    run cmd_user remove "$u"
+                fi ;;
+        esac
+    done
+}
+
+menu_system() {
+    local c v
+    while c=$(box --cancel-button Back --menu "Device" 15 70 5 \
+        wifi     "Network and Wi-Fi (armbian-config)" \
+        hostname "Device name ($(hostname).local)" \
+        timezone "Timezone ($(timedatectl show -p Timezone --value 2>/dev/null))" \
+        reboot   "Reboot the board"); do
+        case $c in
+            wifi) clear; (cmd_wifi) ;;
+            hostname) v=$(box --inputbox "New device name:" 9 60 "$(hostname)") && v=$(accept_name host "$v") && run cmd_hostname "$v" ;;
+            timezone) v=$(box --inputbox "Timezone (e.g. America/Chicago):" 9 60 "$(timedatectl show -p Timezone --value)") && run cmd_timezone "$v" ;;
+            reboot) box --defaultno --yesno "Reboot the board now?" 8 40 && cmd_reboot ;;
+        esac
+    done
+}
+
+cmd_menu() {
+    command -v whiptail >/dev/null || { usage; exit 1; }
+    export LINXIV_UI=tui
+    local c
+    while c=$(box --cancel-button Shell --menu "$(menu_text)" 20 74 9 \
+        node     "Node: status, admin page and token, logs, restart" \
+        members  "Remote Query members and access logs" \
+        settings "Settings and relay" \
+        database "Database: back up, import" \
+        users    "People who can log in, and their passwords" \
+        updates  "Updates and rollback" \
+        system   "Device: network, name, timezone, reboot" \
+        shell    "Exit to the shell"); do
+        case $c in
+            node) menu_node ;;
+            members) menu_members ;;
+            settings) menu_settings ;;
+            database) menu_database ;;
+            users) menu_users ;;
+            updates) menu_updates ;;
+            system) menu_system ;;
+            shell) break ;;
+        esac
+    done
+    clear
+    echo "Run '$PROG' to reopen the menu, or type 'help'."
+}
+
+# --- dispatch ----------------------------------------------------------------
+
+cmd=${1:-}
+case $cmd in -h | --help | help) usage; exit 0 ;; esac
+need_root "$@"
+[ -n "$cmd" ] && shift
+case $cmd in
+    "") if [ -t 0 ] && [ -t 1 ]; then cmd_menu; else cmd_status; fi ;;
+    menu | status | url | token | logs | restart | backup | relay | update | rollback | releases \
+        | wifi | reboot | members | member | transfers | actors | settings | set | import \
+        | users | user | hostname | timezone)
+        "cmd_$cmd" "$@" ;;
+    node-address) cmd_node_address ;;
+    access-log) cmd_access_log "$@" ;;
+    setup) LINXIV_UI=tui cmd_setup "$@" ;;
+    *) usage >&2; exit 2 ;;
+esac

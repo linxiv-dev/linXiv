@@ -177,13 +177,13 @@ export function PdfReader({ file, sourceId, version, projectId, errorUrl }: PdfR
 
   const { data: annData } = useQuery({
     queryKey: ["annotations", sourceId, { allProjects: true }],
-    queryFn: () => getAnnotations(sourceId, undefined, true),
+    queryFn: () => getAnnotations(sourceId),
     enabled: !!sourceId,
   });
 
   const byPage = useMemo(() => {
     const byPage = new Map<number, PageHighlight[]>();
-    for (const a of annData?.annotations ?? []) {
+    for (const a of annData ?? []) {
       const anchor = parseAnchor(a.anchor);
       // Only this version's anchors: page layout (and thus coords) differ per version.
       if (!anchor || anchor.version !== version) continue;
@@ -197,7 +197,7 @@ export function PdfReader({ file, sourceId, version, projectId, errorUrl }: PdfR
   // id → server comment/color, for populating the popup and staleness checks.
   const metaById = useMemo(() => {
     const m = new Map<number, { comment: string; color: string | null }>();
-    for (const a of annData?.annotations ?? [])
+    for (const a of annData ?? [])
       m.set(a.id, { comment: a.comment, color: parseAnchor(a.anchor)?.color ?? null });
     return m;
   }, [annData]);

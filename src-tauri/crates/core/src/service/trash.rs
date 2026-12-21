@@ -1,56 +1,62 @@
-//! Trash-listing envelope — the one serialization of `GET /api/trash`,
-//! `linxiv trash list`, and MCP `list_trash`.
+//! Trash ops: list, restore and hard-delete soft-deleted papers and projects.
 //!
 //! Rows carry the FULL data: papers are `DeletedPaperDetails` as-is, projects
-//! the canonical `ProjectOut` plus an explicit `deleted_at`. CLI/MCP consumers
-//! get everything — do not trim to the subset the GUI renders.
+//! the canonical `ProjectOut` plus an explicit `deleted_at`.
 
 use chrono::NaiveDateTime;
+use clap::Args;
+use junc_opt::{FromRow, Select, Update};
 use rusqlite::Connection;
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::models::ProjectOut;
-use crate::service::paper::{self as svc_paper, DeletedPaperDetails};
+use crate::op::{register_op, Host, Op};
+use crate::service::paper::{self as svc_paper, DeletedPaperDetails, PaperRef};
 use crate::service::project as svc_project;
+use crate::service::project_ops::project_status;
+use crate::storage::db::{timestamp_from_sql, ActiveStatus, Now};
+use crate::storage::query::DbStatement;
 
 /// One soft-deleted project: the canonical `ProjectOut` fields (flattened)
 /// plus the deletion time (`delete()` overwrites `archived_at` with it).
-#[derive(Debug, Serialize, ts_rs::TS)]
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS, FromRow)]
+#[table("project_lists")]
 pub struct TrashedProjectRow {
     #[serde(flatten)]
     pub project: ProjectOut,
+    #[column("ARCHIVED_AT")]
+    #[from_sql(timestamp_from_sql)]
     pub deleted_at: Option<NaiveDateTime>,
 }
 
-/// `{"papers": [...], "projects": [...]}` — newest-trashed first on both.
-#[derive(Debug, Serialize)]
+/// Newest-trashed first; rows with no timestamp last. The column has both 'T' and space forms.
+#[derive(Select)]
+#[table("project_lists")]
+#[row(TrashedProjectRow)]
+#[filter("STATUS = 'deleted'")]
+#[order_by("replace(ARCHIVED_AT, 'T', ' ') DESC", "PROJECT_FK")]
+pub(crate) struct TrashedProjects;
+
+/// `{"papers": [...], "projects": [...]}`, newest-trashed first on both.
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct TrashListing {
     pub papers: Vec<DeletedPaperDetails>,
     pub projects: Vec<TrashedProjectRow>,
 }
 
-/// Everything currently in the trash, in the canonical listing shape.
-pub fn list_trash(conn: &Connection) -> Result<TrashListing> {
-    Ok(TrashListing {
-        papers: svc_paper::list_deleted(conn)?,
-        projects: {
-            let deleted = svc_project::list_deleted(conn)?;
-            let deleted_ats: Vec<_> = deleted.iter().map(|p| p.archived_at).collect();
-            svc_project::to_out_many(conn, deleted)?
-                .into_iter()
-                .zip(deleted_ats)
-                .map(|(project, deleted_at)| TrashedProjectRow {
-                    project,
-                    deleted_at,
-                })
-                .collect()
-        },
-    })
-}
+/// List soft-deleted papers and projects.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/trash", run = Ok(TrashListing {
+         papers: svc_paper::list_deleted(conn)?,
+         projects: TrashedProjects.rows(conn)?,
+     }), remote = Read, alias(mcp = list_trash))]
+pub struct TrashList {}
 
-/// Receipt for a paper restore — one shape on route/CLI/MCP.
-#[derive(Debug, Serialize, ts_rs::TS)]
+/// [`TrashRestore`] reply.
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]
 pub struct RestoredPaper {
     pub ok: bool,
     pub restored: String,
@@ -58,22 +64,126 @@ pub struct RestoredPaper {
     pub project_fks: Vec<i64>,
 }
 
-#[derive(Debug, Serialize, ts_rs::TS)]
+/// Restore a soft-deleted paper; 404 unless it is in the trash.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/trash/{source_id..}/restore", verb = restore, run = {
+         let source_id = svc_paper::canonical_source_id(conn, &p.source_id);
+         svc_paper::require_trashed(conn, &source_id)?;
+         let key = PaperRef::source(source_id.clone());
+         let (pdf_path, project_fks) = svc_paper::restore(conn, &key)?;
+         Ok(RestoredPaper { ok: true, restored: source_id, pdf_path, project_fks })
+     }, remote = Write, alias(paper, restore), alias(mcp = restore_paper))]
+pub struct TrashRestore {
+    /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
+    pub source_id: String,
+}
+
+/// [`TrashHardDelete`] reply.
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]
 pub struct HardDeletedPaper {
     pub ok: bool,
     pub hard_deleted: String,
 }
 
-#[derive(Debug, Serialize, ts_rs::TS)]
+/// Permanently delete a trashed paper and its managed PDF.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/trash/{source_id..}", verb = hard_delete, run = hard_delete, remote = Write,
+     alias(mcp = trash_hard_delete_paper))]
+pub struct TrashHardDelete {
+    /// Paper source id; a bare id resolves.
+    #[serde(alias = "paper_id")]
+    pub source_id: String,
+    /// Skip the trash: delete even if the paper is active. Irreversible.
+    #[arg(long)]
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub force: bool,
+}
+
+pub async fn hard_delete(host: Host, p: TrashHardDelete) -> Result<HardDeletedPaper> {
+    let (source_id, pdf) = host
+        .blocking(move |conn| {
+            let source_id = svc_paper::canonical_source_id(conn, &p.source_id);
+            // `force` needs the row to exist, otherwise it must be trashed.
+            if p.force {
+                svc_paper::resolve_source_fk(conn, &source_id).map(drop)
+            } else {
+                svc_paper::require_trashed(conn, &source_id)
+            }?;
+            // None is "no PDF on record", not a miss: the guard above found the paper.
+            let pdf = svc_paper::hard_delete(conn, &PaperRef::source(source_id.clone()))?;
+            Ok((source_id, pdf))
+        })
+        .await?;
+    if let Some(pdf) = pdf {
+        crate::service::files::delete_pdf(&host.pdf_dir, &pdf);
+    }
+    Ok(HardDeletedPaper {
+        ok: true,
+        hard_deleted: source_id,
+    })
+}
+
+/// [`TrashRestoreProject`] reply.
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS, FromRow)]
+#[table("PROJECT")]
 pub struct RestoredProject {
+    #[expr("1")]
     pub ok: bool,
+    #[column("PROJECT_FK")]
     pub restored_project_id: i64,
 }
 
-#[derive(Debug, Serialize, ts_rs::TS)]
+project_status!(
+    TrashRestoreProject,
+    ActiveStatus,
+    "NULL",
+    /// Restore a soft-deleted project; 400 unless it is in the trash.
+    #[derive(Op, Update, Args, Deserialize, JsonSchema, TS)]
+    #[op(POST "/api/trash/projects/{project_id}/restore", verb = restore_project,
+         check = svc_project::require_trashed(conn, p.project_id),
+         missing = CoreError::ProjectNotFound(p.project_id), remote = Write,
+         alias(mcp = restore_project_from_trash))]
+    #[row(RestoredProject)]
+    #[filter("STATUS = 'deleted'")]
+);
+
+/// [`TrashHardDeleteProject`] reply.
+#[derive(Debug, Serialize, JsonSchema, ts_rs::TS)]
 pub struct HardDeletedProject {
     pub ok: bool,
     pub hard_deleted_project_id: i64,
+}
+
+/// Permanently delete a trashed project; its papers are kept.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(DELETE "/api/trash/projects/{project_id}", verb = hard_delete_project,
+     run = hard_delete_project, remote = Write, alias(mcp = hard_delete_project_from_trash))]
+pub struct TrashHardDeleteProject {
+    /// Numeric project id.
+    pub project_id: i64,
+    /// Skip the trash: delete even if the project is active. Irreversible.
+    #[arg(long)]
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub force: bool,
+}
+
+pub fn hard_delete_project(
+    conn: &mut Connection,
+    p: &TrashHardDeleteProject,
+) -> Result<HardDeletedProject> {
+    if p.force {
+        svc_project::require(conn, p.project_id)
+    } else {
+        svc_project::require_trashed(conn, p.project_id)
+    }?;
+    svc_project::hard_delete(conn, p.project_id)?;
+    Ok(HardDeletedProject {
+        ok: true,
+        hard_deleted_project_id: p.project_id,
+    })
 }
 
 #[cfg(test)]

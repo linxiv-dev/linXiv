@@ -1,12 +1,15 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { backfillOrcids } from "../../api/orcid";
+import { useSources } from "../../hooks/useSources";
+import { sourceLabels } from "../../lib/sources";
 import { ApiError } from "../../api/client";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { SettingGroup, SettingGroupLabel } from "./SettingRow";
 
 export function OrcidBackfillSection() {
+  const sources = useSources();
   const qc = useQueryClient();
   const [lastRun, setLastRun] = useState<{
     checked: number;
@@ -35,7 +38,7 @@ export function OrcidBackfillSection() {
     <div>
       <SettingGroupLabel>Author ORCIDs</SettingGroupLabel>
       <p className="mb-2.5 text-xs text-muted">
-        New papers already pick up ORCIDs when CrossRef or OpenAlex provide
+        New papers already pick up ORCIDs when {sourceLabels(sources, (s) => s.by_doi)} provide
         one. This checks up to 20 existing authors that have none per click,
         via the DOI of a paper they're linked to — click again for more.
       </p>
@@ -70,7 +73,7 @@ export function OrcidBackfillSection() {
           !backfillMutation.isError && (
           <p className="text-xs text-danger mb-2">
             {lastRun.errored} lookup{lastRun.errored !== 1 ? "s" : ""} failed.
-            CrossRef/OpenAlex may be rate-limiting; try again shortly.
+            {sourceLabels(sources, (s) => s.by_doi)} may be rate-limiting; try again shortly.
           </p>
         )}
         {backfillMutation.isError && (
@@ -78,7 +81,7 @@ export function OrcidBackfillSection() {
             {backfillMutation.error instanceof ApiError &&
             backfillMutation.error.status === 409
               ? "A backfill is already running."
-              : "ORCID backfill failed. CrossRef/OpenAlex may be unreachable. Try again in a minute."}
+              : `ORCID backfill failed. ${sourceLabels(sources, (s) => s.by_doi)} may be unreachable. Try again in a minute.`}
           </p>
         )}
       </SettingGroup>

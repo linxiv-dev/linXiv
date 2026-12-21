@@ -5,131 +5,66 @@
 //! Callers must pass a connection opened via `storage::db::open` (FK cascades
 //! depend on its `foreign_keys` PRAGMA).
 
-use rusqlite::{params, Connection, OptionalExtension};
+use junc_opt::{Delete, FromRow, Insert, Select};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 
-use crate::error::{CoreError, Result};
-use crate::storage::queries::tag::READING_LIST_TAG;
+use crate::error::Result;
+use crate::storage::query::DbStatement;
 
 /// A paper's reading status within a reading list. The default `Unread` is never
-/// stored — it is the absence of a PAPER_TO_READING row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// stored: it is the absence of a PAPER_TO_READING row.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum ReadingStatus {
+    #[serde(skip)]
     Unread,
     Reading,
     Read,
 }
 
-impl ReadingStatus {
-    /// SQL/wire token for the non-default variants; `None` for `Unread` (no row,
-    /// and never emitted on the wire — the statuses map is sparse).
-    pub fn as_str(self) -> Option<&'static str> {
-        match self {
-            ReadingStatus::Unread => None,
-            ReadingStatus::Reading => Some("reading"),
-            ReadingStatus::Read => Some("read"),
-        }
-    }
-
-    fn from_sql(s: &str) -> Result<Self> {
-        match s {
-            "reading" => Ok(ReadingStatus::Reading),
-            "read" => Ok(ReadingStatus::Read),
-            other => Err(CoreError::Internal(format!(
-                "unknown reading status {other:?}"
-            ))),
-        }
-    }
+/// A paper's status, in one reading list or over all.
+#[derive(Debug, PartialEq, FromRow)]
+#[table("PAPER_TO_READING")]
+pub struct PaperStatus {
+    #[column("PAPER_ROOTS.SOURCE_ID")]
+    pub source_id: String,
+    pub status: ReadingStatus,
 }
 
-impl std::str::FromStr for ReadingStatus {
-    type Err = CoreError;
-
-    /// Wire parse; unlike the row values, `"unread"` is accepted (a request to
-    /// clear the status).
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "unread" => Ok(ReadingStatus::Unread),
-            "reading" => Ok(ReadingStatus::Reading),
-            "read" => Ok(ReadingStatus::Read),
-            other => Err(CoreError::Validation(format!(
-                "Invalid reading status {other:?}. Use 'unread', 'reading', or 'read'."
-            ))),
-        }
-    }
+/// The non-trashed projects with that tag this paper is in: a status write can't
+/// silently touch rows the UI hides. Archived ones are included (their statuses stay visible).
+#[derive(Select)]
+#[table("PROJECT_TO_PAPER")]
+#[columns("PROJECT_FK")]
+#[join("PROJECT", "PROJECT.PROJECT_FK", "PROJECT_TO_PAPER.PROJECT_FK")]
+#[filter("STATUS != 'deleted'")]
+#[filter(
+    "EXISTS (SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK \
+     WHERE pt.PROJECT_FK = PROJECT_TO_PAPER.PROJECT_FK AND t.TAG = :tag COLLATE NOCASE)"
+)]
+pub struct TaggedWith<'a> {
+    pub source_fk: i64,
+    pub tag: &'a str,
 }
 
-/// This paper's reading status in the given reading list. `Unread` if no row.
-pub fn get_reading_status(
-    conn: &Connection,
+#[derive(Insert)]
+#[table("PAPER_TO_READING")]
+#[set("UPDATED_AT", "datetime('now')")]
+#[on_conflict("PROJECT_FK, SOURCE_FK")]
+struct SetStatus {
     project_fk: i64,
     source_fk: i64,
-) -> Result<ReadingStatus> {
-    let status: Option<String> = conn
-        .query_row(
-            "SELECT STATUS FROM PAPER_TO_READING WHERE PROJECT_FK = ?1 AND SOURCE_FK = ?2",
-            params![project_fk, source_fk],
-            |r| r.get(0),
-        )
-        .optional()?;
-    status.map_or(Ok(ReadingStatus::Unread), |s| ReadingStatus::from_sql(&s))
+    status: ReadingStatus,
 }
 
-/// Whether the project is a reading list, or `None` if the project row doesn't
-/// exist. Source of truth: the reserved `reading-list` project tag (the signal
-/// the frontend reads and the only one ever set). `PROJECT.IS_READING_LIST` is
-/// superseded — no write path ever set it; the column remains but has no readers.
-pub fn is_reading_list_project(conn: &Connection, project_fk: i64) -> Result<Option<bool>> {
-    let flag: Option<bool> = conn
-        .query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK
-                WHERE pt.PROJECT_FK = p.PROJECT_FK AND t.TAG = ?2 COLLATE NOCASE)
-             FROM PROJECT p WHERE p.PROJECT_FK = ?1",
-            params![project_fk, READING_LIST_TAG],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(flag)
-}
-
-/// PROJECT_FKs of every non-trashed reading list this paper is a member of —
-/// the write fan-out set for [`set_reading_status`]. Trashed (`deleted`)
-/// projects are skipped so a status write can't silently touch rows the UI
-/// hides; archived lists are included (their statuses stay visible).
-pub fn reading_list_fks_for_paper(conn: &Connection, source_fk: i64) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT ptp.PROJECT_FK FROM PROJECT_TO_PAPER ptp
-         JOIN PROJECT p ON p.PROJECT_FK = ptp.PROJECT_FK
-         WHERE ptp.SOURCE_FK = ?1 AND p.STATUS != 'deleted'
-           AND EXISTS (
-             SELECT 1 FROM PROJECT_TO_TAG pt JOIN TAG t ON t.TAG_FK = pt.TAG_FK
-             WHERE pt.PROJECT_FK = ptp.PROJECT_FK AND t.TAG = ?2 COLLATE NOCASE)",
-    )?;
-    let fks = stmt
-        .query_map(params![source_fk, READING_LIST_TAG], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    Ok(fks)
-}
-
-/// One aggregated status per paper across all non-trashed reading lists, keyed
-/// by SOURCE_ID. Where rows disagree, the most recently updated wins — the bare
-/// STATUS column comes from the MAX(UPDATED_AT) row (SQLite's documented
-/// MIN/MAX bare-column behavior).
-pub fn statuses_by_source_id(conn: &Connection) -> Result<Vec<(String, ReadingStatus)>> {
-    let mut stmt = conn.prepare(
-        "SELECT r.SOURCE_ID, ptr.STATUS, MAX(ptr.UPDATED_AT)
-         FROM PAPER_TO_READING ptr
-         JOIN PAPER_ROOTS r ON r.SOURCE_FK = ptr.SOURCE_FK
-         JOIN PROJECT p ON p.PROJECT_FK = ptr.PROJECT_FK AND p.STATUS != 'deleted'
-         GROUP BY ptr.SOURCE_FK",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (sid, status) = row?;
-        out.push((sid, ReadingStatus::from_sql(&status)?));
-    }
-    Ok(out)
+#[derive(Delete)]
+#[table("PAPER_TO_READING")]
+struct ClearedStatus {
+    project_fk: i64,
+    source_fk: i64,
 }
 
 /// Set this paper's reading status. `Unread` deletes the row (back to default);
@@ -140,21 +75,21 @@ pub fn set_reading_status(
     source_fk: i64,
     status: ReadingStatus,
 ) -> Result<()> {
-    match status.as_str() {
-        None => {
-            conn.execute(
-                "DELETE FROM PAPER_TO_READING WHERE PROJECT_FK = ?1 AND SOURCE_FK = ?2",
-                params![project_fk, source_fk],
-            )?;
+    match status {
+        ReadingStatus::Unread => {
+            ClearedStatus {
+                project_fk,
+                source_fk,
+            }
+            .execute(conn)?;
         }
-        Some(sql) => {
-            conn.execute(
-                "INSERT INTO PAPER_TO_READING (PROJECT_FK, SOURCE_FK, STATUS, UPDATED_AT) \
-                 VALUES (?1, ?2, ?3, datetime('now')) \
-                 ON CONFLICT (PROJECT_FK, SOURCE_FK) \
-                 DO UPDATE SET STATUS = ?3, UPDATED_AT = datetime('now')",
-                params![project_fk, source_fk, sql],
-            )?;
+        ReadingStatus::Reading | ReadingStatus::Read => {
+            SetStatus {
+                project_fk,
+                source_fk,
+                status,
+            }
+            .execute(conn)?;
         }
     }
     Ok(())
@@ -163,8 +98,11 @@ pub fn set_reading_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::reading_list::ReadingStatusList;
     use crate::storage::db::open_in_memory;
     use crate::storage::init_db;
+    use crate::storage::queries::tag::READING_LIST_TAG;
+    use crate::test_support::reading_status;
 
     fn setup() -> Connection {
         let conn = open_in_memory().unwrap();
@@ -205,69 +143,31 @@ mod tests {
     }
 
     #[test]
-    fn set_read_back_then_default_removes_row() {
+    fn set_status_upserts_and_unread_removes_the_row() {
         let conn = setup();
         // default is Unread with no row.
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Unread
-        );
+        assert_eq!(reading_status(&conn, 10, 1), "");
         assert_eq!(row_count(&conn), 0);
 
-        set_reading_status(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Read
-        );
-        assert_eq!(row_count(&conn), 1);
-
-        // back to default → row gone.
-        set_reading_status(&conn, 10, 1, ReadingStatus::Unread).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Unread
-        );
-        assert_eq!(row_count(&conn), 0);
-    }
-
-    #[test]
-    fn set_reading_then_read_upserts_single_row() {
-        let conn = setup();
-        set_reading_status(&conn, 10, 1, ReadingStatus::Reading).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Reading
-        );
-        assert_eq!(row_count(&conn), 1);
-
-        set_reading_status(&conn, 10, 1, ReadingStatus::Read).unwrap();
-        assert_eq!(
-            get_reading_status(&conn, 10, 1).unwrap(),
-            ReadingStatus::Read
-        );
-        assert_eq!(row_count(&conn), 1);
-    }
-
-    #[test]
-    fn is_reading_list_project_reflects_tag_and_absence() {
-        let conn = setup();
-        assert_eq!(is_reading_list_project(&conn, 10).unwrap(), Some(true));
-        // Untagged project → not a reading list (the IS_READING_LIST column is ignored).
-        conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME, IS_READING_LIST) VALUES (20, 'P', 1)",
-            [],
-        )
-        .unwrap();
-        assert_eq!(is_reading_list_project(&conn, 20).unwrap(), Some(false));
-        assert_eq!(is_reading_list_project(&conn, 999).unwrap(), None);
+        // Each set replaces the prior status; Unread goes back to no row.
+        for (status, want, rows) in [
+            (ReadingStatus::Read, "read", 1),
+            (ReadingStatus::Unread, "", 0),
+            (ReadingStatus::Reading, "reading", 1),
+            (ReadingStatus::Read, "read", 1),
+        ] {
+            set_reading_status(&conn, 10, 1, status).unwrap();
+            assert_eq!(reading_status(&conn, 10, 1), want);
+            assert_eq!(row_count(&conn), rows);
+        }
     }
 
     #[test]
     fn reading_list_fks_skip_non_lists_and_trashed_lists() {
         let conn = setup();
-        // A plain project and a trashed reading list, both holding the paper.
+        // An untagged project (the flag alone makes no list) and a trashed reading list, both holding the paper.
         conn.execute(
-            "INSERT INTO PROJECT (PROJECT_FK, NAME) VALUES (20, 'P')",
+            "INSERT INTO PROJECT (PROJECT_FK, NAME, IS_READING_LIST) VALUES (20, 'P', 1)",
             [],
         )
         .unwrap();
@@ -288,11 +188,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(reading_list_fks_for_paper(&conn, 1).unwrap(), vec![10]);
-        assert_eq!(
-            reading_list_fks_for_paper(&conn, 999).unwrap(),
-            Vec::<i64>::new()
-        );
+        let lists = |source_fk| {
+            let tag = READING_LIST_TAG;
+            TaggedWith { source_fk, tag }.scalars::<i64>(&conn).unwrap()
+        };
+        assert_eq!(lists(1), vec![10]);
+        assert_eq!(lists(999), Vec::<i64>::new());
+    }
+
+    fn paper_status(source_id: &str, status: ReadingStatus) -> PaperStatus {
+        PaperStatus {
+            source_id: source_id.to_string(),
+            status,
+        }
     }
 
     #[test]
@@ -300,8 +208,8 @@ mod tests {
         let conn = setup();
         set_reading_status(&conn, 10, 1, ReadingStatus::Reading).unwrap();
         assert_eq!(
-            statuses_by_source_id(&conn).unwrap(),
-            vec![("arxiv:1".to_string(), ReadingStatus::Reading)]
+            ReadingStatusList {}.rows(&conn).unwrap(),
+            [paper_status("arxiv:1", ReadingStatus::Reading)]
         );
 
         // A second reading list with a later-updated row for the same paper wins.
@@ -327,8 +235,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            statuses_by_source_id(&conn).unwrap(),
-            vec![("arxiv:1".to_string(), ReadingStatus::Read)]
+            ReadingStatusList {}.rows(&conn).unwrap(),
+            [paper_status("arxiv:1", ReadingStatus::Read)]
         );
 
         // Trashing the winning list hides its row; the older one resurfaces.
@@ -338,8 +246,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            statuses_by_source_id(&conn).unwrap(),
-            vec![("arxiv:1".to_string(), ReadingStatus::Reading)]
+            ReadingStatusList {}.rows(&conn).unwrap(),
+            [paper_status("arxiv:1", ReadingStatus::Reading)]
         );
     }
 }

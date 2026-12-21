@@ -1,13 +1,9 @@
 //! Network enrichment orchestration — `resolve_pdf_metadata` and the
-//! PDF-metadata-first identity/enrichment policy over arXiv/DOI/CrossRef.
-
-use std::path::Path;
-
-use chrono::{NaiveDate, Utc};
+//! PDF-metadata-first identity/enrichment policy over the sources.
 
 use crate::error::{CoreError, Result};
-use crate::models::PaperMetadata;
-use crate::sources::{arxiv, crossref, doi_resolve};
+use crate::models::{date_of, or_today, PaperMetadata};
+use crate::sources::{doi_resolve, Env};
 
 use super::extract::Extracted;
 use super::identity::pdf_source_id;
@@ -37,42 +33,18 @@ fn pdf_metadata_is_sufficient(raw: &Extracted) -> bool {
 /// one "Last, First" author; true name-parsing needed to fully fix.
 fn split_authors(raw: &str) -> Vec<String> {
     if raw.contains(';') {
-        return raw
-            .split(';')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(String::from)
-            .collect();
+        return crate::models::parts(raw, ';').map(String::from).collect();
     }
-    let parts: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    let mut authors = Vec::with_capacity(parts.len());
-    let mut i = 0;
-    while i < parts.len() {
-        if !parts[i].contains(char::is_whitespace) && i + 1 < parts.len() {
-            authors.push(format!("{}, {}", parts[i], parts[i + 1]));
-            i += 2;
+    let mut parts = crate::models::parts(raw, ',').peekable();
+    let mut authors = Vec::new();
+    while let Some(part) = parts.next() {
+        if !part.contains(char::is_whitespace) && parts.peek().is_some() {
+            authors.push(format!("{}, {}", part, parts.next().unwrap()));
         } else {
-            authors.push(parts[i].to_string());
-            i += 1;
+            authors.push(part.to_string());
         }
     }
     authors
-}
-
-/// A new-style arXiv id (`YYMM.NNNNN`) encodes submission year+month in its first
-/// 4 digits (scheme started 0704, so YY -> 20YY); day unknown, lands on the 1st.
-fn arxiv_id_year_month(id: &str) -> Option<NaiveDate> {
-    let b = id.as_bytes();
-    if b.len() < 4 || !b[..4].iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let yy: i32 = std::str::from_utf8(&b[..2]).ok()?.parse().ok()?;
-    let mm: u32 = std::str::from_utf8(&b[2..4]).ok()?.parse().ok()?;
-    NaiveDate::from_ymd_opt(2000 + yy, mm, 1)
 }
 
 /// `Extracted` -> the local-id partial `PaperMetadata`: title, authors, `doi`
@@ -84,60 +56,48 @@ fn partial_meta_from_raw(local_id: String, raw: &Extracted) -> PaperMetadata {
         .map(split_authors)
         .unwrap_or_default();
 
-    // Prefer the PDF's own CreationDate/ModificationDate year; failing that, an
-    // arXiv id's embedded YYMM is still PDF-derived (no network); only then today.
-    let published = raw
-        .year
-        .and_then(|y| NaiveDate::from_ymd_opt(y, 1, 1))
-        .or_else(|| raw.arxiv_id.as_deref().and_then(arxiv_id_year_month))
-        .unwrap_or_else(|| Utc::now().date_naive());
+    // Prefer the PDF's own CreationDate/ModificationDate year; failing that, a
+    // date held in a source id is still PDF-derived (no network); only then today.
+    let published = or_today(
+        raw.year
+            .and_then(|y| date_of(y.into(), None, None))
+            .or_else(|| {
+                raw.source_ids()
+                    .find_map(|(s, id)| (s.ids.as_ref()?.date)(id))
+            }),
+    );
 
     PaperMetadata {
-        source_id: local_id,
-        version: 1,
-        title: raw.title.clone().unwrap_or_default(),
-        authors,
-        published,
-        updated: None,
-        summary: String::new(),
-        category: None,
-        categories: None,
         doi: raw.doi.clone(),
-        journal_ref: None,
-        comment: None,
-        url: None,
-        tags: None,
         source: Some("pdf".into()),
-        author_orcids: None,
+        ..PaperMetadata::new(
+            local_id,
+            raw.title.as_deref().unwrap_or_default(),
+            authors,
+            published,
+            "",
+        )
     }
 }
 
 /// PDF-metadata-first resolution. Returns `(meta, external_identity)`: `meta`
 /// always carries the caller's `local:` id, `external_identity` the upstream
 /// `(source_id, version)` when known. When the PDF's title+authors suffice the
-/// FIELDS never come from the network; a text-scanned arXiv id/DOI is only a
+/// FIELDS never come from the network; a text-scanned source id/DOI is only a
 /// CANDIDATE identity (page 1 can cite someone else's paper), so with
-/// `verify_identity` on this makes ONE lookup (arXiv id first, else DOI),
+/// `verify_identity` on this makes ONE lookup (source id first, else DOI),
 /// adopted only on a >= 0.5 title-similarity match — off, no lookup at all.
 /// Insufficient metadata enriches from arXiv/DOI/CrossRef (NOT gated).
 async fn resolve_from_extracted(
     local_id: String,
     raw: Extracted,
-    data_dir: &Path,
-    mailto: &str,
+    env: &Env,
     verify_identity: bool,
 ) -> Result<(PaperMetadata, Option<(String, i64)>)> {
     if pdf_metadata_is_sufficient(&raw) {
-        let external = if verify_identity {
-            match identity_candidate(&raw) {
-                IdentityCandidate::Arxiv(id) => verify_arxiv_identity(id, &raw, data_dir).await,
-                IdentityCandidate::Doi(doi) => {
-                    verify_doi_identity(doi, &raw, data_dir, mailto).await
-                }
-                IdentityCandidate::None => None,
-            }
-        } else {
-            None
+        let external = match verify_identity {
+            true => verified_identity(&raw, env).await,
+            false => None,
         };
         tracing::debug!(
             local_id = %local_id,
@@ -151,37 +111,32 @@ async fn resolve_from_extracted(
         local_id = %local_id,
         has_title = raw.title.is_some(),
         has_authors = raw.authors.is_some(),
-        "pdf metadata insufficient: moving on to arXiv/DOI/CrossRef enrichment"
+        "pdf metadata insufficient: moving on to enrichment by id, DOI or title"
     );
 
-    // Enrich from an upstream record when an arXiv id / DOI / title matches.
+    // Enrich from an upstream record when a source id / DOI / title matches.
     // external_identity = (enriched.source_id, version) so the importer can
     // dedupe against an existing root; the returned meta keeps the local id.
-    if let Some(enriched) = enrich_external(&raw, data_dir, mailto).await {
+    if let Some(enriched) = enrich_external(&raw, env).await {
         let external = (!enriched.source_id.is_empty())
             .then(|| (enriched.source_id.clone(), enriched.version));
-        let meta = PaperMetadata {
-            source_id: local_id,
-            version: 1,
-            title: if enriched.title.is_empty() {
-                raw.title.clone().unwrap_or_default()
-            } else {
-                enriched.title
-            },
-            authors: enriched.authors,
-            published: enriched.published,
-            updated: None,
-            summary: enriched.summary,
-            category: enriched.category,
-            categories: None,
-            doi: enriched.doi,
-            journal_ref: None,
-            comment: None,
-            url: enriched.url,
-            tags: None,
-            source: Some("pdf".into()),
-            author_orcids: None,
+        let title = if enriched.title.is_empty() {
+            raw.title.clone().unwrap_or_default()
+        } else {
+            enriched.title
         };
+        // The other record's identity, version and extras are reset here.
+        let mut meta = PaperMetadata::new(
+            local_id,
+            title,
+            enriched.authors,
+            enriched.published,
+            enriched.summary,
+        );
+        meta.doi = enriched.doi;
+        meta.url = enriched.url;
+        meta.category = enriched.category;
+        meta.source = Some("pdf".into());
         return Ok((meta, external));
     }
 
@@ -189,55 +144,27 @@ async fn resolve_from_extracted(
     Ok((partial_meta_from_raw(local_id, &raw), None))
 }
 
-/// At most one identity candidate — arXiv id if found, else DOI. Deliberately
-/// NOT "arXiv, then DOI on failure": a failed verification would cost a second
-/// round-trip, breaking the one-lookup promise. A citation-only arXiv id loses
-/// the DOI dedupe chance then — accepted.
-enum IdentityCandidate<'a> {
-    Arxiv(&'a str),
-    Doi(&'a str),
-    None,
-}
-
-fn identity_candidate(raw: &Extracted) -> IdentityCandidate<'_> {
-    match (raw.arxiv_id.as_deref(), raw.doi.as_deref()) {
-        (Some(id), _) => IdentityCandidate::Arxiv(id),
-        (None, Some(doi)) => IdentityCandidate::Doi(doi),
-        (None, None) => IdentityCandidate::None,
-    }
-}
-
 /// The pure decision behind the verify_* fns: is `fetched`'s title like
-/// `raw_title` (same 0.5 Jaccard bar as `try_crossref_title`)? Keeps a citation
+/// `raw_title` (same 0.5 Jaccard bar as `try_title`)? Keeps a citation
 /// or wrong id from being silently adopted as identity.
 fn identity_if_title_matches(raw_title: &str, fetched: PaperMetadata) -> Option<(String, i64)> {
     (title_similarity(raw_title, &fetched.title) >= 0.5)
         .then_some((fetched.source_id, fetched.version))
 }
 
-/// A page-1-scanned arXiv id is only a CANDIDATE (it may be a citation). `None`
-/// on any fetch failure or title mismatch — never a wrong identity silently adopted.
-async fn verify_arxiv_identity(
-    id: &str,
-    raw: &Extracted,
-    data_dir: &Path,
-) -> Option<(String, i64)> {
+/// A page-1-scanned id or DOI is only a CANDIDATE (it may be a citation). `None` on
+/// any fetch failure or title mismatch — never a wrong identity silently adopted.
+/// Deliberately NOT "id, then DOI on failure": a failed verification would cost a
+/// second round-trip, breaking the one-lookup promise. A citation-only id loses
+/// the DOI dedupe chance then — accepted.
+async fn verified_identity(raw: &Extracted, env: &Env) -> Option<(String, i64)> {
     let raw_title = raw.title.as_deref()?;
-    let fetched = arxiv::fetch_by_id(id, data_dir).await.ok()?;
-    identity_if_title_matches(raw_title, fetched)
-}
-
-/// Same guard for a page-1-scanned DOI; only reached when no arXiv id was found.
-/// `resolve_doi` chains arXiv-DOI, Semantic Scholar, then CrossRef.
-async fn verify_doi_identity(
-    doi: &str,
-    raw: &Extracted,
-    data_dir: &Path,
-    mailto: &str,
-) -> Option<(String, i64)> {
-    let raw_title = raw.title.as_deref()?;
-    let fetched = doi_resolve::resolve_doi(doi, data_dir, mailto).await.ok()?;
-    identity_if_title_matches(raw_title, fetched)
+    let fetched = match (raw.source_ids().next(), raw.doi.as_deref()) {
+        (Some((source, id)), _) => env.fetch(source, id).await,
+        (None, Some(doi)) => doi_resolve::resolve_doi(doi, env).await,
+        (None, None) => return None,
+    };
+    identity_if_title_matches(raw_title, fetched.ok()?)
 }
 
 /// PDF bytes -> `Extracted` -> `resolve_from_extracted` (split so tests drive a
@@ -245,8 +172,7 @@ async fn verify_doi_identity(
 /// `UserSettings::pdf_import_verify_identity_enabled`; no config read here.
 pub async fn resolve_pdf_metadata(
     bytes: &[u8],
-    data_dir: &Path,
-    mailto: &str,
+    env: &Env,
     verify_identity: bool,
 ) -> Result<(PaperMetadata, Option<(String, i64)>)> {
     // Blocking work (child-process wait, or native FFI on the in-process
@@ -263,38 +189,38 @@ pub async fn resolve_pdf_metadata(
         ));
     }
     let local_id = pdf_source_id(bytes);
-    resolve_from_extracted(local_id, raw, data_dir, mailto, verify_identity).await
+    resolve_from_extracted(local_id, raw, env, verify_identity).await
 }
 
-/// Upstream enrichment dispatch (first hit wins): arXiv id -> DOI -> CrossRef
-/// title search. Every source error is swallowed and the next is tried; `None`
+/// Upstream enrichment dispatch (first hit wins): source id -> DOI -> title
+/// search. Every source error is swallowed and the next is tried; `None`
 /// means nothing matched and the caller keeps the partial record.
-async fn enrich_external(raw: &Extracted, data_dir: &Path, mailto: &str) -> Option<PaperMetadata> {
-    if let Some(id) = &raw.arxiv_id {
-        if let Ok(m) = arxiv::fetch_by_id(id, data_dir).await {
+async fn enrich_external(raw: &Extracted, env: &Env) -> Option<PaperMetadata> {
+    for (source, id) in raw.source_ids() {
+        if let Ok(m) = env.fetch(source, id).await {
             return Some(m);
         }
     }
     if let Some(doi) = &raw.doi {
-        if let Ok(m) = doi_resolve::resolve_doi(doi, data_dir, mailto).await {
+        if let Ok(m) = doi_resolve::resolve_doi(doi, env).await {
             return Some(m);
         }
     }
     if let Some(title) = &raw.title {
-        if let Some(m) = try_crossref_title(title, data_dir, mailto).await {
+        if let Some(m) = try_title(title, env).await {
             return Some(m);
         }
     }
     None
 }
 
-/// CrossRef title search (top 3): first candidate >= 0.5 Jaccard-similar wins,
+/// Title search (top 3): first candidate >= 0.5 Jaccard-similar wins,
 /// upgraded via `resolve_doi` if its DOI resolves, else taken as-is.
-async fn try_crossref_title(title: &str, data_dir: &Path, mailto: &str) -> Option<PaperMetadata> {
-    for candidate in crossref::search_by_title(title, 3, mailto).await {
+async fn try_title(title: &str, env: &Env) -> Option<PaperMetadata> {
+    for candidate in doi_resolve::search_title(title, 3, env).await {
         if !candidate.title.is_empty() && title_similarity(title, &candidate.title) >= 0.5 {
             if let Some(doi) = &candidate.doi {
-                if let Ok(m) = doi_resolve::resolve_doi(doi, data_dir, mailto).await {
+                if let Ok(m) = doi_resolve::resolve_doi(doi, env).await {
                     return Some(m);
                 }
             }
@@ -308,9 +234,18 @@ async fn try_crossref_title(title: &str, data_dir: &Path, mailto: &str) -> Optio
 mod tests {
     use super::*;
     use crate::sources::pdf_metadata::identity::sha256;
+    use chrono::{NaiveDate, Utc};
+    use std::collections::BTreeMap;
 
-    fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
+    fn env(dir: &std::path::Path) -> Env {
+        Env {
+            data_dir: dir.into(),
+            mailto: |_| String::new(),
+        }
+    }
+
+    fn arxiv(id: &str) -> BTreeMap<String, Option<String>> {
+        BTreeMap::from([("arxiv_id".into(), Some(id.into()))])
     }
 
     // ---- PDF-metadata-first: sufficiency gate + offline identity ----
@@ -323,9 +258,9 @@ mod tests {
             title: Some("A Real Title".into()),
             authors: Some("Alice; Bob".into()),
             doi: None,
-            arxiv_id: Some("2604.21547v1".into()),
             year: Some(2026),
             unreadable: false,
+            ids: arxiv("2604.21547v1"),
         };
         assert!(pdf_metadata_is_sufficient(&full));
 
@@ -362,21 +297,11 @@ mod tests {
         // No arXiv id either: nothing PDF-derived left, falls back to today.
         let no_year_no_id = Extracted {
             year: None,
-            arxiv_id: None,
+            ids: Default::default(),
             ..full.clone()
         };
         let meta = partial_meta_from_raw("local:x".into(), &no_year_no_id);
         assert_eq!(meta.published, Utc::now().date_naive());
-
-        assert_eq!(
-            arxiv_id_year_month("2604.21547v1"),
-            NaiveDate::from_ymd_opt(2026, 4, 1)
-        );
-        assert_eq!(
-            arxiv_id_year_month("0704.0001"),
-            NaiveDate::from_ymd_opt(2007, 4, 1)
-        );
-        assert_eq!(arxiv_id_year_month("bad"), None);
 
         let meta = partial_meta_from_raw("local:x".into(), &full);
         assert_eq!(meta.title, "A Real Title");
@@ -457,40 +382,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn identity_candidate_is_at_most_one_arxiv_preferred() {
+    #[tokio::test]
+    async fn verifies_at_most_one_candidate_the_source_id_first() {
+        // Nothing is found, so a second candidate would be asked if there were one.
+        let server = wiremock::MockServer::start().await;
+        crate::sources::http::mock(&server.uri(), "");
+        let dir = tempfile::tempdir().unwrap();
+        let asked = async |raw: &Extracted| {
+            server.reset().await;
+            assert_eq!(verified_identity(raw, &env(dir.path())).await, None);
+            let asked = server.received_requests().await.unwrap();
+            let paths = asked.iter().map(|r| r.url.path().to_string());
+            paths.collect::<Vec<_>>()
+        };
+
         // Both present: arXiv wins and the DOI is never considered, whether or
-        // not verification would succeed — that is what makes "at most one
-        // lookup" structural rather than a fall-through nobody must forget.
+        // not verification succeeds.
         let both = Extracted {
             title: Some("T".into()),
             authors: Some("A".into()),
             doi: Some("10.1234/x".into()),
-            arxiv_id: Some("2604.99999".into()),
             year: None,
             unreadable: false,
+            ids: arxiv("2604.99999"),
         };
-        assert!(
-            matches!(identity_candidate(&both), IdentityCandidate::Arxiv(id) if id == "2604.99999")
-        );
+        assert_eq!(asked(&both).await, ["/api/query"]);
 
         let doi_only = Extracted {
-            arxiv_id: None,
+            ids: Default::default(),
             ..both.clone()
         };
+        let paths = asked(&doi_only).await;
         assert!(
-            matches!(identity_candidate(&doi_only), IdentityCandidate::Doi(doi) if doi == "10.1234/x")
+            !paths.is_empty() && paths.iter().all(|p| p.contains("10.1234")),
+            "{paths:?}"
         );
 
         let neither = Extracted {
             doi: None,
-            arxiv_id: None,
+            ids: Default::default(),
             ..both
         };
-        assert!(matches!(
-            identity_candidate(&neither),
-            IdentityCandidate::None
-        ));
+        assert!(asked(&neither).await.is_empty());
     }
 
     // The short-circuit end to end, through resolve_from_extracted directly
@@ -506,12 +439,12 @@ mod tests {
             title: Some("A Real Title".into()),
             authors: Some("Alice Smith, Bob Jones".into()),
             doi: None,
-            arxiv_id: None,
             year: None,
             unreadable: false,
+            ids: Default::default(),
         };
         let dir = tempfile::tempdir().unwrap();
-        let (meta, ext) = resolve_from_extracted("local:x".into(), raw, dir.path(), "", true)
+        let (meta, ext) = resolve_from_extracted("local:x".into(), raw, &env(dir.path()), true)
             .await
             .unwrap();
         assert_eq!(ext, None);
@@ -533,12 +466,12 @@ mod tests {
             title: Some("A Real Title".into()),
             authors: Some("Alice Smith, Bob Jones".into()),
             doi: Some("10.1234/would-be-verified-if-enabled".into()),
-            arxiv_id: Some("2604.21547v1".into()),
             year: None,
             unreadable: false,
+            ids: arxiv("2604.21547v1"),
         };
         let dir = tempfile::tempdir().unwrap();
-        let (meta, ext) = resolve_from_extracted("local:x".into(), raw, dir.path(), "", false)
+        let (meta, ext) = resolve_from_extracted("local:x".into(), raw, &env(dir.path()), false)
             .await
             .unwrap();
         // No identity attached, despite a candidate arXiv id being present.
@@ -562,16 +495,17 @@ mod tests {
     async fn resolve_partial_record_shape() {
         let dir = tempfile::tempdir().unwrap();
         let local_id = pdf_source_id(b"some pdf bytes");
-        let (m, ext) = resolve_from_extracted(local_id, Extracted::default(), dir.path(), "", true)
-            .await
-            .unwrap();
+        let (m, ext) =
+            resolve_from_extracted(local_id, Extracted::default(), &env(dir.path()), true)
+                .await
+                .unwrap();
         assert_eq!(ext, None);
         assert_eq!(m.source.as_deref(), Some("pdf"));
         assert!(m.source_id.starts_with("local:"));
         // deterministic id == local:<sha256[:16]>
         assert_eq!(
             m.source_id,
-            format!("local:{}", &hex(&sha256(b"some pdf bytes"))[..16])
+            format!("local:{}", &sha256(b"some pdf bytes")[..16])
         );
     }
 }

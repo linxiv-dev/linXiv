@@ -47,10 +47,8 @@ test("getSavedSourceIds skips the request for an empty list", async () => {
   assert.equal(calls.length, 0);
   body = { saved_source_ids: ["arxiv:1"] };
   assert.deepEqual(await getSavedSourceIds(["arxiv:1", "arxiv:2"]), ["arxiv:1"]);
-  assert.equal(calls[0].init?.method, "POST");
-  assert.deepEqual(JSON.parse(calls[0].init?.body as string), {
-    source_ids: ["arxiv:1", "arxiv:2"],
-  });
+  assert.equal(calls[0].url, "/api/papers/saved?source_ids=arxiv%3A1,arxiv%3A2");
+  assert.equal(calls[0].init?.method, undefined);
 });
 
 test("ids and queries are URL-encoded", async () => {

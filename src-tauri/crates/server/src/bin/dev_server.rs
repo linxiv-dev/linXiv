@@ -1,34 +1,23 @@
 //! Dev-only HTTP shim (D32): serves `/api/*` by dispatching into the SAME
 //! in-process router the Tauri app uses (Vite proxies `/api` → :8000). NOT shipped.
 
-use std::sync::Arc;
-
 use axum::{
     extract::{Request, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
+    response::Response,
     routing::any,
     Router,
 };
-use tracing_subscriber::EnvFilter;
 
-use linxiv_server::route::{route, ApiRequest};
-use linxiv_server::state::AppState;
+use linxiv_core::op::Host;
+use linxiv_server::{http, open_host};
 
-/// Base64 file uploads ride the JSON body, so allow a large request body.
-const MAX_BODY: usize = 200 * 1024 * 1024;
 const ADDR: &str = "127.0.0.1:8000";
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-    let state = Arc::new(AppState::new().expect("init app state"));
-    linxiv_server::journal::spawn_journal_loop(state.clone());
+    linxiv_server::init_tracing();
+    let state = open_host().expect("init app state");
+    tokio::spawn(linxiv_server::journal::run(state.clone()));
     let app = Router::new().fallback(any(dispatch)).with_state(state);
     let listener = tokio::net::TcpListener::bind(ADDR)
         .await
@@ -37,39 +26,11 @@ async fn main() {
     axum::serve(listener, app).await.expect("dev shim serve");
 }
 
-async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let method = req.method().as_str().to_string();
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_default();
-    let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY)
-        .await
-        .unwrap_or_default();
-    let body = if bytes.is_empty() {
-        None
-    } else {
-        serde_json::from_slice(&bytes).ok()
-    };
-
-    let label = format!("{method} {path}");
-    match route(&state, ApiRequest { method, path, body }).await {
-        Ok(value) => json(StatusCode::OK, &value),
-        Err(e) => {
-            eprintln!("[dev shim] {label} -> {}: {}", e.status, e.detail);
-            let status =
-                StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            json(status, &serde_json::json!({ "detail": e.detail }))
-        }
+async fn dispatch(State(state): State<Host>, req: Request) -> Response {
+    let label = format!("{} {}", req.method(), req.uri());
+    let result = http::answer(&state, req).await;
+    if let Err(e) = &result {
+        eprintln!("[dev shim] {label} -> {}: {}", e.status, e.detail);
     }
-}
-
-fn json(status: StatusCode, value: &serde_json::Value) -> Response {
-    (
-        status,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        serde_json::to_vec(value).unwrap_or_default(),
-    )
-        .into_response()
+    http::api_response(result)
 }

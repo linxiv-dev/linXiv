@@ -1,35 +1,19 @@
 import { libraryFetch } from "../stores/backend.ts";
-import type {
-  DeletedNote,
-  Note,
-  NoteCreateBody,
-  NoteGetResponse,
-  NoteListResponse,
-  NoteUpdateBody,
-} from "../types/api";
+import type { DeletedNote, Note, NoteCreate, NoteUpdate } from "../types/api";
 
-export type { NoteCreateBody, NoteUpdateBody };
+export type NoteUpdateBody = Omit<NoteUpdate, "note_id">;
 
-export async function getNotes(
-  sourceId: string,
-  projectId?: number | null,
-  allProjects?: boolean
-): Promise<NoteListResponse> {
+/** Every note on the paper, across the library and all projects. */
+export async function getNotes(sourceId: string): Promise<Note[]> {
   const params = new URLSearchParams({ source_id: sourceId });
-  // all_projects with project_id is a 422 on the backend; send exactly one.
-  if (allProjects) {
-    params.set("all_projects", "true");
-  } else if (projectId !== undefined && projectId !== null) {
-    params.set("project_id", String(projectId));
-  }
-  return libraryFetch<NoteListResponse>(`/api/notes?${params.toString()}`);
+  return libraryFetch<Note[]>(`/api/notes?${params.toString()}`);
 }
 
-export async function getNote(id: number): Promise<NoteGetResponse> {
-  return libraryFetch<NoteGetResponse>(`/api/notes/${id}`);
+export async function getNote(id: number): Promise<Note> {
+  return libraryFetch<Note>(`/api/notes/${id}`);
 }
 
-export async function createNote(body: NoteCreateBody): Promise<Note> {
+export async function createNote(body: NoteCreate): Promise<Note> {
   return libraryFetch("/api/notes", {
     method: "POST",
     body: JSON.stringify(body),

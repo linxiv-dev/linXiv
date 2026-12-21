@@ -3,13 +3,8 @@
 //! path segments)` and calls `linxiv-core`. Also entered by the dev HTTP shim
 //! (D32), the headless bin, and `remote_query`'s admitted peers.
 //!
-//! ## Pattern for adding a resource group
-//! Add `mod <group>;`, then route the group's first path segment to a `<group>::`
-//! fn from the `match` below. Each arm:
-//!   - reads the DB via `state.with_conn(|conn| …)`; `?` lifts `CoreError`→`ApiError`,
-//!   - serializes domain structs with `serde_json::to_value`,
-//!   - emits the exact response envelope — key names AND order (`preserve_order`
-//!     keeps struct/`json!` order) — with the status `CoreError::http_status` encodes.
+//! Every route is a declared op: add one with `#[derive(Op)]` in `linxiv_core::service`,
+//! in `share` when it needs the share node, or in the headless bin when only that has it.
 //!
 //! `source_id` segments arrive percent-encoded (the webview `encodeURIComponent`s
 //! them), so split first, then `pct_decode` — an old-style id like `math-ph/0309136`
@@ -21,31 +16,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use linxiv_core::error::CoreError;
-use linxiv_core::service::paper as svc_paper;
+use linxiv_core::op::{Host, Reply};
+use linxiv_core::service::source::pct_decode;
 
-use crate::state::AppState;
-
-pub(crate) mod annotations; // request-body structs rendered by ts_bindings
-pub(crate) mod authors; // request-body structs rendered by ts_bindings
-pub(crate) mod editor; // request-body structs rendered by ts_bindings
-pub mod feed; // refresh reused by the headless bin's feed poll loop
-mod graph;
-pub(crate) mod history; // response + body types via ts_bindings
-pub(crate) mod notes; // request-body structs rendered by ts_bindings
-pub(crate) mod orcid; // request-body structs rendered by ts_bindings
-pub(crate) mod papers; // ingest_full_text reused by the background full-text worker
-pub(crate) mod pdfs; // resolve_pdf reused by remote_query's byte lane
-pub(crate) mod projects; // request-body structs rendered by ts_bindings
-pub(crate) mod reading_status; // request-body structs rendered by ts_bindings
-mod search;
-pub(crate) mod settings; // request-body structs rendered by ts_bindings
-pub mod share; // ShareState + share_api command, managed beside AppState in main.rs
-pub(crate) mod sources; // request-body structs rendered by ts_bindings
-pub(crate) mod storage; // request-body structs rendered by ts_bindings
-pub(crate) mod tags; // request-body structs rendered by ts_bindings
-mod trash;
-pub(crate) mod uploads; // request-body structs rendered by ts_bindings
-pub(crate) mod versions; // request-body structs rendered by ts_bindings
+#[cfg(test)]
+mod annotations; // annotation ops through route()
+#[cfg(test)]
+mod authors; // author ops through route()
+#[cfg(test)]
+mod editor; // editor ops through route()
+#[cfg(test)]
+mod feed; // feed ops through route()
+#[cfg(test)]
+mod graph; // graph op through route()
+pub(crate) mod live; // /api/share/live arms, entered from share::dispatch
+#[cfg(test)]
+mod notes; // note ops through route()
+#[cfg(test)]
+mod orcid; // orcid ops through route()
+#[cfg(test)]
+mod papers; // paper ops through route()
+#[cfg(test)]
+mod pdfs; // pdf ops through route()
+#[cfg(test)]
+mod projects; // project ops through route()
+#[cfg(test)]
+mod reading_status; // reading-status ops through route()
+#[cfg(test)]
+mod search; // search ops through route()
+pub mod share; // ShareState and the share ops
+#[cfg(test)]
+mod sources; // source ops through route()
+#[cfg(test)]
+mod storage; // storage ops through route()
+#[cfg(test)]
+mod trash; // trash ops through route()
+#[cfg(test)]
+mod uploads; // import, export and upload ops through route()
+#[cfg(test)]
+mod versions; // version ops through route()
 
 /// One webview→backend call. `body` is the parsed JSON request body (None for
 /// GET/DELETE without a body), including base64 file uploads (`uploads.rs`).
@@ -74,10 +83,6 @@ impl ApiError {
             detail: detail.into(),
         }
     }
-    /// Returned when no route arm matches: a plain 404.
-    pub(crate) fn not_routed() -> Self {
-        Self::new(404, "route not found")
-    }
 }
 
 impl From<CoreError> for ApiError {
@@ -86,9 +91,72 @@ impl From<CoreError> for ApiError {
     }
 }
 
-/// One parsed request, handed to each resource group's `handle`. `segs` are the
-/// percent-decoded path segments (`["api","authors","42"]`); `body` is the parsed
-/// JSON request body. Group modules match on `(ctx.method, ctx.segs)`.
+/// The share transport's errors carry the same status classes as core's.
+impl From<linxiv_share::ShareError> for ApiError {
+    fn from(e: linxiv_share::ShareError) -> Self {
+        CoreError::from(e).into()
+    }
+}
+
+pub async fn route(state: &Host, req: ApiRequest) -> Result<Value, ApiError> {
+    Ok(reply(state.clone(), req).await?.json()?)
+}
+
+/// [`route`] for an iroh Remote Query peer: ops may not read or write server paths.
+pub async fn route_remote(state: &Host, req: ApiRequest) -> Result<Value, ApiError> {
+    Ok(reply(state.clone().remote(), req).await?.json()?)
+}
+
+/// [`route`] for a door that can send a file too.
+pub async fn reply(host: Host, req: ApiRequest) -> Result<Reply, ApiError> {
+    // Live docs are the one hand-written family (they hold long-lived iroh
+    // sessions, not one-shot ops). They are this device's own: a Remote Query
+    // peer's host is marked remote (and `remote_query::deny_reason` refuses the
+    // group by name), so a peer 404s instead of reaching a live doc.
+    if is_live_path(&req.path) {
+        if host.remote {
+            return Err(ApiError::new(404, "route not found"));
+        }
+        return Ok(Reply::Json(share::dispatch_live(host, req).await?));
+    }
+    let res = route_inner(host, &req).await;
+    if let Err(e) = &res {
+        // Annotation errors log at any status: their 4xxs (anchor/source_id
+        // validation) are UI-flow bugs, not user typos. A 503 is the share node being off,
+        // answered on every paper open and close.
+        if (e.status >= 500 && e.status != 503) || req.path.starts_with("/api/annotations") {
+            eprintln!(
+                "[linxiv] {} {} -> {}: {}",
+                req.method, req.path, e.status, e.detail
+            );
+        }
+    }
+    res
+}
+
+/// Whether `path` is one of the live-doc routes (`/api/share/live[/…]`).
+fn is_live_path(path: &str) -> bool {
+    let raw = path.split('?').next().unwrap_or(path);
+    raw == "/api/share/live" || raw.starts_with("/api/share/live/")
+}
+
+/// Every route is a declared op (`linxiv_core::op::OPS`).
+async fn route_inner(host: Host, req: &ApiRequest) -> Result<Reply, ApiError> {
+    let (segs, raw_query) = split_path(&req.path);
+    let found = linxiv_core::op::find(&req.method, &segs);
+    let found = found.ok_or_else(|| ApiError::new(404, "route not found"))?;
+    let job = found.job(&segs, raw_query, req.body.as_ref())?;
+    let out = job.exec(host).await?;
+    // A share change is due a sync pass even if no mirrored data changed.
+    match found.op.noun {
+        _ if !found.op.mutates => {}
+        "share" => crate::share_sync::nudge(),
+        _ => crate::share_sync::nudge_write(),
+    }
+    Ok(out)
+}
+
+/// A decoded request for the hand-written live-doc arms, which predate ops.
 pub(crate) struct ReqCtx<'a> {
     pub method: &'a str,
     pub segs: &'a [&'a str],
@@ -100,153 +168,29 @@ impl ReqCtx<'_> {
     pub fn q(&self, key: &str) -> Option<&str> {
         self.query.get(key).map(String::as_str)
     }
-    pub fn q_i64(&self, key: &str) -> Option<i64> {
-        self.q(key).and_then(|v| v.parse().ok())
-    }
-    pub fn q_bool(&self, key: &str) -> bool {
-        matches!(self.q(key), Some("true") | Some("1"))
-    }
     /// Deserialize the JSON body into `T`; 422 on a malformed/missing body.
-    /// Deserializes from the borrowed `Value` rather than cloning it first —
-    /// bodies can be ~100 MB base64 PDF uploads.
     pub fn parse_body<T: serde::de::DeserializeOwned>(&self) -> Result<T, ApiError> {
-        T::deserialize(self.body.unwrap_or(&Value::Null))
-            .map_err(|e| ApiError::new(422, e.to_string()))
+        let body = self
+            .body
+            .ok_or_else(|| ApiError::new(422, "missing request body"))?;
+        serde_json::from_value(body.clone())
+            .map_err(|e| ApiError::new(422, format!("invalid request body: {e}")))
     }
 }
 
-/// Parse an integer path segment (`{author_id}` etc.); 422 on a non-integer.
+// ── path/query helpers ──────────────────────────────────────────────────────
+
 pub(crate) fn path_i64(seg: &str) -> Result<i64, ApiError> {
     seg.parse()
         .map_err(|_| ApiError::new(422, format!("Invalid path parameter: {seg:?}")))
 }
 
-/// Should a successful request poke the debounced share-sync loop? Any non-GET
-/// may have touched shared mirrored content — except the arms below (lookups,
-/// unmirrored state, external-file writes).
-fn nudges_share_sync(req: &ApiRequest) -> bool {
-    if req.method == "GET" {
-        return false;
-    }
-    let path = req.path.split('?').next().unwrap_or("");
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    match segs.as_slice() {
-        // arxiv search is the only search that can save (its body's `save`
-        // flag bulk-saves results); openalex saves via its separate /save arm.
-        ["api", "arxiv", "search"] => req
-            .body
-            .as_ref()
-            .and_then(|b| sources::ArxivSearchBody::deserialize(b).ok())
-            .is_some_and(|b| b.save),
-        ["api", "openalex" | "crossref", "search"]
-        | ["api", "doi", "resolve"]
-        | ["api", "papers", "saved"] => false,
-        // Writes to state that shares never mirror (PAPER_TO_READING, search
-        // UI state, the LaTeX editor's vault) — status clicks, every search,
-        // and editor file ops would otherwise dial peers a few seconds later.
-        ["api", "reading-status", ..] | ["api", "search", "state"] | ["api", "editor", ..] => false,
-        // POSTs that write no library row, only an external file (or a
-        // throwaway temp): import preview, project export, DB backup.
-        ["api", "projects", "import", "preview"]
-        | ["api", "projects", _, "export"]
-        | ["api", "storage", "backup"] => false,
-        _ => true,
-    }
+pub(crate) fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, ApiError> {
+    serde_json::to_value(v).map_err(|e| ApiError::new(500, e.to_string()))
 }
-
-pub async fn route(state: &AppState, req: ApiRequest) -> Result<Value, ApiError> {
-    let res = route_inner(state, &req).await;
-    match &res {
-        Ok(_) if nudges_share_sync(&req) => crate::share_sync::nudge(),
-        // Annotation errors log at any status: their 4xxs (anchor/source_id
-        // validation) are UI-flow bugs, not user typos.
-        Err(e) if e.status >= 500 || req.path.starts_with("/api/annotations") => {
-            eprintln!(
-                "[linxiv] {} {} -> {}: {}",
-                req.method, req.path, e.status, e.detail
-            );
-        }
-        _ => {}
-    }
-    res
-}
-
-/// The router proper — `async` so source-backed arms can `.await`; DB-only arms
-/// run their `with_conn` closure to completion (no lock held across an await).
-async fn route_inner(state: &AppState, req: &ApiRequest) -> Result<Value, ApiError> {
-    let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
-    let segs = split_segments(raw_path);
-    let query = parse_query(raw_query);
-    let s: Vec<&str> = segs.iter().map(String::as_str).collect();
-    let ctx = ReqCtx {
-        method: req.method.as_str(),
-        segs: &s,
-        query: &query,
-        body: req.body.as_ref(),
-    };
-
-    // Flat top-level arms (no resource subtree).
-    match (ctx.method, ctx.segs) {
-        ("GET", ["api", "stats"]) => return stats(state),
-        ("GET", ["api", "categories"]) => return categories(state),
-        _ => {}
-    }
-
-    // Resource groups return None to pass. No two claim the same (method, path)
-    // — pdfs, uploads and papers all hold `/api/papers/*` arms — so try order is
-    // free here; inside a group the generic `{id}` arms must come last.
-    macro_rules! try_groups {
-        ($($group:ident),+ $(,)?) => {$(
-            if let Some(r) = $group::handle(state, &ctx).await {
-                return r;
-            }
-        )+};
-    }
-    try_groups!(
-        uploads,
-        pdfs,
-        papers,
-        projects,
-        reading_status,
-        notes,
-        annotations,
-        tags,
-        authors,
-        sources,
-        search,
-        settings,
-        storage,
-        trash,
-        editor,
-        feed,
-        graph,
-        versions,
-        orcid,
-        history
-    );
-
-    Err(ApiError::not_routed())
-}
-
-// ── reference arms (the worked example every group arm copies) ───────────────
-
-/// `GET /api/stats` — `service::stats` owns the envelope; all three surfaces emit it.
-fn stats(state: &AppState) -> Result<Value, ApiError> {
-    let s = state.with_conn(|conn| linxiv_core::service::stats::stats(conn))?;
-    serde_json::to_value(s).map_err(|e| ApiError::new(500, e.to_string()))
-}
-
-/// `GET /api/categories` — wraps the list in `{"categories": …}` (the CLI emits
-/// a bare array; the envelope divergence is deliberate).
-fn categories(state: &AppState) -> Result<Value, ApiError> {
-    let cats = state.with_conn(|conn| svc_paper::get_categories(conn))?;
-    to_value(&svc_paper::CategoriesResponse { categories: cats })
-}
-
-// ── path/query helpers ──────────────────────────────────────────────────────
 
 /// Split a raw request path into percent-decoded, non-empty segments. Shared
-/// by `share_api`, `remote_query` and the `linxiv://` handler.
+/// by `remote_query` and the `linxiv://` handler.
 pub fn split_segments(raw_path: &str) -> Vec<String> {
     raw_path
         .trim_matches('/')
@@ -254,24 +198,6 @@ pub fn split_segments(raw_path: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(pct_decode)
         .collect()
-}
-
-/// Serialize a domain struct to JSON; an encode failure is a 500.
-pub(crate) fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, ApiError> {
-    serde_json::to_value(v).map_err(|e| ApiError::new(500, e.to_string()))
-}
-
-/// `?version=` semantics: absent → None; present must be an int >= 1, else a
-/// 422 (not a silent fall-through to latest).
-pub(crate) fn q_version(ctx: &ReqCtx<'_>) -> Result<Option<i64>, ApiError> {
-    ctx.q("version")
-        .map(|v| {
-            v.parse::<i64>()
-                .ok()
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| ApiError::new(422, "version must be an integer >= 1"))
-        })
-        .transpose()
 }
 
 /// Parse a raw `k=v&k2=v2` query string, percent-decoding keys and values.
@@ -285,46 +211,51 @@ pub(crate) fn parse_query(raw: &str) -> HashMap<String, String> {
         .collect()
 }
 
-/// Decode `%XX` escapes (and nothing else — `encodeURIComponent` never emits `+`
-/// for space).
-/// Shared with the `linxiv://` protocol handler.
-pub fn pct_decode(s: &str) -> String {
-    if !s.contains('%') {
-        return s.to_owned();
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 3 <= b.len() {
-            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+/// A request path's [`split_segments`] and its raw query.
+pub(crate) fn split_path(path: &str) -> (Vec<String>, &str) {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    (split_segments(path), query)
 }
 
 /// Shared test helpers for the per-group route test modules.
 #[cfg(test)]
 pub(crate) mod testutil {
     use super::*;
+    use linxiv_core::service::db_admin::Db;
     use linxiv_core::storage;
 
     /// DI: an in-memory DB, never the real data dir. pdf/vault roots are unused
     /// by most arms but must be present.
-    pub(crate) fn state() -> AppState {
+    pub(crate) fn state() -> Host {
         let conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
+        Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir())
+    }
+
+    /// A synthetic paper row with the fields most route tests need.
+    pub(crate) fn paper_meta(source_id: &str) -> linxiv_core::models::PaperMetadata {
+        serde_json::from_value(serde_json::json!({
+            "source_id": source_id,
+            "version": 1,
+            "title": "T",
+            "authors": ["A"],
+            "published": "2024-01-01",
+            "summary": "S",
+        }))
+        .unwrap()
+    }
+
+    /// Save `source_id` through the real writer; returns its stored id.
+    pub(crate) fn save_paper(st: &Host, source_id: &str) -> String {
+        let meta = paper_meta(source_id);
+        st.db
+            .with(|c| linxiv_core::service::paper::save_paper_metadata(c, &meta, None))
+            .unwrap()
+            .0
     }
 
     pub(crate) async fn req(
-        st: &AppState,
+        st: &Host,
         method: &str,
         path: &str,
         body: Option<Value>,
@@ -339,39 +270,81 @@ pub(crate) mod testutil {
         )
         .await
     }
+
+    /// An active project `name` with `tags`, created directly.
+    pub(crate) fn project(conn: &mut rusqlite::Connection, name: &str, tags: Vec<String>) -> i64 {
+        linxiv_core::service::project::create(
+            conn,
+            &linxiv_core::models::ProjectIn {
+                name: name.into(),
+                description: String::new(),
+                color: None,
+                tags,
+                now: Default::default(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// A create op on an unknown paper answers 404 and conjures no root row.
+    pub(crate) async fn create_404_leaves_no_root(st: &Host, path: &str, body: Value) {
+        use linxiv_core::storage::query::DbStatement;
+        let err = req(st, "POST", path, Some(body)).await.unwrap_err();
+        assert_eq!(err.status, 404);
+        let no_root = st
+            .db
+            .with(|conn| {
+                linxiv_core::service::paper::RootById {
+                    source_id: "arxiv:404",
+                }
+                .row(conn)
+            })
+            .unwrap()
+            .is_none();
+        assert!(no_root, "a 404 create must not create a root");
+    }
+
+    /// Serializes the single-flight op tests: tokio's Mutex, not std's, because
+    /// the guard is held across `.await` and std's poisons on panic (one failure
+    /// would then panic every sibling in `lock()`).
+    static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// The gate every single-flight op owes: empty library, bad limit, busy slot.
+    pub(crate) async fn single_flight_checks(
+        path: &str,
+        slot: &tokio::sync::Mutex<()>,
+        empty: Value,
+    ) {
+        let _guard = GATE.lock().await;
+        assert_eq!(req(&state(), "POST", path, None).await.unwrap(), empty);
+        for limit in [0, 101, -3] {
+            let body = Some(serde_json::json!({ "limit": limit }));
+            let err = req(&state(), "POST", path, body).await.unwrap_err();
+            assert_eq!(err.status, 422, "limit={limit}");
+        }
+        // Holding core's guard sets the flag and resets it on drop.
+        let _busy = slot.try_lock().expect("no other pass running");
+        let err = req(&state(), "POST", path, None).await.unwrap_err();
+        assert_eq!(err.status, 409);
+    }
 }
 
 #[cfg(test)]
+mod op_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::testutil::state;
+    use super::testutil::{req, state};
     use super::*;
     use serde_json::json;
 
-    async fn get(st: &AppState, path: &str) -> Result<Value, ApiError> {
-        route(
-            st,
-            ApiRequest {
-                method: "GET".into(),
-                path: path.into(),
-                body: None,
-            },
-        )
-        .await
+    async fn get(st: &Host, path: &str) -> Result<Value, ApiError> {
+        req(st, "GET", path, None).await
     }
 
     #[tokio::test]
     async fn stats_on_empty_db_matches_app_py_envelope() {
         let v = get(&state(), "/api/stats").await.unwrap();
-        assert_eq!(
-            v,
-            json!({
-                "paper_count": 0,
-                "tag_count": 0,
-                "category_count": 0,
-                "pdf_count": 0,
-                "recent_papers": [],
-            })
-        );
         // key order is part of the contract (preserve_order); pin it explicitly.
         assert_eq!(
             serde_json::to_string(&v).unwrap(),
@@ -380,11 +353,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn categories_on_empty_db_wraps_empty_array() {
-        assert_eq!(
-            get(&state(), "/api/categories").await.unwrap(),
-            json!({ "categories": [] })
-        );
+    async fn categories_on_empty_db_is_an_empty_array() {
+        assert_eq!(get(&state(), "/api/categories").await.unwrap(), json!([]));
     }
 
     #[tokio::test]
@@ -400,83 +370,39 @@ mod tests {
         assert_eq!(pct_decode("a%20b"), "a b");
         assert_eq!(pct_decode("trailing%"), "trailing%"); // malformed: left as-is
     }
+}
 
-    fn nudge_req(method: &str, path: &str, body: Option<Value>) -> ApiRequest {
-        ApiRequest {
-            method: method.into(),
-            path: path.into(),
-            body,
-        }
+#[cfg(test)]
+mod live_guard_tests {
+    use super::*;
+
+    /// A remote host still carrying a `ShareState` must not reach the live
+    /// arms: the 404 comes from the route layer, not from a missing state.
+    #[tokio::test]
+    async fn remote_host_never_reaches_a_live_doc() {
+        let dir = std::env::temp_dir().join(format!("linxiv-live-guard-{}", std::process::id()));
+        let host = testutil::state().with(std::sync::Arc::new(share::ShareState::new(&dir)));
+        let req = ApiRequest {
+            method: "GET".into(),
+            path: "/api/share/live".into(),
+            body: None,
+        };
+        let err = route_remote(&host, req).await.unwrap_err();
+        assert_eq!(err.status, 404, "{err:?}");
     }
 
-    #[test]
-    fn share_sync_nudge_skips_reads_and_read_only_posts() {
-        // GETs never nudge; genuine writes do.
-        assert!(!nudges_share_sync(&nudge_req("GET", "/api/papers", None)));
-        assert!(nudges_share_sync(&nudge_req("POST", "/api/projects", None)));
-        assert!(nudges_share_sync(&nudge_req(
-            "DELETE",
-            "/api/papers/arxiv:1",
-            None
-        )));
-        // POST-shaped lookups/searches are read-only — no nudge…
-        for p in [
-            "/api/arxiv/search",
-            "/api/openalex/search",
-            "/api/crossref/search",
-            "/api/doi/resolve",
-            "/api/papers/saved",
-        ] {
-            assert!(!nudges_share_sync(&nudge_req("POST", p, None)), "{p}");
-        }
-        assert!(!nudges_share_sync(&nudge_req(
-            "POST",
-            "/api/arxiv/search?x=1",
-            Some(json!({ "save": false }))
-        )));
-        // …unless arxiv search's body actually saves the results. openalex
-        // has no save field on its search — always read-only.
-        assert!(nudges_share_sync(&nudge_req(
-            "POST",
-            "/api/arxiv/search",
-            Some(json!({ "query": "q", "save": true }))
-        )));
-        assert!(!nudges_share_sync(&nudge_req(
-            "POST",
-            "/api/openalex/search",
-            Some(json!({ "query": "q", "save": true }))
-        )));
-        // Writes shares never mirror don't nudge either.
-        assert!(!nudges_share_sync(&nudge_req(
-            "PUT",
-            "/api/reading-status/arxiv:1",
-            None
-        )));
-        assert!(!nudges_share_sync(&nudge_req(
-            "POST",
-            "/api/search/state",
-            None
-        )));
-        assert!(!nudges_share_sync(&nudge_req(
-            "POST",
-            "/api/editor/vault/1/fs",
-            None
-        )));
-        // Read-the-DB, write-an-external-file POSTs don't nudge either.
-        for p in [
-            "/api/projects/import/preview",
-            "/api/projects/3/export",
-            "/api/storage/backup",
-        ] {
-            assert!(!nudges_share_sync(&nudge_req("POST", p, None)), "{p}");
-        }
-        // But the actual project import (the real DB write) still does.
-        assert!(nudges_share_sync(&nudge_req(
-            "POST",
-            "/api/projects/import/commit",
-            None
-        )));
-        // The save endpoints next to them still nudge.
-        assert!(nudges_share_sync(&nudge_req("POST", "/api/doi/save", None)));
+    /// The same request from this process's own host reaches the live arms:
+    /// with no share node bound it is a 503 from the dispatcher, not a 404.
+    #[tokio::test]
+    async fn local_host_reaches_the_live_arms() {
+        let dir = std::env::temp_dir().join(format!("linxiv-live-local-{}", std::process::id()));
+        let host = testutil::state().with(std::sync::Arc::new(share::ShareState::new(&dir)));
+        let req = ApiRequest {
+            method: "GET".into(),
+            path: "/api/share/live".into(),
+            body: None,
+        };
+        let err = route(&host, req).await.unwrap_err();
+        assert_eq!(err.status, 503, "{err:?}");
     }
 }

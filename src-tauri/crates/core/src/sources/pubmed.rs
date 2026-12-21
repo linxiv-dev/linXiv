@@ -1,0 +1,354 @@
+//! PubMed source: NCBI E-utilities, `esearch` for ids and `efetch` for records.
+
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use junc_opt::GET;
+use serde::Deserialize;
+use tracing::warn;
+
+use super::http::{self, ApiCommand};
+use super::reply::{self, Lenient};
+use super::{
+    host_of, record_number, words, Ctx, HostPolicy, Required, Search, Sort, Source, SOURCES,
+};
+use crate::error::{CoreError, Result};
+use crate::models::{date_min, date_of, normalize_orcid, PaperMetadata};
+
+const ID_PREFIX: &str = "pubmed:";
+const HOST: &str = "https://eutils.ncbi.nlm.nih.gov";
+const PAGE: &str = "pubmed.ncbi.nlm.nih.gov/";
+
+#[linkme::distributed_slice(SOURCES)]
+static PUBMED: Source = Source {
+    search: Some(Search {
+        sorts: SORTS,
+        syntax: None,
+        run: |cx, query, max, sort| Box::pin(search(cx, query, max, sort)),
+    }),
+    // Documented limit: 3 requests per second per IP without an API key.
+    host_policy: Some(HostPolicy {
+        hosts: &[host_of(HOST)],
+        spacing: Duration::from_millis(350),
+        ..HostPolicy::DEFAULT
+    }),
+    ..Source::new(Required {
+        name: "pubmed",
+        label: "PubMed",
+        rank: 40,
+        id_prefix: ID_PREFIX,
+        canonical_id,
+        fetch: |cx, id| Box::pin(fetch(cx, id)),
+    })
+};
+
+/// The PMID in `123`, `pubmed:123` or a PubMed URL.
+fn canonical_id(id: &str) -> Result<String> {
+    record_number(id, ID_PREFIX, PAGE)
+        .ok_or_else(|| CoreError::Validation(format!("Invalid PubMed ID: '{id}'")))
+}
+
+async fn fetch(cx: Ctx, id: String) -> Result<PaperMetadata> {
+    records(&id, &cx)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::NotFound(format!("Paper '{id}' not found on PubMed.")))
+}
+
+async fn search(
+    cx: Ctx,
+    query: String,
+    max: u32,
+    sort: &'static Sort,
+) -> Result<Vec<PaperMetadata>> {
+    let request = Esearch {
+        retmax: max,
+        sort: sort.by,
+        term: query,
+    };
+    let found = http::fetch(&request, &cx, "PubMed").await?;
+    let ids = found.ids();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    records(&ids.join(","), &cx).await
+}
+
+const SORTS: &[Sort] = &[
+    Sort::new(["relevance", "Relevance", "relevance", ""]),
+    Sort::new(["newest", "Newest", "pub_date", ""]),
+];
+
+#[derive(GET)]
+#[endpoint(GET "/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json", host = HOST, reply = Found)]
+struct Esearch {
+    retmax: u32,
+    sort: &'static str,
+    term: String,
+}
+
+#[derive(GET)]
+#[endpoint(GET "/entrez/eutils/efetch.fcgi?db=pubmed&retmode=xml", host = HOST)]
+struct Efetch<'a> {
+    id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    esearchresult: IdList,
+}
+
+#[derive(Deserialize)]
+struct IdList {
+    idlist: Vec<Lenient<String>>,
+}
+
+impl Found {
+    fn ids(&self) -> Vec<&str> {
+        let ids = &self.esearchresult.idlist;
+        ids.iter().filter_map(|i| i.as_deref()).collect()
+    }
+}
+
+async fn records(ids: &str, cx: &Ctx) -> Result<Vec<PaperMetadata>> {
+    let resp = http::send(&Efetch { id: ids }, cx).await?;
+    parse(&http::body(resp, "PubMed").await?)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct PubmedArticle {
+    medline_citation: Citation,
+    pubmed_data: PubmedData,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Citation {
+    #[serde(rename = "PMID")]
+    pmid: String,
+    article: Article,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Article {
+    article_title: String,
+    journal: Journal,
+    #[serde(rename = "Abstract")]
+    summary: Abstract,
+    #[serde(rename = "ELocationID")]
+    locations: Vec<Labelled>,
+    author_list: Authors,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Journal {
+    title: String,
+    journal_issue: Issue,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Issue {
+    pub_date: PubDate,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct PubDate {
+    year: String,
+    month: String,
+    day: String,
+    medline_date: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Abstract {
+    abstract_text: Vec<Labelled>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Authors {
+    author: Vec<Author>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Author {
+    fore_name: String,
+    last_name: String,
+    collective_name: String,
+    identifier: Vec<Labelled>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct PubmedData {
+    article_id_list: Ids,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+struct Ids {
+    article_id: Vec<Labelled>,
+}
+
+/// Text and the attribute that says what it is.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Labelled {
+    #[serde(
+        rename = "@EIdType",
+        alias = "@IdType",
+        alias = "@Label",
+        alias = "@Source"
+    )]
+    kind: String,
+    #[serde(rename = "$text")]
+    text: String,
+}
+
+/// Parse an `efetch` reply: one record per `<PubmedArticle>` with a PMID and a title.
+fn parse(xml: &[u8]) -> Result<Vec<PaperMetadata>> {
+    let mut out = Vec::new();
+    for article in reply::elements(xml, &["PubmedArticle"]) {
+        let article = article.map_err(|e| CoreError::Upstream(format!("PubMed bad XML: {e}")))?;
+        match article.read::<PubmedArticle>() {
+            Ok(article) => out.extend(article.paper()),
+            Err(e) => warn!("Skipping malformed PubMed article: {e}"),
+        }
+    }
+    Ok(out)
+}
+
+impl Author {
+    fn name_and_orcid(&self) -> Option<(String, Option<String>)> {
+        let person = format!("{} {}", self.fore_name, self.last_name);
+        let names = [&self.collective_name, &person].map(|n| words(n));
+        let orcid = self.identifier.iter().rev().find(|i| i.kind == "ORCID");
+        Some((
+            names.into_iter().find(|n| !n.is_empty())?,
+            orcid.and_then(|i| normalize_orcid(&words(&i.text))),
+        ))
+    }
+}
+
+impl PubmedArticle {
+    fn paper(&self) -> Option<PaperMetadata> {
+        let article = &self.medline_citation.article;
+        let (pmid, title) = (&self.medline_citation.pmid, words(&article.article_title));
+        if pmid.is_empty() || title.is_empty() {
+            return None;
+        }
+        // MEDLINE titles end with a period.
+        let title = match title.strip_suffix('.') {
+            Some(t) if !t.ends_with('.') => t.to_string(),
+            _ => title,
+        };
+        let authors = article.author_list.author.iter();
+        let (authors, orcids) = authors.filter_map(Author::name_and_orcid).unzip();
+        let parts = article.summary.abstract_text.iter();
+        let parts: Vec<_> = parts
+            .filter(|p| !p.text.is_empty())
+            .map(|p| match words(&p.text) {
+                text if p.kind.is_empty() => text,
+                text => format!("{}: {text}", p.kind),
+            })
+            .collect();
+        let dois = article.locations.iter().rev();
+        let dois = dois.chain(&self.pubmed_data.article_id_list.article_id);
+        let doi = dois
+            .filter(|d| !d.text.is_empty())
+            .find(|d| d.kind == "doi");
+        Some(PaperMetadata {
+            category: Some(words(&article.journal.title)).filter(|j| !j.is_empty()),
+            doi: doi.map(|d| words(&d.text)),
+            url: Some(format!("https://{PAGE}{pmid}/")),
+            author_orcids: Some(orcids),
+            ..PaperMetadata::new(
+                format!("{ID_PREFIX}{pmid}"),
+                title,
+                authors,
+                article.journal.journal_issue.pub_date.date(),
+                parts.join("\n\n"),
+            )
+        })
+    }
+}
+
+impl PubDate {
+    /// A month is a number or a name; what is missing is 1.
+    fn date(&self) -> NaiveDate {
+        // "2014 Nov-Dec" or "2014-2015"
+        let mut medline = self.medline_date.split([' ', '-']);
+        let mut part = |exact: &str| match self.medline_date.as_str() {
+            "" => exact.to_string(),
+            _ => medline.next().unwrap_or_default().to_string(),
+        };
+        let (year, month) = (part(&self.year), part(&self.month));
+        let month = month.parse::<u32>().map(i64::from).unwrap_or_else(|_| {
+            let name = month.get(..3).and_then(|n| n.parse::<chrono::Month>().ok());
+            name.map_or(1, |m| m.number_from_month().into())
+        });
+        let date = |day| date_of(year.parse().ok()?, Some(month), day);
+        date(self.day.parse().ok())
+            .or_else(|| date(None))
+            .unwrap_or_else(date_min)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_records_with_markup_and_both_date_forms() {
+        let found = parse(include_bytes!("testdata/pubmed/efetch.xml")).unwrap();
+        let [a, b] = &found[..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!(a.source_id, "pubmed:1234567");
+        assert_eq!(a.title, "Growth of E. coli & friends");
+        assert_eq!(a.authors, ["Jane Doe", "Test Consortium"]);
+        let orcids = a.author_orcids.as_ref().unwrap();
+        assert_eq!(orcids[0].as_deref(), Some("0000-0002-1825-0097"));
+        assert_eq!(a.published, NaiveDate::from_ymd_opt(2015, 5, 28).unwrap());
+        assert_eq!(a.summary, "BACKGROUND: Cells 2 grow.\n\nRESULTS: They do.");
+        assert_eq!(a.doi.as_deref(), Some("10.1000/one"));
+        assert_eq!(a.category.as_deref(), Some("Journal of Tests"));
+
+        assert_eq!(
+            (b.title.as_str(), &b.authors[..]),
+            ("Plain title", &["Solo".to_string()][..])
+        );
+        assert_eq!(b.published, NaiveDate::from_ymd_opt(2014, 11, 1).unwrap());
+        assert_eq!(b.doi.as_deref(), Some("10.1000/two"));
+    }
+
+    #[test]
+    fn odd_elements_keep_their_article() {
+        let found = parse(include_bytes!("testdata/pubmed/efetch_odd.xml")).unwrap();
+        let [odd, plain] = &found[..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!(odd.authors, ["New B", "The 2 Group"]);
+        assert_eq!(odd.category.as_deref(), Some("J Odd"));
+        assert_eq!(odd.summary, "One.\n\nTwo.");
+        assert_eq!(odd.doi, None);
+        assert_eq!(plain.title, "Plain");
+        assert!(parse(b"<a><PubmedArticle></b></a>").is_err());
+    }
+
+    #[test]
+    fn parses_an_id_list_and_refuses_an_error_reply() {
+        let parse_ids = |body: &str| serde_json::from_str::<Found>(body);
+        let found = parse_ids(r#"{"esearchresult": {"idlist": ["1", "2"]}}"#).unwrap();
+        assert_eq!(found.ids(), ["1", "2"]);
+        assert!(parse_ids(r#"{"esearchresult": {"ERROR": "x"}}"#).is_err());
+    }
+}

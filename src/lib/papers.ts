@@ -1,32 +1,14 @@
-import type { Paper } from "../types/api";
+import type { Paper, SourceInfo } from "../types/api";
+import { bareId, sourceOfId } from "./sources.ts";
 
-// Source ids may already carry a "arxiv:"/"openalex:"/"doi:" prefix, so strip it
-// before re-prefixing to avoid "arXiv:arxiv:..." double labels.
-export function labelForSource(paper: Paper): string | null {
+/** `<source label>:<bare id>`; the id alone while no source claims it. A DOI is
+ *  a name of its own, whichever source resolved it. */
+export function labelForSource(paper: Paper, sources: SourceInfo[]): string | null {
   const id = paper.source_id;
-  if (paper.source === "arxiv" || id.startsWith("arxiv:"))
-    return `arXiv:${id.replace(/^arxiv:/, "")}`;
-  if (paper.source === "openalex" || id.startsWith("openalex:"))
-    return `OpenAlex:${id.replace(/^openalex:/, "")}`;
   if (id.startsWith("doi:")) return `DOI:${id.replace(/^doi:/, "")}`;
   if (id.startsWith("local:")) return "Local";
-  return id || null;
-}
-
-// Modern arXiv IDs (YYMM.NNNNN) and legacy ones (cs/0612047, cond-mat.mes-hall/0309136);
-// a dotted class must be lowercase here, unlike core formats.rs `is_arxiv_id`.
-const _ARXIV_ID_RE = /^\d{4}\.\d{4,5}(v\d+)?$|^[a-z][a-z-]+(\.[a-z][a-z-]*)?\/\d{7}(v\d+)?$/;
-
-export function isArxivId(sourceId: string): boolean {
-  return _ARXIV_ID_RE.test(sourceId);
-}
-
-/** arXiv detection for library papers, whose source_id keeps the "arxiv:"
- *  namespace (unlike search results' stripped ids — those use isArxivId).
- *  Prefix only: PROVIDER defaults to "arxiv" on legacy rows, so paper.source
- *  can't answer this. */
-export function isArxivPaper(paper: Paper): boolean {
-  return paper.source_id.startsWith("arxiv:");
+  const source = sourceOfId(sources, id);
+  return source ? `${source.label}:${bareId(source, id)}` : id || null;
 }
 
 /** The one scheme gate for URLs handed to the OS opener: url fields are free

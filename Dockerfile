@@ -30,7 +30,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
                         src-tauri/target/release/linxiv-cli
 
 FROM debian:bookworm-slim
-# curl: compose healthcheck probes /api/papers.
+# curl: compose healthcheck probes /api/papers?limit=1.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*

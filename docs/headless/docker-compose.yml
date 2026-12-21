@@ -19,7 +19,7 @@ services:
     volumes:
       - linxiv-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf -H \"Authorization: Bearer $$LINXIV_API_TOKEN\" http://localhost:8000/api/papers"]
+      test: ["CMD-SHELL", "curl -sf -H \"Authorization: Bearer $$LINXIV_API_TOKEN\" 'http://localhost:8000/api/papers?limit=1'"]
       interval: 30s
       timeout: 5s
       retries: 3

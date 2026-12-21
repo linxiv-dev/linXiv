@@ -316,7 +316,8 @@ but it is a reason not to rebuild idly.
 
 ## Health and restart
 
-`linxiv.container` probes `GET /api/papers` every 30s, with a 90s start period
+`linxiv.container` probes `GET /api/papers?limit=1` (one row, so the probe
+stays cheap on a large library) every 30s, with a 90s start period
 so first-boot migrations do not read as a failure.
 
 The part worth understanding: **a restart policy alone does not cover the

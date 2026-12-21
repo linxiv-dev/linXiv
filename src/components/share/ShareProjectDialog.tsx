@@ -51,7 +51,7 @@ export function ShareProjectDialog({ open, onClose }: { open: boolean; onClose: 
     queryFn: () => listProjectsLocal("active"),
     enabled: open,
   });
-  const projects = data?.projects ?? [];
+  const projects = data ?? [];
 
   function resetTicketState() {
     genTokenRef.current++;
@@ -83,10 +83,10 @@ export function ShareProjectDialog({ open, onClose }: { open: boolean; onClose: 
             const session = dialogSessionRef.current;
             req = createProjectLocal({ name: nm }).then((res) => {
               if (dialogSessionRef.current === session) {
-                createdRef.current = { name: nm, id: res.project.id };
+                createdRef.current = { name: nm, id: res.id };
               }
               queryClient.invalidateQueries({ queryKey: ["projects"] });
-              return res.project.id;
+              return res.id;
             });
             createReqRef.current = { name: nm, promise: req };
             req.finally(() => {

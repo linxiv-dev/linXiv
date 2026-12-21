@@ -32,7 +32,10 @@ PublishPort=127.0.0.1:8000:8000
 # thermal throttle, OOM-killed worker), and no container runtime restarts one
 # on its own: a restart policy only sees process exit. HealthOnFailure=kill
 # turns an unhealthy verdict into an exit, which Restart=always then acts on.
-HealthCmd=/bin/sh -c 'curl -sf -H "Authorization: Bearer $LINXIV_API_TOKEN" http://localhost:8000/api/papers'
+# limit=1: a bare /api/papers lists the whole library, which on a big one
+# outlasts HealthTimeout and would get a healthy node killed. One row is still
+# a real DB query, so a broken database fails the probe.
+HealthCmd=/bin/sh -c 'curl -sf -H "Authorization: Bearer $LINXIV_API_TOKEN" "http://localhost:8000/api/papers?limit=1"'
 HealthInterval=30s
 HealthTimeout=5s
 HealthRetries=3

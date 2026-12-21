@@ -1,0 +1,102 @@
+//! Test-only: the CLI calls weblx makes, one per shape, with its flags and positionals.
+
+use crate::{command, op_leaf};
+
+const CALLS: &[&str] = &[
+    "annotation create --comment=c --project-id=1 -- 2204.12985 {}",
+    "annotation list --paper-id=2204.12985 --project-id=1",
+    "annotation update --comment=c -- 1",
+    "annotation delete -- 1",
+    "author list",
+    "author get -- 1",
+    "author merge-candidates -- 1",
+    "author merge -- 1 2 3",
+    "author update --full-name=a --first-name=b --last-name=c --orcid=d -- 1",
+    "author delete -- 1",
+    "backup -- /tmp/x.db",
+    "restore -- /tmp/x.db",
+    "import -- /tmp/x.db",
+    "bibtex import -- /tmp/x.bib",
+    "zotero import -- /tmp/x.json",
+    "categories",
+    "stats",
+    "doi resolve -- 10.1000/x",
+    "doi save -- 10.1000/x",
+    "feed get -- https://example.org/rss",
+    "feed dismiss --version=1 --permanent -- 2204.12985",
+    "feed rules list",
+    "feed rules add --field=TITLE --keywords=a,b --action=DENY",
+    "feed rules delete -- 1",
+    "search --source arxiv --max 10 -- q",
+    "search --source openalex --max 10 -- q",
+    "search --source crossref --max 10 -- q",
+    "fetch --source arxiv -- 2204.12985",
+    "fetch --source openalex -- W1",
+    "fetch --source crossref -- 10.1000/x",
+    "list",
+    "list --sort published --limit 5 --offset 0 --category cs.LG --dir desc",
+    "list --sort added --dir asc",
+    "list --sort title",
+    "note list --paper-id=2204.12985 --project-id=1",
+    "note create --title=t --project-id=1 -- 2204.12985 text",
+    "note update --title=t --content=c -- 1",
+    "note delete -- 1",
+    "orcid backfill --limit=5",
+    "paper get -- 2204.12985",
+    "paper versions -- 2204.12985",
+    "paper search --limit 5 -- q",
+    "paper delete -- 2204.12985",
+    "paper fetch-source --force -- 2204.12985",
+    "paper repair --title=t --authors=a --authors=b --published=2024-01-01 --summary=s --category=c --doi=d --url=u --tags=x --tags=y -- 2204.12985",
+    "pdf path --version 1 -- 2204.12985",
+    "pdf download --version 1 -- 2204.12985 https://example.org/x.pdf",
+    "pdf delete -- 2204.12985",
+    "pdf list",
+    "pdf storage",
+    "pdf import -- /tmp/x.pdf",
+    "project list --status=active",
+    "project list --status archived",
+    "project create --description= --color=#fff --tags=a --tags=b -- name",
+    "project update --name=n --description=d --color=#fff --tags=a --tags=b -- 1",
+    "project update --tags -- 1",
+    "project get -- 1",
+    "project add-papers -- 1 2204.12985 2204.12986",
+    "project remove-paper -- 1 2204.12985",
+    "project export --pdfs -- 1 /tmp/x.lxproj",
+    "project export-bibtex -- 1 /tmp/x.bib",
+    "project export-obsidian -- 1 /tmp/x.md",
+    "project export-zotero -- 1 /tmp/x.json",
+    "project import --preview -- /tmp/x.lxproj",
+    "project import --on-conflict=merge -- /tmp/x.lxproj",
+    "project import --on-conflict=overwrite -- /tmp/x.lxproj",
+    "project archive -- 1",
+    "project restore -- 1",
+    "project delete -- 1",
+    "settings get",
+    "settings update -- theme dark",
+    "tag list -- 2204.12985",
+    "tag list-all",
+    "tag add -- 2204.12985 a b",
+    "tag remove -- 2204.12985 a b",
+    "trash list",
+    "trash restore -- 2204.12985",
+    "trash hard-delete -- 2204.12985",
+    "trash restore-project -- 1",
+    "trash hard-delete-project -- 1",
+    "versions new",
+    "versions check --limit=5",
+    "versions ack -- 2204.12985",
+];
+
+#[test]
+fn every_weblx_call_parses_to_an_op() {
+    let cli = command();
+    for call in CALLS {
+        let argv = std::iter::once("linxiv").chain(call.split(' '));
+        let m = cli
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("`{call}`: {e}"));
+        assert!(op_leaf(&m).is_some(), "`{call}` names no op");
+    }
+}

@@ -2,14 +2,16 @@ import { useState } from "react";
 import { Button } from "../ui/button";
 import { ClauseRow } from "./ClauseRow";
 import { getSearchHistory } from "../../api/searchState";
-import { buildArxivQuery } from "../../lib/search";
-import type { Clause } from "../../types/api";
+import { buildQuery } from "../../lib/search";
+import type { Clause, QuerySyntax } from "../../types/api";
 
 export function makeClause(): Clause {
-  return { operator: "AND", field: "all", value: "", uid: crypto.randomUUID() };
+  // Blank choices read as the syntax's first (see queryWord).
+  return { operator: "", field: "", value: "", uid: crypto.randomUUID() };
 }
 
 interface QueryBuilderProps {
+  syntax: QuerySyntax;
   clauses: Clause[];
   onChange: (clauses: Clause[]) => void;
   onInsert: (query: string) => void;
@@ -17,6 +19,7 @@ interface QueryBuilderProps {
 }
 
 export function QueryBuilder({
+  syntax,
   clauses,
   onChange,
   onInsert,
@@ -54,7 +57,7 @@ export function QueryBuilder({
       .catch((err) => console.warn("Search history fetch failed:", err));
   }
 
-  const preview = buildArxivQuery(clauses);
+  const preview = buildQuery(clauses, syntax);
 
   return (
     <div className="flex flex-col gap-2">
@@ -63,10 +66,10 @@ export function QueryBuilder({
           key={clause.uid}
           clause={clause}
           isFirst={i === 0}
-          showFieldSelector={true}
+          syntax={syntax}
           onChange={(c) => updateClause(i, c)}
           onRemove={() => removeClause(i)}
-          onSubmit={() => onInsert(buildArxivQuery(clauses))}
+          onSubmit={() => onInsert(buildQuery(clauses, syntax))}
           suggestions={suggestions[clause.uid] ?? []}
           onSuggestionQuery={(prefix) => handleSuggestionQuery(clause.uid, prefix)}
         />

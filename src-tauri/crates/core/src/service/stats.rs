@@ -3,14 +3,26 @@
 
 use crate::error::Result;
 use crate::models::PaperDetails;
-use crate::service::{paper, tag};
+use crate::op::{register_op, Op};
+use crate::service::paper_ops::{Category, PaperList};
+use crate::service::tag::TagLabel;
+use crate::storage::query::{DbCommand, DbStatement};
+use clap::Args;
+use junc_opt::Select;
 use rusqlite::Connection;
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+/// Library counts and the 10 newest papers.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/stats", noun = library, verb = stats, run = stats, remote = Read, alias(stats),
+     alias(mcp = get_stats))]
+pub struct LibraryStats {}
 
 /// `GET /api/stats` wire shape. `recent_papers` is the 10 newest latest-version
 /// rows, full `PaperDetails`.
-#[derive(Debug, Serialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct Stats {
     pub paper_count: usize,
     pub tag_count: usize,
@@ -19,22 +31,27 @@ pub struct Stats {
     pub recent_papers: Vec<PaperDetails>,
 }
 
+/// How many latest papers there are, and how many of them have a PDF.
+#[derive(Select)]
+#[table("latest_papers")]
+#[columns("COUNT(*)", "COUNT(*) FILTER (WHERE has_pdf <> 0)")]
+#[row((i64, i64))]
+struct PaperCounts;
+
 pub fn stats(conn: &Connection) -> Result<Stats> {
-    // Counts stay in SQL; only the 10 recent rows are materialized (this used
-    // to haul the whole library into memory just to count it).
-    let count = |sql: &str| -> Result<usize> {
-        Ok(conn.query_row(sql, [], |r| r.get::<_, i64>(0))? as usize)
+    let (paper_count, pdf_count) = PaperCounts.row(conn)?.unwrap_or_default();
+    let tag_count = TagLabel::every(conn)?.len();
+    let category_count = Category::every(conn)?.len();
+    let recent = PaperList {
+        limit: Some(10),
+        ..Default::default()
     };
-    let paper_count = count("SELECT COUNT(*) FROM latest_papers")?;
-    let pdf_count = count("SELECT COUNT(*) FROM latest_papers WHERE has_pdf <> 0")?;
-    let tag_count = tag::list_all_tags(conn)?.len();
-    let category_count = paper::get_categories(conn)?.len();
-    let recent_papers = paper::list_papers(conn, true, Some(10), 0, None)?;
+    let recent_papers = recent.rows(conn)?;
     Ok(Stats {
-        paper_count,
+        paper_count: paper_count as usize,
         tag_count,
         category_count,
-        pdf_count,
+        pdf_count: pdf_count as usize,
         recent_papers,
     })
 }
@@ -44,10 +61,10 @@ mod tests {
     use super::*;
     use crate::storage::{db::open_in_memory, init_db};
 
-    /// Pins the wire shape: exact keys, exact order (preserve_order surfaces
-    /// rely on it), empty DB values.
+    /// Pins the wire shape (exact keys and order, empty DB values), then the
+    /// SQL counts and LIMIT 10 recent list against a filled library.
     #[test]
-    fn stats_wire_shape() {
+    fn stats_wire_shape_counts_and_recent_ten() {
         let conn = open_in_memory().unwrap();
         init_db(&conn).unwrap();
         let v = serde_json::to_value(stats(&conn).unwrap()).unwrap();
@@ -55,14 +72,6 @@ mod tests {
             serde_json::to_string(&v).unwrap(),
             r#"{"paper_count":0,"tag_count":0,"category_count":0,"pdf_count":0,"recent_papers":[]}"#
         );
-    }
-
-    /// The SQL counts and LIMIT 10 recent list match the old
-    /// whole-library-scan-then-truncate behavior.
-    #[test]
-    fn stats_counts_and_recent_ten() {
-        let conn = open_in_memory().unwrap();
-        init_db(&conn).unwrap();
         for i in 0..12i64 {
             conn.execute(
                 "INSERT INTO PAPER_ROOTS (SOURCE_ID) VALUES (?1)",

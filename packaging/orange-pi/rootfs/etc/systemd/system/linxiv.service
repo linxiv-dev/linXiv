@@ -1,0 +1,55 @@
+# The linXiv headless node, run natively (no container) as the `linxiv`
+# system user. Secrets come from /etc/linxiv/node.env, generated on first boot
+# by linxiv-firstboot.service; anything set there overrides the defaults below
+# (e.g. LINXIV_HTTP_ADDR=127.0.0.1:8000 to take the node off the LAN).
+[Unit]
+Description=linXiv headless node
+Documentation=file:///usr/share/doc/linxiv/README.md
+Wants=network-online.target
+After=network-online.target linxiv-firstboot.service
+Requires=linxiv-firstboot.service
+
+[Service]
+User=linxiv
+Group=linxiv
+Environment=LINXIV_DATA_DIR=/var/lib/linxiv
+Environment=HOME=/var/lib/linxiv
+# On the LAN, so /admin is reachable at http://<host>.local:8000/admin. The
+# bin refuses a non-loopback address without LINXIV_API_TOKEN, and the token
+# is then the only thing between the library and the network.
+Environment=LINXIV_HTTP_ADDR=0.0.0.0:8000
+Environment=LINXIV_PDFIUM_LIB=/opt/linxiv/current/lib/libpdfium.so
+# The sleep inhibit is for desktops; a headless board never sleeps.
+Environment=LINXIV_ALLOW_SLEEP=1
+EnvironmentFile=/etc/linxiv/node.env
+ExecStart=/opt/linxiv/current/bin/linxiv-headless
+Restart=always
+RestartSec=10
+# pdfium extraction spikes; a cap keeps one pathological PDF from taking the
+# whole board down with it.
+MemoryMax=1500M
+
+# Native systemd, so the hardening the Pi's rootless-podman unit had to skip
+# applies here. The node writes only its data dir.
+StateDirectory=linxiv
+StateDirectoryMode=0750
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

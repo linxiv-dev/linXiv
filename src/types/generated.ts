@@ -3,6 +3,1342 @@
 // from the Rust source. Frontend-facing aliases and the shapes that have no
 // single Rust struct live in ./api.ts.
 
+export type AddedPapers = {
+  project_id: number,
+  ok: boolean,
+  added: Array<string>,
+  failed: Array<string>,
+};
+
+export type AdminTransferred = {
+  transferred: boolean,
+  /**
+   * The new THE ADMIN's member id (hex).
+   */
+  admin: string,
+};
+
+export type AnnotationCreate = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Opaque highlight anchor JSON ({v,version,page,color,quote,rects}).
+   */
+  anchor: string,
+  /**
+   * Written comment ("" = highlight only).
+   */
+  comment?: string,
+  /**
+   * Scope the annotation to this project.
+   */
+  project_id?: number | null,
+};
+
+export type AnnotationDelete = {
+  /**
+   * Numeric annotation id.
+   */
+  annotation_id: number,
+};
+
+export type AnnotationDetails = {
+  id: number,
+  /**
+   * Stable identity (uuid v4) surviving export/import + share.
+   */
+  uuid: string,
+  source_fk: number,
+  project_id: number | null,
+  anchor: string,
+  comment: string,
+  created_at: string | null,
+  updated_at: string | null,
+};
+
+export type AnnotationGet = {
+  /**
+   * Numeric annotation id.
+   */
+  annotation_id: number,
+};
+
+export type AnnotationList = {
+  /**
+   * Paper source id; alone it spans the library and every project.
+   */
+  source_id?: string | null,
+  /**
+   * Numeric project id.
+   */
+  project_id?: number | null,
+};
+
+export type AnnotationUpdate = {
+  /**
+   * Numeric annotation id.
+   */
+  annotation_id: number,
+  /**
+   * New comment text.
+   */
+  comment: string,
+  /**
+   * New anchor JSON; omitted keeps the stored one.
+   */
+  anchor?: string | null,
+};
+
+export type ApiError = {
+  status: number,
+  detail: string,
+};
+
+export type ApiRequest = {
+  method: string,
+  path: string,
+  body?: unknown,
+};
+
+export type ArchivedProject = {
+  archived_project_id: number,
+};
+
+export type AuthorDelete = {
+  /**
+   * Numeric author id.
+   */
+  author_id: number,
+};
+
+export type AuthorGet = {
+  /**
+   * Numeric author id.
+   */
+  author_id: number,
+};
+
+export type AuthorLinkPaper = {
+  /**
+   * Numeric author id.
+   */
+  author_id: number,
+  /**
+   * Any stored version's paper id.
+   */
+  paper_id: number,
+};
+
+export type AuthorList = {
+  /**
+   * Fewest active papers an author needs to be listed.
+   */
+  min_papers?: number,
+};
+
+export type AuthorMerge = {
+  /**
+   * The author that survives.
+   */
+  canonical_id: number,
+  /**
+   * Authors folded into it and deleted.
+   */
+  duplicate_ids?: Array<number>,
+};
+
+export type AuthorMergeCandidates = {
+  /**
+   * Numeric author id.
+   */
+  author_id: number,
+};
+
+export type AuthorMergeResponse = {
+  canonical_id: number,
+  merged_ids: Array<number>,
+  paper_count: number,
+  papers: Array<AuthorPaperPreview>,
+  author_id: number,
+  orcid: string | null,
+  full_name: string | null,
+  first_name: string | null,
+  last_name: string | null,
+};
+
+export type AuthorPaperPreview = {
+  paper_id: number,
+  source_id: string,
+  source_fk: number,
+  version: number,
+  title: string | null,
+};
+
+export type AuthorUnlinkPaper = {
+  /**
+   * Numeric author id.
+   */
+  author_id: number,
+  /**
+   * Any stored version's paper id.
+   */
+  paper_id: number,
+};
+
+export type AuthorUpdate = {
+  /**
+   * Numeric author id.
+   */
+  author_id: number,
+  /**
+   * New full name.
+   */
+  full_name?: string | null,
+  /**
+   * New first name.
+   */
+  first_name?: string | null,
+  /**
+   * New last name.
+   */
+  last_name?: string | null,
+  /**
+   * New ORCID identifier.
+   */
+  orcid?: string | null,
+};
+
+export type AuthorUpdated = {
+  updated_author_id: number,
+  paper_count: number,
+  papers: Array<AuthorPaperPreview>,
+  author_id: number,
+  orcid: string | null,
+  full_name: string | null,
+  first_name: string | null,
+  last_name: string | null,
+};
+
+export type AuthorWithCount = {
+  paper_count: number,
+  author_id: number,
+  orcid: string | null,
+  full_name: string | null,
+  first_name: string | null,
+  last_name: string | null,
+};
+
+export type AuthorWithPapers = {
+  paper_count: number,
+  papers: Array<AuthorPaperPreview>,
+  author_id: number,
+  orcid: string | null,
+  full_name: string | null,
+  first_name: string | null,
+  last_name: string | null,
+};
+
+export type BackupInfo = {
+  path: string,
+  bytes: number,
+};
+
+export type BasicAuthorDetails = {
+  author_id: number,
+  orcid: string | null,
+  full_name: string | null,
+  first_name: string | null,
+  last_name: string | null,
+};
+
+export type BibtexImport = {
+  /**
+   * Link the imported papers to this project.
+   */
+  project_id?: number | null,
+  /**
+   * Path to the file on this machine.
+   */
+  path?: string | null,
+  /**
+   * The file's bytes, base64-encoded.
+   */
+  file_b64?: string | null,
+};
+
+export type BibtexImportReceipt = {
+  saved_count: number,
+  source_ids: Array<string>,
+};
+
+export type ChangeRow = {
+  /**
+   * Written by this device (its pinned actor id).
+   */
+  mine: boolean,
+  /**
+   * Host-assigned name from the node's Member List; None when unnamed.
+   */
+  display_name: string | null,
+  hash: string,
+  actor: string,
+  /**
+   * Unix seconds; 0 on changes written before timestamps landed.
+   */
+  time: number,
+  message: string | null,
+};
+
+export type CreatedFeedRule = {
+  rule_id: number,
+};
+
+export type CreatedProject = {
+  noteId: number,
+  projectName: string,
+  mainFile: string,
+};
+
+export type CreatedTag = {
+  tag_id: number,
+  label: string,
+};
+
+export type DeletedAnnotation = {
+  deleted_annotation_id: number,
+};
+
+export type DeletedAuthor = {
+  deleted_author_id: number,
+};
+
+export type DeletedNote = {
+  deleted_note_id: number,
+};
+
+export type DeletedPaperDetails = {
+  source_fk: number,
+  source_id: string,
+  title: string,
+  authors: Array<string>,
+  published: string | null,
+  deleted_at: string | null,
+  pdf_path: string | null,
+  had_pdf: boolean,
+  project_fks: Array<number>,
+};
+
+export type DeletedPaperReceipt = {
+  deleted: string,
+};
+
+export type DeletedPdf = {
+  source_id: string,
+  deleted: boolean,
+};
+
+export type DeletedProject = {
+  deleted_project_id: number,
+};
+
+export type DeletedTag = {
+  deleted_tag_id: number,
+};
+
+export type DeviceActor = {
+  actor: string | null,
+};
+
+export type DiffHunk = {
+  pos: number,
+  delete_len: number,
+  insert: string,
+};
+
+export type DirEntry = {
+  name: string,
+  /**
+   * The guest re-joins each basename to the parent.
+   */
+  kind: "file" | "directory",
+};
+
+export type DocOpenPayload = {
+  mainFile: string,
+  files: { [key in string]: string },
+  projectName: string,
+};
+
+export type DoiCandidates = {
+  candidates: Array<DoiVersionCandidate>,
+};
+
+export type DoiResolve = {
+  /**
+   * The DOI, e.g. 10.1000/xyz.
+   */
+  doi: string,
+};
+
+export type DoiSave = {
+  /**
+   * The DOI, e.g. 10.1000/xyz.
+   */
+  doi: string,
+  /**
+   * Publisher PDF link to try after the save.
+   */
+  pdf_url?: string | null,
+};
+
+export type DoiSaveResponse = {
+  metadata: PaperMetadata,
+  saved: boolean,
+  /**
+   * Whether the requested publisher PDF was attached; null when none was asked for.
+   */
+  pdf_saved: boolean | null,
+};
+
+export type DoiVersionCandidate = {
+  source_fk: number,
+  source_id: string,
+  title: string,
+  source: string | null,
+  published: string | null,
+  doi: string,
+};
+
+export type EditorCreate = {
+  /**
+   * Project name; empty is refused, whitespace becomes "Untitled".
+   */
+  project_name: string,
+  /**
+   * Main file inside the vault.
+   */
+  main_file?: string,
+  /**
+   * Paper the project is about (default: standalone).
+   */
+  source_id?: string | null,
+  /**
+   * linXiv project to file it under.
+   */
+  project_id?: number | null,
+};
+
+export type EditorDoc = {
+  note_id: number,
+};
+
+export type EditorFs = {
+  note_id: number,
+  } & ({ "kind": "list", path: string, } | { "kind": "readFile", path: string, } | { "kind": "writeFile", path: string, data: string, binary?: boolean, } | { "kind": "mkdir", path: string, } | { "kind": "remove", path: string, recursive?: boolean,
+});
+
+export type EditorList = {
+  /**
+   * Only projects in this linXiv project.
+   */
+  project_id?: number | null,
+};
+
+export type EditorProjectSummary = {
+  noteId: number,
+  projectName: string,
+  mainFile: string,
+  sourceFk: number,
+  projectId: number | null,
+  updatedAt: string | null,
+};
+
+export type EditorProjectsResponse = {
+  projects: Array<EditorProjectSummary>,
+};
+
+export type EntryChange = {
+  uuid: string,
+  title: string,
+  from: string | null,
+  to: string | null,
+  /**
+   * Notes only: local `/notes/{id}` target; None when unresolvable.
+   */
+  note_id: number | null,
+  /**
+   * Annotations only: their paper's `/library/{sfk}`; None when unresolvable.
+   */
+  paper_sfk: number | null,
+};
+
+export type EnvUpdate = {
+  /**
+   * Env key (a mailto or provider API key).
+   */
+  key: string,
+  /**
+   * New value.
+   */
+  value: string,
+};
+
+export type ExportedFile = {
+  path: string,
+  project_id: number,
+};
+
+export type FeedDismiss = {
+  /**
+   * The entry's `source_id`, e.g. arxiv:2204.12985; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * The entry's version.
+   */
+  version: number,
+  /**
+   * Block every version of the paper, not just this one.
+   */
+  permanent?: boolean,
+};
+
+export type FeedGet = {
+  /**
+   * Feed URL, http(s) only, e.g. https://rss.arxiv.org/rss/cs.LG.
+   */
+  url: string,
+};
+
+export type FeedResponse = {
+  title: string,
+  entries: Array<JsonValue>,
+  /**
+   * Stored ids of the entries already in the library.
+   */
+  saved_source_ids: Array<string>,
+  /**
+   * Alias for one release: the arXiv ones, bare.
+   */
+  saved_arxiv_ids: Array<string>,
+};
+
+export type FeedRuleCreate = {
+  /**
+   * Entry field the keywords match against.
+   */
+  field: FilterField,
+  /**
+   * Comma-separated keywords.
+   */
+  keywords: string,
+  /**
+   * What to do with a matching entry.
+   */
+  action?: FilterAction,
+};
+
+export type FeedRuleDelete = {
+  /**
+   * Numeric rule id.
+   */
+  rule_id: number,
+};
+
+export type FeedRuleList = Record<symbol, never>;
+
+export type FeedRulesResponse = {
+  rules: Array<FilterRule>,
+};
+
+export type FeedUndismiss = {
+  /**
+   * The entry's `source_id`, e.g. arxiv:2204.12985; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * The entry's version.
+   */
+  version: number,
+  /**
+   * Block every version of the paper, not just this one.
+   */
+  permanent?: boolean,
+};
+
+export type FetchedPaper = {
+  paper: SearchResultOut,
+  saved: boolean,
+  /**
+   * Namespaced id, e.g. "arxiv:2204.12985": the stored one when saved, else the fetched one.
+   */
+  source_id: string,
+};
+
+export type FieldChange = {
+  field: string,
+  from: string,
+  to: string,
+};
+
+export type FileIn = {
+  /**
+   * Path to the file on this machine.
+   */
+  path?: string | null,
+  /**
+   * The file's bytes, base64-encoded.
+   */
+  file_b64?: string | null,
+};
+
+export type FilterAction = "DENY" | "ALLOW";
+
+export type FilterField = "TITLE" | "SUMMARY" | "AUTHOR";
+
+export type FilterRule = {
+  rule_id: number,
+  field: FilterField,
+  keywords: string,
+  action: FilterAction,
+  enabled: boolean,
+};
+
+export type FsOp = {
+  "kind": "list",
+  path: string,
+  } | { "kind": "readFile",
+  path: string,
+  } | { "kind": "writeFile",
+  path: string,
+  data: string,
+  binary?: boolean,
+  } | { "kind": "mkdir",
+  path: string,
+  } | { "kind": "remove",
+  path: string,
+  recursive?: boolean,
+};
+
+export type FsResult = {
+  "kind": "list",
+  entries: Array<DirEntry>,
+  } | { "kind": "readFile",
+  data: string,
+  binary: boolean,
+  } | { "kind": "ok"
+};
+
+export type FullTextDiffResponse = {
+  from_version: number,
+  to_version: number,
+  hunks: Array<DiffHunk>,
+};
+
+export type FullTextPending = {
+  pending: number,
+  /**
+   * Up to `limit` of the backlog's source ids.
+   */
+  candidates: Array<string>,
+};
+
+export type FullTextReceipt = {
+  source_id: string,
+  version: number,
+  indexed: boolean,
+  chars?: number,
+  reason?: string,
+};
+
+export type GraphAuthor = {
+  /**
+   * `author::<AUTHOR_FK>`.
+   */
+  id: string,
+  /**
+   * AUTHOR_FK, the `/authors/:id` route param.
+   */
+  author_id: number,
+  /**
+   * `AUTHOR.AUTHOR_FULL_NAME` — the canonical spelling, so it follows renames
+   * and merges that `PAPER_META.AUTHORS` does not see.
+   */
+  label: string,
+  /**
+   * Papers on THIS canvas joined to this author — the hover inspector's degree line.
+   */
+  paper_count: number,
+};
+
+export type GraphEdge = {
+  source: string,
+  target: string,
+};
+
+export type GraphGet = {
+  /**
+   * Drop authors linked to only one paper.
+   */
+  exclude_single_authors?: boolean,
+};
+
+export type GraphPaper = {
+  /**
+   * Node id — `latest_papers.source_fk` as a string, so every id in the payload is
+   * one comparable type; [`Self::source_fk`] is the `/library/:sfk` route param.
+   */
+  id: string,
+  source_fk: number,
+  /**
+   * `latest_papers.source_id` — the vocabulary the project picker speaks.
+   */
+  source_id: string,
+  /**
+   * `latest_papers.title` (never NULL); an empty string stays empty so the title
+   * filter can compare it unguarded.
+   */
+  label: string,
+  category: string | null,
+  /**
+   * Display spellings of this paper's tags, deduped on `norm_tag` and resolved
+   * to the TAG table's casing — the canvas chips, in [`Self::tag_keys`] order.
+   */
+  tags: Array<string>,
+  /**
+   * `norm_tag` of each entry in [`Self::tags`] — what a tag filter row is
+   * compared against, so the client needs no normalization pass.
+   */
+  tag_keys: Array<string>,
+  has_pdf: boolean,
+  /**
+   * `latest_papers.published`, with the [`NO_PUBLISHED_DATE`] sentinel folded to
+   * `None` so a Date-range filter cannot drop undated papers as year-1 "too old".
+   */
+  published: string | null,
+  url: string | null,
+  doi: string | null,
+  summary: string | null,
+  /**
+   * Ids of the ACTIVE projects holding this paper, ascending.
+   */
+  project_ids: Array<number>,
+  /**
+   * Lowercased names of this paper's authors — what the Author highlight
+   * filter substring-matches.
+   */
+  author_keys: Array<string>,
+};
+
+export type GraphProject = {
+  id: number,
+  name: string,
+  /**
+   * Always set: falls back to the app's default accent for a project with
+   * no colour of its own.
+   */
+  color: string,
+  /**
+   * `PROJECT_TO_TAG` labels, ordered by label, with the reserved reading-list
+   * marker removed — bookkeeping nobody typed, filtered out on every surface.
+   */
+  tags: Array<string>,
+  /**
+   * Whether any paper on THIS canvas belongs to the project — an active project
+   * with no drawn paper can only empty the canvas, so the frontend narrows what it OFFERS.
+   */
+  on_graph: boolean,
+};
+
+export type GraphTag = {
+  /**
+   * `tag::<key>`.
+   */
+  id: string,
+  /**
+   * [`norm_tag`] of the label — the key a tag filter row matches on.
+   */
+  key: string,
+  /**
+   * `TAG.TAG`, the spelling the Tags page shows; a tag `TagLabel` omits
+   * (the reading-list marker) keeps the paper's own casing.
+   */
+  label: string,
+  paper_count: number,
+};
+
+export type GraphView = {
+  papers: Array<GraphPaper>,
+  authors: Array<GraphAuthor>,
+  tags: Array<GraphTag>,
+  edges: Array<GraphEdge>,
+  /**
+   * Distinct `latest_papers.category`, for the Category box.
+   */
+  categories: Array<string>,
+  projects: Array<GraphProject>,
+};
+
+export type HardDeletedPaper = {
+  ok: boolean,
+  hard_deleted: string,
+};
+
+export type HardDeletedProject = {
+  ok: boolean,
+  hard_deleted_project_id: number,
+};
+
+export type HistoryActor = Record<symbol, never>;
+
+export type HistoryDiff = {
+  papers_added: Array<PaperChange>,
+  papers_removed: Array<PaperChange>,
+  tags_added: Array<string>,
+  tags_removed: Array<string>,
+  notes_added: Array<EntryChange>,
+  notes_removed: Array<EntryChange>,
+  notes_changed: Array<EntryChange>,
+  annotations_added: Array<EntryChange>,
+  annotations_removed: Array<EntryChange>,
+  annotations_changed: Array<EntryChange>,
+  meta: Array<FieldChange>,
+};
+
+export type HistoryLibrary = Record<symbol, never>;
+
+export type HistoryLibraryDiff = {
+  /**
+   * Change hash.
+   */
+  at: string,
+};
+
+export type HistoryLibraryRestore = {
+  /**
+   * Change hash to restore to (state as of that change, inclusive).
+   */
+  to: string,
+};
+
+export type HistoryProject = {
+  project_id: number,
+};
+
+export type HistoryProjectDiff = {
+  project_id: number,
+  /**
+   * Change hash.
+   */
+  at: string,
+};
+
+export type HistoryProjectRestore = {
+  project_id: number,
+  /**
+   * Change hash to restore to (state as of that change, inclusive).
+   */
+  to: string,
+};
+
+export type HistoryShare = {
+  share_id: string,
+};
+
+export type HistoryShareDiff = {
+  share_id: string,
+  /**
+   * Change hash.
+   */
+  at: string,
+};
+
+export type ImportPreview = {
+  project_name: string,
+  description: string,
+  paper_count: number,
+  note_count: number,
+  annotation_count: number,
+  has_pdfs: boolean,
+  format_version: number,
+};
+
+export type ImportReport = {
+  roots: number,
+  papers: number,
+  paper_meta: number,
+  authors: number,
+  tags: number,
+  projects: number,
+  paper_links: number,
+  project_links: number,
+  notes: number,
+  annotations: number,
+  pdf_refs_cleared: number,
+};
+
+export type ImportedProject = {
+  project_id: number,
+  /**
+   * Bundled PDF basenames that could not be attached; the import still succeeds.
+   */
+  skipped_pdfs: Array<string>,
+};
+
+export type ImportedReceipt = {
+  project_fk: number,
+};
+
+export type IndexFailure = {
+  source_id: string,
+  error: string,
+};
+
+export type IndexSourcesReport = {
+  pending: number,
+  attempted: number,
+  indexed: number,
+  skipped: number,
+  /**
+   * Work-list papers with no source URL; should stay 0.
+   */
+  unfetchable: number,
+  failed: Array<IndexFailure>,
+};
+
+export type InviteMinted = {
+  invite: string,
+};
+
+export type JoinPending = {
+  share_id: string,
+  e2ee: true,
+  pending: true,
+  reason: string,
+};
+
+export type JoinReply = JoinedSummary | JoinPending;
+
+export type JoinedSummary = {
+  e2ee?: boolean,
+  share_id: string,
+  name: string,
+  description?: string,
+  paper_count: number,
+  note_count: number,
+  tag_count: number,
+};
+
+export type JsonValue = number | string | boolean | Array<JsonValue> | {
+  [key in string]: JsonValue
+} | null;
+
+export type LeftReceipt = {
+  left: boolean,
+  forgotten: boolean,
+};
+
+export type LibraryStats = Record<symbol, never>;
+
+export type LiveClosed = {
+  id: string,
+};
+
+export type LiveCursorBody = {
+  /**
+   * Selection ends as UTF-16 offsets into the text; both absent when the
+   * editor has no selection (blurred).
+   */
+  anchor?: number,
+  focus?: number,
+};
+
+export type LiveCursorRow = {
+  /**
+   * The peer's node id; stable, so it can key a color.
+   */
+  peer: string,
+  anchor: number,
+  focus: number,
+};
+
+export type LiveCursorSent = {
+  sent: boolean,
+};
+
+export type LiveHostBody = {
+  /**
+   * Initial text.
+   */
+  text?: string,
+  /**
+   * Mirror this instead: seeds the text from it and keeps it updated. One
+   * doc per source; asking again returns the existing doc.
+   */
+  source?: LiveSource,
+  /**
+   * Encrypt the doc end to end for the members of this e2ee share: only
+   * they can read it, and only its editors can type. The ticket then just
+   * says where to connect.
+   */
+  share_id?: string,
+};
+
+export type LiveJoinBody = {
+  ticket: string,
+};
+
+export type LiveListing = {
+  docs: Array<LiveRow>,
+};
+
+export type LiveOpened = {
+  id: string,
+};
+
+export type LiveRow = {
+  id: string,
+  /**
+   * First non-blank line of the text.
+   */
+  title: string,
+  /**
+   * Hosted on this device, as opposed to joined from a ticket.
+   */
+  hosted: boolean,
+  /**
+   * Set when the doc mirrors something in this library.
+   */
+  source?: LiveSource,
+  /**
+   * End-to-end encrypted for the members of an e2ee share.
+   */
+  secure: boolean,
+};
+
+export type LiveSource = {
+  /**
+   * `note` today.
+   */
+  kind: string,
+  /**
+   * For `note`: the note id.
+   */
+  key: string,
+};
+
+export type LiveStored = {
+  /**
+   * False when the doc mirrors nothing.
+   */
+  bound: boolean,
+};
+
+export type LiveSyncBody = {
+  /**
+   * The editor's whole text, when it changed; absent to just read.
+   */
+  text?: string,
+  /**
+   * Version the editor's text was typed on: the last `heads` or `own` it got.
+   */
+  base: Array<string>,
+  /**
+   * With no `text`: hold the request until the doc moves past `base` or the
+   * peer count leaves `peers`.
+   */
+  wait: boolean,
+  peers: number,
+  /**
+   * The cursor `rev` last seen; `wait` also returns when it moves.
+   */
+  rev: number,
+};
+
+export type LiveSynced = {
+  /**
+   * False until a joined doc's first sync lands; not editable before.
+   */
+  ready: boolean,
+  /**
+   * The merged text, at `heads`.
+   */
+  text: string,
+  heads: Array<string>,
+  /**
+   * Version holding exactly the posted `text`; the next `base` if the
+   * editor has typed on since posting.
+   */
+  own: Array<string>,
+  /**
+   * Open live sessions: joiners when hosted, 1 when connected to the host.
+   */
+  peers: number,
+  hosted: boolean,
+  /**
+   * Where other people's selections are.
+   */
+  cursors: Array<LiveCursorRow>,
+  /**
+   * Version of `cursors`; echo it in the next `wait`.
+   */
+  rev: number,
+  /**
+   * End-to-end encrypted; `peers` then counts members present.
+   */
+  secure: boolean,
+  /**
+   * False for a viewer of an encrypted doc.
+   */
+  can_edit: boolean,
+  /**
+   * Encrypted, and this device is not a member: it will never open.
+   */
+  denied: boolean,
+};
+
+export type LiveTicket = {
+  ticket: string,
+};
+
+export type MemberCode = {
+  code: string,
+};
+
+export type MemberRole = "admin" | "co-admin" | "editor" | "viewer";
+
+export type MemberRow = {
+  member_id: string,
+  name: string | null,
+  role: MemberRole,
+  invited_at: string,
+  revoked: boolean,
+  verified: boolean,
+  /**
+   * Re-sendable while the grant stands; `None` once revoked. Only the
+   * device that minted the invite has it (bearer secret, never synced).
+   */
+  invite: string | null,
+};
+
+export type MembersListing = {
+  members: Array<MemberRow>,
+  /**
+   * This device's member id — how the UI finds "this device" in `members`.
+   * Absent on the store-only legacy path (no live node).
+   */
+  self_member_id?: string,
+  /**
+   * This device's admin-tier standing; member routes require admin-tier.
+   */
+  self_role?: MemberRole,
+};
+
+export type MergeCandidates = {
+  /**
+   * Shares this author's ORCID — near-certain duplicate.
+   */
+  candidates: Array<BasicAuthorDetails>,
+  /**
+   * Shares only the exact full name — weak evidence, never overlaps `candidates`.
+   */
+  name_candidates: Array<BasicAuthorDetails>,
+};
+
+export type MergeReceipt = {
+  winner_source_fk: number,
+  winner_source_id: string,
+  /**
+   * The id that no longer exists after the merge.
+   */
+  merged_source_id: string,
+  /**
+   * Loser PDFs renamed to winner on-disk names in the managed dir.
+   */
+  pdfs_renamed: number,
+  /**
+   * Loser PDFs that filled a PDF-less winner version — renamed in, or
+   * pointed at in place when they cannot be moved.
+   */
+  pdfs_adopted: number,
+  /**
+   * Duplicate loser PDFs unlinked after commit.
+   */
+  pdfs_deleted: number,
+  /**
+   * Duplicate loser PDFs left on disk because they live outside the
+   * managed PDF dir.
+   */
+  pdfs_kept_external: number,
+  /**
+   * Loser versions whose stored PDF path had no file behind it
+   * (transplants/adoptions found gone pre-rename, duplicates found gone
+   * post-commit).
+   */
+  pdfs_missing: number,
+  notes_moved: number,
+  annotations_moved: number,
+  memberships_moved: number,
+  /**
+   * Loser memberships dropped because the winner was already in the project.
+   */
+  memberships_collapsed: number,
+  reading_statuses_moved: number,
+  /**
+   * Loser versions the winner lacked, re-keyed under the winner (same
+   * version numbers).
+   */
+  versions_transplanted: number,
+  /**
+   * Loser versions collapsed into the winner's same-numbered versions.
+   */
+  versions_collapsed: number,
+  /**
+   * Tags the loser carried that the winner didn't (now unioned in).
+   */
+  tags_added: Array<string>,
+};
+
+export type NewVersion = {
+  source_fk: number,
+  source_id: string,
+  title: string,
+  version: number,
+};
+
+export type NewVersionsResponse = {
+  new_versions: Array<NewVersion>,
+};
+
+export type NoParams = Record<symbol, never>;
+
+export type NoteCreate = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Note body.
+   */
+  content?: string,
+  /**
+   * Note title.
+   */
+  title?: string,
+  /**
+   * Scope the note to this project.
+   */
+  project_id?: number | null,
+};
+
+export type NoteDelete = {
+  /**
+   * Numeric note id.
+   */
+  note_id: number,
+};
+
+export type NoteDetails = {
+  /**
+   * NOTE_SK is the primary key; a read row always has one.
+   */
+  id: number,
+  /**
+   * Stable identity (uuid v4) surviving export/import + share.
+   */
+  uuid: string,
+  source_fk: number,
+  paper_id_fk: number | null,
+  project_id: number | null,
+  title: string,
+  content: string,
+  created_at: string | null,
+  updated_at: string | null,
+};
+
+export type NoteGet = {
+  /**
+   * Numeric note id.
+   */
+  note_id: number,
+};
+
+export type NoteList = {
+  /**
+   * Paper source id; alone it spans the library and every project.
+   */
+  source_id?: string | null,
+  /**
+   * Numeric project id.
+   */
+  project_id?: number | null,
+};
+
+export type NoteUpdate = {
+  /**
+   * Numeric note id.
+   */
+  note_id: number,
+  /**
+   * New title.
+   */
+  title?: string | null,
+  /**
+   * New content.
+   */
+  content?: string | null,
+};
+
+export type OkReceipt = {
+  ok: boolean,
+};
+
+export type OnConflict = "merge" | "overwrite";
+
+export type OpenApi = Record<string, unknown>;
+
+export type OpenApiGet = Record<symbol, never>;
+
+export type OrcidBackfill = {
+  /**
+   * Random ORCID-less authors to check this pass (1 to 100)
+   */
+  limit?: number,
+};
+
+export type OrcidBackfillResponse = {
+  checked: number,
+  updated: Array<OrcidCandidate>,
+  /**
+   * DOIs where a source request failed (not just "no ORCID found").
+   */
+  errored: number,
+};
+
+export type OrcidCandidate = {
+  author_id: number,
+  full_name: string,
+  doi: string,
+};
+
+export type PaperChange = {
+  source_id: string,
+  title: string,
+  /**
+   * Local `/library/{sfk}` target; None when unresolvable or trashed.
+   */
+  source_fk: number | null,
+};
+
+export type PaperDelete = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+};
+
 export type PaperDetails = {
   paper_id: number,
   source_id: string,
@@ -30,164 +1366,122 @@ export type PaperDetails = {
   source_fk: number,
 };
 
-export type SearchResultOut = {
+export type PaperDetailsAll = {
   source_id: string,
-  version: number,
+  latest_version: number,
   title: string,
-  summary: string,
   authors: Array<string>,
-  /**
-   * "" when published is the `0001-01-01` sentinel; else ISO date.
-   */
-  published: string,
-  paper_url: string,
-  primary_category: string,
-  /**
-   * The `source_id` verbatim; `source_id` above is namespace-stripped.
-   */
-  entry_id: string,
-};
-
-export type ArxivSearchResponse = {
-  results: Array<SearchResultOut>,
-  /**
-   * Which results the library already holds (stripped ids).
-   */
-  saved_source_ids: Array<string>,
-};
-
-export type ArxivFetchResponse = {
-  paper: SearchResultOut,
-  saved: boolean,
-  /**
-   * Stripped id — the stored id when saved, else the fetched one.
-   */
-  source_id: string,
-};
-
-export type OpenAlexSearchResponse = {
-  results: Array<SearchResultOut>,
-  /**
-   * Which results the library already holds (stripped ids).
-   */
-  saved_source_ids: Array<string>,
-};
-
-export type Status = "active" | "archived" | "deleted";
-
-export type ProjectOut = {
-  /**
-   * Never null: `ProjectDetails.id` is optional only because that struct
-   * doubles as the pre-insert shape; `to_out` refuses a row without an id.
-   */
-  id: number,
-  name: string,
-  description: string,
-  color_hex: string | null,
-  project_tags: Array<string>,
-  source_ids: Array<string>,
-  paper_count: number,
-  status: Status,
-  created_at: string | null,
-  updated_at: string | null,
-  archived_at: string | null,
-  share_id: string | null,
-};
-
-export type NoteDetails = {
-  /**
-   * NOTE_SK is the primary key; a read row always has one.
-   */
-  id: number,
-  /**
-   * Stable identity (uuid v4) surviving export/import + share.
-   */
-  uuid: string,
-  source_fk: number,
-  paper_id_fk: number | null,
-  project_id: number | null,
-  title: string,
-  content: string,
-  created_at: string | null,
-  updated_at: string | null,
-};
-
-export type AnnotationDetails = {
-  id: number,
-  /**
-   * Stable identity (uuid v4) surviving export/import + share.
-   */
-  uuid: string,
-  source_fk: number,
-  project_id: number | null,
-  anchor: string,
-  comment: string,
-  created_at: string | null,
-  updated_at: string | null,
-};
-
-export type BasicAuthorDetails = {
-  author_id: number,
-  orcid: string | null,
-  full_name: string | null,
-  first_name: string | null,
-  last_name: string | null,
-};
-
-export type AuthorWithCount = {
-  paper_count: number,
-  author_id: number,
-  orcid: string | null,
-  full_name: string | null,
-  first_name: string | null,
-  last_name: string | null,
-};
-
-export type AuthorPaperPreview = {
-  paper_id: number,
-  source_id: string,
-  source_fk: number,
-  version: number,
-  title: string | null,
-};
-
-export type AuthorWithPapers = {
-  paper_count: number,
-  papers: Array<AuthorPaperPreview>,
-  author_id: number,
-  orcid: string | null,
-  full_name: string | null,
-  first_name: string | null,
-  last_name: string | null,
-};
-
-export type Stats = {
-  paper_count: number,
-  tag_count: number,
-  category_count: number,
-  pdf_count: number,
-  recent_papers: Array<PaperDetails>,
-};
-
-export type DoiVersionCandidate = {
-  source_fk: number,
-  source_id: string,
-  title: string,
-  source: string | null,
+  summary: string | null,
   published: string | null,
-  doi: string,
+  updated: string | null,
+  doi: string | null,
+  url: string | null,
+  category: string | null,
+  categories: Array<string>,
+  journal_ref: string | null,
+  comment: string | null,
+  tags: Array<string>,
+  source: string | null,
+  versions: Array<PaperDetails>,
 };
 
-export type FullTextReceipt = {
+export type PaperDoiCandidates = {
+  /**
+   * Source id or numeric source_fk.
+   */
+  paper: PaperKey,
+};
+
+export type PaperFetchSource = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
   source_id: string,
-  version: number,
-  indexed: boolean,
-  chars?: number,
-  reason?: string,
+  /**
+   * Re-fetch even when the source was already indexed.
+   */
+  force?: boolean,
 };
 
-export type SetFullTextBody = {
-  file: string,
+export type PaperFullTextDiff = {
+  /**
+   * Paper source id.
+   */
+  source_id: string,
+  /**
+   * Version to diff from (>= 1).
+   */
+  from: number,
+  /**
+   * Version to diff to (>= 1).
+   */
+  to: number,
+};
+
+export type PaperFullTextPending = {
+  /**
+   * Most candidate ids to return; all when absent. `pending` counts the whole backlog.
+   */
+  limit?: number | null,
+};
+
+export type PaperGet = {
+  /**
+   * Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+   */
+  source_id: string,
+};
+
+export type PaperGetVersion = {
+  /**
+   * Source id or numeric source_fk.
+   */
+  paper: PaperKey,
+  /**
+   * Stored version number (>= 1).
+   */
+  version?: number | null,
+};
+
+export type PaperImportResult = {
+  source_id: string,
+  title: string,
+};
+
+export type PaperIndexSources = {
+  /**
+   * Stop after this many papers; each source paces its own fetches.
+   */
+  limit?: number,
+};
+
+export type PaperKey = string;
+
+export type PaperList = {
+  /**
+   * Most papers to return; all when absent.
+   */
+  limit?: number | null,
+  /**
+   * Papers to skip, for paging.
+   */
+  offset?: number,
+  /**
+   * Only papers with this primary category.
+   */
+  category?: string | null,
+  /**
+   * Only papers in this project.
+   */
+  project?: number | null,
+  /**
+   * Sort metric.
+   */
+  sort?: SortBy,
+  /**
+   * Sort direction; newest first for dates, A to Z for titles when absent.
+   */
+  dir?: SortDir | null,
 };
 
 export type PaperMembershipReceipt = {
@@ -197,442 +1491,15 @@ export type PaperMembershipReceipt = {
   paper_count: number,
 };
 
-export type BibtexImportReceipt = {
-  saved_count: number,
-  source_ids: Array<string>,
-};
-
-export type MergeReceipt = {
-  winner_source_fk: number,
-  winner_source_id: string,
+export type PaperMerge = {
   /**
-   * The id that no longer exists after the merge.
+   * The paper that survives (source id or numeric source_fk).
    */
-  merged_source_id: string,
-  notes_moved: number,
-  annotations_moved: number,
-  memberships_moved: number,
+  paper: PaperKey,
   /**
-   * Loser memberships dropped because the winner was already in the project.
+   * The duplicate to merge away.
    */
-  memberships_collapsed: number,
-  reading_statuses_moved: number,
-  /**
-   * Loser versions the winner lacked, re-keyed under the winner (same
-   * version numbers).
-   */
-  versions_transplanted: number,
-  /**
-   * Loser versions collapsed into the winner's same-numbered versions.
-   */
-  versions_collapsed: number,
-  /**
-   * Tags the loser carried that the winner didn't (now unioned in).
-   */
-  tags_added: Array<string>,
-  /**
-   * Loser PDFs renamed to winner on-disk names in the managed dir.
-   */
-  pdfs_renamed: number,
-  /**
-   * Loser PDFs that filled a PDF-less winner version — renamed in, or
-   * pointed at in place when they cannot be moved.
-   */
-  pdfs_adopted: number,
-  /**
-   * Duplicate loser PDFs unlinked after commit.
-   */
-  pdfs_deleted: number,
-  /**
-   * Duplicate loser PDFs left on disk because they live outside the
-   * managed PDF dir.
-   */
-  pdfs_kept_external: number,
-  /**
-   * Loser versions whose stored PDF path had no file behind it
-   * (transplants/adoptions found gone pre-rename, duplicates found gone
-   * post-commit).
-   */
-  pdfs_missing: number,
-};
-
-export type FilterField = "TITLE" | "SUMMARY" | "AUTHOR";
-
-export type FilterAction = "DENY" | "ALLOW";
-
-export type FilterRule = {
-  rule_id: number,
-  field: FilterField,
-  keywords: string,
-  action: FilterAction,
-  enabled: boolean,
-};
-
-export type GraphPaper = {
-  /**
-   * Node id — `PAPER_ROOTS.SOURCE_FK` as a string, so every id in the payload is
-   * one comparable type; [`Self::source_fk`] is the `/library/:sfk` route param.
-   */
-  id: string,
-  source_fk: number,
-  /**
-   * `PAPER_ROOTS.SOURCE_ID` — the vocabulary the project picker speaks.
-   */
-  source_id: string,
-  /**
-   * `PAPER.TITLE` (NOT NULL); an empty string stays empty so the title
-   * filter can compare it unguarded.
-   */
-  label: string,
-  category: string | null,
-  /**
-   * Display spellings of this paper's tags, deduped on [`norm_tag`] and resolved
-   * to the TAG table's casing — the canvas chips, in [`Self::tag_keys`] order.
-   */
-  tags: Array<string>,
-  /**
-   * [`norm_tag`] of each entry in [`Self::tags`] — what a tag filter row is
-   * compared against, so the client needs no normalization pass.
-   */
-  tag_keys: Array<string>,
-  has_pdf: boolean,
-  /**
-   * `PAPER_META.PUBLISHED`, with the [`NO_PUBLISHED_DATE`] sentinel folded to
-   * `None` so a Date-range filter cannot drop undated papers as year-1 "too old".
-   */
-  published: string | null,
-  url: string | null,
-  doi: string | null,
-  summary: string | null,
-  /**
-   * Ids of the ACTIVE projects holding this paper, ascending.
-   */
-  project_ids: Array<number>,
-  /**
-   * Lowercased names of this paper's authors — what the Author highlight
-   * filter substring-matches.
-   */
-  author_keys: Array<string>,
-};
-
-export type GraphAuthor = {
-  /**
-   * `author::<AUTHOR_FK>`.
-   */
-  id: string,
-  /**
-   * AUTHOR_FK, the `/authors/:id` route param.
-   */
-  author_id: number,
-  /**
-   * `AUTHOR.AUTHOR_FULL_NAME` — the canonical spelling, so it follows renames
-   * and merges that `PAPER_META.AUTHORS` does not see.
-   */
-  label: string,
-  /**
-   * Papers on THIS canvas joined to this author — the hover inspector's degree line.
-   */
-  paper_count: number,
-};
-
-export type GraphTag = {
-  /**
-   * `tag::<key>`.
-   */
-  id: string,
-  /**
-   * [`norm_tag`] of the label — the key a tag filter row matches on.
-   */
-  key: string,
-  /**
-   * `TAG.TAG`, the spelling the Tags page shows; a tag `list_all_tags` omits
-   * (the reading-list marker) keeps the paper's own casing.
-   */
-  label: string,
-  paper_count: number,
-};
-
-export type GraphEdge = {
-  source: string,
-  target: string,
-};
-
-export type GraphProject = {
-  id: number,
-  name: string,
-  /**
-   * Always set: falls back to the app's default accent for a project with
-   * no colour of its own.
-   */
-  color: string,
-  /**
-   * `PROJECT_TO_TAG` labels, ordered by label, with the reserved reading-list
-   * marker removed — bookkeeping nobody typed, filtered out on every surface.
-   */
-  tags: Array<string>,
-  /**
-   * Whether any paper on THIS canvas belongs to the project — an active project
-   * with no drawn paper can only empty the canvas, so the frontend narrows what it OFFERS.
-   */
-  on_graph: boolean,
-};
-
-export type GraphView = {
-  papers: Array<GraphPaper>,
-  authors: Array<GraphAuthor>,
-  tags: Array<GraphTag>,
-  edges: Array<GraphEdge>,
-  /**
-   * Distinct `latest_papers.category`, for the Category box.
-   */
-  categories: Array<string>,
-  projects: Array<GraphProject>,
-};
-
-export type TagWithCount = {
-  label: string,
-  paper_count: number,
-};
-
-export type NewVersion = {
-  source_fk: number,
-  source_id: string,
-  title: string,
-  version: number,
-};
-
-export type OrcidCandidate = {
-  author_id: number,
-  full_name: string,
-  doi: string,
-};
-
-export type ImportPreview = {
-  project_name: string,
-  description: string,
-  paper_count: number,
-  note_count: number,
-  annotation_count: number,
-  has_pdfs: boolean,
-  format_version: number,
-};
-
-export type BackupInfo = {
-  path: string,
-  bytes: number,
-};
-
-export type PreMigrationBackup = {
-  name: string,
-  path: string,
-  bytes: number,
-  modified_at: string,
-};
-
-export type ImportReport = {
-  roots: number,
-  papers: number,
-  paper_meta: number,
-  authors: number,
-  tags: number,
-  projects: number,
-  paper_links: number,
-  project_links: number,
-  notes: number,
-  annotations: number,
-  pdf_refs_cleared: number,
-};
-
-export type DeletedPaperDetails = {
-  source_fk: number,
-  source_id: string,
-  title: string,
-  authors: Array<string>,
-  published: string | null,
-  deleted_at: string | null,
-  pdf_path: string | null,
-  had_pdf: boolean,
-  project_fks: Array<number>,
-};
-
-export type TrashedProjectRow = {
-  deleted_at: string | null,
-  /**
-   * Never null: `ProjectDetails.id` is optional only because that struct
-   * doubles as the pre-insert shape; `to_out` refuses a row without an id.
-   */
-  id: number,
-  name: string,
-  description: string,
-  color_hex: string | null,
-  project_tags: Array<string>,
-  source_ids: Array<string>,
-  paper_count: number,
-  status: Status,
-  created_at: string | null,
-  updated_at: string | null,
-  archived_at: string | null,
-  share_id: string | null,
-};
-
-export type RestoredPaper = {
-  ok: boolean,
-  restored: string,
-  pdf_path: string | null,
-  project_fks: Array<number>,
-};
-
-export type EditorProjectSummary = {
-  noteId: number,
-  projectName: string,
-  mainFile: string,
-  sourceFk: number,
-  projectId: number | null,
-  updatedAt: string | null,
-};
-
-export type SavedPdf = {
-  source_id: string,
-  source_fk: number,
-  title: string,
-  /**
-   * The paper's latest version, from `list_pdf_papers`.
-   */
-  version: number,
-  size_bytes: number,
-};
-
-export type MergeCandidates = {
-  /**
-   * Shares this author's ORCID — near-certain duplicate.
-   */
-  candidates: Array<BasicAuthorDetails>,
-  /**
-   * Shares only the exact full name — weak evidence, never overlaps `candidates`.
-   */
-  name_candidates: Array<BasicAuthorDetails>,
-};
-
-export type PapersListing = {
-  papers: Array<PaperDetails>,
-};
-
-export type PaperVersionMeta = {
-  version: number,
-  published: string | null,
-  updated: string | null,
-  has_pdf: boolean,
-};
-
-export type PaperVersionsResponse = {
-  source_id: string,
-  latest_version: number,
-  versions: Array<PaperVersionMeta>,
-};
-
-export type DoiCandidates = {
-  candidates: Array<DoiVersionCandidate>,
-};
-
-export type FullTextPending = {
-  pending: number,
-};
-
-export type FullTextDiffResponse = {
-  from_version: number,
-  to_version: number,
-  hunks: Array<DiffHunk>,
-};
-
-export type DiffHunk = {
-  pos: number,
-  delete_len: number,
-  insert: string,
-};
-
-export type SavedSourceIds = {
-  saved_source_ids: Array<string>,
-};
-
-export type DeletedPaperReceipt = {
-  deleted: string,
-};
-
-export type RemovedFromProjects = {
-  ok: boolean,
-  removed_from_projects: Array<number>,
-};
-
-export type OkReceipt = {
-  ok: boolean,
-};
-
-export type PaperImportResult = {
-  source_id: string,
-  title: string,
-};
-
-export type ImportPreviewResponse = {
-  project_name: string,
-  description: string,
-  paper_count: number,
-  note_count: number,
-  has_pdfs: boolean,
-  format_version: number,
-};
-
-export type ImportedProject = {
-  project_id: number,
-  /**
-   * Bundled PDF basenames that could not be attached; the import still succeeds.
-   */
-  skipped_pdfs: Array<string>,
-};
-
-export type SavedPdfListing = {
-  pdfs: Array<SavedPdf>,
-};
-
-export type DeletedPdf = {
-  deleted: boolean,
-};
-
-export type ProjectsResponse = {
-  projects: Array<ProjectOut>,
-};
-
-export type CreatedProject = {
-  project: { id: number, name: string, },
-};
-
-export type BulkAddReceipt = {
-  ok: boolean,
-  failed: Array<string>,
-};
-
-export type TagsResponse = {
-  tags: Array<TagWithCount>,
-};
-
-export type TagDetail = {
-  label: string,
-  papers: Array<PaperDetails>,
-  projects: Array<ProjectOut>,
-};
-
-export type AuthorsResponse = {
-  authors: Array<AuthorWithCount>,
-};
-
-export type AuthorMergeResponse = {
-  merged_ids: Array<number>,
-  paper_count: number,
-  papers: Array<AuthorPaperPreview>,
-  author_id: number,
-  orcid: string | null,
-  full_name: string | null,
-  first_name: string | null,
-  last_name: string | null,
+  loser: PaperKey,
 };
 
 export type PaperMetadata = {
@@ -667,111 +1534,43 @@ export type PaperMetadata = {
   author_orcids: Array<string | null> | null,
 };
 
-export type OpenAlexSaveResponse = {
-  saved: boolean,
+export type PaperRecognize = {
+  /**
+   * The pasted text.
+   */
+  input: string,
+};
+
+export type PaperRefGet = {
+  /**
+   * Paper source id (e.g. "arxiv:2204.12985").
+   */
   source_id: string,
-};
-
-export type DoiResolveResponse = {
-  metadata: PaperMetadata,
-};
-
-export type DoiSaveResponse = {
-  metadata: PaperMetadata,
-  saved: boolean,
   /**
-   * Whether the requested publisher PDF was attached; null when none was asked for.
+   * Stored version to pin (defaults to latest).
    */
-  pdf_saved: boolean | null,
+  version?: number | null,
 };
 
-export type NoteListResponse = {
-  notes: Array<NoteDetails>,
+export type PaperRefOut = {
+  ref: string,
+  source_id: string,
+  source_fk: number,
+  version: number,
 };
 
-export type NoteGetResponse = {
-  note: NoteDetails,
-};
-
-export type DeletedNote = {
-  deleted_note_id: number,
-};
-
-export type AnnotationListResponse = {
-  annotations: Array<AnnotationDetails>,
-};
-
-export type CreatedAnnotation = {
-  id: number,
-};
-
-export type ReadingStatusesResponse = {
-  statuses: Record<string, "reading" | "read">,
-};
-
-export type ReadingStatusReceipt = {
-  ok: boolean,
-  applied: number,
-};
-
-export type EditorProjectsResponse = {
-  projects: Array<EditorProjectSummary>,
-};
-
-export type SearchHistoryResponse = {
-  suggestions: Array<string>,
-};
-
-export type VersionCheckResponse = {
-  checked: number,
-  new_versions: Array<NewVersion>,
-};
-
-export type NewVersionsResponse = {
-  new_versions: Array<NewVersion>,
-};
-
-export type FeedRulesResponse = {
-  rules: Array<FilterRule>,
-};
-
-export type CreatedFeedRule = {
-  rule_id: number,
-};
-
-export type OrcidBackfillResponse = {
-  checked: number,
-  updated: Array<OrcidCandidate>,
+export type PaperRemoveFromAllProjects = {
   /**
-   * DOIs where a source request failed (not just "no ORCID found").
+   * Source id or numeric source_fk.
    */
-  errored: number,
+  paper: PaperKey,
 };
 
-export type HardDeletedPaper = {
-  ok: boolean,
-  hard_deleted: string,
-};
-
-export type RestoredProject = {
-  ok: boolean,
-  restored_project_id: number,
-};
-
-export type HardDeletedProject = {
-  ok: boolean,
-  hard_deleted_project_id: number,
-};
-
-export type PaperSavedBody = {
-  source_ids: Array<string>,
-};
-
-export type PaperMergeBody = {
-  loser_source_fk: number,
-};
-
-export type RepairFields = {
+export type PaperRepair = {
+  /**
+   * Source id or numeric source_fk.
+   */
+  paper: PaperKey,
   title: string,
   authors: Array<string>,
   /**
@@ -785,331 +1584,198 @@ export type RepairFields = {
   tags?: Array<string> | null,
 };
 
-export type VersionsCheckBody = {
+export type PaperSaved = {
+  /**
+   * Stored ids, e.g. "arxiv:2204.12985"; comma-separated in a query string.
+   */
+  source_ids?: Array<string>,
+};
+
+export type PaperSearch = {
+  /**
+   * Query, at least 3 non-whitespace characters.
+   */
+  q: string,
+  /**
+   * Most results, 1 to 500.
+   */
   limit?: number,
 };
 
-export type VersionsAckBody = {
-  source_fk: number,
+export type PaperSetText = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Text file to store (`-` reads stdin).
+   */
+  file: string,
 };
 
-export type UploadPdfBody = {
-  file_b64: string,
-};
-
-export type ImportPdfBody = {
-  file_b64: string,
-  filename?: string | null,
-};
-
-export type RecognizeBody = {
-  input: string,
-};
-
-export type ImportPdfUrlBody = {
-  url: string,
-  project_id?: number | null,
-};
-
-export type RecognizedInput = {
-  "kind": "arxiv_id",
-  "value": string } | { "kind": "doi",
-  "value": string } | { "kind": "doi_with_pdf",
-  "value": { doi: string, pdf_url: string, } } | { "kind": "direct_pdf_url",
-  "value": string } | { "kind": "unrecognized"
-};
-
-export type ImportBibtexBody = {
-  file_b64: string,
-  project_id?: number | null,
-};
-
-export type ImportPreviewBody = {
-  file_b64: string,
-};
-
-export type ImportCommitBody = {
-  file_b64: string,
-  on_conflict?: string | null,
-};
-
-export type OrcidBackfillBody = {
-  limit?: number,
-};
-
-export type TagCreateBody = {
-  label: string,
-};
-
-export type PaperTagsBody = {
+export type PaperTagAdd = {
+  /**
+   * Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Tag labels.
+   */
   tags: Array<string>,
 };
 
-export type StorageBackupBody = {
-  dest_path: string,
-};
-
-export type StorageRestoreBody = {
-  src_path: string,
-};
-
-export type StorageImportBody = {
-  src_path: string,
-};
-
-export type ArxivSearchBody = {
-  query: string,
-  max_results?: number,
-  save?: boolean,
-  sort?: string,
-};
-
-export type ArxivFetchBody = {
-  source_id: string,
-  save?: boolean,
-};
-
-export type OpenAlexSearchBody = {
-  query: string,
-  max_results?: number,
-  sort?: string,
-};
-
-export type OpenAlexSaveBody = {
-  source_id: string,
-};
-
-export type CrossrefSearchBody = {
-  query: string,
-  max_results?: number,
-};
-
-export type DoiResolveBody = {
-  doi: string,
-};
-
-export type DoiSaveBody = {
-  doi: string,
+export type PaperTagList = {
   /**
-   * Publisher PDF link to try after the save; a miss never fails it.
+   * Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
    */
-  pdf_url?: string | null,
+  source_id: string,
 };
 
-export type FeedDismissBody = {
-  arxiv_id: string,
+export type PaperTagRemove = {
+  /**
+   * Paper source id, e.g. "arxiv:2204.12985"; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Tag labels.
+   */
+  tags: Array<string>,
+};
+
+export type PaperTags = {
+  source_id: string,
+  tags: Array<string>,
+};
+
+export type PaperVersionList = {
+  /**
+   * Source id or numeric source_fk.
+   */
+  paper: PaperKey,
+};
+
+export type PaperVersionMeta = {
   version: number,
-  permanent?: boolean,
+  published: string | null,
+  updated: string | null,
+  has_pdf: boolean,
 };
 
-export type FeedRuleCreateBody = {
-  field: FilterField,
-  keywords: string,
-  action?: FilterAction,
-};
-
-export type CreateEditorProjectBody = {
-  project_name: string,
-  main_file?: string,
-  source_id?: string | null,
-  project_id?: number | null,
-};
-
-export type EnvPatchBody = {
-  key: string,
-  value: string,
-};
-
-export type NoteCreateBody = {
-  source_id: string,
-  project_id?: number | null,
-  paper_id?: number | null,
-  title?: string,
-  content?: string,
-};
-
-export type NoteUpdateBody = {
-  title?: string | null,
-  content?: string | null,
-};
-
-export type AuthorUpdateBody = {
-  full_name?: string | null,
-  first_name?: string | null,
-  last_name?: string | null,
-  orcid?: string | null,
-};
-
-export type AuthorMergeBody = {
-  duplicate_ids?: Array<number>,
-};
-
-export type AnnotationCreateBody = {
-  source_id: string,
-  project_id?: number | null,
-  anchor: string,
-  comment?: string,
-};
-
-export type AnnotationUpdateBody = {
-  comment: string,
+export type PaperVersions = {
   /**
-   * Omitted/null keeps the stored anchor; set to recolor a highlight.
+   * Paper source id; a bare id resolves.
    */
-  anchor?: string | null,
-};
-
-export type ReadingStatusPutBody = {
-  status: string,
-};
-
-export type ProjectCreateBody = {
-  name: string,
-  description?: string,
-  color_hex?: string | null,
-  project_tags?: Array<string>,
-};
-
-export type ProjectUpdateBody = {
-  name?: string | null,
-  description?: string | null,
-  color_hex?: string | null,
-  status?: string | null,
-  project_tags?: Array<string> | null,
-};
-
-export type ProjectAddPaperBody = {
   source_id: string,
 };
 
-export type ProjectAddPapersBulkBody = {
-  source_ids: Array<string>,
+export type PaperVersionsResponse = {
+  source_id: string,
+  latest_version: number,
+  versions: Array<PaperVersionMeta>,
 };
 
-export type ProjectExportBody = {
-  dest_path?: string | null,
-  include_pdfs?: boolean,
+export type PdfAttach = {
+  /**
+   * Paper source id.
+   */
+  source_id: string,
+  /**
+   * Path to the file on this machine.
+   */
+  path?: string | null,
+  /**
+   * The file's bytes, base64-encoded.
+   */
+  file_b64?: string | null,
 };
 
-export type FsOp = {
-  "kind": "list",
-  path: string,
-  } | { "kind": "readFile",
-  path: string,
-  } | { "kind": "writeFile",
-  path: string,
-  data: string,
-  binary?: boolean,
-  } | { "kind": "mkdir",
-  path: string,
-  } | { "kind": "remove",
-  path: string,
-  recursive?: boolean,
+export type PdfDelete = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
 };
 
-export type DirEntry = {
+export type PdfDownload = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * PDF download URL.
+   */
+  url: string,
+  /**
+   * A stored paper version (defaults to latest).
+   */
+  version?: number | null,
+};
+
+export type PdfImport = {
+  /**
+   * Link the imported paper to this project.
+   */
+  project_id?: number | null,
+  /**
+   * Path to the file on this machine.
+   */
+  path?: string | null,
+  /**
+   * The file's bytes, base64-encoded.
+   */
+  file_b64?: string | null,
+};
+
+export type PdfImportUrl = {
+  /**
+   * Direct PDF URL.
+   */
+  url: string,
+  /**
+   * Link the imported paper to this project.
+   */
+  project_id?: number | null,
+};
+
+export type PdfList = {
+  /**
+   * Most rows to return (all when absent).
+   */
+  limit?: number | null,
+};
+
+export type PdfLocation = {
+  source_id: string,
+  version: number,
+  path: string,
+};
+
+export type PdfPath = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Paper version, from 1 (defaults to latest).
+   */
+  version?: number | null,
+};
+
+export type PdfStorage = Record<symbol, never>;
+
+export type PdfStorageInfo = {
+  /**
+   * Total managed PDF size, 3 decimals.
+   */
+  storage_mb: number,
+  pdf_dir: string,
+};
+
+export type PreMigrationBackup = {
   name: string,
-  /**
-   * The guest re-joins each basename to the parent.
-   */
-  kind: "file" | "directory",
-};
-
-export type FsResult = {
-  "kind": "list",
-  entries: Array<DirEntry>,
-  } | { "kind": "readFile",
-  data: string,
-  binary: boolean,
-  } | { "kind": "ok"
-};
-
-export type SummaryRow = {
-  share_id: string,
-  name: string,
-  description?: string,
-  paper_count: number,
-  note_count: number,
-  tag_count: number,
-  synced_at: string | null,
-  paused: boolean,
-  project_fk?: number | null,
-  e2ee?: boolean,
-  member_count?: number,
-  pending?: boolean,
-  role?: "admin" | "co-admin" | "editor" | "viewer",
-};
-
-export type SharedProjectsListing = {
-  shared_projects: Array<SummaryRow>,
-};
-
-export type ReceivedListing = {
-  received: Array<SummaryRow>,
-};
-
-export type ImportedReceipt = {
-  project_fk: number,
-};
-
-export type UnpublishedReceipt = {
-  unpublished: boolean,
-  share_id: string,
-  e2ee?: boolean,
-};
-
-export type LeftReceipt = {
-  left: boolean,
-  forgotten: boolean,
-};
-
-export type UnlinkedReceipt = {
-  unlinked: boolean,
-};
-
-export type PublishedReceipt = {
-  share_id: string,
-  e2ee?: boolean,
-};
-
-export type TicketMinted = {
-  ticket: string,
-  share_id: string,
-};
-
-export type MemberCode = {
-  code: string,
-};
-
-export type InviteMinted = {
-  invite: string,
-};
-
-export type MemberRow = {
-  member_id: string,
-  name: string | null,
-  role: "admin" | "co-admin" | "editor" | "viewer",
-  invited_at: string,
-  revoked: boolean,
-  verified: boolean,
-  /**
-   * Re-sendable while the grant stands; `None` once revoked. Only the
-   * device that minted the invite has it (bearer secret, never synced).
-   */
-  invite: string | null,
-};
-
-export type MembersListing = {
-  members: Array<MemberRow>,
-  /**
-   * This device's member id — how the UI finds "this device" in `members`.
-   * Absent on the store-only legacy path (no live node).
-   */
-  self_member_id?: string,
-  /**
-   * This device's admin-tier standing; member routes require admin-tier.
-   */
-  self_role?: "admin" | "co-admin",
+  path: string,
+  bytes: number,
+  modified_at: string,
 };
 
 export type PresenceListing = {
@@ -1136,31 +1802,358 @@ export type PresenceRow = {
 
 export type PresenceUpdate = {
   /**
-   * `source_id` of the paper being read; `None` clears the indicator.
+   * `source_id` of the paper being read; `null` clears the indicator.
    */
-  reading?: string | null,
+  reading: string | null,
 };
 
-export type RoleChanged = {
-  member_id: string,
-  role: string,
-};
-
-export type AdminTransferred = {
-  transferred: boolean,
+export type ProjectAddPaper = {
   /**
-   * The new THE ADMIN's member id (hex).
+   * Numeric project id.
    */
-  admin: string,
+  project_id: number,
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
 };
 
-export type RevokedReceipt = {
-  revoked: boolean,
+export type ProjectAddPapers = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Paper source ids; bare ids resolve.
+   */
+  source_ids: Array<string>,
 };
+
+export type ProjectArchive = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+};
+
+export type ProjectCreate = {
+  /**
+   * Project name.
+   */
+  name: string,
+  /**
+   * Project description.
+   */
+  description?: string,
+  /**
+   * Hex color (e.g. #4f86f7); empty means none.
+   */
+  color_hex?: string | null,
+  /**
+   * Project tags.
+   */
+  project_tags?: Array<string>,
+};
+
+export type ProjectDelete = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+};
+
+export type ProjectExport = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Destination path (.lxproj is forced).
+   */
+  dest_path: string,
+  /**
+   * Bundle the papers' PDFs.
+   */
+  include_pdfs?: boolean,
+};
+
+export type ProjectExportBibtex = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Output path (.bib added when it has no extension).
+   */
+  dest_path: string,
+};
+
+export type ProjectExportObsidian = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Output path (.md added when it has no extension).
+   */
+  dest_path: string,
+};
+
+export type ProjectExportZotero = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Output path (.json added when it has no extension).
+   */
+  dest_path: string,
+};
+
+export type ProjectGet = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+};
+
+export type ProjectImport = {
+  /**
+   * Show the archive summary without changing the library.
+   */
+  preview?: boolean,
+  /**
+   * Papers already stored: merge (keep them) or overwrite.
+   */
+  on_conflict?: OnConflict,
+  /**
+   * Path to the file on this machine.
+   */
+  path?: string | null,
+  /**
+   * The file's bytes, base64-encoded.
+   */
+  file_b64?: string | null,
+};
+
+export type ProjectImportReply = ImportPreview | ImportedProject;
+
+export type ProjectList = {
+  /**
+   * active, archived, or deleted
+   */
+  status?: Status | null,
+};
+
+export type ProjectOut = {
+  id: number,
+  name: string,
+  description: string,
+  color_hex: string | null,
+  project_tags: Array<string>,
+  source_ids: Array<string>,
+  paper_count: number,
+  status: Status,
+  created_at: string | null,
+  updated_at: string | null,
+  archived_at: string | null,
+  share_id: string | null,
+};
+
+export type ProjectRemovePaper = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+};
+
+export type ProjectRestore = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+};
+
+export type ProjectTagAdd = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Tag labels.
+   */
+  tags: Array<string>,
+};
+
+export type ProjectTagList = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+};
+
+export type ProjectTagRemove = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Tag labels.
+   */
+  tags: Array<string>,
+};
+
+export type ProjectTags = {
+  project_id: number,
+  tags: Array<string>,
+};
+
+export type ProjectUpdate = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * New name.
+   */
+  name?: string | null,
+  /**
+   * New description.
+   */
+  description?: string | null,
+  /**
+   * Hex color (e.g. #4f86f7); empty clears it.
+   */
+  color_hex?: string | null,
+  /**
+   * Project tags (replaces existing; pass no values to clear).
+   */
+  project_tags?: Array<string> | null,
+  /**
+   * active, archived, or deleted
+   */
+  status?: Status | null,
+};
+
+export type PublishedReceipt = {
+  share_id: string,
+  e2ee?: boolean,
+};
+
+export type QuerySyntax = {
+  fields: Array<QueryWord>,
+  operators: Array<QueryWord>,
+};
+
+export type QueryWord = {
+  value: string,
+  label: string,
+  text: string,
+};
+
+export type ReadingStatusList = Record<symbol, never>;
+
+export type ReadingStatusReceipt = {
+  ok: boolean,
+  applied: number,
+};
+
+export type ReadingStatusSet = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * unread, reading, or read
+   */
+  status: string,
+};
+
+export type ReadingStatusesResponse = {
+  statuses: Record<string, "reading" | "read">,
+};
+
+export type ReceivedDetail = {
+  share_id: string,
+  name: string,
+  description: string,
+  color: number | null,
+  tags: Array<string>,
+  papers: Array<ReceivedPaper>,
+  notes: Array<ReceivedNote>,
+};
+
+export type ReceivedListing = {
+  received: Array<SummaryRow>,
+};
+
+export type ReceivedNote = {
+  id: string,
+  title: string,
+  body: string,
+  created_at: string | null,
+  updated_at: string | null,
+};
+
+export type ReceivedPaper = {
+  source_id: string,
+  version: number,
+  title: string,
+  summary: string,
+  authors: Array<string>,
+  tags: Array<string>,
+  has_pdf: boolean,
+};
+
+export type RecognizedInput = {
+  "kind": "doi",
+  "value": string } | { "kind": "doi_with_pdf",
+  "value": { doi: string, pdf_url: string, } } | { "kind": "direct_pdf_url",
+  "value": string } | { "kind": "unrecognized" } | { "kind": "arxiv_id",
+  "value": string
+};
+
+export type RefResolution = {
+  ref: string,
+  status: RefStatus,
+  source_id: string | null,
+  title: string | null,
+  latest_version: number | null,
+};
+
+export type RefResolve = {
+  /**
+   * Handles `linxiv://paper/{source_fk}?v={version}`, comma-separated in a query.
+   */
+  refs: Array<string>,
+};
+
+export type RefStatus = "current" | "stale" | "unknown" | "malformed";
 
 export type RekeyedReceipt = {
   rekeyed: boolean,
   members: number,
+};
+
+export type RemoteError = {
+  "kind": "unreachable",
+  detail: string,
+  } | { "kind": "remote",
+  status: number,
+  detail: string,
+  } | { "kind": "transport",
+  detail: string,
+  } | { "kind": "invalid",
+  detail: string,
+};
+
+export type RemovedFromProjects = {
+  ok: boolean,
+  removed_from_projects: Array<number>,
 };
 
 export type RemovedReceipt = {
@@ -1168,88 +2161,35 @@ export type RemovedReceipt = {
   member_id: string,
 };
 
-export type SharedPdfSaved = {
-  source_id: string,
-  version: number,
-  path: string,
-};
-
-export type SyncDirection = "two_way" | "shared_to_local" | "local_to_shared";
-
-export type ShareSettings = {
-  paused: boolean,
-  direction: SyncDirection,
-};
-
-export type DeviceActor = {
-  actor: string | null,
-};
-
-export type ChangeRow = {
-  hash: string,
-  actor: string,
-  /**
-   * Unix seconds; 0 on changes written before timestamps landed.
-   */
-  time: number,
-  message: string | null,
-  /**
-   * Written by this device (its pinned actor id).
-   */
-  mine: boolean,
-  /**
-   * Host-assigned name from the node's Member List; None when unnamed.
-   */
-  display_name: string | null,
-};
-
-export type Timeline = {
-  changes: Array<ChangeRow>,
-  device_actor: string | null,
-};
-
-export type PaperChange = {
-  source_id: string,
+export type RepairFields = {
   title: string,
+  authors: Array<string>,
   /**
-   * Local `/library/{sfk}` target; None when unresolvable or trashed.
+   * Publication date (YYYY-MM-DD).
    */
-  source_fk: number | null,
+  published: string,
+  summary?: string,
+  category?: string | null,
+  doi?: string | null,
+  url?: string | null,
+  tags?: Array<string> | null,
 };
 
-export type EntryChange = {
-  uuid: string,
-  title: string,
-  from: string | null,
-  to: string | null,
-  /**
-   * Notes only: local `/notes/{id}` target; None when unresolvable.
-   */
-  note_id: number | null,
-  /**
-   * Annotations only: their paper's `/library/{sfk}`; None when unresolvable.
-   */
-  paper_sfk: number | null,
+export type Restored = {
+  ok: boolean,
+  restored: string,
 };
 
-export type FieldChange = {
-  field: string,
-  from: string,
-  to: string,
+export type RestoredPaper = {
+  ok: boolean,
+  restored: string,
+  pdf_path: string | null,
+  project_fks: Array<number>,
 };
 
-export type HistoryDiff = {
-  papers_added: Array<PaperChange>,
-  papers_removed: Array<PaperChange>,
-  tags_added: Array<string>,
-  tags_removed: Array<string>,
-  notes_added: Array<EntryChange>,
-  notes_removed: Array<EntryChange>,
-  notes_changed: Array<EntryChange>,
-  annotations_added: Array<EntryChange>,
-  annotations_removed: Array<EntryChange>,
-  annotations_changed: Array<EntryChange>,
-  meta: Array<FieldChange>,
+export type RestoredProject = {
+  ok: boolean,
+  restored_project_id: number,
 };
 
 export type RestoredToChange = {
@@ -1260,16 +2200,402 @@ export type RestoredToChange = {
   removed_tags: number,
 };
 
-export type RestoreBody = {
-  /**
-   * Change hash to restore to (state as of that change, inclusive).
-   */
-  to: string,
+export type RevokedReceipt = {
+  revoked: boolean,
 };
 
-export type SyncRole = "hoster" | "reader" | "editor";
+export type RoleChanged = {
+  member_id: string,
+  role: MemberRole,
+};
+
+export type SavedPdf = {
+  source_id: string,
+  source_fk: number,
+  title: string,
+  /**
+   * The paper's latest version, from `PdfList`.
+   */
+  version: number,
+  size_bytes: number,
+};
+
+export type SavedPdfListing = {
+  pdfs: Array<SavedPdf>,
+};
+
+export type SavedSourceIds = {
+  saved_source_ids: Array<string>,
+};
+
+export type SearchGetState = Record<symbol, never>;
+
+export type SearchHistory = {
+  /**
+   * Term prefix; empty matches every term.
+   */
+  prefix?: string,
+  /**
+   * Suggestions to return (1 to 50)
+   */
+  limit?: number,
+};
+
+export type SearchHistoryResponse = {
+  suggestions: Array<string>,
+};
+
+export type SearchInfo = {
+  sorts: Array<Sort>,
+  /**
+   * Null when it takes plain keywords only.
+   */
+  syntax: QuerySyntax | null,
+};
+
+export type SearchResultOut = {
+  source_id: string,
+  version: number,
+  title: string,
+  summary: string,
+  authors: Array<string>,
+  /**
+   * "" when published is the `0001-01-01` sentinel; else ISO date.
+   */
+  published: string,
+  paper_url: string,
+  primary_category: string,
+  /**
+   * The `source_id` verbatim; `source_id` above is namespace-stripped.
+   */
+  entry_id: string,
+};
+
+export type SearchSaveState = {
+  /**
+   * Search clauses, each a JSON object.
+   */
+  clauses?: Array<{ [key in string]: JsonValue }>,
+  source?: string,
+  max_results?: number,
+  /**
+   * Result rows, each a JSON value.
+   */
+  results?: Array<JsonValue>,
+  saved_ids?: Array<string>,
+  /**
+   * Sort preferences as a JSON object.
+   */
+  sort_prefs?: { [key in string]: JsonValue } | null,
+};
+
+export type SearchState = {
+  clauses: JsonValue,
+  source: string,
+  max_results: number,
+  results: JsonValue,
+  saved_ids: JsonValue,
+  sort_prefs: JsonValue | null,
+  updated_at: string,
+};
+
+export type SearchStateResponse = {
+  state: SearchState | null,
+};
+
+export type SettingsGet = {
+};
+
+export type SettingsPatch = {
+  /**
+   * JSON object of key to new value.
+   */
+  updates: Record<string, unknown>,
+};
+
+export type SettingsUpdate = {
+  /**
+   * Setting key.
+   */
+  key: string,
+  /**
+   * New value (JSON-parsed if valid JSON, else string)
+   */
+  value: string,
+};
+
+export type ShareGet = {
+  id: string,
+};
+
+export type ShareImport = {
+  id: string,
+};
+
+export type ShareInvite = {
+  id: string,
+  /**
+   * The invited device's member code.
+   */
+  member_code: string,
+  /**
+   * `editor` or `viewer`.
+   */
+  role: MemberRole,
+  name?: string | null,
+};
+
+export type ShareJoin = {
+  ticket: string,
+};
+
+export type ShareLeave = {
+  id: string,
+};
+
+export type ShareList = Record<symbol, never>;
+
+export type ShareListReceived = Record<symbol, never>;
+
+export type ShareMemberCode = Record<symbol, never>;
+
+export type ShareMembers = {
+  id: string,
+};
+
+export type SharePdf = {
+  id: string,
+  source_id: string,
+};
+
+export type SharePresence = {
+  id: string,
+};
+
+export type SharePublish = {
+  project_id: number,
+};
+
+export type SharePublishSecure = {
+  project_id: number,
+};
+
+export type ShareReconnect = Record<symbol, never>;
+
+export type ShareRekey = {
+  id: string,
+};
+
+export type ShareRemoveMember = {
+  id: string,
+  mid: string,
+};
+
+export type ShareRevoke = {
+  id: string,
+  member_id: string,
+};
+
+export type ShareSetRole = {
+  id: string,
+  mid: string,
+  /**
+   * `editor`, `viewer` or `co-admin`.
+   */
+  role: MemberRole,
+};
+
+export type ShareSettings = {
+  paused: boolean,
+  direction: SyncDirection,
+};
+
+export type ShareSettingsGet = {
+  id: string,
+};
+
+export type ShareSettingsSet = {
+  id: string,
+  paused?: boolean,
+  direction?: SyncDirection,
+};
+
+export type ShareSync = {
+  id: string,
+};
+
+export type ShareTicketMint = {
+  project_id: number,
+};
+
+export type ShareTransferAdmin = {
+  id: string,
+  member_id: string,
+};
+
+export type ShareUnlink = {
+  id: string,
+};
+
+export type ShareUnpublish = {
+  id: string,
+};
+
+export type SharedPdfSaved = {
+  source_id: string,
+  version: number,
+  path: string,
+};
+
+export type SharedProjectsListing = {
+  shared_projects: Array<SummaryRow>,
+};
+
+export type Sort = {
+  value: string,
+  label: string,
+};
+
+export type SortBy = "published" | "added" | "title";
+
+export type SortDir = "asc" | "desc";
+
+export type SourceFetch = {
+  /**
+   * Paper id at the source, e.g. 2204.12985 or W3123456789.
+   */
+  source_id: string,
+  /**
+   * Save to the library (`--no-save` skips it).
+   */
+  save?: boolean,
+};
+
+export type SourceInfo = {
+  /**
+   * The `source` value every other op takes.
+   */
+  name: string,
+  label: string,
+  /**
+   * Used when no source is named.
+   */
+  default: boolean,
+  /**
+   * Namespace of its stored ids.
+   */
+  id_prefix: string,
+  /**
+   * Settings key of its contact address, if it takes one.
+   */
+  mailto_key: string | null,
+  /**
+   * Null when it has no keyword search.
+   */
+  search: SearchInfo | null,
+  /**
+   * `version check` polls its papers.
+   */
+  versions: boolean,
+  /**
+   * `paper full-text` can fetch its papers' text.
+   */
+  full_text: boolean,
+  /**
+   * Its PDF links stream through the app.
+   */
+  pdfs: boolean,
+  /**
+   * The `kind` that `paper recognize` gives its ids; null when it can't tell them.
+   */
+  id_kind: string | null,
+  /**
+   * It looks papers up by DOI.
+   */
+  by_doi: boolean,
+  /**
+   * What the DOIs it issues start with, if it issues any.
+   */
+  doi_prefix: string | null,
+};
+
+export type SourceList = Record<symbol, never>;
+
+export type SourceSearch = {
+  /**
+   * Which source.
+   */
+  source: string,
+  /**
+   * Search query.
+   */
+  query: string,
+  /**
+   * Most results, 1 to 100.
+   */
+  max_results?: number,
+  /**
+   * One of the sorts `source list` gives for the source.
+   */
+  sort?: string,
+};
+
+export type Stats = {
+  paper_count: number,
+  tag_count: number,
+  category_count: number,
+  pdf_count: number,
+  recent_papers: Array<PaperDetails>,
+};
+
+export type Status = "active" | "archived" | "deleted";
+
+export type StorageBackup = {
+  /**
+   * Absolute destination path.
+   */
+  dest_path: string,
+};
+
+export type StorageImport = {
+  /**
+   * Absolute path of the snapshot.
+   */
+  src_path: string,
+};
+
+export type StoragePreMigrationBackups = Record<symbol, never>;
+
+export type StorageRestore = {
+  /**
+   * Absolute path of the snapshot.
+   */
+  src_path: string,
+};
+
+export type SummaryRow = {
+  synced_at: string | null,
+  paused: boolean,
+  project_fk?: number | null,
+  e2ee?: boolean,
+  member_count?: number,
+  pending?: boolean,
+  role?: MemberRole,
+  share_id: string,
+  name: string,
+  description?: string,
+  paper_count: number,
+  note_count: number,
+  tag_count: number,
+};
+
+export type SyncDirection = "two_way" | "shared_to_local" | "local_to_shared";
 
 export type SyncReason = "paused" | "direction" | "project gone" | "no ticket" | "bad ticket" | "p2p offline" | "awaiting first sync" | "no key for any content" | "revoked or awaiting key";
+
+export type SyncReceipt = SyncSkipped | SyncedReceipt;
+
+export type SyncRole = "hoster" | "reader" | "editor";
 
 export type SyncSkipped = {
   synced: false,
@@ -1308,25 +2634,175 @@ export type SyncedReceipt = {
   undecryptable?: number,
 };
 
-export type ApiRequest = {
-  method: string,
-  path: string,
-  body?: unknown,
+export type TagCreate = {
+  /**
+   * Tag label.
+   */
+  label: string,
 };
 
-export type ApiError = {
-  status: number,
-  detail: string,
+export type TagDelete = {
+  /**
+   * Numeric tag id.
+   */
+  tag_id: number,
 };
 
-export type RemoteError = {
-  "kind": "unreachable",
-  detail: string,
-  } | { "kind": "remote",
-  status: number,
-  detail: string,
-  } | { "kind": "transport",
-  detail: string,
-  } | { "kind": "invalid",
-  detail: string,
+export type TagDetail = {
+  label: string,
+  papers: Array<PaperDetails>,
+  projects: Array<ProjectOut>,
+};
+
+export type TagGet = {
+  /**
+   * Tag label, any case.
+   */
+  label: string,
+};
+
+export type TagWithCount = {
+  label: string,
+  paper_count: number,
+};
+
+export type TagsIn = {
+  /**
+   * Tag labels.
+   */
+  tags: Array<string>,
+};
+
+export type TagsResponse = {
+  tags: Array<TagWithCount>,
+};
+
+export type TicketMinted = {
+  ticket: string,
+  share_id: string,
+};
+
+export type Timeline = {
+  changes: Array<ChangeRow>,
+  device_actor: string | null,
+};
+
+export type TrashHardDelete = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+  /**
+   * Skip the trash: delete even if the paper is active. Irreversible.
+   */
+  force?: boolean,
+};
+
+export type TrashHardDeleteProject = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+  /**
+   * Skip the trash: delete even if the project is active. Irreversible.
+   */
+  force?: boolean,
+};
+
+export type TrashList = Record<symbol, never>;
+
+export type TrashListing = {
+  papers: Array<DeletedPaperDetails>,
+  projects: Array<TrashedProjectRow>,
+};
+
+export type TrashRestore = {
+  /**
+   * Paper source id; a bare id resolves.
+   */
+  source_id: string,
+};
+
+export type TrashRestoreProject = {
+  /**
+   * Numeric project id.
+   */
+  project_id: number,
+};
+
+export type TrashedProjectRow = {
+  deleted_at: string | null,
+  id: number,
+  name: string,
+  description: string,
+  color_hex: string | null,
+  project_tags: Array<string>,
+  source_ids: Array<string>,
+  paper_count: number,
+  status: Status,
+  created_at: string | null,
+  updated_at: string | null,
+  archived_at: string | null,
+  share_id: string | null,
+};
+
+export type UnlinkedReceipt = {
+  unlinked: boolean,
+};
+
+export type UnpublishedReceipt = {
+  unpublished: boolean,
+  share_id: string,
+  e2ee?: boolean,
+};
+
+export type UpdatedAnnotation = {
+  updated: boolean,
+  id: number,
+  /**
+   * Stable identity (uuid v4) surviving export/import + share.
+   */
+  uuid: string,
+  source_fk: number,
+  project_id: number | null,
+  anchor: string,
+  comment: string,
+  created_at: string | null,
+  updated_at: string | null,
+};
+
+export type VersionAck = {
+  /**
+   * Paper source id (e.g. arxiv:2204.12985).
+   */
+  source_id: string,
+};
+
+export type VersionCheck = {
+  /**
+   * Papers to poll in this pass (1 to 100)
+   */
+  limit?: number,
+};
+
+export type VersionCheckResponse = {
+  checked: number,
+  new_versions: Array<NewVersion>,
+};
+
+export type VersionNew = Record<symbol, never>;
+
+export type ZoteroImport = {
+  /**
+   * Link the imported papers to this project.
+   */
+  project_id?: number | null,
+  /**
+   * Path to the file on this machine.
+   */
+  path?: string | null,
+  /**
+   * The file's bytes, base64-encoded.
+   */
+  file_b64?: string | null,
 };

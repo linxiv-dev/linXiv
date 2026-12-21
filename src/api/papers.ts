@@ -11,12 +11,11 @@ import type {
   FullTextReceipt,
   MergeReceipt,
   OkReceipt,
-  PaperMergeBody,
-  PaperSavedBody,
+  PaperMerge,
   SavedSourceIds,
   DeletedPaperReceipt,
   RemovedFromProjects,
-  UploadPdfBody,
+  PdfAttach,
 } from "../types/api";
 
 // The in-process app serves PDF bytes over the `linxiv://` custom scheme (the
@@ -48,13 +47,14 @@ export async function listPapers(
 ): Promise<PapersListing> {
   const order = sort ? `&sort=${sort.split("_")[0]}&dir=${sort.split("_")[1]}` : "";
   const proj = project !== undefined ? `&project=${project}` : "";
-  return libraryFetch<PapersListing>(
+  const papers = await libraryFetch<Paper[]>(
     `/api/papers?limit=${limit}&offset=${offset}${order}${proj}`
   );
+  return { papers };
 }
 
-// Server-side cap on GET /api/papers?limit=; project-scoped fetches use it so
-// membership, not a 200-paper window, decides what a page shows.
+// The window project-scoped fetches ask for, so membership, not a 200-paper
+// window, decides what a page shows.
 // ponytail: a single project >5000 papers is still windowed; page with offset=
 // if that ever becomes real.
 export const PAPER_LIMIT_MAX = 5000;
@@ -69,11 +69,8 @@ export function listProjectPapers(projectId: number): Promise<PapersListing> {
  *  Backs the search page's saved indicator. */
 export async function getSavedSourceIds(entryIds: string[]): Promise<string[]> {
   if (entryIds.length === 0) return [];
-  const body: PaperSavedBody = { source_ids: entryIds };
-  const data = await libraryFetch<SavedSourceIds>(
-    "/api/papers/saved",
-    { method: "POST", body: JSON.stringify(body) }
-  );
+  const ids = entryIds.map(encodeURIComponent).join(",");
+  const data = await libraryFetch<SavedSourceIds>(`/api/papers/saved?source_ids=${ids}`);
   return data.saved_source_ids;
 }
 
@@ -105,7 +102,7 @@ export async function mergePapers(
   winnerSfk: number,
   loserSfk: number
 ): Promise<MergeReceipt> {
-  const body: PaperMergeBody = { loser_source_fk: loserSfk };
+  const body: Omit<PaperMerge, "paper"> = { loser: String(loserSfk) };
   return libraryFetch<MergeReceipt>(`/api/papers/sfk/${winnerSfk}/merge`, {
     method: "POST",
     body: JSON.stringify(body),
@@ -121,7 +118,7 @@ export async function deletePaper(sourceId: string): Promise<DeletedPaperReceipt
 
 /** Store PDF bytes as the saved paper's managed PDF. */
 export async function uploadPdf(sourceId: string, bytes: Uint8Array): Promise<OkReceipt> {
-  const body: UploadPdfBody = { file_b64: bytesToBase64(bytes) };
+  const body: Omit<PdfAttach, "source_id"> = { file_b64: bytesToBase64(bytes) };
   return libraryFetch<OkReceipt>(`/api/papers/${encodeURIComponent(sourceId)}/pdf`, {
     method: "PUT",
     body: JSON.stringify(body),
@@ -145,15 +142,16 @@ export async function searchLibrary(
   q: string,
   limit = 50
 ): Promise<PapersListing> {
-  return libraryFetch<PapersListing>(
+  const papers = await libraryFetch<Paper[]>(
     `/api/papers/search?q=${encodeURIComponent(q)}&limit=${limit}`
   );
+  return { papers };
 }
 
 /** Core's `FullTextReceipt`. */
 export type { FullTextReceipt as FullTextResult } from "../types/api";
 
-/** Downloads a paper's arXiv TeX source and indexes it, so `searchLibrary` can
+/** Downloads a paper's full text and indexes it, so `searchLibrary` can
  *  match the body and not just the metadata. Already-indexed papers are skipped
  *  unless `force`. */
 export async function fetchFullText(
@@ -161,12 +159,12 @@ export async function fetchFullText(
   force = false
 ): Promise<FullTextReceipt> {
   return libraryFetch<FullTextReceipt>(
-    `/api/papers/${encodeURIComponent(sourceId)}/full-text${force ? "?force=true" : ""}`,
-    { method: "POST" }
+    `/api/papers/${encodeURIComponent(sourceId)}/full-text`,
+    { method: "POST", body: JSON.stringify({ force }) }
   );
 }
 
-/** How many stored arXiv papers still have no indexed TeX source — the backlog
+/** How many stored papers still have no indexed full text their source serves — the backlog
  *  the background full-text worker chews through. */
 export async function fullTextPending(): Promise<FullTextPending> {
   return libraryFetch<FullTextPending>("/api/papers/full-text-pending");
@@ -185,7 +183,7 @@ export function getPaperPdfUrl(sourceId: string, version?: number): string {
   return `${BASE_URL}/api/papers/${id}/pdf${query}`;
 }
 
-/** URL that streams an external (arXiv) PDF through the host-allowlisted proxy —
+/** URL that streams an external PDF through the host-allowlisted proxy —
  *  the preview pages' CORS fallback. linxiv:// in the app, HTTP in dev. */
 export function getPdfProxyUrl(remoteUrl: string): string {
   const url = encodeURIComponent(remoteUrl);

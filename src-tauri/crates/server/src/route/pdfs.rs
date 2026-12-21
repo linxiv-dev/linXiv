@@ -1,117 +1,76 @@
-//! `/api/papers/{id}/pdf-path` plus the `/api/pdfs` subtree (list saved PDFs,
-//! delete all versions' PDFs). Resolution: stored custom path first, then managed.
+//! The PDF ops (`linxiv_core::service::pdf_ops`) through `route()`.
 
-use serde_json::Value;
+use linxiv_core::service::db_admin::Db;
 
-use linxiv_core::error::CoreError;
-use linxiv_core::service::files;
-use linxiv_core::service::paper as svc_paper;
+use super::testutil::{self, req, state};
+use linxiv_core::op::Host;
+use linxiv_core::storage;
 
-use crate::route::{ApiError, ReqCtx};
-use crate::state::AppState;
-
-const SAVED_PDF_LIST_CAP: usize = 200;
-
-pub(crate) async fn handle(state: &AppState, ctx: &ReqCtx<'_>) -> Option<Result<Value, ApiError>> {
-    match (ctx.method, ctx.segs) {
-        ("GET", ["api", "papers", id, "pdf-path"]) => Some(pdf_path(state, id, ctx)),
-        ("GET", ["api", "pdfs"]) => Some(list_saved(state)),
-        ("DELETE", ["api", "pdfs", id]) => Some(delete_saved(state, id)),
-        _ => None,
+#[tokio::test]
+async fn pdf_path_refuses_a_missing_paper_or_bad_version() {
+    #[rustfmt::skip]
+    let cases = [
+        ("/api/papers/2204.12985/pdf-path", 404, "Paper 2204.12985 not found"),
+        ("/api/papers/2204.12985/pdf-path?version=0", 422, "version must be an integer >= 1"),
+    ];
+    for (path, status, detail) in cases {
+        let err = req(&state(), "GET", path, None).await.unwrap_err();
+        assert_eq!(
+            (err.status, err.detail.as_str()),
+            (status, detail),
+            "{path}"
+        );
     }
 }
 
-/// `GET /api/pdfs` — latest-version papers whose PDF is on disk, with file
-/// sizes, largest first, capped at 200.
-fn list_saved(state: &AppState) -> Result<Value, ApiError> {
-    // Pull the rows under the lock; stat the files outside it.
-    let papers = state.with_conn(|conn| svc_paper::list_pdf_papers(conn))?;
-    let mut pdfs = files::saved_pdf_sizes(&state.pdf_dir, papers);
-    pdfs.truncate(SAVED_PDF_LIST_CAP);
-    crate::route::to_value(&files::SavedPdfListing { pdfs })
-}
+/// A managed PDF is listed with its size (and `limit` caps the list), then
+/// deleted off disk while the paper row survives; an unknown id is 404.
+#[tokio::test]
+async fn list_then_delete_a_managed_pdf() {
+    use linxiv_core::service::paper as svc_paper;
+    use serde_json::json;
 
-/// `DELETE /api/pdfs/{source_id}` — drops every version's local PDF (409 if a
-/// file is outside the managed dir), keeping the paper record.
-fn delete_saved(state: &AppState, source_id: &str) -> Result<Value, ApiError> {
-    let pdf_dir = state.pdf_dir.clone();
-    state.with_conn(|conn| -> Result<(), ApiError> {
-        if !svc_paper::delete_saved_pdfs(conn, &pdf_dir, source_id)? {
-            return Err(ApiError::new(409, "PDF is outside managed storage"));
-        }
-        Ok(())
-    })?;
-    crate::route::to_value(&files::DeletedPdf { deleted: true })
-}
+    let dir = tempfile::tempdir().unwrap();
+    let conn = storage::open_in_memory().unwrap();
+    storage::init_db(&conn).unwrap();
+    let st = Host::new(
+        Db::held(conn),
+        dir.path().to_path_buf(),
+        std::env::temp_dir(),
+    );
+    testutil::save_paper(&st, "arxiv:1");
+    let path = dir.path().join(svc_paper::pdf_on_disk_name("arxiv:1", 1));
+    std::fs::write(&path, b"%PDF").unwrap();
+    st.db
+        .with(|conn| svc_paper::mark_pdf_saved(conn, "arxiv:1", &path.to_string_lossy(), 1))
+        .unwrap();
 
-/// `GET /api/papers/{source_id:path}/pdf-path?version=`.
-fn pdf_path(state: &AppState, source_id: &str, ctx: &ReqCtx<'_>) -> Result<Value, ApiError> {
-    // version: absent → latest; present must be a positive int (else 422).
-    let version = crate::route::q_version(ctx)?;
-    let (sid, ver, path) = resolve_pdf(state, source_id, version)?;
-    // Canonical location envelope (path is always Some here — missing is 404).
-    crate::route::to_value(&files::PdfLocation {
-        source_id: sid,
-        version: ver,
-        path: Some(path),
-    })
-}
-
-/// Resolve a paper's on-disk PDF to `(canonical source_id, version, path)`.
-/// Shared with `remote_query`'s byte lane, so both surfaces resolve — and 404 — identically.
-pub(crate) fn resolve_pdf(
-    state: &AppState,
-    source_id: &str,
-    version: Option<i64>,
-) -> Result<(String, i64, std::path::PathBuf), ApiError> {
-    let pdf_dir = state.pdf_dir.clone();
-    state.with_conn(|conn| {
-        let (sid, ver, custom) = svc_paper::pdf_ref(conn, source_id, version)?
-            .ok_or_else(|| CoreError::PaperNotFound(source_id.to_string()))?;
-        let path = files::pdf_path(&pdf_dir, &sid, ver, custom.as_deref())
-            .ok_or_else(|| ApiError::new(404, "PDF file not found on disk"))?;
-        Ok((sid, ver, path))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::route::{route, ApiRequest};
-    use linxiv_core::storage;
-
-    fn state() -> AppState {
-        let conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir())
-    }
-
-    async fn get(st: &AppState, path: &str) -> Result<Value, ApiError> {
-        route(
-            st,
-            ApiRequest {
-                method: "GET".into(),
-                path: path.into(),
-                body: None,
-            },
-        )
+    let listed = req(&st, "GET", "/api/pdfs", None).await.unwrap();
+    assert_eq!(listed["pdfs"][0]["source_id"], json!("arxiv:1"));
+    assert_eq!(listed["pdfs"][0]["size_bytes"], json!(4));
+    assert_eq!(
+        req(&st, "GET", "/api/pdfs?limit=0", None).await.unwrap(),
+        json!({"pdfs": []})
+    );
+    let located = req(&st, "GET", "/api/papers/arxiv:1/pdf-path", None)
         .await
-    }
+        .unwrap();
+    assert_eq!(located["path"], json!(path));
 
-    #[tokio::test]
-    async fn missing_paper_is_404() {
-        let err = get(&state(), "/api/papers/2204.12985/pdf-path")
+    assert_eq!(
+        req(&st, "DELETE", "/api/pdfs/1", None).await.unwrap(),
+        json!({"source_id": "arxiv:1", "deleted": true, "paper_id": "arxiv:1"})
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        req(&st, "GET", "/api/pdfs", None).await.unwrap(),
+        json!({"pdfs": []})
+    );
+    assert_eq!(
+        req(&st, "DELETE", "/api/pdfs/arxiv:nope", None)
             .await
-            .unwrap_err();
-        assert_eq!(err.status, 404);
-        assert_eq!(err.detail, "Paper 2204.12985 not found");
-    }
-
-    #[tokio::test]
-    async fn bad_version_is_422() {
-        let err = get(&state(), "/api/papers/2204.12985/pdf-path?version=0")
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, 422);
-    }
+            .unwrap_err()
+            .status,
+        404
+    );
 }

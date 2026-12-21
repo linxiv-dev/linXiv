@@ -1,6 +1,6 @@
 [package]
 name = "linxiv-core"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -9,6 +9,8 @@ license = "Apache-2.0"
 # downstream crates' tests can serve feeds from wiremock. Never enable in a
 # shipping build.
 allow-private-feeds = []
+# Test-only: `op::claimed_twice` for downstream crates' tests.
+claimed-twice = []
 
 [lib]
 name = "linxiv_core"
@@ -19,6 +21,15 @@ serde = { version = "1.0.228", features = ["derive"] }
 # preserve_order: serde_json Value/Map keep insertion order (IndexMap), so UserSettings::all()
 # and any json! object emit keys as written, not alphabetically.
 serde_json = { version = "1.0.150", features = ["preserve_order"] }
+serde_with = "3"
+# Op query fields (`core::op::input::query`); already in the tree via reqwest.
+serde_urlencoded = "0.7"
+# A body read's error converts with `?` (internal_from!); axum's own dep.
+axum-core = { version = "0.5", default-features = false }
+# Share and journal documents (share_doc): autosurgeon 0.13 derives Reconcile/Hydrate
+# and requires automerge ^0.11.
+automerge = "0.11.0"
+autosurgeon = "0.13.0"
 thiserror = "2.0.18"
 chrono = { version = "0.4", features = ["serde"] }
 # bundled = statically compiles SQLite with FTS5 + JSON1 (no system libsqlite3 dep).
@@ -28,8 +39,11 @@ tracing = "0.1"
 # .lxproj is a deflate-compressed ZIP; no other codecs needed.
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # Sources: HTTP + async + XML/PDF/tar parsing. rustls-tls = no OpenSSL system dep.
+http = "1"
+bytes = "1"
+percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "time", "net"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "fs", "time", "net", "sync"] }
 # pdfium-render: native libpdfium for first-page text + Info dict. ~22x faster than
 # lopdf on large PDFs (0.3s vs 6.8s on a 76-page/29MB PDF) with cleaner text (proper
 # newlines). The native lib is fetched by scripts/fetch_pdfium.sh (D10). thread_safe
@@ -60,7 +74,17 @@ tempfile = "3"
 # TypeScript codegen for the wire types: `#[derive(TS)]` on the canonical
 # serializers, rendered into the checked-in src/types/generated.ts by the
 # ts_bindings test. Derive-only at runtime — nothing here runs in the app.
-ts-rs = { version = "12", features = ["chrono-impl"] }
+ts-rs = { version = "12", features = ["chrono-impl", "serde-json-impl", "no-serde-warnings"] }
+
+# Operations (`op`): one `#[derive(Op)]` declaration per op, collected by linkme;
+# schemars (rmcp's version) and clap derive its MCP schema and CLI subcommand.
+junc-opt = { path = "../junc-opt" }
+# Builds junc-opt's `#[dynamic]` statements; same version and features as its dev-dependency.
+sea-query = { version = "1.0.2", default-features = false, features = ["backend-sqlite"] }
+# 0.3.37+ moved to syn 3; pinned so only one syn major builds.
+linkme = "=0.3.36"
+schemars = { version = "1.2", features = ["chrono04"] }
+clap = { version = "4.6", features = ["derive"] }
 
 [dev-dependencies]
 wiremock = "0.6"

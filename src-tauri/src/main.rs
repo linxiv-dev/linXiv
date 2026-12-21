@@ -1,15 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use linxiv_app::p2p_config;
-use linxiv_app::route::share::ShareState;
-use linxiv_app::state::AppState;
-use linxiv_app::{commands, integrations, protocol, remote_backend, route};
+use linxiv_app::{commands, integrations, protocol, remote_backend};
+use linxiv_server::route::share::ShareState;
+use linxiv_server::{full_text_worker, journal, open_host, p2p_config, route, share_sync};
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
-use tracing_subscriber::EnvFilter;
 
 /// Open a locally-stored PDF in the OS default viewer.
 ///
@@ -76,12 +75,7 @@ fn main() {
     {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    linxiv_server::init_tracing();
     tauri::Builder::default()
         // Prevent a second linXiv process from opening shared resources such as
         // the P2P blob database. Focus the existing window instead.
@@ -113,12 +107,9 @@ fn main() {
             // In-process backend: open the DB once and manage it. The webview
             // reaches linxiv-core through the invoke commands below plus the
             // linxiv:// scheme — no sidecar, no HTTP hop, nothing to reap.
-            app.manage(AppState::new().map_err(|e| e.to_string())?);
-            // Background TeX full-text indexing, one paper at a time. Idles
-            // unless `full_text_worker_enabled` is on (Settings → Library).
-            commands::spawn_full_text_worker(app.handle().clone());
-            // Quarantined CRDT "shared projects" store, managed beside AppState
-            // (never a field of it), resolved by every p2p-touching command.
+            let state = open_host().map_err(|e| e.to_string())?;
+            // Quarantined CRDT "shared projects" store: the share ops reach it
+            // through the state, every other p2p-touching command as managed.
             // The Endpoint bind is async: block on it during setup so the
             // network arms have a live node from the first request. Resolve the
             // DEK first — keychain access is sync, never call it from async.
@@ -126,41 +117,45 @@ fn main() {
             let (share_state, node_bound) =
                 tauri::async_runtime::block_on(route::share::startup_share_state(dek))
                     .map_err(|e| e.to_string())?;
-            app.manage(share_state);
+            let share = Arc::new(share_state);
+            let state = state.with(share.clone());
+            app.manage(state.clone());
+            app.manage(share.clone());
+            // Background TeX full-text indexing, one paper at a time. Idles
+            // unless `full_text_worker_enabled` is on (Settings → Library).
+            tauri::async_runtime::spawn(full_text_worker::run_supervised(state.clone()));
             // Remote Query Mode client half: cached outbound connections,
             // one per registered backend (dials reuse the share endpoint).
             app.manage(remote_backend::RemoteState::default());
             // `mark_sync_started` also guards the relay-reconnect route's spawn, so a
             // node that only comes up later (e.g. relay was fixed via "Save & Reconnect")
             // still gets exactly one interval-sync loop.
-            if node_bound && app.state::<ShareState>().mark_sync_started() {
+            if node_bound && share.mark_sync_started() {
                 // Share sync: one pass now, then on nudge or 5 min.
-                commands::spawn_interval_sync(app.handle().clone());
+                tauri::async_runtime::spawn(share_sync::interval_sync(state.clone(), share));
             }
             // Unconditional, unlike the sync above: undo needs no p2p node.
-            commands::spawn_journal_loop(app.handle().clone());
+            tauri::async_runtime::spawn(journal::run(state));
             // Point the pdfium loader at the libpdfium bundled under the app
             // resources (tauri.conf.json `bundle.resources` maps it into pdfium/).
             if std::env::var_os("LINXIV_PDFIUM_LIB").is_none() {
-                let lib_name = if cfg!(target_os = "windows") {
-                    "pdfium.dll"
-                } else if cfg!(target_os = "macos") {
-                    "libpdfium.dylib"
-                } else {
-                    "libpdfium.so"
-                };
+                let lib_name = format!(
+                    "{}pdfium{}",
+                    std::env::consts::DLL_PREFIX,
+                    std::env::consts::DLL_SUFFIX
+                );
                 if let Ok(dir) = app.path().resource_dir() {
-                    let lib = dir.join("pdfium").join(lib_name);
-                    let lib_bin = dir.join("pdfium").join("bin").join(lib_name);
-                    if lib.is_file() {
+                    let libs = [
+                        dir.join("pdfium").join(&lib_name),
+                        dir.join("pdfium").join("bin").join(&lib_name),
+                    ];
+                    if let Some(lib) = libs.iter().find(|p| p.is_file()) {
                         std::env::set_var("LINXIV_PDFIUM_LIB", lib);
-                    } else if lib_bin.is_file() {
-                        std::env::set_var("LINXIV_PDFIUM_LIB", lib_bin);
                     } else if !cfg!(debug_assertions) {
                         eprintln!(
                             "linxiv: bundled pdfium lib not found at {} or {}; PDF metadata extraction will be degraded",
-                            lib.display(),
-                            lib_bin.display()
+                            libs[0].display(),
+                            libs[1].display()
                         );
                     }
                 }
@@ -169,7 +164,6 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::api,
-            commands::share_api,
             remote_backend::remote_backends_list,
             remote_backend::remote_backend_add,
             remote_backend::remote_backend_remove,
@@ -184,7 +178,6 @@ fn main() {
             integrations::list_mcp_clients,
             integrations::install_mcp,
             integrations::uninstall_mcp,
-            integrations::is_mcp_installed,
             integrations::get_linux_package_kind,
             integrations::apply_linux_package_update,
         ])
@@ -194,12 +187,12 @@ fn main() {
             // Explicit async teardown of the iroh endpoint + router on exit; Drop
             // alone can't run the async close.
             if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
-                if app.try_state::<ShareState>().is_none() {
+                if app.try_state::<Arc<ShareState>>().is_none() {
                     return;
                 }
                 // Restart can't be prevented: tear down inline.
                 if code == Some(tauri::RESTART_EXIT_CODE) {
-                    let share = app.state::<ShareState>();
+                    let share = app.state::<Arc<ShareState>>();
                     tauri::async_runtime::block_on(shutdown_share(&share));
                     return;
                 }
@@ -213,7 +206,7 @@ fn main() {
                 api.prevent_exit();
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    shutdown_share(&app.state::<ShareState>()).await;
+                    shutdown_share(&app.state::<Arc<ShareState>>()).await;
                     app.exit(code.unwrap_or(0));
                 });
             }

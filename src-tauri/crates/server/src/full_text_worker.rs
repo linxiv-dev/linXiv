@@ -10,20 +10,16 @@
 //! like pdf_save_limit_mb, if that bites.`
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-
-use linxiv_core::config::UserSettings;
 use linxiv_core::models::PaperDetails;
 use linxiv_core::service::paper as svc_paper;
 use rusqlite::Connection;
 
-use crate::route::papers::{ingest_full_text, sid_key};
-use crate::state::AppState;
+use linxiv_core::service::paper_ops::ingest_full_text;
 
-const SETTING: &str = "full_text_worker_enabled";
+use linxiv_core::op::Host;
+
 /// Poll cadence while the worker is switched off — a small JSON file read.
 const OFF_POLL: Duration = Duration::from_secs(60);
 /// Ceiling on the wait before rebuilding the work list when nothing is eligible.
@@ -59,25 +55,11 @@ impl Park {
     };
 }
 
-/// The worker minus any spawner — the headless bin passes its state Arc; the
-/// app wraps [`supervise`]+[`run`] itself to resolve state from its `AppHandle`.
-pub fn spawn_headless(state: Arc<AppState>) {
-    tokio::spawn(supervise(move || {
-        let state = state.clone();
-        async move { run(&state).await }
-    }));
-}
-
-/// Bounded restart-on-panic driver shared by both spawn paths: every attempt is
-/// its own task, so a panic surfaces as a `JoinError` rather than killing the
-/// supervisor.
-pub async fn supervise<F, Fut>(mut task: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
+/// The worker for the life of the process, restarted if it panics. Every attempt is its
+/// own task, so a panic surfaces as a `JoinError` rather than killing the supervisor.
+pub async fn run_supervised(host: Host) {
     for attempt in 1..=MAX_RESTARTS {
-        match tokio::spawn(task()).await {
+        match tokio::spawn(run(host.clone())).await {
             Ok(()) => return,
             Err(e) => eprintln!("[full-text] worker stopped ({attempt}/{MAX_RESTARTS}): {e}"),
         }
@@ -103,7 +85,7 @@ async fn nap(total: Duration) {
 
 /// The loop itself. Reads the setting at the top of each pass and between `nap`
 /// steps, so a toggle takes effect within `OFF_POLL` of any in-flight fetch.
-pub async fn run(state: &AppState) {
+async fn run(state: Host) {
     // A failed fetch leaves DOWNLOADED_SOURCE unset, so without parking the loop
     // would retry the head of the list forever and never reach the rest.
     let mut parked: HashMap<String, Park> = HashMap::new();
@@ -118,7 +100,7 @@ pub async fn run(state: &AppState) {
             continue;
         }
         let now = Instant::now();
-        let next = state.with_conn(|conn| {
+        let next = state.db.with(|conn| {
             if queue.is_empty() {
                 refill(conn, &mut queue);
             }
@@ -140,7 +122,7 @@ pub async fn run(state: &AppState) {
             continue;
         }
         let sid = paper.source_id.clone();
-        match ingest_full_text(state, &paper).await {
+        match ingest_full_text(&state.db, &paper).await {
             Ok(receipt) => {
                 match (receipt.indexed, receipt.chars) {
                     (true, Some(0)) => {
@@ -165,7 +147,7 @@ pub async fn run(state: &AppState) {
                 nap(GAP).await;
             }
             Err(e) => {
-                eprintln!("[full-text] {sid} failed: {} {}", e.status, e.detail);
+                eprintln!("[full-text] {sid} failed: {} {e}", e.http_status());
                 // Only a failure that stands alone counts against this paper.
                 // During an outage every paper fails, and burning one attempt
                 // each would drop healthy papers for the rest of the session.
@@ -183,13 +165,8 @@ pub async fn run(state: &AppState) {
 /// the UI's only channel to this task. Unreadable settings hold the worker off
 /// rather than starting network activity on a guess.
 fn enabled() -> bool {
-    match UserSettings::load() {
-        Ok(s) => s.get(SETTING).and_then(Value::as_bool).unwrap_or(false),
-        Err(e) => {
-            eprintln!("[full-text] settings unreadable, staying idle: {e}");
-            false
-        }
-    }
+    let off = "[full-text] settings unreadable, staying idle";
+    crate::setting_on("full_text_worker_enabled", off)
 }
 
 /// Park state after another failure: retry in `RETRY_AFTER` until the paper has
@@ -257,7 +234,7 @@ fn take_next(
         if !is_due(parked.get(&id), now) {
             continue;
         }
-        match svc_paper::get(conn, &sid_key(&id)) {
+        match svc_paper::get(conn, &svc_paper::PaperRef::source(id.clone())) {
             Ok(Some(paper)) if !paper.downloaded_source => return Some(paper),
             Ok(_) => {} // deleted, or indexed by another path since the rebuild
             Err(e) => eprintln!("[full-text] {id} unreadable: {e}"),
@@ -277,6 +254,16 @@ mod tests {
     use linxiv_core::models::PaperMetadata;
     use linxiv_core::storage;
     use serde_json::json;
+
+    /// A fresh library holding one unindexed arxiv paper per id.
+    fn library(ids: &[&str]) -> Connection {
+        let mut conn = storage::open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        for id in ids {
+            paper(&mut conn, id);
+        }
+        conn
+    }
 
     fn paper(conn: &mut Connection, source_id: &str) {
         let meta: PaperMetadata = serde_json::from_value(json!({
@@ -307,10 +294,7 @@ mod tests {
 
     #[test]
     fn parked_papers_are_skipped_and_indexed_ones_drop_off() {
-        let mut conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        paper(&mut conn, "arxiv:a");
-        paper(&mut conn, "arxiv:b");
+        let mut conn = library(&["arxiv:a", "arxiv:b"]);
         let now = Instant::now();
 
         let mut parked = HashMap::new();
@@ -326,10 +310,7 @@ mod tests {
 
     #[test]
     fn a_transient_park_expires_but_a_permanent_one_does_not() {
-        let mut conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        paper(&mut conn, "arxiv:offline");
-        paper(&mut conn, "arxiv:notarxiv");
+        let conn = library(&["arxiv:offline", "arxiv:notarxiv"]);
         let now = Instant::now();
 
         let parked = HashMap::from([
@@ -380,10 +361,7 @@ mod tests {
 
     #[test]
     fn an_indexed_paper_left_on_a_stale_queue_is_skipped() {
-        let mut conn = storage::open_in_memory().unwrap();
-        storage::init_db(&conn).unwrap();
-        paper(&mut conn, "arxiv:a");
-        paper(&mut conn, "arxiv:b");
+        let mut conn = library(&["arxiv:a", "arxiv:b"]);
         let mut queue = VecDeque::new();
         refill(&conn, &mut queue);
 
@@ -408,36 +386,22 @@ mod tests {
         let now = Instant::now();
         assert_eq!(idle_wait(&HashMap::new(), now), IDLE);
 
+        let retry_at = |t| Park {
+            attempts: 1,
+            until: Some(t),
+        };
         let soon = Duration::from_secs(10);
         let parked = HashMap::from([
             ("a".to_string(), Park::PERMANENT),
-            (
-                "b".to_string(),
-                Park {
-                    attempts: 1,
-                    until: Some(now + soon),
-                },
-            ),
+            ("b".to_string(), retry_at(now + soon)),
         ]);
         assert_eq!(idle_wait(&parked, now), soon);
         // A deadline in the past belongs to a paper that left the work list.
         // Counting it would mean sleeping zero and rescanning the DB flat out.
-        let stale = HashMap::from([(
-            "d".to_string(),
-            Park {
-                attempts: 1,
-                until: Some(now - Duration::from_secs(1)),
-            },
-        )]);
+        let stale = HashMap::from([("d".to_string(), retry_at(now - Duration::from_secs(1)))]);
         assert_eq!(idle_wait(&stale, now), IDLE);
         // Never longer than IDLE, even with every retry far out.
-        let far = HashMap::from([(
-            "c".to_string(),
-            Park {
-                attempts: 1,
-                until: Some(now + IDLE * 10),
-            },
-        )]);
+        let far = HashMap::from([("c".to_string(), retry_at(now + IDLE * 10))]);
         assert_eq!(idle_wait(&far, now), IDLE);
     }
 }

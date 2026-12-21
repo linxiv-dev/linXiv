@@ -2,6 +2,8 @@
 //! and the relay override. Shared by app + headless startup and `route::share`.
 
 use linxiv_core::config;
+use linxiv_core::error::CoreError;
+use linxiv_share::CustomRelay;
 
 /// 32-byte DEK for the p2p key store (write-enforcement spec §8): the at-rest
 /// encryption key for `device.key` / `auth.key` / keyhive `state.bin`.
@@ -11,28 +13,17 @@ use linxiv_core::config;
 /// (headless/CI) → Argon2id-derive from `LINXIV_P2P_PASSPHRASE` if set; else
 /// `None` with a logged warning, keeping today's plaintext key store.
 pub fn p2p_dek() -> Option<[u8; 32]> {
-    let unavailable = |e: &dyn std::fmt::Display| match passphrase_dek() {
-        Some(dek) => Some(dek),
-        None => {
+    let unavailable = |e: &dyn std::fmt::Display| {
+        passphrase_dek().or_else(|| {
             eprintln!("warning: OS keychain unavailable, p2p key store stays plaintext: {e}");
             None
-        }
+        })
     };
     let entry = match keyring::Entry::new("linXiv", "p2p-dek") {
         Ok(entry) => entry,
         Err(e) => return unavailable(&e),
     };
-    let parse = |hex: &str| -> Option<[u8; 32]> {
-        let bytes: Option<Vec<u8>> = (hex.len() == 64 && hex.is_ascii())
-            .then(|| {
-                (0..64)
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-                    .collect()
-            })
-            .flatten();
-        bytes.and_then(|b| <[u8; 32]>::try_from(b).ok())
-    };
+    let parse = |text: &str| -> Option<[u8; 32]> { hex::decode(text).ok()?.try_into().ok() };
     let malformed = || {
         // Never clobber an entry we can't read — regenerating would orphan
         // any files sealed under the old DEK.
@@ -40,17 +31,13 @@ pub fn p2p_dek() -> Option<[u8; 32]> {
         None
     };
     match entry.get_password() {
-        Ok(hex) => match parse(&hex) {
-            Some(dek) => Some(dek),
-            None => malformed(),
-        },
+        Ok(hex) => parse(&hex).or_else(malformed),
         Err(keyring::Error::NoEntry) => {
             let mut dek = [0u8; 32];
             if let Err(e) = getrandom::fill(&mut dek) {
                 return unavailable(&e);
             }
-            let hex: String = dek.iter().map(|b| format!("{b:02x}")).collect();
-            if let Err(e) = entry.set_password(&hex) {
+            if let Err(e) = entry.set_password(&hex::encode(dek)) {
                 // A DEK that isn't persisted must not encrypt anything; the
                 // passphrase fallback is fine here — it's re-derivable.
                 return unavailable(&e);
@@ -60,10 +47,7 @@ pub fn p2p_dek() -> Option<[u8; 32]> {
             // value — the local mint can leave state.bin under a key the
             // keychain no longer holds, unrecoverable on the next launch.
             match entry.get_password() {
-                Ok(stored) => match parse(&stored) {
-                    Some(dek) => Some(dek),
-                    None => malformed(),
-                },
+                Ok(stored) => parse(&stored).or_else(malformed),
                 Err(e) => unavailable(&e),
             }
         }
@@ -92,50 +76,23 @@ fn passphrase_dek() -> Option<[u8; 32]> {
 }
 
 /// Relay config from Settings → Sharing (`p2p_relay_url` / `p2p_relay_auth_token`
-/// / `p2p_relay_only`). `RequireCustomButMissing` must never resolve to n0's
-/// public relay — the caller refuses to bind the node instead.
-pub enum RelaySetting {
-    /// No usable relay and "only" off, or settings unreadable: n0 defaults.
-    Default,
-    /// Bind with this relay only.
-    Custom(linxiv_share::CustomRelay),
-    /// "Only use this relay" is on but no valid relay is configured.
-    RequireCustomButMissing,
-}
-
-/// Re-reads settings from disk on every call; no cache.
-pub fn relay_setting() -> RelaySetting {
+/// / `p2p_relay_only`): bind with this relay only, else n0's defaults; unreadable
+/// settings mean n0's defaults too. An error, "only" without a valid relay, must never
+/// resolve to n0's public relay: the caller refuses to bind the node instead. Re-read
+/// from disk on every call; no cache.
+pub fn relay_setting() -> Result<Option<CustomRelay>, CoreError> {
     let Ok(settings) = config::UserSettings::load() else {
-        return RelaySetting::Default;
+        return Ok(None);
     };
-    let relay_only = settings
-        .get("p2p_relay_only")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let missing_or_default = || {
-        if relay_only {
-            RelaySetting::RequireCustomButMissing
-        } else {
-            RelaySetting::Default
-        }
+    let text = |key| settings.read(key).filter(|t: &String| !t.is_empty());
+    let parse = |url: String| {
+        CustomRelay::parse(&url, text("p2p_relay_auth_token"))
+            .inspect_err(|e| eprintln!("warning: invalid p2p_relay_url {url:?}: {e}"))
+            .ok()
     };
-    let Some(url) = settings
-        .get("p2p_relay_url")
-        .and_then(|v| v.as_str())
-        .filter(|u| !u.is_empty())
-    else {
-        return missing_or_default();
-    };
-    let token = settings
-        .get("p2p_relay_auth_token")
-        .and_then(|v| v.as_str())
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
-    match linxiv_share::CustomRelay::parse(url, token) {
-        Ok(relay) => RelaySetting::Custom(relay),
-        Err(e) => {
-            eprintln!("warning: invalid p2p_relay_url {url:?}: {e}");
-            missing_or_default()
-        }
+    let relay = text("p2p_relay_url").and_then(parse);
+    if relay.is_none() && settings.read("p2p_relay_only").unwrap_or(false) {
+        return Err(CoreError::BadRequest("\"Only use this relay\" is on but no valid relay is configured; refusing to fall back to the public n0 relay".into()));
     }
+    Ok(relay)
 }

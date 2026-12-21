@@ -1,22 +1,17 @@
 [package]
 name = "linxiv-cli"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2021"
 license = "Apache-2.0"
-
-[[bin]]
-name = "linxiv-cli"
-path = "src/main.rs"
 
 [dependencies]
 linxiv-core = { path = "../core" }
 clap = { version = "4.6", features = ["derive"] }
 # rt-multi-thread + macros: search/fetch/pdf-download/import call async core fns.
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-anyhow = "1"
-serde = { version = "1", features = ["derive"] }
 # preserve_order: json! object literals emit keys in insertion order.
 serde_json = { version = "1", features = ["preserve_order"] }
-# Ctx.conn is rusqlite::Connection; 0.40 matches core so the type unifies (bundled
-# feature comes from core via Cargo feature unification).
+
+[dev-dependencies]
+# 0.40 matches core (bundled feature comes from core via feature unification).
 rusqlite = "0.40"

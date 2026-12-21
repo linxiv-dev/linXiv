@@ -1,0 +1,12 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- Advertises the admin page, so browsers and `avahi-browse -r _http._tcp`
+     find it without knowing the board's IP. -->
+<service-group>
+  <name replace-wildcards="yes">linXiv admin on %h</name>
+  <service>
+    <type>_http._tcp</type>
+    <port>8000</port>
+    <txt-record>path=/admin</txt-record>
+  </service>
+</service-group>

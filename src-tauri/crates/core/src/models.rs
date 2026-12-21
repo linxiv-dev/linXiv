@@ -7,9 +7,20 @@
 //! Dates/datetimes serialize as ISO strings. LIST columns (categories/authors/
 //! tags) are `Vec<String>` here — JSON-string (de)serialization is storage's concern.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, ParseResult, Timelike, Utc};
+use clap::ValueEnum;
+use junc_opt::{FromRow, Insert};
+use rusqlite::types::{FromSqlResult, ValueRef};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+use crate::sources;
+use crate::storage::db::{
+    color_from_sql, count_from_sql, date_from_sql, list_from_sql, or_default, timestamp_from_sql,
+    Now,
+};
+use crate::storage::query::DbStatement;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -25,31 +36,12 @@ pub fn strip_namespace(source_id: &str) -> String {
         .to_string()
 }
 
-/// The namespace every arXiv `source_id` carries. Identity, not provenance:
-/// `PAPER_META.PROVIDER` is blank on some import paths and defaults to `'arxiv'`
-/// for rows predating the column, so it cannot answer "is this an arXiv paper".
-pub const ARXIV_ID_PREFIX: &str = "arxiv:";
-
-/// The path segment an arXiv PDF link carries; the TeX tarball URL is derived
-/// by swapping it for `/src/`.
-pub const ARXIV_PDF_MARKER: &str = "/pdf/";
-
-/// Whether `source_id` names a paper arXiv hosts. The one home for the test —
-/// SQL callers build their pattern from [`ARXIV_ID_PREFIX`].
-pub fn is_arxiv_source_id(source_id: &str) -> bool {
-    source_id.starts_with(ARXIV_ID_PREFIX)
-}
-
 pub const OPENALEX_ID_PREFIX: &str = "openalex:";
 pub const DOI_ID_PREFIX: &str = "doi:";
 pub const LOCAL_ID_PREFIX: &str = "local:";
 
 /// Namespaced `source_id` construction (CONTEXT.md § source_id, ADR 0002) —
 /// the inverse of [`strip_namespace`].
-pub fn arxiv_source_id(bare_id: &str) -> String {
-    format!("{ARXIV_ID_PREFIX}{bare_id}")
-}
-
 pub fn openalex_source_id(work_id: &str) -> String {
     format!("{OPENALEX_ID_PREFIX}{work_id}")
 }
@@ -68,12 +60,90 @@ pub fn strip_provider_prefix<'a>(source_id: &'a str, prefix: &str) -> &'a str {
     source_id.strip_prefix(prefix).unwrap_or(source_id)
 }
 
+pub fn color_to_hex(color: i32) -> String {
+    format!("#{color:06x}")
+}
+
+fn color_hex_from_sql(v: ValueRef<'_>) -> FromSqlResult<Option<String>> {
+    Ok(color_from_sql(v)?.map(color_to_hex))
+}
+
 /// The `0001-01-01` sentinel marking "no published date": smallest date, so it
 /// sinks under DESC but reads as a real year-1 date wherever forwarded raw.
 pub const NO_PUBLISHED_DATE: &str = "0001-01-01";
 
 pub(crate) fn date_min() -> NaiveDate {
     NaiveDate::from_ymd_opt(1, 1, 1).expect("0001-01-01 is a valid date")
+}
+
+/// A `YYYY-MM-DD` date.
+pub(crate) fn parse_date(s: &str) -> ParseResult<NaiveDate> {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+}
+
+/// `YYYY[-MM[-DD]]`; what it lacks is 1.
+pub(crate) fn parse_partial_date(s: &str) -> Option<NaiveDate> {
+    let mut parts = s.splitn(3, '-');
+    let year = parts.next()?.parse().ok()?;
+    let mut part = || parts.next().map_or(Some(1), |p| p.parse().ok());
+    date_of(year, Some(part()?), Some(part()?))
+}
+
+// A UTC time cut to the second, a plain string in the schema. Not a doc comment:
+// schemars would publish it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema, TS)]
+#[serde(transparent)]
+#[schemars(inline)]
+#[ts(type = "string", rename = "string")]
+pub struct Seconds(#[schemars(with = "String")] pub NaiveDateTime);
+
+/// The date, or today for an undated record.
+pub(crate) fn or_today(date: Option<NaiveDate>) -> NaiveDate {
+    date.unwrap_or_else(|| Utc::now().date_naive())
+}
+
+/// The date of its parts; a missing month or day is 1, one that can't be is `None`.
+pub(crate) fn date_of(year: i64, month: Option<i64>, day: Option<i64>) -> Option<NaiveDate> {
+    let part = |p: Option<i64>| p.unwrap_or(1).try_into().ok();
+    NaiveDate::from_ymd_opt(year.try_into().ok()?, part(month)?, part(day)?)
+}
+
+/// `s` split at `sep`, each part trimmed, blank ones dropped.
+pub(crate) fn parts(s: &str, sep: char) -> impl Iterator<Item = &str> {
+    s.split(sep).map(str::trim).filter(|p| !p.is_empty())
+}
+
+/// Each 4-digit window of `s` as a year, in order: "D:20210315" starts 2021, 0210.
+pub(crate) fn years(s: &str) -> impl Iterator<Item = i32> + '_ {
+    let digits = |w: &&[u8]| w.iter().all(u8::is_ascii_digit);
+    let value = |w: &[u8]| w.iter().fold(0, |y, d| y * 10 + i32::from(d - b'0'));
+    s.as_bytes().windows(4).filter(digits).map(value)
+}
+
+/// The date of its parts, less an impossible day or month; 1900-01-01 if there is no such year.
+pub(crate) fn date_or_unknown(
+    year: Option<i64>,
+    month: Option<i64>,
+    day: Option<i64>,
+) -> NaiveDate {
+    [(month, day), (month, None), (None, None)]
+        .into_iter()
+        .find_map(|(month, day)| date_of(year?, month, day))
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1900, 1, 1).expect("1900-01-01 is a valid date"))
+}
+
+/// An RFC 3339 time.
+pub fn parse_time(s: &str) -> ParseResult<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s).map(|t| t.to_utc())
+}
+
+/// A feed entry's time in whole seconds: RSS is RFC 822, Atom is RFC 3339.
+pub(crate) fn parse_feed_time(s: &str) -> Option<NaiveDateTime> {
+    DateTime::parse_from_rfc2822(s)
+        .map(|t| t.to_utc())
+        .or_else(|_| parse_time(s))
+        .ok()
+        .and_then(|t| t.naive_utc().with_nanosecond(0))
 }
 
 // ---------------------------------------------------------------------------
@@ -83,12 +153,20 @@ pub(crate) fn date_min() -> NaiveDate {
 /// Normalized paper shape the `sources/` fetchers produce.
 /// `categories`/`tags` stay `Option` here, unlike the DB-row `PaperDetails`
 /// where they default to an empty `Vec`.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+// Inserted as the PAPER_META row of the PAPER version last inserted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS, Insert)]
+#[table("PAPER_META")]
+#[set("PAPER_ID", "last_insert_rowid()")]
+#[set("PROVIDER", "COALESCE(:source, '')")]
+#[set("DOWNLOADED_SOURCE", "NULL")]
 pub struct PaperMetadata {
     /// Namespaced ID, e.g. "arxiv:2204.12985", "openalex:W31...", "local:{hash}".
+    #[skip]
     pub source_id: String,
     /// Defaults to 1 for non-arxiv sources.
+    #[skip]
     pub version: i64,
+    #[skip]
     pub title: String,
     pub authors: Vec<String>,
     pub published: NaiveDate,
@@ -96,6 +174,7 @@ pub struct PaperMetadata {
     pub updated: Option<NaiveDate>,
     pub summary: String,
     #[serde(default)]
+    #[skip]
     pub category: Option<String>,
     #[serde(default)]
     pub categories: Option<Vec<String>>,
@@ -115,7 +194,40 @@ pub struct PaperMetadata {
     /// Index-aligned with `authors` (same length when present); `None` per-author
     /// where the source didn't carry one. crossref/openalex + import set it.
     #[serde(default)]
+    #[skip]
     pub author_orcids: Option<Vec<Option<String>>>,
+}
+
+impl PaperMetadata {
+    /// Version 1 of a paper, from the source whose namespace its id is in.
+    pub fn new(
+        source_id: impl Into<String>,
+        title: impl Into<String>,
+        authors: Vec<String>,
+        published: NaiveDate,
+        summary: impl Into<String>,
+    ) -> Self {
+        let source_id = source_id.into();
+        let source = sources::of_id(&source_id);
+        Self {
+            source_id,
+            version: 1,
+            title: title.into(),
+            authors,
+            published,
+            summary: summary.into(),
+            source: source.map(|s| s.name.into()),
+            ..Default::default()
+        }
+    }
+}
+
+/// The ORCIDs beside their authors; none for a record with no authors.
+pub(crate) fn orcids_of(
+    authors: &[String],
+    orcids: Vec<Option<String>>,
+) -> Option<Vec<Option<String>>> {
+    (!authors.is_empty()).then_some(orcids)
 }
 
 /// Strip an `http(s)://orcid.org/` prefix + trailing slash/query/fragment,
@@ -129,21 +241,15 @@ pub fn normalize_orcid(raw: &str) -> Option<String> {
     let t = t.split(['?', '#']).next().unwrap_or(t);
     let t = t.trim_end_matches('/');
     let up = t.to_uppercase();
-    is_orcid_shaped(&up).then_some(up)
-}
-
-/// `\d{4}-\d{4}-\d{4}-\d{3}[\dX]` — the ORCID iD checksum-digit shape.
-fn is_orcid_shaped(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 19
-        && b[4] == b'-'
-        && b[9] == b'-'
-        && b[14] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..9].iter().all(u8::is_ascii_digit)
-        && b[10..14].iter().all(u8::is_ascii_digit)
-        && b[15..18].iter().all(u8::is_ascii_digit)
-        && (b[18].is_ascii_digit() || b[18] == b'X')
+    // `\d{4}-\d{4}-\d{4}-\d{3}[\dX]` — the ORCID iD checksum-digit shape.
+    let b = up.as_bytes();
+    let shaped = b.len() == 19
+        && b.iter().enumerate().all(|(i, &c)| match i {
+            4 | 9 | 14 => c == b'-',
+            18 => c.is_ascii_digit() || c == b'X',
+            _ => c.is_ascii_digit(),
+        });
+    shaped.then_some(up)
 }
 
 // ---------------------------------------------------------------------------
@@ -151,86 +257,29 @@ fn is_orcid_shaped(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Search-result wire shape. D16: distinct from `PaperDetails`; do not unify.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, junc_opt::From)]
+#[from(m: PaperMetadata)]
 pub struct SearchResultOut {
+    #[from(strip_namespace(&m.source_id))]
     pub source_id: String,
     pub version: i64,
     pub title: String,
     pub summary: String,
     pub authors: Vec<String>,
     /// "" when published is the `0001-01-01` sentinel; else ISO date.
+    #[from((m.published != date_min()).then(|| m.published.to_string()).unwrap_or_default())]
     pub published: String,
+    #[from(m.url.unwrap_or_default())]
     pub paper_url: String,
+    #[from(m.category.unwrap_or_default())]
     pub primary_category: String,
     /// The `source_id` verbatim; `source_id` above is namespace-stripped.
+    #[from(m.source_id)]
     pub entry_id: String,
 }
 
-impl From<PaperMetadata> for SearchResultOut {
-    fn from(m: PaperMetadata) -> Self {
-        SearchResultOut {
-            source_id: strip_namespace(&m.source_id),
-            version: m.version,
-            title: m.title,
-            summary: m.summary,
-            authors: m.authors,
-            published: if m.published == date_min() {
-                String::new()
-            } else {
-                m.published.to_string() // ISO "YYYY-MM-DD"
-            },
-            paper_url: m.url.unwrap_or_default(),
-            primary_category: m.category.unwrap_or_default(),
-            entry_id: m.source_id,
-        }
-    }
-}
-
-/// `POST /api/arxiv/search` envelope (route/sources.rs).
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct ArxivSearchResponse {
-    pub results: Vec<SearchResultOut>,
-    /// Which results the library already holds (stripped ids).
-    pub saved_source_ids: Vec<String>,
-}
-
-/// `POST /api/arxiv/fetch` envelope (route/sources.rs).
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct ArxivFetchResponse {
-    pub paper: SearchResultOut,
-    pub saved: bool,
-    /// Stripped id — the stored id when saved, else the fetched one.
-    pub source_id: String,
-}
-
-/// `POST /api/openalex/search` envelope (route/sources.rs).
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct OpenAlexSearchResponse {
-    pub results: Vec<SearchResultOut>,
-    /// Which results the library already holds (stripped ids).
-    pub saved_source_ids: Vec<String>,
-}
-
-/// `POST /api/openalex/save` envelope (route/sources.rs); `source_id` is the stripped stored id.
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct OpenAlexSaveResponse {
-    pub saved: bool,
-    pub source_id: String,
-}
-
-/// `POST /api/crossref/search` envelope (route/sources.rs) — no frontend caller, so not TS-exported.
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct CrossrefSearchResponse {
-    pub results: Vec<SearchResultOut>,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct DoiResolveResponse {
-    pub metadata: PaperMetadata,
-}
-
-/// `POST /api/doi/save` envelope — one shape for route, CLI, and MCP `save_doi`.
-#[derive(Debug, Clone, Serialize, TS)]
+/// `doi save` reply.
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct DoiSaveResponse {
     pub metadata: PaperMetadata,
     pub saved: bool,
@@ -239,7 +288,7 @@ pub struct DoiSaveResponse {
 }
 
 /// `{"ok": true}` — the bare acknowledgement for writes with nothing else to report.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct OkReceipt {
     pub ok: bool,
 }
@@ -250,47 +299,33 @@ pub struct OkReceipt {
 
 /// Full paper view. D16: distinct from `SearchResultOut`; do not unify.
 /// `published`/`updated` are `Option<NaiveDate>` -> ISO string or `null`.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, JsonSchema, TS, FromRow)]
+#[table("papers", "latest_papers")]
 pub struct PaperDetails {
     pub paper_id: i64,
     pub source_id: String,
     pub version: i64,
     pub title: String,
-    #[serde(default)]
     pub summary: Option<String>,
-    #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
-    #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub updated: Option<NaiveDate>,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub doi: Option<String>,
-    #[serde(default)]
     pub category: Option<String>,
-    #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub categories: Vec<String>,
-    #[serde(default)]
     pub journal_ref: Option<String>,
-    #[serde(default)]
     pub comment: Option<String>,
-    #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
-    #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
-    #[serde(default)]
     pub has_pdf: bool,
-    #[serde(default)]
     pub pdf_path: Option<String>,
-    #[serde(default)]
     pub source: Option<String>,
-    /// Search-index payload, not a display field: megabytes of TeX per paper
-    /// once ingestion runs. `ts(skip)` mirrors `skip_serializing` — ts-rs's
-    /// serde-compat only understands the unconditional `skip`.
-    #[serde(default, skip_serializing)]
-    #[ts(skip)]
-    pub full_text: Option<String>,
-    #[serde(default)]
+    #[from_sql(or_default)]
     pub downloaded_source: bool,
     /// Never null: PAPER.SOURCE_FK is NOT NULL and every reader selects from
     /// the `papers` view.
@@ -299,36 +334,35 @@ pub struct PaperDetails {
 
 /// Aggregate of all stored versions. Latest version's display fields, except
 /// `published` (oldest); `versions` is oldest-first.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema, TS, FromRow)]
+#[table("papers")]
 pub struct PaperDetailsAll {
     pub source_id: String,
+    #[column("version")]
     pub latest_version: i64,
     pub title: String,
-    #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub authors: Vec<String>,
-    #[serde(default)]
     pub summary: Option<String>,
-    #[serde(default)]
+    #[expr(
+        "(SELECT v.published FROM papers v WHERE v.source_id = papers.source_id \
+         ORDER BY v.version LIMIT 1)"
+    )]
+    #[from_sql(date_from_sql)]
     pub published: Option<NaiveDate>,
-    #[serde(default)]
+    #[from_sql(date_from_sql)]
     pub updated: Option<NaiveDate>,
-    #[serde(default)]
     pub doi: Option<String>,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub category: Option<String>,
-    #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub categories: Vec<String>,
-    #[serde(default)]
     pub journal_ref: Option<String>,
-    #[serde(default)]
     pub comment: Option<String>,
-    #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub tags: Vec<String>,
-    #[serde(default)]
     pub source: Option<String>,
-    #[serde(default)]
+    #[skip]
     pub versions: Vec<PaperDetails>,
 }
 
@@ -336,48 +370,44 @@ pub struct PaperDetailsAll {
 // Authors
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("AUTHOR")]
 pub struct BasicAuthorDetails {
+    #[column("AUTHOR_FK")]
     pub author_id: i64,
-    #[serde(default)]
+    #[column("AUTHOR_ORCID")]
     pub orcid: Option<String>,
-    #[serde(default)]
+    #[column("AUTHOR_FULL_NAME")]
     pub full_name: Option<String>,
-    #[serde(default)]
+    #[column("AUTHOR_FIRST")]
     pub first_name: Option<String>,
-    #[serde(default)]
+    #[column("AUTHOR_LAST")]
     pub last_name: Option<String>,
 }
 
 /// Flattened `BasicAuthorDetails` base + `paper_count`.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("AUTHOR")]
 pub struct AuthorWithCount {
     #[serde(flatten)]
     pub base: BasicAuthorDetails,
-    #[serde(default)]
+    #[column("author_paper_counts.paper_count")]
     pub paper_count: i64,
 }
 
-/// A tag label with its distinct *active*-paper count, for the Tags index table.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-pub struct TagWithCount {
-    pub label: String,
-    pub paper_count: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("latest_papers")]
 pub struct AuthorPaperPreview {
     pub paper_id: i64,
     pub source_id: String,
     pub source_fk: i64,
     pub version: i64,
-    #[serde(default)]
     pub title: Option<String>,
 }
 
 /// Flattened author + `paper_count` + `papers` — the author-detail composite every
-/// surface (route GET/PATCH, `linxiv author get`, MCP `get_author`) emits.
-#[derive(Debug, Clone, Serialize, TS)]
+/// surface of the author get op emits.
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct AuthorWithPapers {
     #[serde(flatten)]
     pub base: BasicAuthorDetails,
@@ -385,16 +415,12 @@ pub struct AuthorWithPapers {
     pub papers: Vec<AuthorPaperPreview>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct AuthorsResponse {
-    pub authors: Vec<AuthorWithCount>,
-}
-
-/// `POST /api/authors/{id}/merge` envelope (route/authors.rs) — canonical detail + folded-in ids.
-#[derive(Debug, Clone, Serialize, TS)]
+/// Author merge reply: the canonical author's detail, its id and the ids folded in.
+#[derive(Debug, Serialize, JsonSchema, TS)]
 pub struct AuthorMergeResponse {
     #[serde(flatten)]
     pub detail: AuthorWithPapers,
+    pub canonical_id: i64,
     pub merged_ids: Vec<i64>,
 }
 
@@ -403,7 +429,9 @@ pub struct AuthorMergeResponse {
 // ---------------------------------------------------------------------------
 
 /// One of "active"/"archived"/"deleted" — validates at deserialize.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema, TS, ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     #[default]
@@ -418,108 +446,105 @@ impl std::str::FromStr for Status {
     type Err = crate::error::CoreError;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
-            "active" => Ok(Status::Active),
-            "archived" => Ok(Status::Archived),
-            "deleted" => Ok(Status::Deleted),
-            _ => Err(crate::error::CoreError::Validation(format!(
-                "Invalid status {}. Use 'active', 'archived', or 'deleted'.",
-                crate::formats::pyrepr(s)
-            ))),
-        }
+        named(s, format!("status {}", crate::formats::pyrepr(s)))
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// The variant of that name, or a refusal of `what` that lists them all.
+pub(crate) fn named<T: ValueEnum>(name: &str, what: String) -> crate::error::Result<T> {
+    T::from_str(name, false).map_err(|_| {
+        let values = T::value_variants().iter();
+        let names = values.filter_map(|v| Some(format!("'{}'", v.to_possible_value()?.get_name())));
+        let mut names: Vec<String> = names.collect();
+        let last = names.pop().unwrap_or_default();
+        let names = names.join(", ");
+        crate::error::CoreError::Validation(format!("Invalid {what}. Use {names}, or {last}."))
+    })
+}
+
+#[derive(Debug, FromRow)]
+#[table("project_lists")]
 pub struct ProjectDetails {
-    #[serde(default)]
-    pub id: Option<i64>,
-    #[serde(default)]
+    #[column("PROJECT_FK")]
+    pub id: i64,
     pub name: String,
-    #[serde(default)]
+    #[from_sql(or_default)]
     pub description: String,
-    #[serde(default)]
+    #[from_sql(color_from_sql)]
     pub color: Option<i32>,
-    #[serde(default)]
+    #[column("tags")]
+    #[from_sql(list_from_sql)]
     pub project_tags: Vec<String>,
-    #[serde(default)]
+    #[from_sql(list_from_sql)]
     pub source_fks: Vec<i64>,
-    #[serde(default)]
     pub status: Status,
-    #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
-    #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
-    #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub archived_at: Option<NaiveDateTime>,
     /// Share identity (uuid v4); NULL until publish or import.
-    #[serde(default)]
     pub share_id: Option<String>,
 }
 
-// SERIALIZER 3 — ProjectOut: the one project wire shape, emitted identically by
-// the route, the CLI and MCP (ADR-0011 scope). `ProjectDetails` itself is
-// deliberately NOT Serialize so no surface can bypass this shape. Built only by
-// `service::project::to_out{,_many}`: `source_fks` → namespaced `source_ids`,
-// `color` → `color_hex`.
-#[derive(Debug, Clone, Serialize, TS)]
+// The one project wire shape: `ProjectDetails` is NOT Serialize, so no surface can
+// bypass its namespaced `source_ids` and `color_hex`.
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("project_lists")]
 pub struct ProjectOut {
-    /// Never null: `ProjectDetails.id` is optional only because that struct
-    /// doubles as the pre-insert shape; `to_out` refuses a row without an id.
+    #[column("PROJECT_FK")]
     pub id: i64,
     pub name: String,
+    #[from_sql(or_default)]
     pub description: String,
+    #[column("COLOR")]
+    #[from_sql(color_hex_from_sql)]
     pub color_hex: Option<String>,
+    #[column("tags")]
+    #[from_sql(list_from_sql)]
     pub project_tags: Vec<String>,
+    #[from_sql(list_from_sql)]
     pub source_ids: Vec<String>,
+    #[from_sql(count_from_sql)]
     pub paper_count: usize,
     pub status: Status,
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
+    #[from_sql(timestamp_from_sql)]
     pub archived_at: Option<NaiveDateTime>,
     pub share_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct ProjectsResponse {
-    pub projects: Vec<ProjectOut>,
-}
-
-/// `POST /api/projects` envelope (route/projects.rs) — a bare id/name stub, not a full `ProjectOut`.
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct CreatedProject {
-    #[ts(inline)]
-    pub project: CreatedProjectRef,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-pub struct CreatedProjectRef {
-    pub id: i64,
-    pub name: String,
 }
 
 // ---------------------------------------------------------------------------
 // Note — `note_id` serializes as "id"
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("NOTE")]
 pub struct NoteDetails {
     /// NOTE_SK is the primary key; a read row always has one.
     #[serde(rename = "id")]
+    #[column("NOTE_SK")]
     pub note_id: i64,
     /// Stable identity (uuid v4) surviving export/import + share.
-    #[serde(default)]
+    #[column("NOTE_UUID")]
+    #[from_sql(or_default)]
     pub uuid: String,
     pub source_fk: i64,
-    #[serde(default)]
     pub paper_id_fk: Option<i64>,
-    #[serde(default)]
+    #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
+    #[from_sql(or_default)]
     pub title: String,
+    #[column("NOTE")]
+    #[from_sql(or_default)]
     pub content: String,
-    #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
-    #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
 }
 
@@ -529,86 +554,68 @@ pub struct NoteDetails {
 // frontend renderer reads its structure); COMMENT defaults "".
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Serialize, JsonSchema, TS, FromRow)]
+#[table("ANNOTATION")]
 pub struct AnnotationDetails {
     #[serde(rename = "id")]
+    #[column("ANNOTATION_SK")]
     pub annotation_id: i64,
     /// Stable identity (uuid v4) surviving export/import + share.
-    #[serde(default)]
+    #[column("ANNOTATION_UUID")]
+    #[from_sql(or_default)]
     pub uuid: String,
     pub source_fk: i64,
-    #[serde(default)]
+    #[column("PROJECT_FK")]
     pub project_id: Option<i64>,
     pub anchor: String,
     pub comment: String,
-    #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub created_at: Option<NaiveDateTime>,
-    #[serde(default)]
+    #[from_sql(timestamp_from_sql)]
     pub updated_at: Option<NaiveDateTime>,
 }
 
 /// Reject an empty/whitespace-only or over-cap (64 KiB) ANCHOR. The live write
 /// boundary raises the message; imports skip the row instead.
-pub fn validate_anchor(anchor: &str) -> std::result::Result<(), &'static str> {
-    if anchor.trim().is_empty() {
-        return Err("anchor must not be empty");
-    }
-    if anchor.len() > 65_536 {
-        return Err("anchor exceeds maximum size");
-    }
-    Ok(())
-}
-
-/// Resolve a UUID string to `Some(canonical_uuid)` only if it parses and the
-/// normalized form is not taken; `taken` is checked against the canonical string.
-pub(crate) fn resolve_uuid(
-    u: &str,
-    taken: impl FnOnce(&str) -> crate::error::Result<bool>,
-) -> crate::error::Result<Option<String>> {
-    let Ok(parsed) = uuid::Uuid::parse_str(u) else {
-        tracing::warn!("invalid uuid format: {}", u);
-        return Ok(None);
+pub fn validate_anchor(anchor: &str) -> crate::error::Result<()> {
+    let why = match anchor.len() {
+        _ if anchor.trim().is_empty() => "anchor must not be empty",
+        65_537.. => "anchor exceeds maximum size",
+        _ => return Ok(()),
     };
-    let normalized = parsed.to_string();
-    if taken(&normalized)? {
-        tracing::debug!("uuid collision: {}", normalized);
-        return Ok(None);
+    Err(crate::error::CoreError::Validation(why.into()))
+}
+
+/// `u` canonicalized if it parses and isn't taken (checked on the canonical form);
+/// otherwise a fresh v4.
+pub(crate) fn resolve_uuid(
+    u: Option<&str>,
+    taken: impl FnOnce(&str) -> crate::error::Result<bool>,
+) -> crate::error::Result<String> {
+    match u.map(uuid::Uuid::parse_str) {
+        None => {}
+        Some(Err(_)) => tracing::warn!("invalid uuid format: {}", u.unwrap_or_default()),
+        Some(Ok(parsed)) => {
+            let normalized = parsed.to_string();
+            if !taken(&normalized)? {
+                return Ok(normalized);
+            }
+            tracing::debug!("uuid collision: {}", normalized);
+        }
     }
-    Ok(Some(normalized))
-}
-
-/// Insert DTO. `comment` defaults to "" (highlight with no written comment).
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnnotationIn {
-    pub source_fk: i64,
-    pub anchor: String,
-    #[serde(default)]
-    pub comment: String,
-    #[serde(default)]
-    pub project_fk: Option<i64>,
-    /// None = generate a fresh uuid at insert; Some = preserve (import path).
-    #[serde(default)]
-    pub uuid: Option<String>,
-}
-
-/// PATCH DTO. `anchor: None` keeps the stored anchor; `Some` replaces it
-/// (validated), so the UI can recolor a highlight in place.
-#[derive(Debug, Clone, Deserialize)]
-pub struct AnnotationUpdateIn {
-    pub annotation_id: i64,
-    pub comment: String,
-    #[serde(default)]
-    pub anchor: Option<String>,
+    Ok(uuid::Uuid::new_v4().to_string())
 }
 
 // ---------------------------------------------------------------------------
 // Tag
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, FromRow)]
+#[table("TAG")]
 pub struct TagDetails {
+    #[column("TAG_FK")]
     pub tag_id: i64,
-    #[serde(default)]
+    #[column("TAG")]
     pub label: Option<String>,
 }
 
@@ -616,111 +623,28 @@ pub struct TagDetails {
 // Service input DTOs
 // ---------------------------------------------------------------------------
 
-/// D16 UNSET sentinel deserializer. Maps a JSON field's three states onto
-/// `Option<Option<T>>`: ABSENT -> `None` (unchanged), `null` -> `Some(None)`
-/// (clear), value -> `Some(Some(v))`. Pair with `#[serde(default, ...)]` so an
-/// absent key yields `None`.
-fn de_unset<'de, T, D>(de: D) -> std::result::Result<Option<Option<T>>, D::Error>
+/// D16 UNSET sentinel: an `Option` field that is `None` only when absent. A `null` reads as
+/// the inner type, so it clears an `Option` and is an error elsewhere. Pair with `#[serde(default, ...)]`.
+pub fn given<'de, T, D>(de: D) -> std::result::Result<Option<T>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Ok(Some(Option::<T>::deserialize(de)?))
+    T::deserialize(de).map(Some)
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct AuthorIn {
-    pub full_name: String,
-    #[serde(default)]
-    pub first_name: Option<String>,
-    #[serde(default)]
-    pub last_name: Option<String>,
-    #[serde(default)]
-    pub orcid: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct TagIn {
-    pub label: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct NoteIn {
-    pub source_fk: i64,
-    pub title: String,
-    pub content: String,
-    #[serde(default)]
-    pub paper_id: Option<i64>,
-    #[serde(default)]
-    pub project_fk: Option<i64>,
-    /// None = generate a fresh uuid at insert; Some = preserve (import path).
-    #[serde(default)]
-    pub uuid: Option<String>,
-}
-
-/// title/content can never be cleared, so absent and null both mean "unchanged"
-/// (plain `Option`, no UNSET). Service enforces at least one provided.
-#[derive(Debug, Clone, Deserialize)]
-pub struct NoteUpdateIn {
-    pub note_id: i64,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PaperIn {
-    pub title: String,
-    pub published: NaiveDate,
-    #[serde(default)]
-    pub source_id: Option<String>,
-    #[serde(default)]
-    pub version: Option<i64>,
-    #[serde(default)]
-    pub authors: Option<Vec<String>>,
-    #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default)]
-    pub doi: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub source: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Insert)]
+#[table("PROJECT")]
+#[set("STATUS", "'active'")]
+#[set("CREATED_AT", ":now")]
+#[set("UPDATED_AT", ":now")]
 pub struct ProjectIn {
     pub name: String,
-    #[serde(default)]
     pub description: String,
-    #[serde(default)]
     pub color: Option<i32>,
-    #[serde(default)]
+    #[skip]
     pub tags: Vec<String>,
-    #[serde(default)]
-    pub source_fks: Vec<i64>,
-}
-
-/// Project PATCH DTO. `color` is the D16 UNSET case: absent -> unchanged, `null` ->
-/// clear, value -> set. Other fields are plain `Option` (absent/null -> unchanged).
-#[derive(Debug, Clone, Deserialize)]
-pub struct ProjectUpdateIn {
-    pub project_fk: i64,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default, deserialize_with = "de_unset")]
-    pub color: Option<Option<i32>>,
-    #[serde(default)]
-    pub project_tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub status: Option<Status>,
+    pub now: Now,
 }
 
 // ---------------------------------------------------------------------------
@@ -734,20 +658,13 @@ mod tests {
 
     #[test]
     fn source_id_constructors_round_trip() {
-        assert_eq!(
-            strip_namespace(&arxiv_source_id("2204.12985")),
-            "2204.12985"
-        );
+        assert_eq!(strip_namespace("arxiv:2204.12985"), "2204.12985");
         assert_eq!(strip_namespace(&openalex_source_id("W123")), "W123");
         assert_eq!(
             strip_namespace(&doi_source_id("10.1000/xyz")),
             "10.1000/xyz"
         );
         assert_eq!(strip_namespace(&local_source_id("deadbeef")), "deadbeef");
-        assert!(is_arxiv_source_id(&arxiv_source_id("2204.12985")));
-        assert!(!is_arxiv_source_id(&openalex_source_id("W123")));
-        assert!(!is_arxiv_source_id(&doi_source_id("10.1000/xyz")));
-        assert!(!is_arxiv_source_id(&local_source_id("deadbeef")));
         // At most one leading prefix comes off.
         assert_eq!(strip_provider_prefix("doi:doi:1", DOI_ID_PREFIX), "doi:1");
         assert_eq!(
@@ -757,66 +674,35 @@ mod tests {
     }
 
     #[test]
-    fn normalize_orcid_strips_prefix_trailing_slash_and_uppercases() {
-        assert_eq!(
-            normalize_orcid("https://orcid.org/0000-0002-1825-0097"),
-            Some("0000-0002-1825-0097".to_string())
-        );
-        assert_eq!(
-            normalize_orcid("http://orcid.org/0000-0002-1825-0097/"),
-            Some("0000-0002-1825-0097".to_string())
-        );
-        assert_eq!(
-            normalize_orcid("https://orcid.org/0000-0002-1825-0097/?foo=1"),
-            Some("0000-0002-1825-0097".to_string())
-        );
-        assert_eq!(
-            normalize_orcid("0000-0002-1825-009x"),
-            Some("0000-0002-1825-009X".to_string())
-        );
-    }
-
-    #[test]
-    fn normalize_orcid_rejects_malformed_values() {
-        assert_eq!(normalize_orcid(""), None);
-        assert_eq!(normalize_orcid("not-an-orcid"), None);
-        assert_eq!(normalize_orcid("0000-0002-1825-00977"), None); // too long
-        assert_eq!(normalize_orcid("0000-0002-1825-009"), None); // too short
-    }
-
-    fn meta(source_id: &str, published: NaiveDate) -> PaperMetadata {
-        PaperMetadata {
-            source_id: source_id.into(),
-            version: 1,
-            title: "T".into(),
-            authors: vec!["A".into()],
-            published,
-            updated: None,
-            summary: "S".into(),
-            category: None,
-            categories: None,
-            doi: None,
-            journal_ref: None,
-            comment: None,
-            url: None,
-            tags: None,
-            source: None,
-            author_orcids: None,
+    fn normalize_orcid_strips_prefix_and_uppercases_or_refuses() {
+        let good = Some("0000-0002-1825-0097");
+        for (raw, want) in [
+            ("https://orcid.org/0000-0002-1825-0097", good),
+            ("http://orcid.org/0000-0002-1825-0097/", good),
+            ("https://orcid.org/0000-0002-1825-0097/?foo=1", good),
+            ("0000-0002-1825-009x", Some("0000-0002-1825-009X")),
+            ("", None),
+            ("not-an-orcid", None),
+            ("0000-0002-1825-00977", None), // too long
+            ("0000-0002-1825-009", None),   // too short
+        ] {
+            assert_eq!(normalize_orcid(raw).as_deref(), want, "{raw}");
         }
     }
 
+    fn meta(source_id: &str, published: NaiveDate) -> PaperMetadata {
+        PaperMetadata::new(source_id, "T", vec!["A".into()], published, "S")
+    }
+
     #[test]
-    fn search_result_strips_namespace_keeps_entry_id_and_sentinels() {
+    fn search_result_strips_namespace_and_keeps_entry_id() {
         let out = SearchResultOut::from(meta("arxiv:2204.12985", date_min()));
         assert_eq!(out.source_id, "2204.12985");
         assert_eq!(out.entry_id, "arxiv:2204.12985");
         assert_eq!(out.published, ""); // date.min -> ""
         assert_eq!(out.paper_url, ""); // None -> ""
         assert_eq!(out.primary_category, ""); // None -> ""
-    }
 
-    #[test]
-    fn search_result_passes_through_bare_id_and_real_values() {
         let mut m = meta("1234.5678", NaiveDate::from_ymd_opt(2024, 3, 5).unwrap());
         m.url = Some("http://x".into());
         m.category = Some("cs.LG".into());
@@ -901,16 +787,19 @@ mod tests {
     }
 
     #[test]
-    fn project_update_color_distinguishes_absent_null_value() {
-        // ABSENT key -> None (unchanged)
-        let absent: ProjectUpdateIn = serde_json::from_str(r#"{"project_fk":1}"#).unwrap();
-        assert_eq!(absent.color, None);
-        // explicit null -> Some(None) (clear)
-        let null: ProjectUpdateIn =
-            serde_json::from_str(r#"{"project_fk":1,"color":null}"#).unwrap();
-        assert_eq!(null.color, Some(None));
-        // value -> Some(Some(v)) (set)
-        let val: ProjectUpdateIn = serde_json::from_str(r#"{"project_fk":1,"color":42}"#).unwrap();
-        assert_eq!(val.color, Some(Some(42)));
+    fn given_distinguishes_absent_null_value() {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default, deserialize_with = "given")]
+            color: Option<Option<i32>>,
+        }
+        for (body, color) in [
+            ("{}", None),
+            (r#"{"color":null}"#, Some(None)),
+            (r#"{"color":42}"#, Some(Some(42))),
+        ] {
+            let read: Body = serde_json::from_str(body).unwrap();
+            assert_eq!(read.color, color, "{body}");
+        }
     }
 }

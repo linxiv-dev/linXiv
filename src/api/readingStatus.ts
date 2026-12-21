@@ -2,7 +2,7 @@ import { ApiError } from "./client.ts";
 import { libraryFetch } from "../stores/backend.ts";
 import type {
   ReadingStatusesResponse,
-  ReadingStatusPutBody,
+  ReadingStatusSet,
   ReadingStatusReceipt,
 } from "../types/api";
 import {
@@ -27,7 +27,7 @@ export async function putReadingStatus(
   sourceId: string,
   status: ReadingStatus | "unread"
 ): Promise<ReadingStatusReceipt> {
-  const body: ReadingStatusPutBody = { status };
+  const body: Omit<ReadingStatusSet, "source_id"> = { status };
   return libraryFetch(`/api/reading-status/${encodeURIComponent(sourceId)}`, {
     method: "PUT",
     body: JSON.stringify(body),

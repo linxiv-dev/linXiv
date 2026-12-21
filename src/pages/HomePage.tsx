@@ -4,7 +4,7 @@ import { useNavigate } from "react-router";
 import { Globe } from "lucide-react";
 import { getSettings, getStats } from "../api/settings";
 import { dismissFeedEntry, getFeed, undismissFeedEntry } from "../api/feed";
-import { fetchArxiv } from "../api/search";
+import { fetchSource } from "../api/search";
 import { getPaperPdfUrl } from "../api/papers";
 import { useBackendStore } from "../stores/backend";
 import { LogoMark } from "../components/ui/logo-mark";
@@ -13,7 +13,10 @@ import { Dialog } from "../components/ui/dialog";
 import { PaperList } from "../components/papers/PaperList";
 import { Card, MonoLabel, SectionTitle } from "../components/ui/card";
 import { DismissControls } from "../components/feed/DismissControls";
-import type { FeedDismissBody, FeedEntry, Paper, SearchResult } from "../types/api";
+import type { FeedDismiss, FeedEntry, Paper, SourceInfo } from "../types/api";
+import { useSources } from "../hooks/useSources";
+import { bareId, sourceOfId } from "../lib/sources";
+import type { PdfPreviewResult } from "./PdfPreviewPage";
 import { MathText } from "../lib/tex";
 import { invalidatePaperMutationQueries } from "../lib/paperMutations";
 import { errText } from "../lib/errText";
@@ -67,7 +70,7 @@ function FeedRow({
 }: {
   entry: FeedEntry;
   alreadySaved?: boolean;
-  onDismissed: (dismissal: FeedDismissBody) => void;
+  onDismissed: (dismissal: FeedDismiss) => void;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -75,11 +78,14 @@ function FeedRow({
   const [dismissing, setDismissing] = useState(false);
   const [dismissError, setDismissError] = useState(false);
   const [confirmPermanent, setConfirmPermanent] = useState(false);
+  const sources = useSources();
+  const id = entry.source_id;
+  const source = id === null ? undefined : sourceOfId(sources, id);
 
-  async function handleSave(arxivId: string) {
+  async function handleSave(source: SourceInfo, id: string) {
     setSaveState("saving");
     try {
-      await fetchArxiv(arxivId, true);
+      await fetchSource(source.name, bareId(source, id));
       setSaveState("saved");
       invalidatePaperMutationQueries(queryClient);
     } catch (err) {
@@ -89,38 +95,28 @@ function FeedRow({
   }
 
   // Same in-house preview machinery the search page uses (/pdf-preview): a
-  // saved paper reads through our own PDF proxy, an unsaved one hits arXiv
+  // saved paper reads through our own PDF proxy, an unsaved one from its source
   // directly (with a CORS-proxy fallback baked into PdfPreviewPage itself).
   // Remote default backend: `alreadySaved` then reflects the REMOTE library,
-  // but linxiv:// serves only the LOCAL one — preview straight from arXiv
-  // (feed entries are always arXiv), like an unsaved paper.
-  function handlePreview() {
-    if (entry.arxiv_id === null || entry.version === null) return;
+  // but linxiv:// serves only the LOCAL one, so preview from the source, like
+  // an unsaved paper.
+  function handlePreview(id: string, version: number, pdfUrl: string) {
     const remote = useBackendStore.getState().defaultBackend !== null;
-    const paperUrl =
-      alreadySaved && !remote
-        ? getPaperPdfUrl(entry.arxiv_id, entry.version)
-        : `https://arxiv.org/pdf/${entry.arxiv_id}v${entry.version}`;
-    const result: SearchResult = {
-      source_id: entry.arxiv_id,
-      version: entry.version,
+    const result: PdfPreviewResult = {
+      entry_id: id,
+      version,
       title: entry.title,
-      summary: entry.summary,
-      authors: entry.authors,
-      published: entry.published,
-      paper_url: paperUrl,
-      primary_category: "",
-      entry_id: `arxiv:${entry.arxiv_id}`,
+      paper_url: alreadySaved && !remote ? getPaperPdfUrl(id, version) : pdfUrl,
     };
     navigate("/pdf-preview", { state: { result, isSaved: alreadySaved ?? false } });
   }
 
-  async function handleDismiss(arxivId: string, version: number, permanent = false) {
+  async function handleDismiss(sourceId: string, version: number, permanent = false) {
     setDismissing(true);
     setDismissError(false);
     try {
-      await dismissFeedEntry(arxivId, version, permanent);
-      onDismissed({ arxiv_id: arxivId, version, permanent });
+      await dismissFeedEntry(sourceId, version, permanent);
+      onDismissed({ source_id: sourceId, version, permanent });
     } catch (err) {
       console.error(err);
       setDismissing(false);
@@ -164,32 +160,32 @@ function FeedRow({
                 ↑
               </a>
             )}
-            {entry.arxiv_id !== null && (
-              (() => {
-                const arxivId = entry.arxiv_id;
-                return (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="my-auto"
-                    disabled={alreadySaved || (saveState !== "idle" && saveState !== "error")}
-                    onClick={() => handleSave(arxivId)}
-                  >
-                    {(alreadySaved || saveState === "saved") ? "Saved" : saveState === "saving" ? "Saving…" : "Save"}
-                  </Button>
-                );
-              })()
+            {id !== null && source && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="my-auto"
+                disabled={alreadySaved || (saveState !== "idle" && saveState !== "error")}
+                onClick={() => handleSave(source, id)}
+              >
+                {(alreadySaved || saveState === "saved") ? "Saved" : saveState === "saving" ? "Saving…" : "Save"}
+              </Button>
             )}
-            {entry.arxiv_id !== null && entry.version !== null && (
-              <Button type="button" variant="outline" size="sm" onClick={handlePreview}>
+            {id !== null && entry.version !== null && entry.pdf_url && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => handlePreview(id, entry.version as number, entry.pdf_url as string)}
+              >
                 → PDF
               </Button>
             )}
           </div>
-          {entry.arxiv_id !== null && entry.version !== null && (
+          {entry.source_id !== null && entry.version !== null && (
             <DismissControls
               dismissing={dismissing}
-              onDismiss={() => handleDismiss(entry.arxiv_id as string, entry.version as number)}
+              onDismiss={() => handleDismiss(entry.source_id as string, entry.version as number)}
               onRequestPermanentDismiss={() => setConfirmPermanent(true)}
             />
           )}
@@ -222,8 +218,8 @@ function FeedRow({
             size="sm"
             onClick={() => {
               setConfirmPermanent(false);
-              if (entry.arxiv_id !== null && entry.version !== null) {
-                void handleDismiss(entry.arxiv_id, entry.version, true);
+              if (entry.source_id !== null && entry.version !== null) {
+                void handleDismiss(entry.source_id, entry.version, true);
               }
             }}
           >
@@ -245,10 +241,10 @@ function FeedSection({ url }: { url: string }) {
 
   const entries = data?.entries ?? [];
   const shown = entries.slice(0, FEED_ENTRY_LIMIT);
-  const savedArxivIds = new Set(data?.saved_arxiv_ids ?? []);
+  const savedIds = new Set(data?.saved_source_ids ?? []);
 
   // Ctrl/Cmd-Z (lib/shortcuts.ts) pops the newest dismissal; a failed undo goes back on.
-  const undoStack = useRef<FeedDismissBody[]>([]);
+  const undoStack = useRef<FeedDismiss[]>([]);
   useEffect(() => {
     const onUndo = () => {
       const last = undoStack.current.pop();
@@ -296,7 +292,7 @@ function FeedSection({ url }: { url: string }) {
                 <FeedRow
                   key={`${entry.link}-${i}`}
                   entry={entry}
-                  alreadySaved={entry.arxiv_id != null && savedArxivIds.has(entry.arxiv_id)}
+                  alreadySaved={entry.source_id != null && savedIds.has(entry.source_id)}
                   onDismissed={(d) => {
                     undoStack.current.push(d);
                     void queryClient.invalidateQueries({ queryKey: ["home-feed", url] });

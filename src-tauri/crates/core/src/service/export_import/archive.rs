@@ -1,7 +1,6 @@
 //! The `.lxproj` zip read boundary: open, manifest parse, DB-free preview.
 
-use std::io::{Read, Seek};
-use std::path::Path;
+use std::io::{Cursor, Read, Seek};
 
 use super::dto::{ImportPreview, Manifest};
 use super::import::preview_from_manifest;
@@ -19,21 +18,22 @@ pub(super) fn read_manifest<R: Read + Seek>(
         ))
     })?;
     let mut buf = Vec::new();
+    // A corrupt or malformed manifest is bad input, not a server fault.
     entry
         .read_to_end(&mut buf)
-        .map_err(|e| CoreError::Internal(e.to_string()))?;
-    serde_json::from_slice(&buf).map_err(|e| CoreError::Internal(e.to_string()))
+        .map_err(|e| CoreError::BadRequest(e.to_string()))?;
+    serde_json::from_slice(&buf)
+        .map_err(|e| CoreError::BadRequest(format!("{label} manifest.json: {e}")))
 }
 
-/// Open a `.lxproj` archive at `zip_path`.
-pub(super) fn open_archive(zip_path: &Path) -> Result<zip::ZipArchive<std::fs::File>> {
-    let file = std::fs::File::open(zip_path).map_err(|e| CoreError::Internal(e.to_string()))?;
-    zip::ZipArchive::new(file).map_err(|e| CoreError::Internal(e.to_string()))
+/// Open `.lxproj` bytes; bytes that aren't a zip are a 400.
+pub(super) fn open_archive(bytes: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>> {
+    zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| CoreError::BadRequest(e.to_string()))
 }
 
-/// Parse a `.lxproj` archive and return a preview without touching the DB.
-pub fn preview_import(zip_path: &Path) -> Result<ImportPreview> {
-    let mut archive = open_archive(zip_path)?;
-    let manifest = read_manifest(&mut archive, &zip_path.display().to_string())?;
+/// Parse `.lxproj` bytes and return a preview without touching the DB.
+pub fn preview_import(bytes: &[u8]) -> Result<ImportPreview> {
+    let mut archive = open_archive(bytes)?;
+    let manifest = read_manifest(&mut archive, "archive")?;
     Ok(preview_from_manifest(&manifest))
 }

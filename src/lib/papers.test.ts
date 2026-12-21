@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { Paper } from "../types/api";
-import { isArxivId, isArxivPaper, landingUrl } from "./papers.ts";
+import type { Paper, SourceInfo } from "../types/api";
+import { labelForSource, landingUrl } from "./papers.ts";
 
 const paper = (over: Partial<Paper>): Paper => ({ source_id: "", source: "", ...over }) as Paper;
 
-test("isArxivPaper matches namespaced library ids, not bare-id regex", () => {
-  assert.equal(isArxivPaper(paper({ source_id: "arxiv:2204.12985" })), true);
-  assert.equal(isArxivPaper(paper({ source_id: "openalex:W123" })), false);
-  assert.equal(isArxivPaper(paper({ source_id: "local:abc123" })), false);
-  // Legacy rows read PROVIDER back as "arxiv" — the id prefix is the truth.
-  assert.equal(isArxivPaper(paper({ source_id: "doi:10.1/x", source: "arxiv" })), false);
-  // The bare-id helper stays for stripped search-result ids.
-  assert.equal(isArxivId("2204.12985"), true);
-  assert.equal(isArxivId("arxiv:2204.12985"), false);
+const SOURCES = [
+  { name: "arxiv", label: "arXiv", id_prefix: "arxiv:" },
+  { name: "crossref", label: "CrossRef", id_prefix: "doi:" },
+] as SourceInfo[];
+
+test("labelForSource goes by the id's namespace", () => {
+  const label = (over: Partial<Paper>) => labelForSource(paper(over), SOURCES);
+  assert.equal(label({ source_id: "arxiv:2204.12985" }), "arXiv:2204.12985");
+  // Legacy rows read PROVIDER back as "arxiv"; the id prefix is the truth.
+  assert.equal(label({ source_id: "doi:10.1/x", source: "arxiv" }), "DOI:10.1/x");
+  assert.equal(label({ source_id: "local:abc123" }), "Local");
+  assert.equal(label({ source_id: "openalex:W1" }), "openalex:W1");
+  assert.equal(label({ source_id: "" }), null);
 });
 
 test("landingUrl prefers the DOI resolver, falls back to the source url", () => {

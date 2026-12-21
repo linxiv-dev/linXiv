@@ -5,12 +5,10 @@
 
 import { libraryFetch } from "../stores/backend.ts";
 import type {
-  CreateEditorProjectBody,
+  EditorCreate,
   EditorProjectSummary,
   EditorProjectsResponse,
 } from "../types/api";
-
-export type { CreateEditorProjectBody };
 import type { FsOp, FsResult } from "../lib/editorBridgeTypes";
 import type { DocOpenPayload } from "../lib/editorBridge";
 
@@ -30,7 +28,7 @@ export async function listEditorProjects(
 
 /** Create an editor project: a note plus its scaffolded vault. */
 export async function createEditorProject(
-  body: CreateEditorProjectBody
+  body: EditorCreate
 ): Promise<{ noteId: number; projectName: string; mainFile: string }> {
   return libraryFetch("/api/editor/projects", {
     method: "POST",

@@ -39,13 +39,16 @@ import {
 import { errText } from "../lib/errText";
 import { useConfirmWithTimeout } from "../hooks/useConfirmWithTimeout";
 import { copyItem, showContextMenu } from "../lib/contextMenu";
-import { isArxivPaper, landingUrl } from "../lib/papers";
+import { useSources } from "../hooks/useSources";
+import { landingUrl } from "../lib/papers";
+import { sourceOfId } from "../lib/sources";
 import { openExternalUrl } from "../api/updates";
 
 // ---------------------------------------------------------------------------
 // Main page
 // ---------------------------------------------------------------------------
 export default function ProjectDetailPage() {
+  const sources = useSources();
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const navType = useNavigationType();
@@ -151,7 +154,7 @@ export default function ProjectDetailPage() {
     setStatusBusy(true);
     setStatusError(null);
     try {
-      const { project: created } = await createProject({
+      const created = await createProject({
         name: `${project.name} (copy)`,
         description: project.description,
         color_hex: project.color_hex,
@@ -241,7 +244,7 @@ export default function ProjectDetailPage() {
             state: { fromProjectId: projectId },
           }),
       },
-      ...(url && !isArxivPaper(paper)
+      ...(url && !sourceOfId(sources, paper.source_id)?.pdfs
         ? [
             {
               text: "Open Page",

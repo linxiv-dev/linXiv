@@ -1,7 +1,5 @@
 //! Hand-rolled byte scanners and text heuristics — no `regex` dep in this crate.
 
-use chrono::{Datelike, Utc};
-
 // ---------------------------------------------------------------------------
 // Char-class helper (\w == [A-Za-z0-9_])
 // ---------------------------------------------------------------------------
@@ -11,82 +9,29 @@ fn is_word(b: u8) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// arXiv id:  arXiv:(\d{4}\.\d{4,5}(?:v\d+)?)   (case-insensitive)
-// ---------------------------------------------------------------------------
-
-/// Length (bytes) of an arXiv id at the start of `b`, or None.
-fn match_arxiv(b: &[u8]) -> Option<usize> {
-    if b.len() < 5 || !b[..4].iter().all(u8::is_ascii_digit) || b[4] != b'.' {
-        return None;
-    }
-    let ds = 5;
-    let mut j = ds;
-    while j < b.len() && b[j].is_ascii_digit() && j - ds < 5 {
-        j += 1;
-    }
-    if j - ds < 4 {
-        return None; // \d{4,5}
-    }
-    if j < b.len() && (b[j] == b'v' || b[j] == b'V') {
-        let mut m = j + 1;
-        while m < b.len() && b[m].is_ascii_digit() {
-            m += 1;
-        }
-        if m > j + 1 {
-            j = m; // only consume `v` if followed by \d+
-        }
-    }
-    Some(j)
-}
-
-pub(crate) fn extract_arxiv_id(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let lb = lower.as_bytes();
-    let tb = text.as_bytes();
-    let mut i = 0;
-    while i + 6 <= lb.len() {
-        if &lb[i..i + 6] == b"arxiv:" {
-            let s = i + 6;
-            if let Some(len) = match_arxiv(&tb[s..]) {
-                return Some(text[s..s + len].to_string());
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
 // DOI:  \b10\.\d{4,}/\S+   then rstrip ".,)"
 // ---------------------------------------------------------------------------
 
 pub(crate) fn extract_doi(text: &str) -> Option<String> {
-    let b = text.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    while i + 3 <= n {
-        if b[i] == b'1' && b[i + 1] == b'0' && b[i + 2] == b'.' {
-            let boundary = i == 0 || !is_word(b[i - 1]); // \b
-            if boundary {
-                let ds = i + 3;
-                let mut j = ds;
-                while j < n && b[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j - ds >= 4 && j < n && b[j] == b'/' {
-                    let mut k = j + 1;
-                    while k < n && !b[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if k > j + 1 {
-                        let raw = &text[i..k];
-                        let cleaned = raw.trim_end_matches(['.', ',', ')']);
-                        return Some(cleaned.to_string());
-                    }
-                }
-            }
+    for (i, _) in text.match_indices("10.") {
+        if i > 0 && is_word(text.as_bytes()[i - 1]) {
+            continue; // \b
         }
-        i += 1;
+        let rest = &text[i + 3..];
+        let registrant = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if registrant < 4 {
+            continue;
+        }
+        let Some(tail) = rest[registrant..].strip_prefix('/') else {
+            continue;
+        };
+        let len = tail
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(tail.len());
+        if len > 0 {
+            let raw = &text[i..i + 3 + registrant + 1 + len];
+            return Some(raw.trim_end_matches(['.', ',', ')']).to_string());
+        }
     }
     None
 }
@@ -116,55 +61,31 @@ pub(crate) fn looks_junk_author(author: &str) -> bool {
 
 /// `\b[A-Z][a-z]+,\s*\d` — a surname-then-affiliation-superscript line.
 fn is_author_line(s: &str) -> bool {
-    let b = s.as_bytes();
-    let n = b.len();
-    for i in 0..n {
-        if !b[i].is_ascii_uppercase() || (i > 0 && is_word(b[i - 1])) {
-            continue;
+    s.char_indices().any(|(i, w)| {
+        w.is_ascii_uppercase() && (i == 0 || !is_word(s.as_bytes()[i - 1])) && {
+            let tail = &s[i + 1..];
+            let lower = tail.bytes().take_while(u8::is_ascii_lowercase).count();
+            lower > 0
+                && tail[lower..].strip_prefix(',').is_some_and(|d| {
+                    d.trim_start_matches([' ', '\t'])
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                })
         }
-        let mut j = i + 1;
-        while j < n && b[j].is_ascii_lowercase() {
-            j += 1;
-        }
-        if j == i + 1 || j >= n || b[j] != b',' {
-            continue; // need [a-z]+ then ','
-        }
-        let mut k = j + 1;
-        while k < n && (b[k] == b' ' || b[k] == b'\t') {
-            k += 1; // \s*
-        }
-        if k < n && b[k].is_ascii_digit() {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 pub(crate) fn extract_title_from_text(text: &str) -> Option<String> {
-    let mut lines: Vec<&str> = Vec::new();
-    for raw in text.lines() {
-        let s = raw.trim();
-        if s.is_empty() {
-            if !lines.is_empty() {
-                break; // blank line after content — title block ended
-            }
-            continue; // leading blank
-        }
-        if is_author_line(s) {
-            break;
-        }
-        lines.push(s);
-        if lines.len() == 3 {
-            break;
-        }
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        let joined = lines.join(" ");
-        let capped: String = joined.chars().take(300).collect();
-        Some(capped)
-    }
+    // Up to three non-blank lines from the first block, unless an author line starts it.
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .skip_while(|s| s.is_empty())
+        .take_while(|s| !s.is_empty() && !is_author_line(s))
+        .take(3)
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" ").chars().take(300).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -185,23 +106,6 @@ pub(crate) fn title_similarity(a: &str, b: &str) -> f64 {
         return 0.0;
     }
     wa.intersection(&wb).count() as f64 / wa.union(&wb).count() as f64
-}
-
-// ---------------------------------------------------------------------------
-// Year from a PDF date string (first 4-digit run, validated 1900..=now+1).
-// ---------------------------------------------------------------------------
-
-pub(crate) fn parse_year(date_str: &str) -> Option<i32> {
-    let b = date_str.as_bytes();
-    let mut i = 0;
-    while i + 4 <= b.len() {
-        if b[i..i + 4].iter().all(u8::is_ascii_digit) {
-            let y: i32 = std::str::from_utf8(&b[i..i + 4]).ok()?.parse().ok()?;
-            return (1900..=Utc::now().year() + 1).contains(&y).then_some(y);
-        }
-        i += 1;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -230,31 +134,6 @@ mod tests {
         );
         assert_eq!(extract_doi("No DOI in this text."), None);
         assert_eq!(extract_doi("10.123/short"), None); // <4-digit registrant
-    }
-
-    #[test]
-    fn arxiv_scanner() {
-        assert_eq!(
-            extract_arxiv_id("arXiv:2411.10406v2").as_deref(),
-            Some("2411.10406v2")
-        );
-        assert_eq!(
-            extract_arxiv_id("arXiv:2204.12985").as_deref(),
-            Some("2204.12985")
-        );
-        assert_eq!(
-            extract_arxiv_id("arxiv:2204.12985v1").as_deref(),
-            Some("2204.12985v1")
-        );
-        assert_eq!(
-            extract_arxiv_id("Submitted to arXiv:2411.10406v2 for review").as_deref(),
-            Some("2411.10406v2")
-        );
-        assert_eq!(extract_arxiv_id("No arXiv ID here."), None);
-        assert_eq!(
-            extract_arxiv_id("arXiv:2204.12345v1").as_deref(),
-            Some("2204.12345v1")
-        );
     }
 
     #[test]
@@ -305,12 +184,5 @@ mod tests {
             Some("a b c")
         );
         assert_eq!(extract_title_from_text("\n\n  \n"), None);
-    }
-
-    #[test]
-    fn year_parser() {
-        assert_eq!(parse_year("D:20210315120000"), Some(2021));
-        assert_eq!(parse_year("D:18990101"), None); // implausible
-        assert_eq!(parse_year("no digits"), None);
     }
 }

@@ -1,15 +1,14 @@
-//! linXiv headless CLI: parsing → lazy `Ctx::open()` → dispatch to `cmd::*`,
-//! plus the two DB-free arms (`Restore`, `pdf-meta`).
+//! linXiv headless CLI: every command is a declared op run on a deferred-init DB,
+//! plus the hidden DB-free `pdf-meta` worker.
 
-mod cmd;
-mod ctx;
 mod output;
+#[cfg(test)]
+mod weblx_calls_tests;
 
-use clap::{Parser, Subcommand};
+use clap::{ArgMatches, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use ctx::Ctx;
-use linxiv_core::config;
-use linxiv_core::service::db_admin;
+use linxiv_core::op::{Host, OpEntry, Reply, OPS};
+use linxiv_core::service::db_admin::Db;
 use linxiv_core::service::paper_import::PDF_META_SUBCOMMAND;
 
 #[derive(Parser)]
@@ -19,178 +18,111 @@ struct Cli {
     command: Commands,
 }
 
-/// All 22 top-level groups; flat commands route into `library`/`misc`. `Restore`
-/// and `PdfMeta` are special-cased in `main` before `Ctx::open()` (no valid DB needed).
+/// The only hand command: `main` runs it before any DB is opened.
 #[derive(Subcommand)]
 enum Commands {
-    // Route parity: `POST /api/arxiv/search`.
-    /// Search for papers
-    Search(cmd::library::SearchArgs),
-    // Route parity: `POST /api/arxiv/fetch`.
-    /// Fetch and save a paper by ID
-    Fetch(cmd::library::FetchArgs),
-    // Route parity: `GET /api/papers`.
-    /// List papers in the database
-    List(cmd::library::ListArgs),
-    /// Manage individual papers
-    Paper {
-        #[command(subcommand)]
-        cmd: cmd::paper::PaperCmd,
-    },
-    /// Manage tags
-    Tag {
-        #[command(subcommand)]
-        cmd: cmd::tag::TagCmd,
-    },
-    /// Manage projects
-    Project {
-        #[command(subcommand)]
-        cmd: cmd::project::ProjectCmd,
-    },
-    /// Manage notes
-    Note {
-        #[command(subcommand)]
-        cmd: cmd::note::NoteCmd,
-    },
-    /// Manage PDF highlight annotations
-    Annotation {
-        #[command(subcommand)]
-        cmd: cmd::annotation::AnnotationCmd,
-    },
-    /// Manage PDFs
-    Pdf {
-        #[command(subcommand)]
-        cmd: cmd::pdf::PdfCmd,
-    },
-    /// Manage soft-deleted items
-    Trash {
-        #[command(subcommand)]
-        cmd: cmd::trash::TrashCmd,
-    },
-    /// Resolve and save papers by DOI
-    Doi {
-        #[command(subcommand)]
-        cmd: cmd::doi::DoiCmd,
-    },
-    /// arXiv RSS home feed: fetch, dismiss entries, filter rules
-    Feed {
-        #[command(subcommand)]
-        cmd: cmd::feed::FeedCmd,
-    },
-    /// Manage authors
-    Author {
-        #[command(subcommand)]
-        cmd: cmd::author::AuthorCmd,
-    },
-    /// Backfill author ORCIDs from CrossRef and OpenAlex
-    Orcid {
-        #[command(subcommand)]
-        cmd: cmd::orcid::OrcidCmd,
-    },
-    /// BibTeX import
-    Bibtex {
-        #[command(subcommand)]
-        cmd: cmd::bibtex::BibtexCmd,
-    },
-    /// Zotero CSL JSON import (export is `project export-zotero`)
-    Zotero {
-        #[command(subcommand)]
-        cmd: cmd::zotero::ZoteroCmd,
-    },
-    /// Poll arXiv for new versions of saved papers
-    Versions {
-        #[command(subcommand)]
-        cmd: cmd::versions::VersionsCmd,
-    },
-    // Route parity: `GET /api/stats`.
-    /// Library statistics
-    Stats,
-    // Route parity: `GET /api/categories`.
-    /// List all paper categories in the library
-    Categories,
-    /// View and update user settings
-    Settings {
-        #[command(subcommand)]
-        cmd: cmd::misc::SettingsCmd,
-    },
-    // Route parity: `POST /api/storage/backup`.
-    /// Snapshot the database to a backup file
-    Backup { dest: std::path::PathBuf },
-    // Route parity: `POST /api/storage/restore`.
-    /// Restore the database from a backup snapshot
-    Restore { src: std::path::PathBuf },
-    // Route parity: `POST /api/storage/import`.
-    /// Merge a backup into the database (insert-only, nothing replaced)
-    Import { src: std::path::PathBuf },
     /// Hidden pdfium worker: extraction runs in this child so a native libpdfium
     /// crash kills the child, not the app. Named by core's `PDF_META_SUBCOMMAND`.
     #[command(name = PDF_META_SUBCOMMAND, hide = true)]
     PdfMeta { path: std::path::PathBuf },
 }
 
-async fn dispatch(command: Commands, ctx: &mut Ctx) -> anyhow::Result<()> {
-    match command {
-        Commands::Search(a) => cmd::library::search(a, ctx).await,
-        Commands::Fetch(a) => cmd::library::fetch(a, ctx).await,
-        Commands::List(a) => cmd::library::list(a, ctx).await,
-        Commands::Paper { cmd } => cmd::paper::run(cmd, ctx).await,
-        Commands::Tag { cmd } => cmd::tag::run(cmd, ctx).await,
-        Commands::Project { cmd } => cmd::project::run(cmd, ctx).await,
-        Commands::Note { cmd } => cmd::note::run(cmd, ctx).await,
-        Commands::Annotation { cmd } => cmd::annotation::run(cmd, ctx).await,
-        Commands::Pdf { cmd } => cmd::pdf::run(cmd, ctx).await,
-        Commands::Trash { cmd } => cmd::trash::run(cmd, ctx).await,
-        Commands::Doi { cmd } => cmd::doi::run(cmd, ctx).await,
-        Commands::Feed { cmd } => cmd::feed::run(cmd, ctx).await,
-        Commands::Author { cmd } => cmd::author::run(cmd, ctx).await,
-        Commands::Orcid { cmd } => cmd::orcid::run(cmd, ctx).await,
-        Commands::Bibtex { cmd } => cmd::bibtex::run(cmd, ctx).await,
-        Commands::Zotero { cmd } => cmd::zotero::run(cmd, ctx).await,
-        Commands::Versions { cmd } => cmd::versions::run(cmd, ctx).await,
-        Commands::Stats => cmd::misc::stats(ctx).await,
-        Commands::Categories => cmd::misc::categories(ctx).await,
-        Commands::Settings { cmd } => cmd::misc::settings(cmd, ctx).await,
-        Commands::Backup { dest } => cmd::misc::backup(dest, ctx).await,
-        Commands::Import { src } => cmd::misc::import(src, ctx).await,
-        // `main` intercepts both before `Ctx::open()`; these arms exist only
-        // so the match is exhaustive.
-        Commands::Restore { .. } => unreachable!("restore is handled in main() before dispatch"),
-        Commands::PdfMeta { .. } => unreachable!("pdf-meta is handled in main() before dispatch"),
+/// [`Cli`] plus every declared op as `<noun> <verb>` (and its alias paths), merged
+/// into groups. A group only ops create is described as `<Path> commands: <word>, ...`.
+fn command() -> Command {
+    let mut ops: Vec<&OpEntry> = OPS.iter().collect();
+    ops.sort_by_key(|o| (o.noun, o.verb));
+    let mut cli = Cli::command();
+    let mut made = Vec::new();
+    for op in ops {
+        let leaf = (op.cli_args)(Command::new(op.verb));
+        cli = with_leaf(cli, &[op.noun], 0, leaf, &mut made);
+        for &alias in op.aliases {
+            let (word, groups) = alias.split_last().expect("junc-opt refuses empty aliases");
+            // After `cli_args`: the derive sets `about` from the doc comment.
+            let doc = op.doc.trim_end_matches('.');
+            let about = format!("(alias of `{} {}`) {doc}", op.noun, op.verb);
+            let leaf = (op.cli_args)(Command::new(*word)).about(about);
+            cli = with_leaf(cli, groups, 0, leaf, &mut made);
+        }
     }
+    for path in made {
+        let mut label = path.join(" ").replace('-', " ");
+        label[..1].make_ascii_uppercase();
+        cli = describe(cli, &path, &label);
+    }
+    cli
+}
+
+/// Attaches `leaf` under `groups[i..]` of `c`, creating missing groups and
+/// recording each created group's full path in `made`.
+fn with_leaf(
+    mut c: Command,
+    groups: &[&'static str],
+    i: usize,
+    leaf: Command,
+    made: &mut Vec<Vec<&'static str>>,
+) -> Command {
+    let Some(&group) = groups.get(i) else {
+        return c.subcommand(leaf);
+    };
+    if c.find_subcommand(group).is_none() {
+        c = c.subcommand(Command::new(group).subcommand_required(true));
+        made.push(groups[..=i].to_vec());
+    }
+    c.mut_subcommand(group, |g| with_leaf(g, groups, i + 1, leaf, made))
+}
+
+fn describe(c: Command, path: &[&str], label: &str) -> Command {
+    match path.split_first() {
+        Some((group, rest)) => c.mut_subcommand(group, |g| describe(g, rest, label)),
+        None => {
+            let words: Vec<&str> = c.get_subcommands().map(Command::get_name).collect();
+            let about = format!("{label} commands: {}", words.join(", "));
+            c.about(about)
+        }
+    }
+}
+
+/// The op a parsed command path names (`<noun> <verb>` or one of its aliases),
+/// with the leaf's args.
+fn op_leaf(m: &ArgMatches) -> Option<(&'static OpEntry, &ArgMatches)> {
+    let (mut words, mut m) = (Vec::new(), m);
+    while let Some((word, sub)) = m.subcommand() {
+        words.push(word);
+        m = sub;
+    }
+    let named = |o: &&OpEntry| {
+        [o.noun, o.verb][..] == words[..] || o.aliases.iter().any(|a| a[..] == words[..])
+    };
+    OPS.iter().find(named).map(|o| (o, m))
 }
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
-    match cli.command {
-        // Bypasses Ctx::open(): the worker must not touch the DB (no contention
-        // with the parent) and must stay silent on stdout except the JSON record.
-        Commands::PdfMeta { path } => {
-            let bytes = std::fs::read(&path).unwrap_or_else(|e| output::fail(e));
-            println!(
-                "{}",
-                tokio::task::spawn_blocking(move || {
-                    linxiv_core::service::paper_import::extract_pdf_metadata_json(&bytes)
-                })
-                .await
-                .unwrap_or_else(|e| output::fail(e))
-            );
-        }
-        // Bypasses Ctx::open()/init_db so restore works even on a broken DB.
-        Commands::Restore { src } => match db_admin::restore_closed(&src) {
-            Ok(()) => output::output(&serde_json::json!({
-                "restored": config::db_path().to_string_lossy()
-            })),
-            Err(e) => output::fail(e),
-        },
-        command => {
-            // Open the DB/data-dir once before dispatch; no network.
-            let mut ctx = Ctx::open().unwrap_or_else(|e| output::fail(e));
-            if let Err(e) = dispatch(command, &mut ctx).await {
-                output::fail(e);
-            }
-        }
+    let matches = command().get_matches();
+    if let Some((op, m)) = op_leaf(&matches) {
+        let job = (op.cli_call)(m).unwrap_or_else(|e| output::fail(e));
+        // The DB opens (and migrates) on first use, so `restore` can replace a
+        // library too broken to open.
+        let host = Host::open(|| Ok(Db::deferred())).unwrap_or_else(|e| output::fail(e));
+        let reply = job.exec(host).await.and_then(Reply::json);
+        output::output(&reply.unwrap_or_else(|e| output::fail(e)));
+        return;
     }
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let Commands::PdfMeta { path } = cli.command;
+    // No DB: the worker must not contend with the parent and must stay silent
+    // on stdout except the JSON record.
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| output::fail(e));
+    println!(
+        "{}",
+        tokio::task::spawn_blocking(move || {
+            linxiv_core::service::paper_import::extract_pdf_metadata_json(&bytes)
+        })
+        .await
+        .unwrap_or_else(|e| output::fail(e))
+    );
 }
 
 #[cfg(test)]
@@ -206,5 +138,58 @@ mod tests {
         assert!(
             matches!(cli.command, Commands::PdfMeta { ref path } if path == std::path::Path::new("/tmp/x.pdf"))
         );
+    }
+
+    #[test]
+    fn ops_attach_as_noun_verb_leaves() {
+        command().debug_assert();
+        let leaf = |args: &[&str]| {
+            let m = command().try_get_matches_from(args).unwrap();
+            op_leaf(&m).map(|(op, _)| op.path)
+        };
+        assert_eq!(
+            leaf(&["linxiv", "tag", "list-all"]),
+            Some("/api/tag-labels")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "tag-label", "list"]),
+            Some("/api/tag-labels")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "tag", "add", "x", "a"]),
+            Some("/api/papers/{source_id}/tags")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "list", "--limit", "2"]),
+            Some("/api/papers")
+        );
+        assert_eq!(leaf(&["linxiv", "stats"]), Some("/api/stats"));
+        assert_eq!(
+            leaf(&["linxiv", "tag", "list-project", "1"]),
+            Some("/api/projects/{project_id}/tags")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "project", "import", "x.lxproj"]),
+            Some("/api/projects/import")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "pdf", "import", "x.pdf"]),
+            Some("/api/papers/import/pdf")
+        );
+        assert_eq!(leaf(&["linxiv", "pdf-meta", "x.pdf"]), None);
+        assert_eq!(
+            leaf(&["linxiv", "feed-rule", "list"]),
+            Some("/api/feed/rules")
+        );
+        assert_eq!(
+            leaf(&["linxiv", "feed", "rules", "list"]),
+            Some("/api/feed/rules")
+        );
+        let add = |a: &[&str]| {
+            let base = ["linxiv", "feed", "rules", "add", "--keywords=x"];
+            command().try_get_matches_from(base.iter().chain(a))
+        };
+        assert!(add(&["--field=AUTHOR", "--action=ALLOW"]).is_ok());
+        assert!(add(&["--field=BODY"]).is_err());
     }
 }

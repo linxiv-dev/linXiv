@@ -1,34 +1,23 @@
 import { libraryFetch } from "../stores/backend.ts";
 import type {
-  AnnotationCreateBody,
-  AnnotationListResponse,
-  AnnotationUpdateBody,
-  CreatedAnnotation,
-  OkReceipt,
+  Annotation,
+  AnnotationCreate,
+  AnnotationUpdate,
+  DeletedAnnotation,
+  UpdatedAnnotation,
 } from "../types/api";
 
-export type { AnnotationCreateBody };
+export type { AnnotationCreate };
 
-export async function getAnnotations(
-  sourceId: string,
-  projectId?: number | null,
-  allProjects?: boolean
-): Promise<AnnotationListResponse> {
+/** Every annotation on the paper, across the library and all projects. */
+export async function getAnnotations(sourceId: string): Promise<Annotation[]> {
   const params = new URLSearchParams({ source_id: sourceId });
-  // all_projects with project_id is a 422 on the backend; send exactly one.
-  if (allProjects) {
-    params.set("all_projects", "true");
-  } else if (projectId !== undefined && projectId !== null) {
-    params.set("project_id", String(projectId));
-  }
-  return libraryFetch<AnnotationListResponse>(
-    `/api/annotations?${params.toString()}`
-  );
+  return libraryFetch<Annotation[]>(`/api/annotations?${params.toString()}`);
 }
 
 export async function createAnnotation(
-  body: AnnotationCreateBody
-): Promise<CreatedAnnotation> {
+  body: AnnotationCreate
+): Promise<Annotation> {
   return libraryFetch("/api/annotations", {
     method: "POST",
     body: JSON.stringify(body),
@@ -39,14 +28,17 @@ export async function updateAnnotation(
   id: number,
   comment: string,
   anchor?: string
-): Promise<OkReceipt> {
-  const body: AnnotationUpdateBody = { comment, anchor: anchor ?? null };
+): Promise<UpdatedAnnotation> {
+  const body: Omit<AnnotationUpdate, "annotation_id"> = {
+    comment,
+    anchor: anchor ?? null,
+  };
   return libraryFetch(`/api/annotations/${id}`, {
     method: "PATCH",
     body: JSON.stringify(body),
   });
 }
 
-export async function deleteAnnotation(id: number): Promise<OkReceipt> {
+export async function deleteAnnotation(id: number): Promise<DeletedAnnotation> {
   return libraryFetch(`/api/annotations/${id}`, { method: "DELETE" });
 }

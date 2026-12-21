@@ -3,24 +3,27 @@
 //! Only bibliographic fields cross: title, authors, date, DOI, URL, abstract,
 //! container-title. Tags, collections, child notes and attachments stay on
 //! their side; `--project-id` on import is the collection stand-in.
-//! Duplicates: identity is arXiv id (from the URL or an arXiv-issued DOI) >
+//! Duplicates: identity is a source's id (from the URL or a DOI it issued) >
 //! a namespaced `id` from our own export > DOI > `local:<sha256(csl id)>` via
 //! the pdf_metadata identity hash (title when there is no id, the whole item
 //! when there is neither), so a re-imported library upserts the same roots
 //! instead of doubling.
 
-use chrono::NaiveDate;
+use chrono::Datelike;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{arxiv_source_id, doi_source_id, PaperDetails, PaperMetadata};
-use crate::recognize::{recognize, RecognizedInput};
-use crate::sources::doi_resolve::arxiv_doi_id;
+use crate::models::{
+    date_or_unknown, doi_source_id, years, PaperDetails, PaperMetadata, LOCAL_ID_PREFIX,
+};
+use crate::recognize;
 use crate::sources::pdf_metadata::pdf_source_id;
+use crate::sources::{self, FoundId};
 
 /// One CSL JSON item; unknown fields are ignored on read and never written.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CslItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Write-only: the export hardcodes `article-journal` and the import never
     /// reads it, so a missing `type` must not fail the whole file.
@@ -30,43 +33,57 @@ pub struct CslItem {
     pub title: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub author: Vec<CslName>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued: Option<CslDate>,
-    #[serde(rename = "DOI", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "DOI")]
     pub doi: Option<String>,
-    #[serde(rename = "URL", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "URL")]
     pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#abstract: Option<String>,
-    #[serde(
-        rename = "container-title",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "container-title")]
     pub container_title: Option<String>,
 }
 
 /// `{family, given}` for people; `{literal}` for institutions.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CslName {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub given: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal: Option<String>,
 }
 
 /// `{"date-parts": [[y, m, d]]}`; Zotero has emitted parts as strings too, and
 /// writes `raw`/`literal` instead for a date it could not itself parse.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CslDate {
     #[serde(rename = "date-parts", default)]
-    pub date_parts: Vec<Vec<serde_json::Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_parts: Vec<Vec<DatePart>>,
     pub raw: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub literal: Option<String>,
+}
+
+/// A year, month or day; `None` when it isn't a number.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(from = "RawPart")]
+pub struct DatePart(Option<u32>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawPart {
+    Number(u32),
+    Text(String),
+    Other(IgnoredAny),
+}
+
+impl From<RawPart> for DatePart {
+    fn from(raw: RawPart) -> Self {
+        DatePart(match raw {
+            RawPart::Number(n) => Some(n),
+            RawPart::Text(s) => s.trim().parse().ok(),
+            RawPart::Other(_) => None,
+        })
+    }
 }
 
 impl CslName {
@@ -84,64 +101,19 @@ impl CslName {
     }
 }
 
-fn date_part(v: &serde_json::Value) -> Option<u32> {
-    v.as_u64()
-        .map(|n| n as u32)
-        .or_else(|| v.as_str()?.trim().parse().ok())
-}
-
-/// First plausible 4-digit year in free text: "Spring 2020" → 2020.
-fn year_in(s: &str) -> Option<i32> {
-    s.as_bytes().windows(4).find_map(|w| {
-        let y: i32 = std::str::from_utf8(w).ok()?.parse().ok()?;
-        (1000..=2999).contains(&y).then_some(y)
-    })
-}
-
-/// First date-parts entry → date; missing month/day land on the 1st, missing
-/// year on 1900-01-01 (same fallback as `bibtex_import`). A `raw`/`literal`
-/// date Zotero could not parse still carries its year, so scan that before
-/// dropping the item on 1900 and sorting it under every date-ordered view.
-fn parse_issued(issued: Option<&CslDate>) -> NaiveDate {
-    let parts = issued.and_then(|d| d.date_parts.first());
-    let get = |i: usize, dflt: u32| {
-        parts
-            .and_then(|p| p.get(i))
-            .and_then(date_part)
-            .unwrap_or(dflt)
-    };
-    let year = parts
-        .and_then(|p| p.first())
-        .and_then(date_part)
-        .map(|y| y as i32)
-        .or_else(|| {
-            issued
-                .and_then(|d| d.raw.as_deref().or(d.literal.as_deref()))
-                .and_then(year_in)
-        })
-        .unwrap_or(1900);
-    // An out-of-range month or day must not cost the year: drop the day, then
-    // the month, before falling back to the 1900 sentinel.
-    NaiveDate::from_ymd_opt(year, get(1, 1), get(2, 1))
-        .or_else(|| NaiveDate::from_ymd_opt(year, get(1, 1), 1))
-        .or_else(|| NaiveDate::from_ymd_opt(year, 1, 1))
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(1900, 1, 1).unwrap())
-}
-
-/// `(source_id, version)` for one item: arXiv (URL or arXiv DOI) > our own
+/// `(source_id, version)` for one item: a source (URL or its own DOI) > our own
 /// namespaced `id` > DOI > local.
 fn identity(item: &CslItem) -> (String, i64) {
-    let arxiv = item
+    let found = item
         .url
         .as_deref()
-        .and_then(|u| match recognize(u) {
-            RecognizedInput::ArxivId(id) => Some(id),
-            _ => None,
-        })
-        .or_else(|| item.doi.as_deref().and_then(arxiv_doi_id));
-    if let Some(id) = arxiv {
-        let (root, version) = crate::formats::split_arxiv_version(&id);
-        return (arxiv_source_id(&root), version);
+        .and_then(recognize::source_id)
+        .or_else(|| {
+            let (source, id) = sources::of_doi(item.doi.as_deref()?)?;
+            Some(FoundId { source, id })
+        });
+    if let Some(found) = found {
+        return found.stored();
     }
     // Zotero's `id` is the item URI (stable across re-exports of one library),
     // so it is the acquisition key; a `local:` id from our own export passes
@@ -150,10 +122,7 @@ fn identity(item: &CslItem) -> (String, i64) {
     // `csl_export` writes `id: source_id`, so a round trip must recognise every
     // prefix we emit, and must do so BEFORE the DOI arm: an `openalex:` paper
     // that also carries a DOI would otherwise re-import as a second `doi:` root.
-    if ["local:", "arxiv:", "doi:", "openalex:"]
-        .iter()
-        .any(|p| id.starts_with(p))
-    {
+    if id.starts_with(LOCAL_ID_PREFIX) || sources::of_id(id).is_some() {
         return (id.to_string(), 1);
     }
     if let Some(doi) = item.doi.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
@@ -184,28 +153,30 @@ pub fn csl_import(text: &str) -> Result<Vec<PaperMetadata>, String> {
             } else {
                 item.title.clone()
             };
+            let authors = item.author.iter().map(CslName::display);
+            let issued = item.issued.as_ref();
+            let part = |i: usize| issued?.date_parts.first()?.get(i)?.0.map(i64::from);
+            // A `raw`/`literal` date Zotero could not parse still carries its year.
+            let year = part(0).or_else(|| {
+                let issued = issued?;
+                let text = issued.raw.as_deref().or(issued.literal.as_deref())?;
+                years(text)
+                    .find(|y| (1000..=2999).contains(y))
+                    .map(i64::from)
+            });
             PaperMetadata {
-                source_id,
                 version,
-                title,
-                authors: item
-                    .author
-                    .iter()
-                    .map(CslName::display)
-                    .filter(|a| !a.is_empty())
-                    .collect(),
-                published: parse_issued(item.issued.as_ref()),
-                updated: None,
-                summary: item.r#abstract.clone().unwrap_or_default(),
-                category: None,
-                categories: None,
                 doi: item.doi.clone().filter(|d| !d.trim().is_empty()),
                 journal_ref: item.container_title.clone(),
-                comment: None,
                 url: item.url.clone(),
-                tags: None,
                 source: Some("zotero".into()),
-                author_orcids: None,
+                ..PaperMetadata::new(
+                    source_id,
+                    title,
+                    authors.filter(|a| !a.is_empty()).collect(),
+                    date_or_unknown(year, part(1), part(2)),
+                    item.r#abstract.clone().unwrap_or_default(),
+                )
             }
         })
         .collect())
@@ -229,15 +200,10 @@ pub fn csl_export(papers: &[PaperDetails]) -> String {
                 })
                 .collect(),
             issued: p.published.map(|d| CslDate {
-                raw: None,
-                literal: None,
-                date_parts: vec![vec![
-                    serde_json::Value::from(
-                        d.format("%Y").to_string().parse::<u32>().unwrap_or(1900),
-                    ),
-                    serde_json::Value::from(d.format("%m").to_string().parse::<u32>().unwrap_or(1)),
-                    serde_json::Value::from(d.format("%d").to_string().parse::<u32>().unwrap_or(1)),
-                ]],
+                date_parts: vec![[d.year().try_into().unwrap_or(1900), d.month(), d.day()]
+                    .map(|part| DatePart(Some(part)))
+                    .into()],
+                ..Default::default()
             }),
             doi: p.doi.clone().filter(|s| !s.is_empty()),
             url: p.url.clone().filter(|s| !s.is_empty()),
@@ -251,6 +217,7 @@ pub fn csl_export(papers: &[PaperDetails]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
 
     /// The export writes `id: source_id`; a paper with no URL and no DOI has
     /// nothing else to be recognised by, so the id prefix is the only hook.
@@ -263,21 +230,26 @@ mod tests {
         assert_eq!(back[1].source_id, "doi:10.1/y");
     }
 
-    /// Zotero emits `raw` for a date it could not parse; the year in it is
-    /// still better than silently filing the paper under 1900.
+    /// A date Zotero could not parse keeps its year; an out-of-range month or
+    /// day must not drag a good year down to 1900.
     #[test]
-    fn unparsed_date_keeps_its_year() {
-        let json = r#"[{"id":"k","type":"report","title":"T","issued":{"raw":"Spring 2020"}},
-                       {"id":"k2","type":"report","title":"U","issued":{"raw":"no year here"}}]"#;
-        let back = csl_import(json).unwrap();
-        assert_eq!(
-            back[0].published,
-            NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()
-        );
-        assert_eq!(
-            back[1].published,
-            NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()
-        );
+    fn partial_and_out_of_range_dates_keep_the_year() {
+        let cases = [
+            (r#"{"raw":"Spring 2020"}"#, 2020, 1, 1),
+            (r#"{"raw":"no year here"}"#, 1900, 1, 1),
+            (r#"{"date-parts":[[2020,13]]}"#, 2020, 1, 1),
+            (r#"{"date-parts":[[2020,2,30]]}"#, 2020, 2, 1),
+        ];
+        for (i, (issued, year, month, day)) in cases.into_iter().enumerate() {
+            let json =
+                format!(r#"[{{"id":"k{i}","type":"report","title":"T","issued":{issued}}}]"#);
+            let back = csl_import(&json).unwrap();
+            assert_eq!(
+                back[0].published,
+                NaiveDate::from_ymd_opt(year, month, day).unwrap(),
+                "{issued}"
+            );
+        }
     }
 
     /// A namespaced id from our own export outranks the DOI, or an `openalex:`
@@ -294,22 +266,6 @@ mod tests {
         assert_eq!(
             csl_import(foreign).unwrap()[0].source_id,
             "doi:10.7717/peerj.4375"
-        );
-    }
-
-    /// An out-of-range month or day must not drag a good year down to 1900.
-    #[test]
-    fn bad_month_or_day_keeps_the_year() {
-        let json = r#"[{"id":"k","type":"report","title":"T","issued":{"date-parts":[[2020,13]]}},
-                       {"id":"k2","type":"report","title":"U","issued":{"date-parts":[[2020,2,30]]}}]"#;
-        let back = csl_import(json).unwrap();
-        assert_eq!(
-            back[0].published,
-            NaiveDate::from_ymd_opt(2020, 1, 1).unwrap()
-        );
-        assert_eq!(
-            back[1].published,
-            NaiveDate::from_ymd_opt(2020, 2, 1).unwrap()
         );
     }
 
@@ -371,7 +327,6 @@ mod tests {
             has_pdf: false,
             pdf_path: None,
             source: None,
-            full_text: None,
             downloaded_source: false,
             source_fk: 1,
         };

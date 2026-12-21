@@ -467,7 +467,7 @@ export default function GraphPage() {
             <div role="status" aria-label="Loading" className="flex items-center justify-center py-4">
               <LogoMark size={32} className="animate-pulse" />
             </div>
-          ) : !projectsData?.projects?.length ? (
+          ) : !projectsData?.length ? (
             <div className="space-y-2">
               <p className="text-muted text-sm">No projects yet.</p>
               <form
@@ -499,7 +499,7 @@ export default function GraphPage() {
             </div>
           ) : (
             <div className="space-y-2 max-h-64 overflow-y-auto">
-              {projectsData.projects.map((project) => (
+              {projectsData.map((project) => (
                 <button
                   type="button"
                   key={project.id}

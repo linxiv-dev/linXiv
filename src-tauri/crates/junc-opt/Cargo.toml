@@ -1,0 +1,22 @@
+[package]
+name = "junc-opt"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1.0.8"
+proc-macro2 = "1"
+# Same version and features as linxiv-core so one libsqlite3-sys links.
+rusqlite = { version = "0.40", features = ["bundled"] }
+
+[lib]
+proc-macro = true
+
+[dev-dependencies]
+# What an op's derives name, as linxiv-core has them.
+schemars = "1.2"
+serde = { version = "1.0.228", features = ["derive"] }
+ts-rs = { version = "12", features = ["no-serde-warnings"] }
+sea-query = { version = "1.0.2", default-features = false, features = ["backend-sqlite"] }

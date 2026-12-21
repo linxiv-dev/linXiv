@@ -14,11 +14,12 @@ use serde_json::Value;
 
 use linxiv_core::config::{self, UserSettings};
 use linxiv_core::service::paper::pdf_on_disk_name;
-use linxiv_p2p::{api, ApiClientError, ByteLane, Connection, Endpoint, EndpointAddr, NodeAddress};
+use linxiv_core::service::pdf_ops::{ApiCommand, GetPdf};
+use linxiv_p2p::{api, ApiClientError, Connection, Endpoint, EndpointAddr, NodeAddress};
 
-use crate::remote_query::{ApiEnvelope, RemoteError};
-use crate::route::share::ShareState;
-use crate::route::ApiRequest;
+use linxiv_server::remote_query::{ApiEnvelope, RemoteError};
+use linxiv_server::route::share::ShareState;
+use linxiv_server::route::ApiRequest;
 
 /// UserSettings key holding the backend registry — no new storage system.
 const SETTINGS_KEY: &str = "remote_backends";
@@ -33,23 +34,12 @@ pub struct Backend {
     pub node_address: String,
 }
 
-fn client_err(e: ApiClientError) -> RemoteError {
-    match e {
-        ApiClientError::Refused => RemoteError::unreachable(),
-        ApiClientError::Other(e) => RemoteError::transport(e.to_string()),
-    }
-}
-
 // ── backend registry (persisted in user settings) ───────────────────────────
 
-fn parse_backends(v: Option<&Value>) -> Vec<Backend> {
-    v.and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default()
-}
-
-fn load_backends() -> Result<Vec<Backend>, RemoteError> {
+#[tauri::command]
+pub fn remote_backends_list() -> Result<Vec<Backend>, RemoteError> {
     let settings = UserSettings::load().map_err(|e| RemoteError::transport(e.to_string()))?;
-    Ok(parse_backends(settings.get(SETTINGS_KEY)))
+    Ok(settings.read(SETTINGS_KEY).unwrap_or_default())
 }
 
 fn save_backends(list: &[Backend]) -> Result<(), RemoteError> {
@@ -66,12 +56,6 @@ fn new_id(existing: &[Backend]) -> String {
         .expect("unbounded id space")
 }
 
-/// `GET`-shaped registry listing.
-#[tauri::command]
-pub fn remote_backends_list() -> Result<Vec<Backend>, RemoteError> {
-    load_backends()
-}
-
 /// Store a backend after validating the pasted address parses. Adding does
 /// not dial — reachability is a per-request question.
 #[tauri::command]
@@ -80,7 +64,7 @@ pub fn remote_backend_add(label: String, address: String) -> Result<Backend, Rem
     address
         .parse::<NodeAddress>()
         .map_err(|e| RemoteError::invalid(format!("not a node address: {e}")))?;
-    let mut list = load_backends()?;
+    let mut list = remote_backends_list()?;
     let backend = Backend {
         id: new_id(&list),
         label,
@@ -100,12 +84,11 @@ pub async fn remote_backend_remove(
     remote: tauri::State<'_, RemoteState>,
     id: String,
 ) -> Result<(), RemoteError> {
-    let mut list = load_backends()?;
-    let before = list.len();
-    list.retain(|b| b.id != id);
-    if list.len() == before {
+    let mut list = remote_backends_list()?;
+    let Some(pos) = list.iter().position(|b| b.id == id) else {
         return Err(RemoteError::invalid(format!("unknown backend {id:?}")));
-    }
+    };
+    list.remove(pos);
     purge_pdf_cache(&config::data_dir().join("remote_pdf_cache"), &id)
         .map_err(|e| RemoteError::transport(format!("clearing pdf cache: {e}")))?;
     save_backends(&list)?;
@@ -137,7 +120,7 @@ fn is_slug(id: &str) -> bool {
 
 // ── connection cache + request core ─────────────────────────────────────────
 
-/// Managed beside `AppState`/`ShareState`: one cached connection per backend
+/// Managed beside `Host`/`ShareState`: one cached connection per backend
 /// id. Streams are per-request, so concurrent requests share a connection.
 #[derive(Default)]
 pub struct RemoteState {
@@ -176,44 +159,40 @@ async fn conn_for(
     Ok(c)
 }
 
-/// One JSON round trip against a backend, reconnecting once on failure.
+/// `ask` a backend, reconnecting once on failure.
 // ponytail: the blind retry can duplicate a non-idempotent write whose
 // response was lost; make writes idempotent server-side if that ever bites.
-pub async fn request_remote(
+async fn ask_remote<T, Fut>(
+    ep: &Endpoint,
+    remote: &RemoteState,
+    backend_id: &str,
+    addr: EndpointAddr,
+    ask: impl Fn(Connection) -> Fut,
+) -> Result<T, RemoteError>
+where
+    Fut: std::future::Future<Output = Result<T, ApiClientError>>,
+{
+    let conn = conn_for(ep, remote, backend_id, addr.clone(), false).await?;
+    if let Ok(reply) = ask(conn).await {
+        return Ok(reply);
+    }
+    let conn = conn_for(ep, remote, backend_id, addr, true).await?;
+    ask(conn).await.map_err(|e| match e {
+        ApiClientError::Refused => RemoteError::unreachable(),
+        ApiClientError::Other(e) => RemoteError::transport(e.to_string()),
+    })
+}
+
+/// One JSON round trip against a backend.
+async fn request_remote(
     ep: &Endpoint,
     remote: &RemoteState,
     backend_id: &str,
     addr: EndpointAddr,
     req: &Value,
 ) -> Result<Value, RemoteError> {
-    let conn = conn_for(ep, remote, backend_id, addr.clone(), false).await?;
-    let env = match api::request(&conn, req).await {
-        Ok(env) => env,
-        Err(_) => {
-            let conn = conn_for(ep, remote, backend_id, addr, true).await?;
-            api::request(&conn, req).await.map_err(client_err)?
-        }
-    };
-    unwrap_envelope(env)
-}
-
-/// Byte-lane round trip with the same reconnect-once policy (GET-only, safe
-/// to retry).
-async fn request_bytes_remote(
-    ep: &Endpoint,
-    remote: &RemoteState,
-    backend_id: &str,
-    addr: EndpointAddr,
-    req: &Value,
-) -> Result<(Value, ByteLane), RemoteError> {
-    let conn = conn_for(ep, remote, backend_id, addr.clone(), false).await?;
-    match api::request_bytes(&conn, req).await {
-        Ok(r) => Ok(r),
-        Err(_) => {
-            let conn = conn_for(ep, remote, backend_id, addr, true).await?;
-            api::request_bytes(&conn, req).await.map_err(client_err)
-        }
-    }
+    let ask = |conn| async move { api::request(&conn, req).await };
+    unwrap_envelope(ask_remote(ep, remote, backend_id, addr, ask).await?)
 }
 
 /// Split the node's envelope: 2xx yields `body`, anything else the typed
@@ -237,7 +216,7 @@ async fn resolve(
     share: &ShareState,
     backend_id: &str,
 ) -> Result<(Arc<linxiv_share::ShareNode>, EndpointAddr), RemoteError> {
-    let backend = load_backends()?
+    let backend = remote_backends_list()?
         .into_iter()
         .find(|b| b.id == backend_id)
         .ok_or_else(|| RemoteError::invalid(format!("unknown backend {backend_id:?}")))?;
@@ -257,7 +236,7 @@ async fn resolve(
 /// is denied by the node (403) — remote PDFs go through [`remote_pdf`].
 #[tauri::command]
 pub async fn api_remote(
-    share: tauri::State<'_, ShareState>,
+    share: tauri::State<'_, Arc<ShareState>>,
     remote: tauri::State<'_, RemoteState>,
     backend_id: String,
     req: ApiRequest,
@@ -269,26 +248,14 @@ pub async fn api_remote(
 
 // ── remote PDFs (byte lane + local cache) ───────────────────────────────────
 
-/// `%`-escape all but RFC 3986 unreserved, for the source-id path segment
-/// (old-style ids carry `/`, prefixed ones `:`).
-fn pct_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-/// Byte-lane read deadline: the header's `eta_seconds` doubled plus slack, so a
-/// hung node can't pin the UI forever; a missing or absurd eta gets a flat 10 min.
+/// Byte-lane read deadline: the header's eta doubled plus slack, so a hung node
+/// can't pin the UI forever; a missing or absurd eta gets a flat 10 min.
 fn read_deadline(header: &Value) -> std::time::Duration {
-    match header.get("eta_seconds").and_then(Value::as_f64) {
-        Some(eta) if eta.is_finite() && (0.0..86_400.0).contains(&eta) => {
+    match ApiEnvelope::deserialize(header)
+        .ok()
+        .and_then(|h| *h.eta_seconds)
+    {
+        Some(eta) if (0.0..86_400.0).contains(&eta) => {
             std::time::Duration::from_secs_f64(eta * 2.0 + 30.0)
         }
         _ => std::time::Duration::from_secs(600),
@@ -298,7 +265,7 @@ fn read_deadline(header: &Value) -> std::time::Duration {
 /// Byte-lane PDF fetch cached under `cache_root/{backend_id}/{name}`, where
 /// `name` reuses core's `pdf_on_disk_name` sanitizer (path-traversal safety)
 /// and `backend_id` is our own slug. Serves from cache when the file exists.
-pub async fn fetch_remote_pdf(
+async fn fetch_remote_pdf(
     ep: &Endpoint,
     remote: &RemoteState,
     backend_id: &str,
@@ -314,19 +281,22 @@ pub async fn fetch_remote_pdf(
     // ponytail: "latest" (no version) caches as v0 and never revalidates;
     // pass an explicit version to pin, or delete the cache file to refresh.
     let name = pdf_on_disk_name(source_id, version.map(i64::from).unwrap_or(0));
-    let dir = cache_root.join(backend_id);
-    let path = dir.join(name);
+    let path = cache_root.join(backend_id).join(name);
     if path.is_file() {
         return Ok(path);
     }
-    let q = version.map(|v| format!("?version={v}")).unwrap_or_default();
+    let get = GetPdf { source_id, version };
     let req = serde_json::to_value(ApiRequest {
-        method: "GET".into(),
-        path: format!("/api/papers/{}/pdf{q}", pct_encode(source_id)),
+        method: get.method().into(),
+        path: get.url(),
         body: None,
     })
     .map_err(|e| RemoteError::transport(e.to_string()))?;
-    let (header, lane) = request_bytes_remote(ep, remote, backend_id, addr, &req).await?;
+    let ask = |conn| {
+        let req = &req;
+        async move { api::request_bytes(&conn, req).await }
+    };
+    let (header, lane) = ask_remote(ep, remote, backend_id, addr, ask).await?;
     let deadline = read_deadline(&header);
     // An answered error ships a bare envelope and an empty lane.
     unwrap_envelope(header)?;
@@ -334,14 +304,7 @@ pub async fn fetch_remote_pdf(
         .await
         .map_err(|_| RemoteError::transport("timed out reading pdf from the node"))?
         .map_err(|e| RemoteError::transport(e.to_string()))?;
-    std::fs::create_dir_all(&dir).map_err(|e| RemoteError::transport(e.to_string()))?;
-    // Sibling tmp + rename (same pattern as save_members); pid + counter keeps
-    // concurrent fetches of the same paper from clobbering each other's tmp.
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, &path))
+    linxiv_core::service::files::replace(&path, &bytes)
         .map_err(|e| RemoteError::transport(format!("caching pdf: {e}")))?;
     Ok(path)
 }
@@ -350,7 +313,7 @@ pub async fn fetch_remote_pdf(
 /// path — the existing path-based viewer machinery takes over from there.
 #[tauri::command]
 pub async fn remote_pdf(
-    share: tauri::State<'_, ShareState>,
+    share: tauri::State<'_, Arc<ShareState>>,
     remote: tauri::State<'_, RemoteState>,
     backend_id: String,
     source_id: String,
@@ -376,7 +339,7 @@ pub async fn remote_pdf(
 /// e2ee contact card); Remote Query admission keys on the transport endpoint id.
 #[tauri::command]
 pub async fn remote_member_code(
-    share: tauri::State<'_, ShareState>,
+    share: tauri::State<'_, Arc<ShareState>>,
 ) -> Result<String, RemoteError> {
     share
         .endpoint_id()
@@ -406,10 +369,10 @@ mod tests {
             },
         ];
         let v = serde_json::to_value(&list).unwrap();
-        assert_eq!(parse_backends(Some(&v)), list);
-        // Missing/corrupt key degrades to an empty registry.
-        assert_eq!(parse_backends(None), vec![]);
-        assert_eq!(parse_backends(Some(&json!("junk"))), vec![]);
+        assert_eq!(serde_json::from_value::<Vec<Backend>>(v).unwrap(), list);
+        // A missing key is an empty registry; config tests a corrupt one.
+        let none: Option<Vec<Backend>> = UserSettings::default().read(SETTINGS_KEY);
+        assert_eq!(none, None);
         // Ids fill the smallest hole.
         assert_eq!(new_id(&list), "b3");
         assert_eq!(new_id(&list[1..]), "b1");
@@ -454,7 +417,10 @@ mod tests {
     /// baked into eta*2+30), so timeout firing is left to tokio's own tests.
     #[test]
     fn read_deadline_scales_with_eta_and_caps_garbage() {
-        let d = |v: Value| read_deadline(&v).as_secs_f64();
+        let d = |mut v: Value| {
+            v["status"] = json!(200);
+            read_deadline(&v).as_secs_f64()
+        };
         assert_eq!(d(json!({"eta_seconds": 10.0})), 50.0);
         assert_eq!(d(json!({"eta_seconds": 0.0})), 30.0);
         // Missing, non-numeric, negative, absurd, or non-finite eta falls
@@ -471,11 +437,20 @@ mod tests {
     }
 
     #[test]
-    fn pct_encode_matches_encodeuricomponent_for_source_ids() {
-        assert_eq!(pct_encode("arxiv:2204.12985"), "arxiv%3A2204.12985");
-        assert_eq!(pct_encode("math-ph/0309136"), "math-ph%2F0309136");
-        assert_eq!(pct_encode("2204.12985"), "2204.12985");
-        assert_eq!(crate::route::pct_decode(&pct_encode("a b/c:d")), "a b/c:d");
+    fn pdf_request_path_reads_back_as_its_source_id() {
+        let url = |source_id, version| GetPdf { source_id, version }.url();
+        assert_eq!(
+            url("math-ph/0309136", Some(2)),
+            "/api/papers/math-ph%2F0309136/pdf?version=2"
+        );
+        assert_eq!(url("2204.12985", None), "/api/papers/2204.12985/pdf");
+        for id in ["arxiv:2204.12985", "a b/c:d"] {
+            let path = url(id, None);
+            assert_eq!(
+                linxiv_server::route::split_segments(&path),
+                ["api", "papers", id, "pdf"]
+            );
+        }
     }
 }
 
@@ -484,26 +459,23 @@ mod tests {
 #[cfg(test)]
 mod proto_tests {
     use super::*;
-    use crate::remote_query::{build_api_proto, Member, Role};
-    use crate::state::AppState;
     use iroh::{endpoint::presets, protocol::Router};
     use linxiv_core::models::PaperMetadata;
+    use linxiv_core::op::Host;
+    use linxiv_core::service::db_admin::Db;
     use linxiv_core::service::paper as svc_paper;
+    use linxiv_server::remote_query::{build_api_proto, Member, Role};
     use serde_json::json;
 
-    fn state(pdf_dir: &Path) -> Arc<AppState> {
+    fn state(pdf_dir: &Path) -> Host {
         let conn = linxiv_core::storage::open_in_memory().unwrap();
         linxiv_core::storage::init_db(&conn).unwrap();
-        Arc::new(AppState::from_parts(
-            conn,
-            pdf_dir.to_path_buf(),
-            std::env::temp_dir(),
-        ))
+        Host::new(Db::held(conn), pdf_dir.to_path_buf(), std::env::temp_dir())
     }
 
     /// Lean twin of `remote_query::proto_tests::serve` (theirs is
     /// `#[cfg(test)]`): the real handler behind an injected member list.
-    async fn serve(state: Arc<AppState>, members: Vec<Member>) -> (Router, EndpointAddr) {
+    async fn serve(state: Host, members: Vec<Member>) -> (Router, EndpointAddr) {
         let proto = build_api_proto(
             state,
             Arc::new(move |peer: &str| {
@@ -567,7 +539,8 @@ mod proto_tests {
             "summary": "S",
         }))
         .unwrap();
-        st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
+        st.db
+            .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
             .unwrap();
         let bytes: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         let served = dir.path().join(pdf_on_disk_name("arxiv:2204.12985", 1));

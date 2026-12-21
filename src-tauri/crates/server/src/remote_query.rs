@@ -10,7 +10,6 @@
 //! "node offline" from "not admitted".
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +21,11 @@ use linxiv_p2p::{
 };
 
 use crate::route::{self, ApiRequest};
-use crate::state::AppState;
+use linxiv_core::op::{Host, Op, Remote};
+pub use linxiv_core::service::members::{
+    load_members, member_list_path, save_members, valid_actor_hex, valid_endpoint_id, Member, Role,
+};
+use linxiv_core::service::pdf_ops::{self, version_rule, ApiCommand, GetPdf, Lenient, PdfPath};
 
 /// Request cap for role `read` (1 MiB); the transport answers 413 past it.
 pub const MAX_API_REQUEST: usize = 1024 * 1024;
@@ -31,29 +34,19 @@ pub const MAX_API_REQUEST: usize = 1024 * 1024;
 /// ~133 MiB as base64 plus envelope headroom.
 pub const MAX_API_REQUEST_RW: usize = 150 * 1024 * 1024;
 
-/// `LINXIV_PDF_RATE_BPS` default: ~5 MB/s per member.
-pub const DEFAULT_PDF_RATE_BPS: u64 = 5_000_000;
-
-/// Per-member byte-lane pacing knob, from the environment.
-pub fn pdf_rate_bps() -> u64 {
-    std::env::var("LINXIV_PDF_RATE_BPS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&r| r > 0)
-        .unwrap_or(DEFAULT_PDF_RATE_BPS)
-}
-
 // --- wire types (shared with the app's remote_backend client half) ---------
 
 /// linxiv-api/1 response envelope: `{status, body}` on success, `{status,
 /// detail}` on error.
-#[derive(Debug, Serialize, Deserialize)]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ApiEnvelope {
     pub status: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Of the byte lane's header.
+    #[serde(default, skip_serializing)]
+    pub eta_seconds: Lenient<f64>,
 }
 
 /// Remote Query failure the webview can distinguish: `{kind: "unreachable" |
@@ -97,121 +90,6 @@ impl RemoteError {
 
 // --- member list ------------------------------------------------------------
 
-/// A member's query role (CONTEXT.md: Member). `None` still grants relay
-/// admission — presence on the list is the relay door, the role is the
-/// query door.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Role {
-    #[default]
-    None,
-    Read,
-    ReadWrite,
-    /// Reserved operator tier: no route grants it yet, `deny_reason` refuses it.
-    Admin,
-}
-
-impl Role {
-    /// Provider Access (CONTEXT.md): may this role make the node fetch from
-    /// external providers (the `route/sources.rs` groups and the feed fetch)?
-    /// read-write by default, read not.
-    fn provider_access(self) -> bool {
-        matches!(self, Role::ReadWrite)
-    }
-}
-
-/// One Member List entry: an admitted device (p2p endpoint id) + its role,
-/// plus attribution — an optional display name and the journal actor ids the
-/// operator paired with it in the admin panel.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
-pub struct Member {
-    pub id: String,
-    pub role: Role,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub actors: Vec<String>,
-}
-
-/// Wire forms: an object (`id` + optional `role`/`name`/`actors`), or a
-/// pre-role bare string, which parses as role `none` — same relay admission,
-/// no query rights.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum MemberEntry {
-    Legacy(String),
-    Full {
-        id: String,
-        #[serde(default)]
-        role: Role,
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        actors: Vec<String>,
-    },
-}
-
-impl<'de> Deserialize<'de> for Member {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(match MemberEntry::deserialize(d)? {
-            MemberEntry::Legacy(id) => Member {
-                id,
-                ..Default::default()
-            },
-            MemberEntry::Full {
-                id,
-                role,
-                name,
-                actors,
-            } => Member {
-                id,
-                role,
-                name,
-                actors,
-            },
-        })
-    }
-}
-
-/// 64 hex chars — an iroh endpoint id (ed25519 public key).
-pub fn valid_endpoint_id(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Journal actor id (automerge `ActorId`): non-empty even-length hex,
-/// bounded so hand-entered garbage can't bloat the list.
-pub fn valid_actor_hex(s: &str) -> bool {
-    !s.is_empty() && s.len() % 2 == 0 && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-pub fn member_list_path() -> PathBuf {
-    linxiv_core::config::data_dir().join("relay_allowlist.json")
-}
-
-/// Missing file => empty list (deny everyone). A present-but-unparseable file
-/// is an error so access still denies (`unwrap_or_default`) while admin writes
-/// refuse to clobber it — a botched hand-edit must not become an empty list.
-pub fn load_members() -> Result<Vec<Member>, String> {
-    match std::fs::read_to_string(member_list_path()) {
-        Err(_) => Ok(Vec::new()),
-        Ok(s) => parse_members(&s),
-    }
-}
-
-fn parse_members(s: &str) -> Result<Vec<Member>, String> {
-    serde_json::from_str(s)
-        .map_err(|e| format!("relay_allowlist.json is unparseable ({e}); fix or delete it"))
-}
-
-/// Sibling tmp + rename, same atomic-write pattern as `sources/download.rs`.
-/// Always writes the object form — a legacy file upgrades on first save.
-pub fn save_members(list: &[Member]) -> std::io::Result<()> {
-    let path = member_list_path();
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(list).unwrap_or_default())?;
-    std::fs::rename(&tmp, &path)
-}
-
 /// Relay admission: PRESENCE of any role (including `none`) allows. Empty
 /// list (missing file) denies everyone — fail closed.
 pub fn relay_allow(members: &[Member], endpoint_id: Option<&str>) -> bool {
@@ -237,42 +115,43 @@ pub fn file_member_check() -> MemberCheckFn<Member> {
 
 /// The remote-surface gate, checked BEFORE `route()` ever runs. `None` =
 /// allowed through to the router.
-/// - `settings` / `storage` / `env` / `admin` are operator-only: 403 for every
-///   role (`PATCH /api/env` writes secrets to UserSettings and the process env;
-///   `/api/admin/db/*` backs up and replaces the whole library).
+/// - Ops answer by their `remote` policy (settings, env and storage are `Closed`).
+/// - `admin` is operator-only: 403 for every role (`/api/admin/db/*` backs up and
+///   replaces the whole library).
 /// - `read` is GET-only.
-/// - External Provider fetches on the node's quota — the `route/sources.rs`
-///   groups (`arxiv`/`openalex`/`crossref`/`doi`) and `GET /api/feed`, whose
-///   `url=` makes the node fetch an arbitrary caller-supplied URL — need
-///   Provider Access, which `read` lacks.
+/// - External Provider fetches on the node's quota (the `remote = Provider` ops,
+///   `GET /api/feed` among them: its `url=` makes the node fetch an arbitrary
+///   URL) need Provider Access, which `read` lacks.
 ///
-/// Share dispatch needs no arm here: the handler only ever calls `route()`,
-/// which does not route it (plain 404). `/api/admin/*` is unrouted there too,
-/// but it is named above rather than left to that absence: the headless bin
-/// serves the db backup/import front door under it.
+/// The share and headless ops are `Closed` too. `/api/admin/*` is also denied by name,
+/// so a path no op has is no exception.
 pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str> {
-    let raw_path = path.split('?').next().unwrap_or(path);
-    let segs = route::split_segments(raw_path);
-    let group = segs.get(1).map(String::as_str);
-    if matches!(
-        group,
-        Some("settings") | Some("storage") | Some("env") | Some("admin")
-    ) {
+    let (segs, _) = route::split_path(path);
+    if let Some(found) = linxiv_core::op::find(method, &segs) {
+        match found.op.remote {
+            Remote::Closed => return Some("op is not served remotely"),
+            Remote::Provider if !role.provider_access() => {
+                return Some("route requires Provider Access")
+            }
+            Remote::Write if matches!(role, Role::Read) => return Some("read role cannot write"),
+            _ => return role_denial(role, method),
+        }
+    }
+    if segs.get(1).map(String::as_str) == Some("admin") {
         return Some("operator-only route group");
     }
-    // `pdf-path` answers the node's absolute filesystem path — operator
-    // layout never crosses the remote surface, any role. Remote clients use
-    // the PDF byte lane; a missing PDF is the lane's 404.
-    if group == Some("papers") && segs.len() == 4 && segs[3] == "pdf-path" {
-        return Some("pdf-path is local-only; use the pdf byte lane");
+    // Live docs are this device's own: they hold long-lived sessions keyed by
+    // unguessable ids, so no peer gets to list, join or type into one.
+    if segs.get(1).map(String::as_str) == Some("share")
+        && segs.get(2).map(String::as_str) == Some("live")
+    {
+        return Some("live docs are not served remotely");
     }
-    let node_side_fetch = matches!(
-        group,
-        Some("arxiv") | Some("openalex") | Some("crossref") | Some("doi")
-    ) || (group == Some("feed") && segs.len() == 2);
-    if node_side_fetch && !role.provider_access() {
-        return Some("route requires Provider Access");
-    }
+    role_denial(role, method)
+}
+
+/// The role rule every admitted route ends on.
+fn role_denial(role: Role, method: &str) -> Option<&'static str> {
     match role {
         // Unreachable in production (the member check refuses `none` at the
         // transport); kept fail-closed for any future caller.
@@ -285,18 +164,35 @@ pub fn deny_reason(role: Role, method: &str, path: &str) -> Option<&'static str>
 
 // --- transfer log -----------------------------------------------------------
 
-const TRANSFER_LOG_CAP: usize = 200;
+const RING_LOG_CAP: usize = 200;
 
-/// `GET /api/admin/transfers` entry `outcome`.
-#[derive(Debug, Clone, Copy, Serialize)]
+/// The newest entries of a log, and the number of the last one.
+#[derive_where::derive_where(Default)]
+pub struct RingLog<T> {
+    pub seq: u64,
+    pub entries: VecDeque<T>,
+}
+
+impl<T> RingLog<T> {
+    pub fn push(&mut self, seq: u64, entry: T) {
+        self.seq = self.seq.max(seq);
+        if self.entries.len() >= RING_LOG_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+}
+
+/// How a transfer ended.
+#[derive(Debug, Clone, Copy, Serialize, schemars::JsonSchema, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum TransferOutcomeKind {
     Delivered,
     Aborted,
 }
 
-/// One `GET /api/admin/transfers` entry.
-#[derive(Debug, Serialize)]
+/// One byte-lane transfer.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema, ts_rs::TS)]
 pub struct TransferEntry {
     pub seq: u64,
     pub endpoint_id: String,
@@ -307,32 +203,23 @@ pub struct TransferEntry {
 /// Recent byte-lane outcomes — the sender's own view of each transfer (there
 /// is no application-level receipt by design).
 /// ponytail: in-memory only, resets on restart; persist if audit matters.
-#[derive(Default)]
-pub struct TransferLog {
-    seq: u64,
-    entries: VecDeque<TransferEntry>,
-}
+pub type TransferLog = RingLog<TransferEntry>;
 
 impl TransferLog {
-    pub fn push(&mut self, endpoint_id: &str, outcome: TransferOutcome) {
-        self.seq += 1;
-        if self.entries.len() >= TRANSFER_LOG_CAP {
-            self.entries.pop_front();
-        }
+    pub fn record(&mut self, endpoint_id: &str, outcome: TransferOutcome) {
+        let seq = self.seq + 1;
         let (outcome, bytes) = match outcome {
             TransferOutcome::Delivered { bytes } => (TransferOutcomeKind::Delivered, bytes),
             TransferOutcome::Aborted { sent } => (TransferOutcomeKind::Aborted, sent),
         };
-        self.entries.push_back(TransferEntry {
-            seq: self.seq,
-            endpoint_id: endpoint_id.to_string(),
+        let endpoint_id = endpoint_id.to_string();
+        let entry = TransferEntry {
+            seq,
+            endpoint_id,
             outcome,
             bytes,
-        });
-    }
-
-    pub fn entries(&self) -> &VecDeque<TransferEntry> {
-        &self.entries
+        };
+        self.push(seq, entry);
     }
 }
 
@@ -342,7 +229,7 @@ impl TransferLog {
 /// gate in front of `route()`, and the PDF byte lane. `transfer_log` is
 /// wrapped to also close the per-member rate bookkeeping.
 pub fn build_api_proto(
-    state: Arc<AppState>,
+    state: Host,
     member_check: MemberCheckFn<Member>,
     knock_log: KnockLogFn,
     transfer_log: TransferLogFn,
@@ -393,13 +280,13 @@ fn to_env(env: ApiEnvelope) -> Value {
 fn err_env(status: u16, detail: &str) -> Value {
     to_env(ApiEnvelope {
         status,
-        body: None,
         detail: Some(detail.into()),
+        ..Default::default()
     })
 }
 
 async fn handle(
-    state: &Arc<AppState>,
+    state: &Host,
     member: Member,
     body: &[u8],
     rate_bps: u64,
@@ -412,32 +299,32 @@ async fn handle(
     if let Some(reason) = deny_reason(member.role, &req.method, &req.path) {
         return ApiResponse::Json(err_env(403, reason));
     }
-    // PDF byte lane: `GET /api/papers/{id}/pdf?version=`, resolved via the
-    // same path the `pdf-path` arm uses. Errors answer as a bare envelope
+    // PDF byte lane ([`GetPdf`]), resolved via the same resolver the
+    // `pdf path` op uses. Errors answer as a bare envelope
     // (no newline, no bytes) — the client's byte-lane reader handles both.
-    let (raw_path, raw_query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
-    let segs = route::split_segments(raw_path);
-    if req.method == "GET" {
-        if let ["api", "papers", sid, "pdf"] = segs
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            return pdf_lane(state, sid, raw_query, &member.id, rate_bps, active).await;
-        }
+    let (segs, query) = route::split_path(&req.path);
+    let version = None;
+    let get = segs.get(2).map(|source_id| GetPdf { source_id, version });
+    if get
+        .is_some_and(|get| req.method == get.method() && segs == route::split_segments(&get.url()))
+    {
+        return match PdfPath::from_route(PdfPath::ROUTE.1, &segs, query, None) {
+            Ok(p) => pdf_lane(state, p, &member.id, rate_bps, active).await,
+            // Only `version` can fail to read.
+            Err(e) => ApiResponse::Json(err_env(e.http_status(), &version_rule("version"))),
+        };
     }
     // Mutating requests journal their delta under the member's endpoint id
     // (a valid actor), so remote writes need no manual actor pairing.
     let result = if req.method == "GET" {
-        route::route(state, req).await
+        route::route_remote(state, req).await
     } else {
         let actor = member.id.to_ascii_lowercase();
         crate::journal::attribute_remote_write(
             state,
             &crate::journal::journal_dir(),
             &actor,
-            || route::route(state, req),
+            route::route_remote(state, req),
         )
         .await
     };
@@ -445,31 +332,25 @@ async fn handle(
         Ok(body) => to_env(ApiEnvelope {
             status: 200,
             body: Some(body),
-            detail: None,
+            ..Default::default()
         }),
         Err(e) => err_env(e.status, &e.detail),
     })
 }
 
 async fn pdf_lane(
-    state: &Arc<AppState>,
-    source_id: &str,
-    raw_query: &str,
+    state: &Host,
+    PdfPath { source_id, version }: PdfPath,
     peer: &str,
     rate_bps: u64,
     active: &Arc<Mutex<HashMap<String, u64>>>,
 ) -> ApiResponse {
-    // Same `?version=` contract as `pdf-path`: absent → latest, else 422.
-    let version = match route::parse_query(raw_query).get("version") {
-        None => None,
-        Some(v) => match v.parse::<i64>().ok().filter(|&n| n >= 1) {
-            Some(n) => Some(n),
-            None => return ApiResponse::Json(err_env(422, "version must be an integer >= 1")),
-        },
-    };
-    let path = match route::pdfs::resolve_pdf(state, source_id, version) {
-        Ok((_, _, path)) => path,
-        Err(e) => return ApiResponse::Json(err_env(e.status, &e.detail)),
+    let path = match pdf_ops::resolve_pdf(state, &source_id, version) {
+        Ok(found) => found.path,
+        Err(e) => {
+            let e = route::ApiError::from(e);
+            return ApiResponse::Json(err_env(e.status, &e.detail));
+        }
     };
     let (file, size) = match tokio::fs::File::open(&path).await {
         Ok(f) => match f.metadata().await {
@@ -509,68 +390,6 @@ mod tests {
     }
 
     #[test]
-    fn member_list_parses_legacy_new_and_mixed_entries() {
-        let id_a = "aa".repeat(32);
-        let id_b = "bb".repeat(32);
-        // Legacy bare strings => role none.
-        let legacy: Vec<Member> = serde_json::from_str(&format!(r#"["{id_a}","{id_b}"]"#)).unwrap();
-        assert_eq!(legacy, vec![m(&id_a, Role::None), m(&id_b, Role::None)]);
-        // New objects, role optional (defaults to none), mixed with legacy.
-        let mixed: Vec<Member> = serde_json::from_str(&format!(
-            r#"[{{"id":"{id_a}","role":"read-write"}},{{"id":"{id_b}"}},"cc"]"#
-        ))
-        .unwrap();
-        assert_eq!(
-            mixed,
-            vec![
-                m(&id_a, Role::ReadWrite),
-                m(&id_b, Role::None),
-                m("cc", Role::None),
-            ]
-        );
-        // Round trip is always the object form; absent name/actors stay absent.
-        let json = serde_json::to_value(&mixed).unwrap();
-        assert_eq!(
-            json[0],
-            serde_json::json!({"id": id_a, "role": "read-write"})
-        );
-        assert_eq!(json[2], serde_json::json!({"id": "cc", "role": "none"}));
-        // Attribution fields parse and round trip.
-        let named: Vec<Member> = serde_json::from_str(&format!(
-            r#"[{{"id":"{id_a}","role":"read","name":"Ada","actors":["dd{}"]}}]"#,
-            "ee".repeat(15)
-        ))
-        .unwrap();
-        assert_eq!(named[0].name.as_deref(), Some("Ada"));
-        assert_eq!(named[0].actors.len(), 1);
-        let json = serde_json::to_value(&named).unwrap();
-        assert_eq!(json[0]["name"], "Ada");
-        assert!(json[0]["actors"].is_array());
-    }
-
-    #[test]
-    fn actor_hex_validation() {
-        assert!(valid_actor_hex(&"ab".repeat(16))); // random automerge actor
-        assert!(valid_actor_hex("00ff"));
-        assert!(!valid_actor_hex(""));
-        assert!(!valid_actor_hex("abc")); // odd length
-        assert!(!valid_actor_hex("zz"));
-        assert!(!valid_actor_hex(&"ab".repeat(65))); // too long
-    }
-
-    #[test]
-    fn corrupt_member_list_is_an_error_not_an_empty_list() {
-        assert!(parse_members("{ not json").is_err());
-        assert!(parse_members(r#"[{"role":"read"}]"#).is_err()); // no id
-        assert!(parse_members(r#"[{"id":"aa","role":"owner"}]"#).is_err()); // bad role
-                                                                            // `admin` parses (reserved tier) but `deny_reason` refuses it everywhere.
-        assert_eq!(
-            parse_members(r#"[{"id":"aa","role":"admin"}]"#).unwrap()[0].role,
-            Role::Admin
-        );
-    }
-
-    #[test]
     fn relay_allow_is_presence_based_and_fail_closed() {
         let id = "ab".repeat(32);
         // Any role admits to the relay — including none.
@@ -593,18 +412,31 @@ mod tests {
     fn enforcement_matrix() {
         let ok = |role, method, path| assert_eq!(deny_reason(role, method, path), None);
         let denied = |role, method, path| assert!(deny_reason(role, method, path).is_some());
-        // Excluded groups: operator-only for EVERY role. pdf-path leaks the
+        // Closed ops and the admin group: operator-only for EVERY role. pdf-path leaks the
         // node's filesystem layout — remote clients use the byte lane.
         for role in [Role::None, Role::Read, Role::ReadWrite, Role::Admin] {
             denied(role, "GET", "/api/settings");
             denied(role, "PATCH", "/api/settings");
             denied(role, "PATCH", "/api/env");
-            denied(role, "GET", "/api/storage/info");
+            denied(role, "PUT", "/api/settings/theme");
+            denied(role, "GET", "/api/storage/pre-migration-backups");
             denied(role, "GET", "/api/admin/db/backup");
             denied(role, "POST", "/api/admin/db/import");
             denied(role, "GET", "/api/papers/2204.12985/pdf-path");
             denied(role, "GET", "/api/papers/2204.12985/pdf-path?version=2");
+            denied(role, "POST", "/api/storage/restore");
+            denied(role, "GET", "/api/pdfs/storage");
+            // Live docs are this device's own, not a shared surface.
+            denied(role, "GET", "/api/share/live");
+            denied(role, "POST", "/api/share/live");
+            denied(
+                role,
+                "POST",
+                "/api/share/live/live-0123456789abcdef0123456789abcdef/sync",
+            );
         }
+        denied(Role::Read, "POST", "/api/pdfs/arxiv:1");
+        ok(Role::Read, "GET", "/api/pdfs");
         // read: GET only, no Provider Access (provider groups + the feed
         // fetch, whose url= is a node-side fetch of an arbitrary URL).
         ok(Role::Read, "GET", "/api/papers");
@@ -613,18 +445,27 @@ mod tests {
         denied(Role::Read, "POST", "/api/projects");
         denied(Role::Read, "DELETE", "/api/papers/x");
         denied(Role::Read, "GET", "/api/feed?url=http%3A%2F%2F10.0.0.5%2F");
-        for group in ["arxiv", "openalex", "crossref", "doi"] {
-            let path = format!("/api/{group}/anything");
-            assert!(deny_reason(Role::Read, "GET", &path).is_some(), "{path}");
+        // an alias answers by its op's policy
+        for path in [
+            "/api/sources/arxiv/search",
+            "/api/arxiv/search",
+            "/api/doi/resolve",
+        ] {
+            assert!(deny_reason(Role::Read, "GET", path).is_some(), "{path}");
         }
         // read-write: data-plane writes + provider fetches, still no
         // operator groups.
         ok(Role::ReadWrite, "POST", "/api/projects");
-        ok(Role::ReadWrite, "POST", "/api/arxiv/search");
+        ok(Role::ReadWrite, "GET", "/api/arxiv/search");
         ok(Role::ReadWrite, "GET", "/api/feed?url=http%3A%2F%2Fx%2F");
         // none: nothing (belt — the transport refuses it first).
         denied(Role::None, "GET", "/api/papers");
         denied(Role::Admin, "GET", "/api/papers");
+        // Declared ops answer by their `remote` policy.
+        ok(Role::Read, "GET", "/api/tags/Neural%20Nets");
+        denied(Role::Read, "POST", "/api/papers/x/tags");
+        ok(Role::ReadWrite, "DELETE", "/api/tags/3");
+        denied(Role::Admin, "GET", "/api/tags");
     }
 }
 
@@ -634,21 +475,23 @@ mod tests {
 #[cfg(test)]
 mod proto_tests {
     use super::*;
-    use iroh::{endpoint::presets, protocol::Router, Endpoint};
+    use iroh::{
+        endpoint::{presets, Connection},
+        protocol::Router,
+        Endpoint,
+    };
     use linxiv_core::models::PaperMetadata;
+    use linxiv_core::service::db_admin::Db;
     use linxiv_core::service::paper as svc_paper;
     use serde_json::json;
+    use std::convert::identity;
 
     const RATE: u64 = 1_000_000;
 
-    fn state(pdf_dir: &std::path::Path) -> Arc<AppState> {
+    fn state(pdf_dir: &std::path::Path) -> Host {
         let conn = linxiv_core::storage::open_in_memory().unwrap();
         linxiv_core::storage::init_db(&conn).unwrap();
-        Arc::new(AppState::from_parts(
-            conn,
-            pdf_dir.to_path_buf(),
-            std::env::temp_dir(),
-        ))
+        Host::new(Db::held(conn), pdf_dir.to_path_buf(), std::env::temp_dir())
     }
 
     struct Node {
@@ -659,7 +502,7 @@ mod proto_tests {
     }
 
     /// Serve `state` behind an injected member list, never the on-disk one.
-    async fn serve(state: Arc<AppState>, members: Vec<Member>) -> Node {
+    async fn serve(state: Host, members: Vec<Member>) -> Node {
         let knocks: Arc<Mutex<Vec<String>>> = Default::default();
         let transfers: Arc<Mutex<TransferLog>> = Default::default();
         let member_check: MemberCheckFn<Member> = Arc::new(move |peer| {
@@ -674,7 +517,7 @@ mod proto_tests {
             state,
             member_check,
             Arc::new(move |peer: &str| k.lock().unwrap().push(peer.to_string())),
-            Arc::new(move |peer: &str, outcome| t.lock().unwrap().push(peer, outcome)),
+            Arc::new(move |peer: &str, outcome| t.lock().unwrap().record(peer, outcome)),
             RATE,
         );
         let server = Endpoint::builder(presets::Minimal).bind().await.unwrap();
@@ -696,6 +539,94 @@ mod proto_tests {
         json!({ "method": method, "path": path, "body": body })
     }
 
+    /// A fresh client, listed as `role` under `case` of its id, connected to a served `state`.
+    async fn admitted(
+        state: Host,
+        role: Role,
+        case: fn(String) -> String,
+    ) -> (Endpoint, Node, Connection) {
+        let ep = client().await;
+        let id = case(ep.id().to_string());
+        let node = serve(
+            state,
+            vec![Member {
+                id,
+                role,
+                ..Default::default()
+            }],
+        )
+        .await;
+        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
+        (ep, node, conn)
+    }
+
+    /// The envelope `conn` gets back for one request.
+    async fn ask(conn: &Connection, method: &str, path: &str, body: Value) -> Value {
+        api::request(conn, &req(method, path, body)).await.unwrap()
+    }
+
+    /// A state holding arxiv:2204.12985 with `pdf` as its managed PDF.
+    fn saved_pdf(dir: &std::path::Path, pdf: &[u8]) -> Host {
+        let st = state(dir);
+        let meta: PaperMetadata = serde_json::from_value(json!({
+            "source_id": "arxiv:2204.12985",
+            "version": 1,
+            "title": "T",
+            "authors": ["A"],
+            "published": "2024-01-01",
+            "summary": "S",
+        }))
+        .unwrap();
+        st.db
+            .with(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
+            .unwrap();
+        let name = svc_paper::pdf_on_disk_name("arxiv:2204.12985", 1);
+        std::fs::write(dir.join(name), pdf).unwrap();
+        st
+    }
+
+    /// Poll `done` for up to a second: the lane logs after its own finish().
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..50 {
+            if done() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Share's node, as headless installs it: the api ALPN is refused until set, then served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_node_serves_the_api_once_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = client().await;
+        let id = ep.id().to_string();
+        let member = Member {
+            id,
+            role: Role::Read,
+            ..Default::default()
+        };
+        let check: MemberCheckFn<Member> =
+            Arc::new(move |peer| member.id.eq_ignore_ascii_case(peer).then(|| member.clone()));
+        let (knock, transfer) = (Arc::new(|_: &str| {}), Arc::new(|_: &str, _| {}));
+        let proto = build_api_proto(state(dir.path()), check, knock, transfer, RATE);
+        let (share, p2p) = (dir.path().join("share"), dir.path().join("p2p"));
+        let node = linxiv_share::ShareNode::bind_offline(share, &p2p)
+            .await
+            .unwrap();
+        let addr = node.endpoint().addr();
+        let papers = req("GET", "/api/papers", Value::Null);
+        let conn = api::connect(&ep, addr.clone()).await.unwrap();
+        let refused = api::request(&conn, &papers)
+            .await
+            .expect_err("no api set yet");
+        assert!(matches!(refused, linxiv_p2p::ApiClientError::Refused));
+        node.set_api_protocol(Box::new(proto));
+        let conn = api::connect(&ep, addr).await.unwrap();
+        assert_eq!(api::request(&conn, &papers).await.unwrap()["status"], 200);
+        node.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn unknown_id_refused_at_transport_and_knock_logged() {
         let dir = tempfile::tempdir().unwrap();
@@ -713,37 +644,23 @@ mod proto_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn read_member_is_get_only_and_gated() {
         let dir = tempfile::tempdir().unwrap();
-        let ep = client().await;
-        let node = serve(
-            state(dir.path()),
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::Read,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
+        let (_ep, node, conn) = admitted(state(dir.path()), Role::Read, identity).await;
         // GET papers: through the gate, answered by route().
-        let env = api::request(&conn, &req("GET", "/api/papers", Value::Null))
-            .await
-            .unwrap();
+        let env = ask(&conn, "GET", "/api/papers", Value::Null).await;
         assert_eq!(env["status"], 200, "got {env}");
-        assert!(env["body"]["papers"].is_array() || env["body"].is_object());
+        assert!(env["body"].is_array(), "got {env}");
         // Writes, operator groups and provider fetches: 403 before route()
         // runs (no network touched).
         for (method, path) in [
             ("POST", "/api/projects"),
             ("GET", "/api/settings"),
             ("PATCH", "/api/env"),
-            ("GET", "/api/storage/info"),
+            ("GET", "/api/storage/pre-migration-backups"),
             ("GET", "/api/arxiv/search"),
             ("GET", "/api/feed?url=http%3A%2F%2F10.0.0.5%2F"),
             ("GET", "/api/papers/2204.12985/pdf-path"),
         ] {
-            let env = api::request(&conn, &req(method, path, json!({ "name": "P" })))
-                .await
-                .unwrap();
+            let env = ask(&conn, method, path, json!({ "name": "P" })).await;
             assert_eq!(env["status"], 403, "{method} {path}: {env}");
         }
         assert!(node.knocks.lock().unwrap().is_empty());
@@ -753,32 +670,16 @@ mod proto_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn read_write_member_can_write_and_reach_sources() {
         let dir = tempfile::tempdir().unwrap();
-        let ep = client().await;
-        let node = serve(
-            state(dir.path()),
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::ReadWrite,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
-        let env = api::request(&conn, &req("POST", "/api/projects", json!({ "name": "P" })))
-            .await
-            .unwrap();
+        let (_ep, node, conn) = admitted(state(dir.path()), Role::ReadWrite, identity).await;
+        let env = ask(&conn, "POST", "/api/projects", json!({ "name": "P" })).await;
         assert_eq!(env["status"], 200, "got {env}");
         // Past the Provider Access gate: an unrouted provider path is a plain
         // 404 from route(), not the gate's 403 (no network touched).
-        let env = api::request(&conn, &req("GET", "/api/arxiv/nope", Value::Null))
-            .await
-            .unwrap();
+        let env = ask(&conn, "GET", "/api/arxiv/nope", Value::Null).await;
         assert_eq!(env["status"], 404, "got {env}");
         // Operator groups stay closed even for read-write.
         for (method, path) in [("PATCH", "/api/settings"), ("PATCH", "/api/env")] {
-            let env = api::request(&conn, &req(method, path, json!({})))
-                .await
-                .unwrap();
+            let env = ask(&conn, method, path, json!({})).await;
             assert_eq!(env["status"], 403, "{method} {path}: {env}");
         }
         node.router.shutdown().await.unwrap();
@@ -790,38 +691,14 @@ mod proto_tests {
         // ~2 MiB body: past the read cap, well under the read-write cap.
         let big = json!({ "pad": "x".repeat(2 * 1024 * 1024) });
         // read: the transport answers 413 before any routing.
-        let ep = client().await;
-        let node = serve(
-            state(dir.path()),
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::Read,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
-        let env = api::request(&conn, &req("GET", "/api/papers", big.clone()))
-            .await
-            .unwrap();
+        let (_ep, node, conn) = admitted(state(dir.path()), Role::Read, identity).await;
+        let env = ask(&conn, "GET", "/api/papers", big.clone()).await;
         assert_eq!(env["status"], 413, "got {env}");
         node.router.shutdown().await.unwrap();
         // read-write: the same body clears the cap — an unrouted path is
         // route()'s 404, proving the request was read and dispatched.
-        let ep = client().await;
-        let node = serve(
-            state(dir.path()),
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::ReadWrite,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
-        let env = api::request(&conn, &req("POST", "/api/nope", big))
-            .await
-            .unwrap();
+        let (_ep, node, conn) = admitted(state(dir.path()), Role::ReadWrite, identity).await;
+        let env = ask(&conn, "POST", "/api/nope", big).await;
         assert_eq!(env["status"], 404, "got {env}");
         node.router.shutdown().await.unwrap();
     }
@@ -829,34 +706,11 @@ mod proto_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pdf_lane_delivers_exact_bytes_and_logs_the_transfer() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path());
-        // A saved paper whose managed PDF exists on disk.
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:2204.12985",
-            "version": 1,
-            "title": "T",
-            "authors": ["A"],
-            "published": "2024-01-01",
-            "summary": "S",
-        }))
-        .unwrap();
-        st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
-            .unwrap();
         let bytes: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
-        let name = svc_paper::pdf_on_disk_name("arxiv:2204.12985", 1);
-        std::fs::write(dir.path().join(name), &bytes).unwrap();
+        let st = saved_pdf(dir.path(), &bytes);
 
-        let ep = client().await;
-        let node = serve(
-            st,
-            vec![Member {
-                id: ep.id().to_string(),
-                role: Role::Read, // GET: the lane is open to readers
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
+        // GET: the lane is open to readers.
+        let (ep, node, conn) = admitted(st, Role::Read, identity).await;
         let (header, lane) = api::request_bytes(
             &conn,
             &req("GET", "/api/papers/arxiv%3A2204.12985/pdf", Value::Null),
@@ -871,15 +725,10 @@ mod proto_tests {
         assert_eq!(lane.read_to_vec().await.unwrap(), bytes);
         // The sender logs Delivered after its own finish(), which races our
         // read completing; poll briefly like the p2p crate's lane test.
-        for _ in 0..50 {
-            if !node.transfers.lock().unwrap().entries().is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        until(|| !node.transfers.lock().unwrap().entries.is_empty()).await;
         {
             let transfers = node.transfers.lock().unwrap();
-            let entry = transfers.entries().back().expect("a logged transfer");
+            let entry = transfers.entries.back().expect("a logged transfer");
             let entry = serde_json::to_value(entry).unwrap();
             assert_eq!(entry["endpoint_id"], ep.id().to_string());
             assert_eq!(entry["outcome"], "delivered");
@@ -893,7 +742,7 @@ mod proto_tests {
                 .unwrap();
         assert_eq!(header["status"], 404, "got {header}");
         assert_eq!(lane.size(), 0);
-        assert_eq!(node.transfers.lock().unwrap().entries().len(), 1);
+        assert_eq!(node.transfers.lock().unwrap().entries.len(), 1);
         node.router.shutdown().await.unwrap();
     }
 
@@ -904,42 +753,14 @@ mod proto_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn pdf_lane_bookkeeping_survives_member_id_casing() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path());
-        let meta: PaperMetadata = serde_json::from_value(json!({
-            "source_id": "arxiv:2204.12985",
-            "version": 1,
-            "title": "T",
-            "authors": ["A"],
-            "published": "2024-01-01",
-            "summary": "S",
-        }))
-        .unwrap();
-        st.with_conn(|conn| svc_paper::save_paper_metadata(conn, &meta, None))
-            .unwrap();
-        let name = svc_paper::pdf_on_disk_name("arxiv:2204.12985", 1);
-        std::fs::write(dir.path().join(name), b"%PDF-tiny").unwrap();
+        let st = saved_pdf(dir.path(), b"%PDF-tiny");
 
-        let ep = client().await;
-        let node = serve(
-            st,
-            vec![Member {
-                id: ep.id().to_string().to_ascii_uppercase(),
-                role: Role::Read,
-                ..Default::default()
-            }],
-        )
-        .await;
-        let conn = api::connect(&ep, node.addr.clone()).await.unwrap();
+        let (_ep, node, conn) = admitted(st, Role::Read, |id| id.to_ascii_uppercase()).await;
         for done in 0..2u64 {
             // Wait for the previous transfer's decrement (the wrapped
             // transfer_log decrements before it logs) so admissions never
             // legitimately overlap.
-            for _ in 0..50 {
-                if node.transfers.lock().unwrap().entries().len() as u64 == done {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            until(|| node.transfers.lock().unwrap().entries.len() as u64 == done).await;
             let (header, lane) = api::request_bytes(
                 &conn,
                 &req("GET", "/api/papers/arxiv%3A2204.12985/pdf", Value::Null),

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Feed Title</title>
+    <item odd:kind="undeclared">
+      <title>Odd</title>
+      <title type="html"/>
+      <odd:link>https://example.com/1</odd:link>
+      <pubDate>Mon, <b>15 Jan</b> 2024</pubDate>
+      <dc:creator>Ada <i>Lovelace</i>, Alan Turing</dc:creator>
+      <author><name>Grace <b>Hopper</b></name></author>
+    </item>
+    <entry>
+      <title>Plain</title>
+      <link href="https://example.com/2?a=1&amp;b=2"/>
+    </entry>
+  </channel>
+</rss>

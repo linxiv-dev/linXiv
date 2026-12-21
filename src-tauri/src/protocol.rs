@@ -14,14 +14,15 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use tauri::http::{header, Request, Response, StatusCode};
-use tauri::{AppHandle, Manager, Runtime, UriSchemeContext, UriSchemeResponder};
+use tauri::{AppHandle, Manager, UriSchemeContext, UriSchemeResponder, Wry};
 
 use linxiv_core::error::CoreError;
-use linxiv_core::service::paper as svc_paper;
-use linxiv_core::sources::http as core_http;
+use linxiv_core::service::{pdf_ops, source};
 
-use crate::route::{pct_decode, split_segments};
-use crate::state::AppState;
+use serde::Deserialize;
+
+use linxiv_core::op::{input, Host};
+use linxiv_server::route::split_segments;
 
 /// The scheme name registered on the Tauri builder.
 pub const SCHEME: &str = "linxiv";
@@ -29,14 +30,11 @@ pub const SCHEME: &str = "linxiv";
 /// Total ceiling on a proxied fetch (connect + transfer); the shared core
 /// client only has connect/per-read timeouts.
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Cap the buffered proxy body (the URI-scheme responder takes a complete
-/// `Response`, so we can't stream — bound the memory instead). Matches the upload limit.
-const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Async protocol handler: hand the work to the runtime so the proxy route can
 /// `.await` the network without blocking the webview thread.
-pub fn handler<R: Runtime>(
-    ctx: UriSchemeContext<'_, R>,
+pub fn handler(
+    ctx: UriSchemeContext<'_, Wry>,
     req: Request<Vec<u8>>,
     responder: UriSchemeResponder,
 ) {
@@ -46,85 +44,44 @@ pub fn handler<R: Runtime>(
     });
 }
 
-async fn serve<R: Runtime>(
-    app: &AppHandle<R>,
-    req: Request<Vec<u8>>,
-) -> Response<Cow<'static, [u8]>> {
+async fn serve(app: &AppHandle, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let segs = split_segments(req.uri().path());
     let query = req.uri().query().unwrap_or("");
-    match segs
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["pdf"] => serve_local_pdf(app, query),
-        ["pdf-proxy"] => serve_proxy(query).await,
+    match segs.join("/").as_str() {
+        "pdf" => serve_local_pdf(app, query),
+        "pdf-proxy" => serve_proxy(query).await,
         _ => empty(StatusCode::NOT_FOUND),
     }
 }
 
 /// `/pdf?id=<source_id>&version=N` — the saved PDF on disk. No remote fallback,
 /// so a paper saved without a downloaded PDF 404s here.
-fn serve_local_pdf<R: Runtime>(app: &AppHandle<R>, query: &str) -> Response<Cow<'static, [u8]>> {
-    let Some(source_id) = query_get(query, "id") else {
-        return empty(StatusCode::BAD_REQUEST);
-    };
+fn serve_local_pdf(app: &AppHandle, query: &str) -> Response<Cow<'static, [u8]>> {
     // A present-but-invalid version (non-numeric or < 1) is a client error,
     // not a silent fall-through to the latest version.
-    let version = match query_get(query, "version") {
-        None => None,
-        Some(v) => match v.parse::<i64>() {
-            Ok(n) if n >= 1 => Some(n),
-            _ => return empty(StatusCode::BAD_REQUEST),
-        },
+    let Ok(pdf) = input::query::<LocalPdf>(query, None) else {
+        return empty(StatusCode::BAD_REQUEST);
     };
-    let state = app.state::<AppState>();
-    let pdf_dir = state.pdf_dir.clone();
-    // Pull just the fields out under the DB lock; do the fs stats + read OUTSIDE it
-    // so a slow stat can't widen the connection's critical section.
-    let found =
-        state.with_conn(|conn| svc_paper::pdf_ref(conn, &source_id, version).ok().flatten());
-    let Some((sid, ver, pdf_path)) = found else {
-        return empty(StatusCode::NOT_FOUND);
-    };
-    match linxiv_core::service::files::pdf_path(&pdf_dir, &sid, ver, pdf_path.as_deref())
-        .and_then(|p| std::fs::read(p).ok())
-    {
-        Some(bytes) => pdf_response(bytes),
-        None => empty(StatusCode::NOT_FOUND),
+    let found = pdf_ops::resolve_pdf(&app.state::<Host>(), &pdf.id, pdf.version);
+    match found.map(|pdf| std::fs::read(pdf.path)) {
+        Ok(Ok(bytes)) => pdf_response(bytes),
+        Err(CoreError::Validation(_)) => empty(StatusCode::BAD_REQUEST),
+        _ => empty(StatusCode::NOT_FOUND),
     }
 }
 
 /// `/pdf-proxy?url=<remote>` — guarded fetch through core under a total timeout;
-/// 400 missing/rejected url, 502 upstream, 504 timeout, 413 oversized.
+/// 400 missing/rejected url, 413 oversized, 504 timeout, 502 anything else.
 async fn serve_proxy(query: &str) -> Response<Cow<'static, [u8]>> {
-    let Some(url) = query_get(query, "url") else {
+    let Ok(RemotePdf { url }) = input::query(query, None) else {
         return empty(StatusCode::BAD_REQUEST);
     };
-    match tokio::time::timeout(PROXY_TIMEOUT, fetch_proxy(&url)).await {
-        Ok(resp) => resp,
+    match tokio::time::timeout(PROXY_TIMEOUT, source::pdf(&url)).await {
+        Ok(Ok(bytes)) => pdf_response(bytes),
+        Ok(Err(CoreError::BadRequest(_))) => empty(StatusCode::BAD_REQUEST),
+        Ok(Err(CoreError::TooLarge(_))) => empty(StatusCode::PAYLOAD_TOO_LARGE),
+        Ok(Err(_)) => empty(StatusCode::BAD_GATEWAY),
         Err(_) => empty(StatusCode::GATEWAY_TIMEOUT),
-    }
-}
-
-async fn fetch_proxy(url: &str) -> Response<Cow<'static, [u8]>> {
-    // `get_arxiv_pdf` prefers the free GCS mirror (no arXiv rate limit) and falls
-    // back to the arXiv host on any miss.
-    match core_http::get_arxiv_pdf(url).await {
-        Ok(resp) if resp.status().is_success() => {
-            if resp.content_length().is_some_and(|n| n > MAX_PDF_BYTES) {
-                return empty(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            match resp.bytes().await {
-                Ok(bytes) if bytes.len() as u64 <= MAX_PDF_BYTES => pdf_response(bytes.into()),
-                Ok(_) => empty(StatusCode::PAYLOAD_TOO_LARGE),
-                Err(_) => empty(StatusCode::BAD_GATEWAY),
-            }
-        }
-        Ok(_) => empty(StatusCode::BAD_GATEWAY), // upstream non-success status
-        Err(CoreError::BadRequest(_)) => empty(StatusCode::BAD_REQUEST), // url rejected
-        Err(_) => empty(StatusCode::BAD_GATEWAY),
     }
 }
 
@@ -147,14 +104,17 @@ fn empty(status: StatusCode) -> Response<Cow<'static, [u8]>> {
         .expect("static response builder")
 }
 
-/// First value of `key` in a `k=v&k2=v2` query, percent-decoded. The webview
-/// `encodeURIComponent`s the value, so its own `&`/`=` arrive as `%26`/`%3D`.
-fn query_get(query: &str, key: &str) -> Option<String> {
-    query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| pct_decode(v))
+/// `/pdf`'s query.
+#[derive(Deserialize)]
+struct LocalPdf {
+    id: String,
+    version: Option<i64>,
+}
+
+/// `/pdf-proxy`'s query.
+#[derive(Deserialize)]
+struct RemotePdf {
+    url: String,
 }
 
 #[cfg(test)]
@@ -162,15 +122,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn query_get_decodes_and_picks_the_named_key() {
-        assert_eq!(query_get("version=3", "version").as_deref(), Some("3"));
+    fn queries_decode_and_pick_the_named_keys() {
         // an encoded arXiv url decodes back intact
-        let q = "url=https%3A%2F%2Farxiv.org%2Fpdf%2F2204.12985";
+        let q = "a=1&url=https%3A%2F%2Farxiv.org%2Fpdf%2F2204.12985";
+        let proxy: RemotePdf = input::query(q, None).unwrap();
+        assert_eq!(proxy.url, "https://arxiv.org/pdf/2204.12985");
+        assert!(input::query::<RemotePdf>("a=1", None).is_err());
+        let pdf = |q| input::query::<LocalPdf>(q, None).map(|p| (p.id, p.version));
+        let id = "math-ph/0309136".to_string();
         assert_eq!(
-            query_get(q, "url").as_deref(),
-            Some("https://arxiv.org/pdf/2204.12985")
+            pdf("id=math-ph%2F0309136&version=3").unwrap(),
+            (id.clone(), Some(3))
         );
-        assert_eq!(query_get("a=1&b=2", "b").as_deref(), Some("2"));
-        assert_eq!(query_get("a=1", "missing"), None);
+        assert_eq!(pdf("id=math-ph%2F0309136").unwrap(), (id, None));
+        assert!(pdf("id=a&version=x").is_err());
     }
 }

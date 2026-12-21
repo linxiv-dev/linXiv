@@ -1,9 +1,9 @@
-// Settings and env are LOCAL concerns (the node 403s them as operator-only),
+// Settings and env are LOCAL concerns (closed ops: the node 403s them remotely),
 // so they use plain `apiFetch` — always local. Stats is a library query.
 import { apiFetch } from "./client";
 import { libraryFetch } from "../stores/backend.ts";
 import { queryClient } from "../lib/queryClient";
-import type { EnvPatchBody, OkReceipt, Settings, Stats } from "../types/api";
+import type { EnvUpdate, OkReceipt, Settings, SettingsPatch, Stats } from "../types/api";
 
 export async function getSettings(): Promise<Settings> {
   return apiFetch<Settings>("/api/settings");
@@ -16,9 +16,10 @@ export async function getSettings(): Promise<Settings> {
 export async function updateSettings(
   updates: Partial<Settings>
 ): Promise<OkReceipt> {
+  const body: SettingsPatch = { updates };
   const result = await apiFetch<OkReceipt>("/api/settings", {
     method: "PATCH",
-    body: JSON.stringify({ updates }),
+    body: JSON.stringify(body),
   });
   await queryClient.invalidateQueries({ queryKey: ["settings"] });
   return result;
@@ -28,7 +29,7 @@ export async function updateEnv(
   key: string,
   value: string
 ): Promise<OkReceipt> {
-  const body: EnvPatchBody = { key, value };
+  const body: EnvUpdate = { key, value };
   const result = await apiFetch<OkReceipt>("/api/env", {
     method: "PATCH",
     body: JSON.stringify(body),

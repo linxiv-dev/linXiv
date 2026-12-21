@@ -80,7 +80,7 @@ export function EditProjectDialog({
       await updateProject(projectId, {
         name: name.trim(),
         description: description.trim(),
-        color_hex: color,
+        color_hex: color ?? "",
         project_tags: currentTags,
       });
       await invalidateProjectMutationQueries(queryClient);

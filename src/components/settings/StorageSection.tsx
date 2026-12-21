@@ -120,7 +120,7 @@ export function StorageSection() {
 
   function viewPdf(pdf: SavedPdf) {
     const result: PdfPreviewResult = {
-      source_id: pdf.source_id,
+      entry_id: pdf.source_id,
       title: pdf.title,
       version: pdf.version,
       paper_url: getPaperPdfUrl(pdf.source_id, pdf.version),

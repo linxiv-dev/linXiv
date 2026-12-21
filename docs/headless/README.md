@@ -61,7 +61,8 @@ Published images are on GHCR (`ghcr.io/linxiv-dev/linxiv-headless:<version>`,
 plus `:latest` for stable releases) if you'd rather pull than build. Those are
 amd64 only — for an arm64 host see [raspberry-pi.md](raspberry-pi.md), which
 covers building on the box, storage, and a podman/systemd unit that restarts a
-wedged node.
+wedged node. For an Orange Pi Zero 3W, build and flash the linXiv image with
+[orange-pi-image.md](orange-pi-image.md).
 
 > The library is single-writer: never point two running nodes (or a node and
 > the desktop app) at the same `LINXIV_DATA_DIR` / volume — they contend on the
@@ -98,7 +99,15 @@ wedged node.
   150 MB the largest importable file. The admin page's "Database" section
   drives both.
 - `GET /api/status` is the one-call health/config aggregate; the
-  container healthcheck itself probes the lighter `GET /api/papers`.
+  container healthcheck itself probes the lighter `GET /api/papers?limit=1`
+  (one row: a real DB query that stays cheap however big the library is).
+
+> [!TODO]
+> Allow configurable, important for defaults to not be blank
+- `POST /mcp` serves the library's tools to MCP clients over streamable
+  HTTP, behind the same bearer token. Tools that take a path on the node or
+  touch its settings are left out, and a browser page may only call it from
+  localhost.
 - Relay settings are the same on-disk user settings as the app
   (`p2p_relay_url` / `p2p_relay_auth_token` / `p2p_relay_only`): set them
   via `PATCH /api/settings`, then `POST /api/share/relay/reconnect` to

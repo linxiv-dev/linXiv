@@ -1,0 +1,560 @@
+//! The change journal's docs and the history ops: change log, per-change diff and restore
+//! for projects and the library; log and diff only for share docs.
+// The app and the headless node write them (linxiv-server's journal loop).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::config;
+use crate::error::{CoreError, Result};
+use crate::op::{register_op, Op};
+use crate::service::members::Member;
+use crate::service::{members, note as note_svc, paper as paper_svc, project as project_svc};
+use crate::share_doc::{
+    apply_content, apply_removals, build_project_snapshot, device_actor_hex, doc_dir, doc_history,
+    key_of, missing, snapshot, snapshot_at, DocChange, Entry, RemovalOutcome, ShareError,
+    SharedPaper, SharedProject,
+};
+use crate::storage::query::DbStatement;
+
+/// This device's journal actor; the GUI asks its own node, never a remote one.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/history/actor", verb = actor, remote = Read, run = Ok(DeviceActor { actor: device_actor_hex(&config::data_dir()) }))]
+pub struct HistoryActor {}
+
+/// Change log of the library journal.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/history/library", verb = library, remote = Read, run = timeline(&journal_dir(), LIBRARY_DOC))]
+pub struct HistoryLibrary {}
+
+/// What one library change did.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/history/library/diff", verb = library_diff, remote = Read, run = host.blocking(move |c| diff_at(c, &journal_dir(), LIBRARY_DOC, &p.at)).await)]
+pub struct HistoryLibraryDiff {
+    /// Change hash.
+    #[arg(long)]
+    pub at: String,
+}
+
+/// Restore the library to its state as of one change.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/history/library/restore", verb = library_restore, remote = Write,
+     run = host
+         .blocking(move |c| restore_library(c, &journal_dir(), &p.to))
+         .await
+         .map(RestoredToChange::from))]
+pub struct HistoryLibraryRestore {
+    /// Change hash to restore to (state as of that change, inclusive).
+    #[arg(long)]
+    pub to: String,
+}
+
+/// Change log of one project's journal.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/history/project/{project_id}", verb = project, remote = Read, run = timeline(&journal_dir(), &project_doc_id(p.project_id)))]
+pub struct HistoryProject {
+    pub project_id: i64,
+}
+
+/// What one project change did.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/history/project/{project_id}/diff", verb = project_diff, remote = Read,
+     run = host
+         .blocking(move |c| diff_at(c, &journal_dir(), &project_doc_id(p.project_id), &p.at))
+         .await)]
+pub struct HistoryProjectDiff {
+    pub project_id: i64,
+    /// Change hash.
+    #[arg(long)]
+    pub at: String,
+}
+
+/// Restore a project to its state as of one change.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(POST "/api/history/project/{project_id}/restore", verb = project_restore,
+     remote = Write, run = host
+         .blocking(move |c| restore_project(c, &journal_dir(), p.project_id, &p.to))
+         .await
+         .map(RestoredToChange::from))]
+pub struct HistoryProjectRestore {
+    pub project_id: i64,
+    /// Change hash to restore to (state as of that change, inclusive).
+    #[arg(long)]
+    pub to: String,
+}
+
+/// Change log of one share's doc.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/history/share/{share_id}", verb = share, remote = Read, run = timeline(&share_doc_dir(&p.share_id)?, &p.share_id))]
+pub struct HistoryShare {
+    pub share_id: String,
+}
+
+/// What one change to a share's doc did.
+#[derive(Op, Args, Deserialize, JsonSchema, TS)]
+#[op(GET "/api/history/share/{share_id}/diff", verb = share_diff, remote = Read,
+     run = host
+         .blocking(move |c| diff_at(c, &share_doc_dir(&p.share_id)?, &p.share_id, &p.at))
+         .await)]
+pub struct HistoryShareDiff {
+    pub share_id: String,
+    /// Change hash.
+    #[arg(long)]
+    pub at: String,
+}
+
+/// `GET /api/history/actor`: this device's journal actor (None before init).
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
+pub struct DeviceActor {
+    pub actor: Option<String>,
+}
+
+/// One row of `GET /api/history/...`.
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
+pub struct ChangeRow {
+    #[serde(flatten)]
+    pub change: DocChange,
+    /// Written by this device (its pinned actor id).
+    pub mine: bool,
+    /// Host-assigned name from the node's Member List; None when unnamed.
+    pub display_name: Option<String>,
+}
+
+/// `GET /api/history/{scope}` envelope: oldest-first change log + our actor.
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
+pub struct Timeline {
+    pub changes: Vec<ChangeRow>,
+    pub device_actor: Option<String>,
+}
+
+/// actor hex -> Member List name. A member's endpoint id resolves too:
+/// remote-query writes journal under it.
+fn name_map(members: Vec<Member>) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for m in members {
+        if let Some(name) = m.name.filter(|n| !n.is_empty()) {
+            for a in m.actors {
+                names.insert(a.to_ascii_lowercase(), name.clone());
+            }
+            names.insert(m.id.to_ascii_lowercase(), name);
+        }
+    }
+    names
+}
+
+fn timeline(dir: &Path, doc_id: &str) -> Result<Timeline> {
+    // Missing/empty member file (the desktop case) yields an empty map —
+    // every row's display_name stays None.
+    let names = name_map(members::load_members().unwrap_or_default());
+    timeline_with(dir, doc_id, &names)
+}
+
+fn timeline_with(dir: &Path, doc_id: &str, names: &HashMap<String, String>) -> Result<Timeline> {
+    let device = device_actor_hex(&config::data_dir());
+    let log = match doc_history(dir, doc_id) {
+        Ok(log) => log,
+        // No doc yet (journal pass pending, or a pre-first-sync e2ee
+        // placeholder): an empty log, so the UI shows "No history yet".
+        Err(ShareError::NotFound(_)) => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let changes = log
+        .into_iter()
+        .map(|c| ChangeRow {
+            mine: Some(c.actor.as_str()) == device.as_deref(),
+            display_name: names.get(&c.actor.to_ascii_lowercase()).cloned(),
+            change: c,
+        })
+        .collect();
+    Ok(Timeline {
+        changes,
+        device_actor: device,
+    })
+}
+
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
+pub struct PaperChange {
+    pub source_id: String,
+    pub title: String,
+    /// Local `/library/{sfk}` target; None when unresolvable or trashed.
+    pub source_fk: Option<i64>,
+}
+
+/// Added/removed carry no body; `changed` rows carry truncated from→to text.
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
+pub struct EntryChange {
+    pub uuid: String,
+    pub title: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Notes only: local `/notes/{id}` target; None when unresolvable.
+    pub note_id: Option<i64>,
+    /// Annotations only: their paper's `/library/{sfk}`; None when unresolvable.
+    pub paper_sfk: Option<i64>,
+}
+
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
+pub struct FieldChange {
+    pub field: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// `GET /api/history/{scope}/diff?at=<hash>` — what that one change did,
+/// git-show style: state at its deps vs state at the change.
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
+pub struct HistoryDiff {
+    pub papers_added: Vec<PaperChange>,
+    pub papers_removed: Vec<PaperChange>,
+    pub tags_added: Vec<String>,
+    pub tags_removed: Vec<String>,
+    pub notes_added: Vec<EntryChange>,
+    pub notes_removed: Vec<EntryChange>,
+    pub notes_changed: Vec<EntryChange>,
+    pub annotations_added: Vec<EntryChange>,
+    pub annotations_removed: Vec<EntryChange>,
+    pub annotations_changed: Vec<EntryChange>,
+    pub meta: Vec<FieldChange>,
+}
+
+impl HistoryDiff {
+    fn notes(&mut self) -> impl Iterator<Item = &mut EntryChange> {
+        let here = self.notes_added.iter_mut().chain(&mut self.notes_changed);
+        here.chain(&mut self.notes_removed)
+    }
+
+    fn annotations(&mut self) -> impl Iterator<Item = &mut EntryChange> {
+        let here = self
+            .annotations_added
+            .iter_mut()
+            .chain(&mut self.annotations_changed);
+        here.chain(&mut self.annotations_removed)
+    }
+}
+
+fn diff_at(conn: &Connection, dir: &Path, doc_id: &str, at: &str) -> Result<HistoryDiff> {
+    let change = change(dir, doc_id, at)?;
+    let from = snapshot_at(dir, doc_id, &change.deps)?;
+    let to = snapshot_at(dir, doc_id, std::slice::from_ref(&change.hash))?;
+    let mut d = diff_projects(&from, &to);
+    link_targets(conn, &mut d);
+    annotation_titles(&from, &to, &mut d);
+    Ok(d)
+}
+
+/// Best-effort local link targets on a fresh diff: rows that don't resolve
+/// against this DB (share diffs of foreign content, deleted items) stay None.
+fn link_targets(conn: &Connection, d: &mut HistoryDiff) {
+    // One batched lookup for every paper/annotation row; trashed roots are
+    // absent from the map, so they never link.
+    let papers = d.papers_added.iter().chain(&d.papers_removed);
+    let mut sids: Vec<String> = papers.map(|p| p.source_id.clone()).collect();
+    sids.extend(d.annotations().map(|a| a.title.clone()));
+    sids.sort();
+    sids.dedup();
+    let fks = paper_svc::FksOfIds {
+        source_ids: &sids,
+        trashed: false,
+    };
+    let fks: HashMap<_, _> = fks.rows(conn).unwrap_or_default().into_iter().collect();
+    for p in d.papers_added.iter_mut().chain(&mut d.papers_removed) {
+        p.source_fk = fks.get(&p.source_id).copied();
+    }
+    let uuids: Vec<String> = d.notes().map(|n| n.uuid.clone()).collect();
+    let note_ids = note_svc::IdsOfUuids { uuids: &uuids }
+        .rows(conn)
+        .unwrap_or_default();
+    let note_ids: HashMap<_, _> = note_ids.into_iter().collect();
+    for n in d.notes() {
+        n.note_id = note_ids.get(&n.uuid).copied();
+    }
+    // An annotation EntryChange's title is still its paper_source_id here
+    // (diff_projects); annotation_titles swaps in the paper title afterwards.
+    for a in d.annotations() {
+        a.paper_sfk = fks.get(&a.title).copied();
+    }
+}
+
+/// After link resolution, swap an annotation's paper_source_id `title` for that paper's
+/// title from the snapshots (`to` wins); papers in neither keep the raw source id.
+fn annotation_titles(from: &SharedProject, to: &SharedProject, d: &mut HistoryDiff) {
+    let titles: HashMap<&str, &str> = from
+        .papers
+        .iter()
+        .chain(&to.papers)
+        .map(|p| (p.source_id.as_str(), p.title.as_str()))
+        .collect();
+    for a in d.annotations() {
+        if let Some(t) = titles.get(a.title.as_str()).filter(|t| !t.is_empty()) {
+            a.title = t.to_string();
+        }
+    }
+}
+
+/// Cap diff payload text: bodies can be up to the 256 KiB share cap.
+fn clip(s: &str) -> String {
+    const MAX: usize = 2000;
+    if s.len() <= MAX {
+        s.to_string()
+    } else {
+        let mut end = MAX;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
+    }
+}
+
+/// The entries `to` added, those it lost, and those it changed.
+fn entries<E: Entry>(from: &[E], to: &[E]) -> [Vec<EntryChange>; 3] {
+    let row = |e: &E, from: Option<&E>, to: Option<&E>| EntryChange {
+        uuid: key_of(e).unwrap_or_default().into_owned(),
+        title: e.title().to_string(),
+        from: from.map(|e| clip(e.text())),
+        to: to.map(|e| clip(e.text())),
+        note_id: None,
+        paper_sfk: None,
+    };
+    let old: HashMap<_, &E> = from.iter().map(|e| (key_of(e), e)).collect();
+    let changed = to.iter().filter_map(|e| {
+        let old = *old.get(&key_of(e))?;
+        e.changed(old).then(|| row(e, Some(old), Some(e)))
+    });
+    [
+        missing(to, from).map(|e| row(e, None, Some(e))).collect(),
+        missing(from, to).map(|e| row(e, Some(e), None)).collect(),
+        changed.collect(),
+    ]
+}
+
+fn diff_projects(from: &SharedProject, to: &SharedProject) -> HistoryDiff {
+    let paper = |p: &SharedPaper| PaperChange {
+        source_id: p.source_id.clone(),
+        title: p.title.clone(),
+        source_fk: None,
+    };
+    let [notes_added, notes_removed, notes_changed] = entries(&from.notes, &to.notes);
+    let [annotations_added, annotations_removed, annotations_changed] =
+        entries(&from.annotations, &to.annotations);
+    let mut d = HistoryDiff {
+        papers_added: missing(&to.papers, &from.papers).map(paper).collect(),
+        papers_removed: missing(&from.papers, &to.papers).map(paper).collect(),
+        tags_added: missing(&to.tags, &from.tags).cloned().collect(),
+        tags_removed: missing(&from.tags, &to.tags).cloned().collect(),
+        notes_added,
+        notes_removed,
+        notes_changed,
+        annotations_added,
+        annotations_removed,
+        annotations_changed,
+        meta: Vec::new(),
+    };
+
+    // clip like every entry branch: project descriptions are unbounded.
+    let mut meta = |field: &str, f: &str, t: &str| {
+        if f != t {
+            d.meta.push(FieldChange {
+                field: field.to_string(),
+                from: clip(f),
+                to: clip(t),
+            });
+        }
+    };
+    meta("name", &from.name, &to.name);
+    meta("description", &from.description, &to.description);
+    meta(
+        "color",
+        &from.color.map(|c| c.to_string()).unwrap_or_default(),
+        &to.color.map(|c| c.to_string()).unwrap_or_default(),
+    );
+    d
+}
+
+/// `POST /api/history/{scope}/restore` receipt.
+#[derive(Serialize, JsonSchema, ts_rs::TS)]
+pub struct RestoredToChange {
+    pub ok: bool,
+    #[serde(flatten)]
+    pub removed: RemovalOutcome,
+}
+
+impl From<RemovalOutcome> for RestoredToChange {
+    fn from(removed: RemovalOutcome) -> Self {
+        Self { ok: true, removed }
+    }
+}
+
+/// [`doc_dir`] in this library's share dir.
+fn share_doc_dir(share_id: &str) -> Result<PathBuf> {
+    doc_dir(&config::data_dir().join("share"), share_id)
+}
+
+/// Doc id of the library-wide journal (active papers, project-less notes).
+pub const LIBRARY_DOC: &str = "library";
+
+pub fn journal_dir() -> PathBuf {
+    config::data_dir().join("journal")
+}
+
+pub fn project_doc_id(project_fk: i64) -> String {
+    format!("p{project_fk}")
+}
+
+/// The doc's change of this hash; 404 when it has none.
+fn change(dir: &Path, doc_id: &str, hash: &str) -> Result<DocChange> {
+    let mut history = doc_history(dir, doc_id)?.into_iter();
+    history
+        .find(|c| c.hash == hash)
+        .ok_or_else(|| CoreError::NotFound(format!("change {hash:?} not in {doc_id}")))
+}
+
+/// The library snapshot: every active paper, plus project-less notes/annotations.
+pub fn build_library_snapshot(conn: &Connection) -> std::result::Result<SharedProject, ShareError> {
+    let head = SharedProject {
+        share_id: LIBRARY_DOC.to_string(),
+        name: "Library".to_string(),
+        ..Default::default()
+    };
+    snapshot(conn, head, None)
+}
+
+/// Restore a project to its state as of change `to`, both ways: snapshot content comes
+/// back, later additions go, and name/description/color/tags are overwritten.
+pub fn restore_project(
+    c: &mut Connection,
+    dir: &Path,
+    project_fk: i64,
+    to: &str,
+) -> Result<RemovalOutcome> {
+    let doc_id = project_doc_id(project_fk);
+    change(dir, &doc_id, to)?;
+    let old = snapshot_at(dir, &doc_id, &[to.to_string()])?;
+    let cur = build_project_snapshot(c, project_fk, doc_id)?;
+    project_svc::update(
+        c,
+        &project_svc::ChangedProject {
+            project_fk,
+            name: Some(&old.name),
+            description: Some(&old.description),
+            recolored: true,
+            color: old.color.and_then(|v| i32::try_from(v).ok()),
+            ..Default::default()
+        },
+        Some(&old.tags),
+    )?;
+    apply_content(c, &old, Some(project_fk), false, true)?;
+    Ok(apply_removals(c, &cur, &old, Some(project_fk))?)
+}
+
+/// Restore the library to its state as of change `to`. Papers deleted since
+/// come back from the trash; papers added since are trashed (never purged).
+pub fn restore_library(c: &mut Connection, dir: &Path, to: &str) -> Result<RemovalOutcome> {
+    change(dir, LIBRARY_DOC, to)?;
+    let old = snapshot_at(dir, LIBRARY_DOC, &[to.to_string()])?;
+    let cur = build_library_snapshot(c)?;
+    apply_content(c, &old, None, true, true)?;
+    Ok(apply_removals(c, &cur, &old, None)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PaperMetadata;
+    use crate::service::annotation as ann_svc;
+    use crate::service::members::Role;
+    use crate::share_doc::{save, SharedNote};
+    use chrono::NaiveDate;
+    use tempfile::TempDir;
+
+    /// Timeline rows resolve display_name via the member names; diff rows carry local
+    /// link targets. Uses the env-free cores: tests must not redirect the data dir.
+    #[test]
+    fn timeline_names_and_diff_link_targets() {
+        let tmpdir = TempDir::new().unwrap();
+        let dir = tmpdir.path();
+
+        let mut conn = crate::test_support::db();
+        paper_svc::save_paper_metadata(
+            &mut conn,
+            &PaperMetadata {
+                source: Some("arxiv".into()),
+                ..PaperMetadata::new(
+                    "arxiv:1",
+                    "First",
+                    vec!["A".into()],
+                    NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                    "s",
+                )
+            },
+            None,
+        )
+        .unwrap();
+        let fk = paper_svc::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
+        // A library note (no project) so the library doc journals it.
+        note_svc::create(
+            &conn,
+            &note_svc::NoteCreate {
+                source_fk: fk,
+                title: "lib note".into(),
+                content: "body".into(),
+                project_id: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // A library annotation (no project) on that paper.
+        ann_svc::create(
+            &conn,
+            &ann_svc::AnnotationCreate {
+                source_fk: fk,
+                anchor: r##"{"v":1,"version":1,"page":1,"color":"#ffd400","quote":"q","rects":[{"x":0,"y":0,"w":0.5,"h":0.1}]}"##.into(),
+                comment: "hi".into(),
+                project_id: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        save(dir, &build_library_snapshot(&conn).unwrap()).unwrap();
+
+        // Empty name map: every display_name is None.
+        let empty = name_map(Vec::new());
+        let tl = timeline_with(dir, LIBRARY_DOC, &empty).unwrap();
+        let row = &tl.changes[0];
+        assert!(row.display_name.is_none());
+        let (actor, hash) = (row.change.actor.clone(), row.change.hash.clone());
+
+        // Name that actor on a member; lookup is case-insensitive, and the
+        // member's endpoint id resolves as an actor too.
+        let endpoint = "aa".repeat(32);
+        let names = name_map(vec![Member {
+            id: endpoint.to_uppercase(),
+            role: Role::Read,
+            name: Some("Ada".into()),
+            actors: vec![actor.to_uppercase()],
+        }]);
+        assert_eq!(names.get(&actor).map(String::as_str), Some("Ada"));
+        assert_eq!(names.get(&endpoint).map(String::as_str), Some("Ada"));
+        let tl = timeline_with(dir, LIBRARY_DOC, &names).unwrap();
+        assert_eq!(tl.changes[0].display_name.as_deref(), Some("Ada"));
+
+        // The first change adds the paper and the note; both rows link.
+        let diff = diff_at(&conn, dir, LIBRARY_DOC, &hash).unwrap();
+        assert_eq!(diff.papers_added[0].source_fk, Some(fk));
+        let note_id = SharedNote::rows(&conn, None)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .note_id;
+        assert_eq!(diff.notes_added[0].note_id, Some(note_id));
+        // The annotation row carries its paper's title, not the raw source
+        // id, and still links to the paper.
+        assert_eq!(diff.annotations_added[0].title, "First");
+        assert_eq!(diff.annotations_added[0].paper_sfk, Some(fk));
+    }
+}

@@ -1,83 +1,43 @@
 import { libraryFetch } from "../stores/backend.ts";
 import type {
-  ArxivFetchBody,
-  ArxivFetchResponse,
-  ArxivSearchBody,
-  ArxivSearchResponse,
-  DoiResolveBody,
-  DoiResolveResponse,
-  DoiSaveBody,
+  DoiSave,
   DoiSaveResponse,
-  OpenAlexSaveBody,
-  OpenAlexSaveResponse,
-  OpenAlexSearchBody,
-  OpenAlexSearchResponse,
+  FetchedPaper,
+  PaperMetadata,
+  SearchResultOut,
+  SourceFetch,
 } from "../types/api";
 
-export type { ArxivFetchResponse, ArxivSearchResponse, OpenAlexSearchResponse };
+export type { FetchedPaper };
 
-export type ArxivSort = "relevance" | "newest" | "oldest" | "lastUpdated";
-
-export async function searchArxiv(
+/** Read-only; the saved lookup is a separate query. */
+export function searchSource(
+  source: string,
   query: string,
-  maxResults = 25,
-  save = false,
-  sort: ArxivSort = "relevance",
-): Promise<ArxivSearchResponse> {
-  const body: ArxivSearchBody = { query, max_results: maxResults, save, sort };
-  return libraryFetch<ArxivSearchResponse>("/api/arxiv/search", {
+  maxResults: number,
+  sort: string,
+): Promise<SearchResultOut[]> {
+  const params = new URLSearchParams({ query, max_results: String(maxResults), sort });
+  return libraryFetch<SearchResultOut[]>(`/api/sources/${source}/search?${params}`);
+}
+
+/** Fetch one paper by its id at the source, saving it unless `save` is false. */
+export function fetchSource(source: string, id: string, save = true): Promise<FetchedPaper> {
+  const body: SourceFetch = { source_id: id, save };
+  return libraryFetch<FetchedPaper>(`/api/sources/${source}/fetch`, {
     method: "POST",
     body: JSON.stringify(body),
   });
 }
 
-export async function fetchArxiv(
-  sourceId: string,
-  save = true
-): Promise<ArxivFetchResponse> {
-  const body: ArxivFetchBody = { source_id: sourceId, save };
-  return libraryFetch<ArxivFetchResponse>("/api/arxiv/fetch", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-}
-
-export async function resolveDoi(doi: string): Promise<DoiResolveResponse> {
-  const body: DoiResolveBody = { doi };
-  return libraryFetch("/api/doi/resolve", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
+export function resolveDoi(doi: string): Promise<PaperMetadata> {
+  return libraryFetch<PaperMetadata>(`/api/doi/resolve?${new URLSearchParams({ doi })}`);
 }
 
 /** `pdfUrl`: publisher PDF to try after saving; a miss leaves the paper metadata-only. */
-export async function saveDoi(doi: string, pdfUrl?: string): Promise<DoiSaveResponse> {
-  const body: DoiSaveBody = { doi, pdf_url: pdfUrl };
-  return libraryFetch("/api/doi/save", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-}
-
-export type OpenAlexSort = "relevance" | "newest" | "oldest" | "citations";
-
-export async function searchOpenAlex(
-  query: string,
-  maxResults = 25,
-  sort: OpenAlexSort = "relevance",
-): Promise<OpenAlexSearchResponse> {
-  const body: OpenAlexSearchBody = { query, max_results: maxResults, sort };
-  return libraryFetch<OpenAlexSearchResponse>("/api/openalex/search", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-}
-
-export async function saveOpenAlex(
-  sourceId: string,
-): Promise<OpenAlexSaveResponse> {
-  const body: OpenAlexSaveBody = { source_id: sourceId };
-  return libraryFetch("/api/openalex/save", {
+export function saveDoi(doi: string, pdfUrl?: string): Promise<DoiSaveResponse> {
+  const body: DoiSave = { doi, pdf_url: pdfUrl };
+  return libraryFetch<DoiSaveResponse>("/api/doi/save", {
     method: "POST",
     body: JSON.stringify(body),
   });

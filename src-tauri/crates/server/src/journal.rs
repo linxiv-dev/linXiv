@@ -5,65 +5,35 @@
 //! by project fk, never SHARE_ID (minting one would mark the project
 //! share-linked and e.g. block paper merges).
 
-use std::path::{Path, PathBuf};
-
-use rusqlite::Connection;
+use std::path::Path;
 
 use linxiv_core::models::Status;
-use linxiv_core::service::{
-    author as author_svc, note as note_svc, paper as paper_svc, project as project_svc,
-};
-use linxiv_share::{
-    apply_content, apply_removals, build_project_snapshot, save, save_as, snapshot_at,
-    RemovalOutcome, ShareError, SharedAnnotation, SharedNote, SharedPaper, SharedProject,
-};
+pub use linxiv_core::service::history::journal_dir;
+use linxiv_core::service::history::{build_library_snapshot, project_doc_id};
+use linxiv_core::service::project::{self as project_svc, DbCommand};
+use linxiv_share::{build_project_snapshot, doc_ids, doc_path, save, save_as, SharedProject};
 
-use crate::route::ApiError;
-use crate::state::AppState;
+use linxiv_core::op::Host;
 
-/// Doc id of the library-wide journal (active papers, project-less notes).
-pub const LIBRARY_DOC: &str = "library";
-
-pub fn journal_dir() -> PathBuf {
-    linxiv_core::config::data_dir().join("journal")
-}
-
-pub fn project_doc_id(project_fk: i64) -> String {
-    format!("p{project_fk}")
-}
+use crate::share_sync::{next_sync_due_on, INTERVAL_SYNC_PERIOD, NUDGE_DEBOUNCE};
 
 static NUDGE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Poke the journal loop. `share_sync::nudge` calls this — on successful
-/// non-GETs: all of `share::dispatch`'s, `route()`'s mirroring ones.
+/// Poke the journal loop. `share_sync::nudge_write` calls this on successful non-GETs.
 pub fn nudge() {
     NUDGE.notify_one();
 }
 
-/// Sleep until the next journal pass is due: a debounced nudge, or the
-/// interval (same cadence constants as share sync).
-pub async fn next_due() {
-    crate::share_sync::next_sync_due_on(
-        &NUDGE,
-        crate::share_sync::INTERVAL_SYNC_PERIOD,
-        crate::share_sync::NUDGE_DEBOUNCE,
-    )
-    .await;
-}
-
 /// Journal loop: one pass now, then on every nudge (debounced) or interval
-/// tick. Spawned UNCONDITIONALLY by every front door — history/undo must work
+/// tick, at share sync's cadence. Spawned UNCONDITIONALLY by every front door: history/undo must work
 /// with p2p unbound, unlike the share-sync loop, which gates on the node.
-/// (The Tauri app spawns its own twin over managed state.)
-pub fn spawn_journal_loop(state: std::sync::Arc<AppState>) {
-    tokio::spawn(async move {
-        loop {
-            let _g = PASS_LOCK.lock().await;
-            write_all(&state, &journal_dir());
-            drop(_g);
-            next_due().await;
-        }
-    });
+pub async fn run(host: Host) {
+    loop {
+        let _g = PASS_LOCK.lock().await;
+        write_all(&host, &journal_dir());
+        drop(_g);
+        next_sync_due_on(&NUDGE, INTERVAL_SYNC_PERIOD, NUDGE_DEBOUNCE).await;
+    }
 }
 
 /// Serializes journal passes: the background loop and every remote-write
@@ -79,43 +49,25 @@ static PASS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// ponytail: PASS_LOCK covers journal passes only — a share-sync import or
 /// feed poll committing mid-request is attributed to the member; lock those
 /// writers too if that precision ever matters.
-pub async fn attribute_remote_write<F, Fut, T>(
-    state: &AppState,
+pub async fn attribute_remote_write<T>(
+    state: &Host,
     dir: &Path,
     actor_hex: &str,
-    f: F,
-) -> T
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
+    request: impl std::future::Future<Output = T>,
+) -> T {
     let _g = PASS_LOCK.lock().await;
     write_all(state, dir);
     // Drop guard, not a tail call: if the request future is cancelled at an
     // await after committing to SQLite, the attribution pass must still run
     // or the background loop later claims the delta under the node's actor.
-    struct Attribute<'a>(&'a AppState, &'a Path, &'a str);
+    struct Attribute<'a>(&'a Host, &'a Path, &'a str);
     impl Drop for Attribute<'_> {
         fn drop(&mut self) {
             write_all_as(self.0, self.1, Some(self.2));
         }
     }
-    let guard = Attribute(state, dir, actor_hex);
-    let out = f().await;
-    drop(guard);
-    out
-}
-
-/// 404 unless `to` names a change actually in this doc's history — a stale or
-/// foreign hash must fail cleanly, never feed the destructive apply.
-fn require_change(dir: &Path, doc_id: &str, to: &str) -> Result<(), ApiError> {
-    if !linxiv_share::doc_history(dir, doc_id)?
-        .iter()
-        .any(|c| c.hash == to)
-    {
-        return Err(ApiError::new(404, format!("change {to:?} not in {doc_id}")));
-    }
-    Ok(())
+    let _attribute = Attribute(state, dir, actor_hex);
+    request.await
 }
 
 /// One journal pass: evolve every non-deleted project's doc + the library doc.
@@ -123,28 +75,27 @@ fn require_change(dir: &Path, doc_id: &str, to: &str) -> Result<(), ApiError> {
 // ponytail: full snapshot rebuild + reconcile per pass, and docs grow forever
 // (no compaction); upgrade to dirty-tracking + a compaction policy if large
 // libraries make the debounced pass noticeable.
-pub fn write_all(state: &AppState, dir: &Path) {
+pub fn write_all(state: &Host, dir: &Path) {
     write_all_as(state, dir, None);
 }
 
 /// `write_all` with an optional actor override for every commit this pass
 /// produces (None = this device's actor).
-fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
+fn write_all_as(state: &Host, dir: &Path, actor_hex: Option<&str>) {
     let persist = |sp: &SharedProject| match actor_hex {
         Some(a) => save_as(dir, sp, a),
         None => save(dir, sp),
     };
-    let projects =
-        match state.with_conn(|c| project_svc::get_many(c, &project_svc::Projects::default())) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("journal: project list: {e}");
-                return;
-            }
-        };
+    let projects = match state.db.with(|c| project_svc::Projects::default().rows(c)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("journal: project list: {e}");
+            return;
+        }
+    };
     for p in projects.iter().filter(|p| p.status != Status::Deleted) {
-        let Some(fk) = p.id else { continue };
-        let res = state.with_conn(|c| {
+        let fk = p.id;
+        let res = state.db.with(|c| {
             build_project_snapshot(c, fk, project_doc_id(fk)).and_then(|sp| persist(&sp))
         });
         if let Err(e) = res {
@@ -154,172 +105,59 @@ fn write_all_as(state: &AppState, dir: &Path, actor_hex: Option<&str>) {
     // Purge docs whose project row no longer exists at all: SQLite reuses
     // PROJECT_FK rowids after a hard delete, and a reused fk must not inherit
     // the purged project's history. Trashed projects keep their docs.
-    let live: std::collections::HashSet<i64> = projects.iter().filter_map(|p| p.id).collect();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let stale = name
-                .to_str()
-                .and_then(|n| n.strip_prefix('p'))
-                .and_then(|n| n.strip_suffix(".automerge"))
-                .and_then(|n| n.parse::<i64>().ok())
-                .is_some_and(|fk| !live.contains(&fk));
-            if stale {
-                let _ = std::fs::remove_file(e.path());
-            }
+    let live: std::collections::HashSet<i64> = projects.iter().map(|p| p.id).collect();
+    for id in doc_ids(dir) {
+        let fk = id.strip_prefix('p').and_then(|n| n.parse().ok());
+        if fk.is_some_and(|fk| !live.contains(&fk)) {
+            let _ = std::fs::remove_file(doc_path(dir, &id));
         }
     }
-    let res = state.with_conn(|c| build_library_snapshot(c).and_then(|sp| persist(&sp)));
+    let res = state
+        .db
+        .with(|c| build_library_snapshot(c).and_then(|sp| persist(&sp)));
     if let Err(e) = res {
         eprintln!("journal: library: {e}");
     }
-}
-
-/// The library snapshot: every active paper, plus project-less notes/annotations.
-fn build_library_snapshot(conn: &Connection) -> Result<SharedProject, ShareError> {
-    let details = paper_svc::list_papers(conn, true, None, 0, None)?;
-    let paper_ids: Vec<i64> = details.iter().map(|p| p.paper_id).collect();
-    let mut orcids = author_svc::paper_author_orcids(conn, &paper_ids)?;
-    let mut papers = Vec::with_capacity(details.len());
-    let mut fks = Vec::with_capacity(details.len());
-    for p in details {
-        fks.push(p.source_fk);
-        papers.push(SharedPaper {
-            source_id: p.source_id,
-            version: p.version,
-            published: p.published.map(|d| d.to_string()),
-            title: p.title,
-            summary: p.summary.unwrap_or_default(),
-            authors: p.authors,
-            author_orcids: orcids.remove(&p.paper_id).unwrap_or_default(),
-            tags: p.tags,
-            pdf_blob: None,
-        });
-    }
-
-    let mut lib_notes = note_svc::list_all(conn)?;
-    lib_notes.retain(|n| n.project_id.is_none());
-    let mut lib_anns = linxiv_core::service::annotation::list_all(conn)?;
-    lib_anns.retain(|a| a.project_id.is_none());
-    let note_fks: Vec<i64> = lib_notes
-        .iter()
-        .map(|n| n.source_fk)
-        .chain(lib_anns.iter().map(|a| a.source_fk))
-        .chain(fks)
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-    let source_ids = paper_svc::source_ids_by_fk(conn, &note_fks)?;
-
-    let notes = lib_notes
-        .into_iter()
-        .filter_map(|n| {
-            Some(SharedNote {
-                paper_source_id: Some(source_ids.get(&n.source_fk)?.clone()),
-                uuid: n.uuid,
-                title: n.title,
-                body: n.content,
-                created_at: n.created_at.map(|t| t.to_string()),
-                updated_at: n.updated_at.map(|t| t.to_string()),
-            })
-        })
-        .collect();
-    let annotations = lib_anns
-        .into_iter()
-        .filter_map(|a| {
-            Some(SharedAnnotation {
-                paper_source_id: source_ids.get(&a.source_fk)?.clone(),
-                uuid: a.uuid,
-                anchor: a.anchor,
-                comment: a.comment,
-                created_at: a.created_at.map(|t| t.to_string()),
-                updated_at: a.updated_at.map(|t| t.to_string()),
-            })
-        })
-        .collect();
-
-    Ok(SharedProject {
-        share_id: LIBRARY_DOC.to_string(),
-        name: "Library".to_string(),
-        description: String::new(),
-        color: None,
-        tags: Vec::new(),
-        papers,
-        notes,
-        annotations,
-    })
-}
-
-/// Restore a project to its state as of change `to` — destructive both ways:
-/// snapshot content comes back (additive apply), later additions are removed
-/// (removal apply), and name/description/color/tags are overwritten.
-pub fn restore_project(
-    state: &AppState,
-    dir: &Path,
-    project_fk: i64,
-    to: &str,
-) -> Result<RemovalOutcome, ApiError> {
-    let doc_id = project_doc_id(project_fk);
-    require_change(dir, &doc_id, to)?;
-    let old = snapshot_at(dir, &doc_id, &[to.to_string()])?;
-    state.with_conn(|c| -> Result<RemovalOutcome, ApiError> {
-        let cur = build_project_snapshot(c, project_fk, doc_id.clone())?;
-        project_svc::update(
-            c,
-            &linxiv_core::models::ProjectUpdateIn {
-                project_fk,
-                name: Some(old.name.clone()),
-                description: Some(old.description.clone()),
-                color: Some(old.color.and_then(|v| i32::try_from(v).ok())),
-                project_tags: Some(old.tags.clone()),
-                status: None,
-            },
-        )?;
-        apply_content(c, &old, Some(project_fk), false, true)?;
-        Ok(apply_removals(c, &cur, &old, Some(project_fk))?)
-    })
-}
-
-/// Restore the library to its state as of change `to`. Papers deleted since
-/// come back from the trash; papers added since are trashed (never purged).
-pub fn restore_library(state: &AppState, dir: &Path, to: &str) -> Result<RemovalOutcome, ApiError> {
-    require_change(dir, LIBRARY_DOC, to)?;
-    let old = snapshot_at(dir, LIBRARY_DOC, &[to.to_string()])?;
-    state.with_conn(|c| -> Result<RemovalOutcome, ApiError> {
-        let cur = build_library_snapshot(c)?;
-        apply_content(c, &old, None, true, true)?;
-        Ok(apply_removals(c, &cur, &old, None)?)
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use linxiv_core::models::{NoteIn, PaperIn, ProjectIn};
-    use linxiv_core::storage;
+    use linxiv_core::models::{PaperMetadata, ProjectIn};
+    use linxiv_core::service::db_admin::Db;
+    use linxiv_core::service::history::{restore_library, restore_project, LIBRARY_DOC};
+    use linxiv_core::service::{note as note_svc, paper as paper_svc};
+    use linxiv_core::storage::{self, query::DbStatement};
     use linxiv_share::doc_history;
     use tempfile::TempDir;
 
+    /// An arxiv paper with no authors or summary, published 2024-`month`-01.
+    fn bare_paper(sid: &str, title: &str, month: u32) -> PaperMetadata {
+        let published = NaiveDate::from_ymd_opt(2024, month, 1).unwrap();
+        PaperMetadata {
+            source: Some("arxiv".into()),
+            ..PaperMetadata::new(sid, title, vec![], published, "")
+        }
+    }
+
     /// Seeded state: two papers, a project holding both, one project note.
-    fn seeded() -> (AppState, i64) {
+    fn seeded() -> (Host, i64) {
         let mut conn = storage::open_in_memory().unwrap();
         storage::init_db(&conn).unwrap();
-        let pin = |sid: &str, title: &str| PaperIn {
-            title: title.into(),
-            published: NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
-            source_id: Some(sid.into()),
-            version: None,
-            authors: Some(vec!["A".into()]),
-            summary: Some("s".into()),
+        let pin = |sid: &str, title: &str| PaperMetadata {
             category: Some("cs.LG".into()),
-            doi: None,
-            url: None,
-            tags: None,
             source: Some("arxiv".into()),
+            ..PaperMetadata::new(
+                sid,
+                title,
+                vec!["A".into()],
+                NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+                "s",
+            )
         };
-        paper_svc::upsert(&mut conn, &pin("arxiv:1", "First"), None).unwrap();
-        paper_svc::upsert(&mut conn, &pin("arxiv:2", "Second"), None).unwrap();
+        paper_svc::save_paper_metadata(&mut conn, &pin("arxiv:1", "First"), None).unwrap();
+        paper_svc::save_paper_metadata(&mut conn, &pin("arxiv:2", "Second"), None).unwrap();
         let fk1 = paper_svc::ensure_paper_root(&mut conn, "arxiv:1").unwrap();
         let fk2 = paper_svc::ensure_paper_root(&mut conn, "arxiv:2").unwrap();
         let pid = project_svc::create(
@@ -329,23 +167,23 @@ mod tests {
                 description: String::new(),
                 color: None,
                 tags: vec!["keep".into()],
-                source_fks: vec![fk1, fk2],
+                now: Default::default(),
             },
         )
         .unwrap();
+        storage::queries::project::add_papers(&conn, pid, &[fk1, fk2]).unwrap();
         note_svc::create(
             &conn,
-            &NoteIn {
+            &note_svc::NoteCreate {
                 source_fk: fk1,
                 title: "seed note".into(),
                 content: "body".into(),
-                paper_id: None,
-                project_fk: Some(pid),
-                uuid: None,
+                project_id: Some(pid),
+                ..Default::default()
             },
         )
         .unwrap();
-        let state = AppState::from_parts(conn, std::env::temp_dir(), std::env::temp_dir());
+        let state = Host::new(Db::held(conn), std::env::temp_dir(), std::env::temp_dir());
         (state, pid)
     }
 
@@ -361,40 +199,35 @@ mod tests {
 
         // Mutate: unlink a paper, add a note, edit the seed note's body (its
         // UPDATED_AT is now newer than the snapshot — restore must still win).
-        state.with_conn(|c| {
+        state.db.with(|c| {
             project_svc::remove_papers(c, pid, &["arxiv:1".to_string()]).unwrap();
             let fk2 = paper_svc::ensure_paper_root(c, "arxiv:2").unwrap();
             note_svc::create(
                 c,
-                &NoteIn {
+                &note_svc::NoteCreate {
                     source_fk: fk2,
                     title: "later note".into(),
                     content: "x".into(),
-                    paper_id: None,
-                    project_fk: Some(pid),
-                    uuid: None,
-                },
-            )
-            .unwrap();
-            let seed_note = note_svc::get_many(
-                c,
-                &note_svc::Notes {
-                    project_fk: Some(pid),
+                    project_id: Some(pid),
                     ..Default::default()
                 },
             )
+            .unwrap();
+            let seed_note = note_svc::NoteList {
+                source_id: None,
+                project_id: Some(pid),
+            }
+            .rows(c)
             .unwrap()
             .into_iter()
             .find(|n| n.title == "seed note")
             .unwrap();
-            note_svc::update(
-                c,
-                &linxiv_core::models::NoteUpdateIn {
-                    note_id: seed_note.note_id,
-                    title: None,
-                    content: Some("edited later".into()),
-                },
-            )
+            note_svc::NoteUpdate {
+                note_id: seed_note.note_id,
+                title: None,
+                content: Some("edited later".into()),
+            }
+            .row(c)
             .unwrap();
         });
         write_all(&state, dir.path());
@@ -404,31 +237,37 @@ mod tests {
         // destructive apply.
         let bogus = "0".repeat(64);
         assert_eq!(
-            restore_project(&state, dir.path(), pid, &bogus)
+            state
+                .db
+                .with(|c| restore_project(c, dir.path(), pid, &bogus))
                 .unwrap_err()
-                .status,
+                .http_status(),
             404
         );
 
-        let removed = restore_project(&state, dir.path(), pid, &log[0].hash).unwrap();
+        let removed = state
+            .db
+            .with(|c| restore_project(c, dir.path(), pid, &log[0].hash))
+            .unwrap();
         assert_eq!(removed.notes, 1, "the later note is removed");
 
         let p = state
-            .with_conn(|c| project_svc::get_required(c, pid))
+            .db
+            .with(|c| project_svc::get_required(c, pid))
             .unwrap();
         let fk1 = state
-            .with_conn(|c| paper_svc::ensure_paper_root(c, "arxiv:1"))
+            .db
+            .with(|c| paper_svc::ensure_paper_root(c, "arxiv:1"))
             .unwrap();
         assert!(p.source_fks.contains(&fk1), "unlinked paper is re-linked");
         let notes = state
-            .with_conn(|c| {
-                note_svc::get_many(
-                    c,
-                    &note_svc::Notes {
-                        project_fk: Some(pid),
-                        ..Default::default()
-                    },
-                )
+            .db
+            .with(|c| {
+                note_svc::NoteList {
+                    source_id: None,
+                    project_id: Some(pid),
+                }
+                .rows(c)
             })
             .unwrap();
         assert_eq!(notes.len(), 1);
@@ -466,26 +305,10 @@ mod tests {
         let baseline = doc_history(dir.path(), LIBRARY_DOC).unwrap().len();
 
         let member = "ab".repeat(32);
-        attribute_remote_write(&state, dir.path(), &member, || async {
-            state.with_conn(|c| {
-                paper_svc::upsert(
-                    c,
-                    &PaperIn {
-                        title: "Remote".into(),
-                        published: NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
-                        source_id: Some("arxiv:9".into()),
-                        version: None,
-                        authors: None,
-                        summary: None,
-                        category: None,
-                        doi: None,
-                        url: None,
-                        tags: None,
-                        source: Some("arxiv".into()),
-                    },
-                    None,
-                )
-                .unwrap();
+        attribute_remote_write(&state, dir.path(), &member, async {
+            let remote = bare_paper("arxiv:9", "Remote", 3);
+            state.db.with(|c| {
+                paper_svc::save_paper_metadata(c, &remote, None).unwrap();
             });
         })
         .await;
@@ -511,36 +334,23 @@ mod tests {
         assert_eq!(log.len(), 1);
 
         // Trash one paper, add a new one.
-        state.with_conn(|c| {
+        state.db.with(|c| {
             paper_svc::delete(c, &paper_svc::PaperRef::source("arxiv:1".to_string())).unwrap();
-            paper_svc::upsert(
-                c,
-                &PaperIn {
-                    title: "Third".into(),
-                    published: NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
-                    source_id: Some("arxiv:3".into()),
-                    version: None,
-                    authors: None,
-                    summary: None,
-                    category: None,
-                    doi: None,
-                    url: None,
-                    tags: None,
-                    source: Some("arxiv".into()),
-                },
-                None,
-            )
-            .unwrap();
+            let third = bare_paper("arxiv:3", "Third", 2);
+            paper_svc::save_paper_metadata(c, &third, None).unwrap();
         });
         write_all(&state, dir.path());
 
-        restore_library(&state, dir.path(), &log[0].hash).unwrap();
+        state
+            .db
+            .with(|c| restore_library(c, dir.path(), &log[0].hash))
+            .unwrap();
         let deleted = |c: &mut rusqlite::Connection, sid: &str| {
             storage::queries::paper::is_paper_deleted(c, sid).unwrap()
         };
-        assert!(!state.with_conn(|c| deleted(c, "arxiv:1")), "untrashed");
+        assert!(!state.db.with(|c| deleted(c, "arxiv:1")), "untrashed");
         assert!(
-            state.with_conn(|c| deleted(c, "arxiv:3")),
+            state.db.with(|c| deleted(c, "arxiv:3")),
             "later addition trashed"
         );
     }
